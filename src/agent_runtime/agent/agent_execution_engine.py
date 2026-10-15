@@ -3420,7 +3420,7 @@ class AgentExecutionEngine:
                 {
                     "pending_message_id": pending_message.message_id,
                     "client_message_id": pending_message.client_message_id,
-                    "user_message_id": f"{conversation.id}:message:{len(conversation.messages) - 1}",
+                    "user_message_id": user_message.message_id,
                     "text": _message_text(user_message),
                     "attachments": _pending_user_message_attachments_payload(pending_message),
                     "channel": pending_message.metadata.get("channel") or pending_message.metadata.get("transport") or "web",

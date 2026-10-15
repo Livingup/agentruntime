@@ -205,3 +205,86 @@ def test_engine_drains_all_pending_messages_into_conversation() -> None:
         assert result.assistant_message is not None
 
     asyncio.run(_run())
+
+
+def test_drain_pending_user_messages_event_carries_stable_message_id() -> None:
+    """测试消费待处理用户消息时，user.message.accepted 事件携带的 user_message_id 是稳定的 UniMessage ID，而非数组下标，杜绝与截断前的历史消息碰撞。"""
+    async def _run() -> None:
+        now = datetime.now(timezone.utc)
+        conv = Conversation(id="conv-stable-id")
+        old_msg_0 = UniMessage(role=ROLE_USER, content=[TextPart("旧历史 0")], message_id="msg_old_0")
+        old_msg_1 = UniMessage(role=ROLE_ASSISTANT, content=[TextPart("旧回答 1")], message_id="msg_old_1")
+        conv.append_message(old_msg_0, [TextPartMeta()])
+        conv.append_message(old_msg_1)
+
+        # 模拟 Task Note 快照替换截断：会话被截断重置为只有 1 条手记快照消息
+        snapshot_msg = UniMessage(role=ROLE_USER, content=[TextPart("手记快照")], message_id="msg_snapshot_1")
+        conv.messages = [snapshot_msg]
+
+        p_msg = PendingAgentUserMessage(message_id="pending-123", user_text="新用户消息", client_message_id="client-456", received_at=now)
+        instance = AgentInstance(
+            instance_id="inst-002",
+            task_id="task-002",
+            thread_id="thread-002",
+            current_working_directory="/test",
+            agent_definition_id="def-001",
+            llm_provider_id="prov-1",
+            llm_model_binding_id="model-1",
+            conversation_id=conv.id,
+            trace_id="trace-002",
+            status=AGENT_INSTANCE_STATUS_RUNNING,
+            pending_user_messages=(p_msg,),
+            created_at=now,
+            updated_at=now,
+        )
+
+        class _MockGateway:
+            def drain_agent_instance_user_messages(self, iid, predicate=None):
+                upd, dr = instance.drain_pending_user_messages(predicate=predicate)
+                return upd, dr
+
+        published_events: list[tuple[str, dict]] = []
+        class _CapturingEventPublisher:
+            async def publish(self, context, event_type, payload, **kwargs):
+                published_events.append((event_type, payload))
+
+        conv_repo = MagicMock()
+        conv_repo.save = AsyncMock()
+
+        engine = AgentExecutionEngine(
+            runtime_gateway=_MockGateway(),
+            agent_definition_gateway=MagicMock(),
+            llm_registry_gateway=MagicMock(),
+            conversation_repository=conv_repo,
+            prompt_snippet_gateway=MagicMock(),
+            local_tool_gateway=MagicMock(),
+            mcp_client_gateway=None,
+            skill_gateway=None,
+            llm_request_service=MagicMock(),
+            tool_dispatcher=MagicMock(),
+            trace_recorder=MagicMock(),
+            event_publisher=_CapturingEventPublisher(),
+        )
+
+        drained_count = await engine._drain_pending_user_messages_to_conversation(
+            instance_id="inst-002",
+            conversation=conv,
+            communication_context=MagicMock(),
+            trace_path="trace.md",
+        )
+        assert drained_count == 1
+        assert len(published_events) == 1
+        event_type, payload = published_events[0]
+        assert event_type == "user.message.accepted"
+        assert payload["pending_message_id"] == "pending-123"
+        assert payload["client_message_id"] == "client-456"
+
+        # 核心断言：user_message_id 必须是新增 UniMessage 的真实稳定 message_id，
+        # 绝不能是类似 'conv-stable-id:message:1' 这样基于截断后下标的伪 ID
+        drained_uni_msg = conv.messages[-1]
+        assert payload["user_message_id"] == drained_uni_msg.message_id
+        assert payload["user_message_id"].startswith("msg_")
+        assert not payload["user_message_id"].endswith(":message:1")
+
+    asyncio.run(_run())
+
