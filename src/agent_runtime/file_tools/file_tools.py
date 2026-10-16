@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
 from agent_runtime.subprocess_utils import hidden_subprocess_kwargs
@@ -38,7 +38,35 @@ class FileReadFileRequest(BaseModel):
         min_length=1,
         description="要读取的行范围列表；每个范围独立返回结构化 lines 数组。单文件单段读取时传一个文件项和一个范围即可。",
     )
+    start_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="平铺兼容参数：1-based 起始行号；未显式传 ranges 时生效。",
+    )
+    line_count: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_FILE_READ_LINE_COUNT,
+        description=f"平铺兼容参数：最多读取的行数；取值范围为 1 到 {MAX_FILE_READ_LINE_COUNT}。未显式传 ranges 时生效。",
+    )
     encoding: str | None = Field(default=None, description="可选的文件编码；为空时自动尝试常见文本编码。")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_ranges(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            raw_ranges = data.get("ranges")
+            if raw_ranges is None or (isinstance(raw_ranges, list) and len(raw_ranges) == 0):
+                if "start_line" in data or "line_count" in data:
+                    start_line = data.get("start_line")
+                    line_count = data.get("line_count")
+                    range_dict: dict[str, Any] = {}
+                    if start_line is not None:
+                        range_dict["start_line"] = start_line
+                    if line_count is not None:
+                        range_dict["line_count"] = line_count
+                    data["ranges"] = [range_dict]
+        return data
 
 
 class FileReadRequest(BaseToolRequest):
@@ -47,6 +75,14 @@ class FileReadRequest(BaseToolRequest):
         max_length=MAX_FILE_READ_FILES,
         description=f"要读取的文件列表；一次最多 {MAX_FILE_READ_FILES} 个文件。读取单个文件时传入只包含一个元素的列表。",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_files(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if "files" not in data and "file_path" in data:
+                data = {"files": [data]}
+        return data
 
 
 class FileReadLineSliceRequest(BaseToolRequest):
