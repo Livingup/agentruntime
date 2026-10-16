@@ -13,7 +13,6 @@ from agent_runtime.agent.tool_dispatch.tool_dispatcher import AgentToolDispatche
 from agent_runtime.agent_definition.agent_definition_factory import AgentDefinitionFactory
 from agent_runtime.communication.communication_factory import CommunicationFactory
 from agent_runtime.communication.runtime_event_publisher import CommunicationRuntimeEventPublisher
-from agent_runtime.context_compression.archive_repository import ContextCompressionArchiveRepository
 from agent_runtime.context_compression.compression_service import ContextCompressionService
 from agent_runtime.context_compression.prompt_repository import create_context_compression_worker_prompt_repository
 from agent_runtime.context_compression.settings_repository import create_context_compression_settings_repository
@@ -181,9 +180,6 @@ class AgentExecutionFactory:
             runtime_gateway=runtime_gateway,
             llm_registry_gateway=llm_registry_gateway,
             resource_resolver=resource_resolver,
-            archive_repository=ContextCompressionArchiveRepository(
-                config.context_compression.archive_data_dir,
-            ),
             event_publisher=event_publisher,
             config_accessor=lambda: ConfigRegistry.instance().context_compression,
             settings_repository=context_compression_settings_repository,
