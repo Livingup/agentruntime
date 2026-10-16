@@ -15,7 +15,7 @@ import time
 import typing
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from agent_runtime.infrastructure.asyncio_diagnostics import (
     BlockingPoolOverloadedError,
@@ -225,6 +225,33 @@ class LocalToolService:
                 )
             return build_tool_error_result(
                 error_code="BlockingPoolOverloadedError",
+                error_message=error_message,
+            )
+        except ValidationError as exc:
+            error_message = f"工具 '{tool_name}' 请求参数结构校验失败:\n{exc}"
+            logger.warning(
+                "本地工具参数校验失败: tool_name=%s, 耗时=%sms, 错误:\n%s",
+                tool_name,
+                int((time.perf_counter() - started_at) * 1000),
+                error_message,
+            )
+            if self._execution_loop_logger is not None and instance_id:
+                self._execution_loop_logger.record_step(
+                    instance_id=instance_id,
+                    stage="local_tool_service.execute",
+                    status="failed",
+                    summary=f"本地工具 '{tool_name}' 请求参数结构校验不通过，跳过工具执行。",
+                    details={
+                        "request_id": request_id,
+                        "tool_name": tool_name,
+                        "error_type": "ValidationError",
+                        "error_message": error_message,
+                        "duration_ms": int((time.perf_counter() - started_at) * 1000),
+                    },
+                    expected_next="tool_result.error",
+                )
+            return build_tool_error_result(
+                error_code="ValidationError",
                 error_message=error_message,
             )
         except BaseException as exc:

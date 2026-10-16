@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
 from agent_runtime.subprocess_utils import hidden_subprocess_kwargs
@@ -27,65 +27,36 @@ TEXT_SEARCH_LINE_NOTICE = "该行为超大行，仅展示行内匹配的片段�
 
 
 class FileReadRange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     start_line: int = Field(default=1, ge=1, description="1-based 起始行号；取值必须大于等于 1。")
     line_count: int = Field(default=200, ge=1, le=MAX_FILE_READ_LINE_COUNT, description=f"最多读取的行数；取值范围为 1 到 {MAX_FILE_READ_LINE_COUNT}。")
 
 
 class FileReadFileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     file_path: str = Field(description="要读取的文件绝对路径或当前进程可解析的文件路径。")
     ranges: list[FileReadRange] = Field(
-        default_factory=lambda: [FileReadRange()],
         min_length=1,
-        description="要读取的行范围列表；每个范围独立返回结构化 lines 数组。单文件单段读取时传一个文件项和一个范围即可。",
-    )
-    start_line: int | None = Field(
-        default=None,
-        ge=1,
-        description="平铺兼容参数：1-based 起始行号；未显式传 ranges 时生效。",
-    )
-    line_count: int | None = Field(
-        default=None,
-        ge=1,
-        le=MAX_FILE_READ_LINE_COUNT,
-        description=f"平铺兼容参数：最多读取的行数；取值范围为 1 到 {MAX_FILE_READ_LINE_COUNT}。未显式传 ranges 时生效。",
+        description="要读取的行范围列表；每个范围独立返回结构化 lines 数组。单文件单段读取时传一个文件项和一个范围即可。例如读取 1-50 行和 100-108 行时传入包含两个范围对象的列表。",
     )
     encoding: str | None = Field(default=None, description="可选的文件编码；为空时自动尝试常见文本编码。")
 
-    @model_validator(mode="before")
-    @classmethod
-    def _normalize_ranges(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            raw_ranges = data.get("ranges")
-            if raw_ranges is None or (isinstance(raw_ranges, list) and len(raw_ranges) == 0):
-                if "start_line" in data or "line_count" in data:
-                    start_line = data.get("start_line")
-                    line_count = data.get("line_count")
-                    range_dict: dict[str, Any] = {}
-                    if start_line is not None:
-                        range_dict["start_line"] = start_line
-                    if line_count is not None:
-                        range_dict["line_count"] = line_count
-                    data["ranges"] = [range_dict]
-        return data
-
 
 class FileReadRequest(BaseToolRequest):
+    model_config = ConfigDict(extra="forbid")
+
     files: list[FileReadFileRequest] = Field(
         min_length=1,
         max_length=MAX_FILE_READ_FILES,
         description=f"要读取的文件列表；一次最多 {MAX_FILE_READ_FILES} 个文件。读取单个文件时传入只包含一个元素的列表。",
     )
 
-    @model_validator(mode="before")
-    @classmethod
-    def _normalize_files(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            if "files" not in data and "file_path" in data:
-                data = {"files": [data]}
-        return data
-
 
 class FileReadLineSliceRequest(BaseToolRequest):
+    model_config = ConfigDict(extra="forbid")
+
     file_path: str = Field(description="要读取大行内容的文件绝对路径或当前进程可解析的文件路径。")
     line_number: int = Field(ge=1, description="1-based 目标行号；取值必须大于等于 1。")
     char_start: int = Field(ge=1, description=f"1-based 行内起始字符位置；取值必须大于等于 1。每次调用由工具内部固定最多返回 {MAX_LINE_SLICE_CHARS} 个字符，不能由 Agent 调整。")
@@ -93,10 +64,14 @@ class FileReadLineSliceRequest(BaseToolRequest):
 
 
 class ContextDocumentDiscoverRequest(BaseToolRequest):
+    model_config = ConfigDict(extra="forbid")
+
     project_root: str = Field(description="要查找上下文文档的项目根目录。")
 
 
 class DirectoryExploreRequest(BaseToolRequest):
+    model_config = ConfigDict(extra="forbid")
+
     directory_path: str = Field(description="要探索的目录路径。")
     depth: int = Field(default=1, ge=0, le=3, description="递归探索深度；取值范围为 0 到 3。")
     max_entries: int = Field(default=100, ge=1, le=300, description="最多返回的目录项数量；取值范围为 1 到 300。")
@@ -108,6 +83,8 @@ class DirectoryExploreRequest(BaseToolRequest):
 
 
 class FileNameSearchRequest(BaseToolRequest):
+    model_config = ConfigDict(extra="forbid")
+
     search_root: str = Field(description="文件名搜索根目录。")
     name_query: str | None = Field(default=None, description="文件名包含匹配关键词，只匹配 basename。")
     glob_pattern: str | None = Field(default=None, description="相对 search_root 的 glob 路径模式。")
@@ -123,6 +100,8 @@ class FileNameSearchRequest(BaseToolRequest):
 
 
 class TextSearchRequest(BaseToolRequest):
+    model_config = ConfigDict(extra="forbid")
+
     search_root: str = Field(description="文本搜索目标路径：目录或单个普通文件。")
     query: str = Field(description="要搜索的文本或正则表达式。")
     regex: bool = Field(default=False, description="是否按正则表达式搜索。")
