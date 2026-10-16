@@ -16,7 +16,7 @@ import inspect
 import typing
 from typing import Any, Callable
 
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel, ConfigDict, create_model
 
 from agent_runtime.tool.tool_execution_models import ToolRuntimeContext
 
@@ -91,4 +91,4 @@ def build_pydantic_model(fn: Callable[..., Any]) -> type[BaseModel]:
             # 有默认值的可选参数。
             fields[name] = (annotation, param.default)
 
-    return create_model("ToolParameters", **fields)
+    return create_model("ToolParameters", __config__=ConfigDict(extra="forbid"), **fields)

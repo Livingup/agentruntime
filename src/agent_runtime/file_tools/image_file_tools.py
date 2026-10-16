@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
 from agent_runtime.file_tools.file_edit_tools import (
@@ -73,6 +73,8 @@ class ImageReadRequest(BaseToolRequest):
 class ImageSaveItem(BaseModel):
     """单张远程图片下载保存项。"""
 
+    model_config = ConfigDict(extra="forbid")
+
     url: str = Field(min_length=1, description="要下载保存的远程图片 http(s):// URL。")
     file_path: str = Field(
         min_length=1,
@@ -85,7 +87,7 @@ class ImageSaveItem(BaseModel):
 class ImageSaveRequest(BaseToolRequest):
     """批量远程图片下载保存请求。"""
 
-    project_root: str = Field(description="项目工作区根目录，所有目标保存路径必须位于该目录内。")
+    project_root: str = Field(min_length=1, description="项目工作区根目录，所有目标保存路径必须位于该目录内。")
     items: list[ImageSaveItem] = Field(
         min_length=1,
         max_length=MAX_IMAGE_BATCH_COUNT,

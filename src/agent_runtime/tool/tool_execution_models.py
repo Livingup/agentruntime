@@ -43,7 +43,7 @@ class BaseToolRequest(BaseModel):
     `ToolRuntimeContext` 显式声明在工具函数签名上，由框架自动注入。
     """
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
 
 class ToolRuntimeContext(BaseModel):

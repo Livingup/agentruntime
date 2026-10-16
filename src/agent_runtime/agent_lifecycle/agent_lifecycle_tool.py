@@ -58,6 +58,7 @@ class MessageUserRequest(BaseToolRequest):
         )
     )
     message: str = Field(
+        min_length=1,
         description=(
             "发送给用户的 HTML fragment 正文。"
             "notify 时交代要同步的进度/发现/状态；"
@@ -186,6 +187,7 @@ class PauseTaskRequest(BaseToolRequest):
     """暂停任务工具请求。"""
 
     reason: str = Field(
+        min_length=1,
         description=(
             "暂停的明确原因，说明在等待什么事件或消息。"
             "会被记录到 trace 供后续追查，不会发送给用户。"
@@ -280,6 +282,7 @@ class EndTaskRequest(BaseToolRequest):
     """结束任务工具请求。"""
 
     summary: str = Field(
+        min_length=1,
         description=(
             "任务最终总结，简要说明完成情况和关键交付物。"
             "会被记录到任务 trace 中作为任务完成凭证。"
@@ -336,6 +339,7 @@ class FailTaskRequest(BaseToolRequest):
     """报告任务失败工具请求。"""
 
     reason: str = Field(
+        min_length=1,
         description=(
             "任务失败的根本原因和已尝试过的方案，会被记录到任务 trace 供后续追查。"
             "不会作为消息发送给用户——如果需要告知用户失败原因，请先用 message_user(action=notify) 通知后再调用 fail_task。"

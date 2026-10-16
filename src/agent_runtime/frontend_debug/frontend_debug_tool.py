@@ -14,6 +14,7 @@ class FrontendDebugOpenToolRequest(BaseToolRequest):
     """打开前端调试代理工具请求。"""
 
     target_url: str = Field(
+        min_length=1,
         description="要调试的前端页面 URL，例如 http://localhost:5173/agents/prompts。仅要求是合法 http/https URL。",
     )
     session_name: str | None = Field(

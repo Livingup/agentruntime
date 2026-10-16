@@ -140,3 +140,62 @@ async def test_execute_tool_skips_execution_on_invalid_params() -> None:
         assert "请求参数结构校验失败" in res.error_message
         assert "files.0.ranges" in res.error_message
         assert "Extra inputs are not permitted" in res.error_message
+
+
+def test_multi_tool_strict_validation_and_extra_forbidden() -> None:
+    from agent_runtime.agent_lifecycle.agent_lifecycle_tool import MessageUserRequest
+    from agent_runtime.file_tools.file_edit_tools import FileModifyRequest
+    from agent_runtime.file_tools.image_file_tools import ImageSaveRequest
+    from agent_runtime.terminal.terminal_tool import TerminalExecuteCommandToolRequest, terminal_list
+    from agent_runtime.tool.infrastructure._pydantic_model_builder import build_pydantic_model
+    from agent_runtime.web_tools.web_tools import WebSearchToolRequest
+
+    # 1. Terminal: 拒绝未知多余字段与空字符串
+    with pytest.raises(ValidationError) as exc:
+        TerminalExecuteCommandToolRequest.model_validate({
+            "command_line": "ls -la",
+            "terminal_id": "t-1",
+            "extra_key": "bad",
+        })
+    assert any(err["loc"] == ("extra_key",) and err["type"] == "extra_forbidden" for err in exc.value.errors())
+
+    with pytest.raises(ValidationError) as exc:
+        TerminalExecuteCommandToolRequest.model_validate({
+            "command_line": "",
+            "terminal_id": "t-1",
+        })
+    assert any(err["loc"] == ("command_line",) and err["type"] == "string_too_short" for err in exc.value.errors())
+
+    # 2. Web: 拒绝未知多余字段与空字符串
+    with pytest.raises(ValidationError) as exc:
+        WebSearchToolRequest.model_validate({"query": "test", "bogus": 1})
+    assert any(err["loc"] == ("bogus",) and err["type"] == "extra_forbidden" for err in exc.value.errors())
+
+    # 3. MessageUser: 拒绝未知多余字段与空字符串
+    with pytest.raises(ValidationError) as exc:
+        MessageUserRequest.model_validate({"action": "notify", "message": "hi", "extra": 1})
+    assert any(err["loc"] == ("extra",) and err["type"] == "extra_forbidden" for err in exc.value.errors())
+
+    # 4. FileModify: 嵌套编辑块拒绝未知字段
+    with pytest.raises(ValidationError) as exc:
+        FileModifyRequest.model_validate({
+            "project_root": "G:/test",
+            "file_path": "a.txt",
+            "edits": [{"feature_desc": "fix", "search_lines": ["l1"], "bad_nested": 9}],
+        })
+    assert any(err["loc"] == ("edits", 0, "bad_nested") and err["type"] == "extra_forbidden" for err in exc.value.errors())
+
+    # 5. ImageSave: 嵌套保存项拒绝未知字段
+    with pytest.raises(ValidationError) as exc:
+        ImageSaveRequest.model_validate({
+            "project_root": "G:/test",
+            "items": [{"url": "http://a.com/1.png", "file_path": "1.png", "extra_opt": True}],
+        })
+    assert any(err["loc"] == ("items", 0, "extra_opt") and err["type"] == "extra_forbidden" for err in exc.value.errors())
+
+    # 6. 动态无参工具模型拒绝额外入参
+    dynamic_model = build_pydantic_model(terminal_list)
+    assert dynamic_model.model_config.get("extra") == "forbid"
+    with pytest.raises(ValidationError) as exc:
+        dynamic_model.model_validate({"extra_argument": "foo"})
+    assert any(err["loc"] == ("extra_argument",) and err["type"] == "extra_forbidden" for err in exc.value.errors())

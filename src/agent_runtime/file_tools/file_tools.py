@@ -36,7 +36,7 @@ class FileReadRange(BaseModel):
 class FileReadFileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    file_path: str = Field(description="要读取的文件绝对路径或当前进程可解析的文件路径。")
+    file_path: str = Field(min_length=1, description="要读取的文件绝对路径或当前进程可解析的文件路径。")
     ranges: list[FileReadRange] = Field(
         min_length=1,
         description="要读取的行范围列表；每个范围独立返回结构化 lines 数组。单文件单段读取时传一个文件项和一个范围即可。例如读取 1-50 行和 100-108 行时传入包含两个范围对象的列表。",
@@ -57,7 +57,7 @@ class FileReadRequest(BaseToolRequest):
 class FileReadLineSliceRequest(BaseToolRequest):
     model_config = ConfigDict(extra="forbid")
 
-    file_path: str = Field(description="要读取大行内容的文件绝对路径或当前进程可解析的文件路径。")
+    file_path: str = Field(min_length=1, description="要读取大行内容的文件绝对路径或当前进程可解析的文件路径。")
     line_number: int = Field(ge=1, description="1-based 目标行号；取值必须大于等于 1。")
     char_start: int = Field(ge=1, description=f"1-based 行内起始字符位置；取值必须大于等于 1。每次调用由工具内部固定最多返回 {MAX_LINE_SLICE_CHARS} 个字符，不能由 Agent 调整。")
     encoding: str | None = Field(default=None, description="可选的文件编码；为空时自动尝试常见文本编码。")
@@ -66,13 +66,13 @@ class FileReadLineSliceRequest(BaseToolRequest):
 class ContextDocumentDiscoverRequest(BaseToolRequest):
     model_config = ConfigDict(extra="forbid")
 
-    project_root: str = Field(description="要查找上下文文档的项目根目录。")
+    project_root: str = Field(min_length=1, description="要查找上下文文档的项目根目录。")
 
 
 class DirectoryExploreRequest(BaseToolRequest):
     model_config = ConfigDict(extra="forbid")
 
-    directory_path: str = Field(description="要探索的目录路径。")
+    directory_path: str = Field(min_length=1, description="要探索的目录路径。")
     depth: int = Field(default=1, ge=0, le=3, description="递归探索深度；取值范围为 0 到 3。")
     max_entries: int = Field(default=100, ge=1, le=300, description="最多返回的目录项数量；取值范围为 1 到 300。")
     include_files: bool = Field(default=True, description="是否返回文件条目。")
@@ -85,7 +85,7 @@ class DirectoryExploreRequest(BaseToolRequest):
 class FileNameSearchRequest(BaseToolRequest):
     model_config = ConfigDict(extra="forbid")
 
-    search_root: str = Field(description="文件名搜索根目录。")
+    search_root: str = Field(min_length=1, description="文件名搜索根目录。")
     name_query: str | None = Field(default=None, description="文件名包含匹配关键词，只匹配 basename。")
     glob_pattern: str | None = Field(default=None, description="相对 search_root 的 glob 路径模式。")
     regex_pattern: str | None = Field(default=None, description="文件名正则表达式，只匹配 basename。")
@@ -102,8 +102,8 @@ class FileNameSearchRequest(BaseToolRequest):
 class TextSearchRequest(BaseToolRequest):
     model_config = ConfigDict(extra="forbid")
 
-    search_root: str = Field(description="文本搜索目标路径：目录或单个普通文件。")
-    query: str = Field(description="要搜索的文本或正则表达式。")
+    search_root: str = Field(min_length=1, description="文本搜索目标路径：目录或单个普通文件。")
+    query: str = Field(min_length=1, description="要搜索的文本或正则表达式。")
     regex: bool = Field(default=False, description="是否按正则表达式搜索。")
     case_sensitive: bool = Field(default=False, description="是否大小写敏感。")
     extensions: list[str] = Field(default_factory=list, description="扩展名过滤，不要求包含点号。")
