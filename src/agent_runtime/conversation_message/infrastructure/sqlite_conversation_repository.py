@@ -39,7 +39,10 @@ from agent_runtime.conversation_message.message.models import (
     UniMessage,
     UniPart,
 )
-from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_output_for_json
+from agent_runtime.conversation_message.message.message_codec import (
+    part_to_dict as _part_to_dict, part_from_dict as _dict_to_part,
+    message_to_json_line as _message_to_json_line, json_line_to_message as _json_line_to_message,
+)
 
 
 # ── 序列化辅助函数 ──────────────────────────────────────────────
@@ -110,98 +113,6 @@ def _json_to_snapshot(raw: str | None) -> InstructionsSnapshot | None:
         return None
 
 
-def _part_to_dict(part: UniPart) -> dict[str, Any]:
-    """将统一消息内容片段序列化为字典，用于 JSONL 持久化。"""
-    if isinstance(part, TextPart):
-        return {"kind": "text", "text": part.text}
-    if isinstance(part, ImagePart):
-        return {"kind": "image", "resource_id": part.resource_id}
-    if isinstance(part, PdfPart):
-        return {"kind": "pdf", "resource_id": part.resource_id}
-    if isinstance(part, ThinkingPart):
-        return {"kind": "thinking", "text": part.text}
-    if isinstance(part, ToolUsePart):
-        data = {"kind": "tool_use", "name": part.name, "input": part.input}
-        if part.tool_use_id is not None:
-            data["tool_use_id"] = part.tool_use_id
-        return data
-    if isinstance(part, ToolResultPart):
-        return {
-            "kind": "tool_result",
-            "tool_use_ref": part.tool_use_ref,
-            "is_error": part.is_error,
-            "output": _tool_result_output_to_json(part.output),
-        }
-    raise TypeError(f"Unknown part type: {type(part)}")
-
-
-def _dict_to_part(d: dict[str, Any]) -> UniPart:
-    """将字典反序列化为统一消息内容片段，用于从 JSONL 文件还原消息。"""
-    kind = d["kind"]
-    if kind == "text":
-        return TextPart(text=d["text"])
-    if kind == "image":
-        return ImagePart(resource_id=d["resource_id"])
-    if kind == "pdf":
-        return PdfPart(resource_id=d["resource_id"])
-    if kind == "thinking":
-        return ThinkingPart(text=d.get("text"))
-    if kind == "tool_use":
-        return ToolUsePart(
-            name=d["name"],
-            input=d["input"],
-            tool_use_id=d.get("tool_use_id"),
-        )
-    if kind == "tool_result":
-        return ToolResultPart(
-            tool_use_ref=d["tool_use_ref"],
-            is_error=bool(d.get("is_error", False)),
-            output=_tool_result_output_from_json(d["output"]),
-        )
-    raise ValueError(f"Unknown part kind: {kind}")
-
-
-def _tool_result_output_to_json(output: Any) -> Any:
-    return normalize_tool_output_for_json(output)
-
-
-def _tool_result_output_from_json(output: Any) -> Any:
-    return normalize_tool_output_for_json(output)
-
-
-def _message_to_json_line(msg: UniMessage) -> str:
-    """将统一消息序列化为单行 JSON 字符串，用于 JSONL 文件追加写入。"""
-    d = {
-        "message_id": msg.message_id,
-        "role": msg.role,
-        "content": [_part_to_dict(p) for p in msg.content],
-    }
-    if msg.source_provider is not None:
-        d["source_provider"] = msg.source_provider
-    if msg.source_vendor is not None:
-        d["source_vendor"] = msg.source_vendor
-    if msg.provider_extras is not None:
-        d["provider_extras"] = msg.provider_extras
-    return json.dumps(d, ensure_ascii=False)
-
-
-def _json_line_to_message(
-    line: str,
-    *,
-    legacy_message_id: str | None = None,
-) -> UniMessage:
-    """将单行 JSON 字符串反序列化为统一消息对象，用于从 JSONL 文件还原消息。"""
-    d = json.loads(line)
-    return UniMessage(
-        role=d["role"],
-        content=[_dict_to_part(p) for p in d["content"]],
-        message_id=d.get("message_id") or legacy_message_id or f"msg_{uuid.uuid4().hex}",
-        source_provider=d.get("source_provider"),
-        source_vendor=d.get("source_vendor"),
-        provider_extras=d.get("provider_extras"),
-    )
-
-
 # ── SQLite Schema ────────────────────────────────────────────────
 
 _SCHEMA = """\
@@ -226,7 +137,8 @@ CREATE TABLE IF NOT EXISTS conversation_state (
     pdf_page_count  INTEGER NOT NULL DEFAULT 0,
     last_context_usage TEXT,
     task_note_tracking TEXT,
-    task_note_tracking_version INTEGER NOT NULL DEFAULT 0
+    task_note_tracking_version INTEGER NOT NULL DEFAULT 0,
+    focus_state TEXT
 );
 
 CREATE TABLE IF NOT EXISTS provider_state (
@@ -324,6 +236,7 @@ class SqliteConversationRepository:
             _INSTRUCTIONS_SNAPSHOT_CACHE[conv.id] = instructions_snapshot
             # 写入已有消息（创建时通常为空）。
             if conv.messages:
+                self._append_message_log(task_id, conv.id, conv.messages)
                 self._write_messages_file(task_id, conv.id, conv.messages)
             else:
                 # 确保目录和空文件存在。
@@ -348,7 +261,7 @@ class SqliteConversationRepository:
 
             # 从 SQLite 读取会话派生状态。
             sr = c.execute(
-                "SELECT providers, vendors, modalities, image_count, pdf_page_count, last_context_usage, task_note_tracking "
+                "SELECT providers, vendors, modalities, image_count, pdf_page_count, last_context_usage, focus_state "
                 "FROM conversation_state WHERE conversation_id = ?",
                 (conversation_id,),
             ).fetchone()
@@ -359,7 +272,7 @@ class SqliteConversationRepository:
                 image_count=sr[3],
                 pdf_page_count=sr[4],
                 last_context_usage=json.loads(sr[5]) if sr[5] else None,
-                task_note_tracking=json.loads(sr[6]) if len(sr) > 6 and sr[6] else None,
+                focus_state=json.loads(sr[6]) if len(sr) > 6 and sr[6] else None,
             ) if sr else ConversationState()
 
             # 从 SQLite 读取各 LLM 供应商的会话状态。
@@ -456,6 +369,8 @@ class SqliteConversationRepository:
             _SYSTEM_PROMPT_CACHE[cid] = getattr(conv, "system_prompt", None)
             _TOOLS_CACHE[cid] = tuple(getattr(conv, "tools", ()))
             _INSTRUCTIONS_SNAPSHOT_CACHE[cid] = instructions_snapshot
+            # Append originals durably before replacing the live message file.
+            self._append_message_log(task_id, cid, conv.messages)
             # 覆写 JSONL 消息文件。
             self._write_messages_file(task_id, cid, conv.messages)
             # 覆写会话派生状态。
@@ -497,6 +412,7 @@ class SqliteConversationRepository:
             task_id = self._get_task_id(conversation_id)
             if not task_id:
                 raise KeyError(f"Conversation not found: {conversation_id}")
+            self._append_message_log(task_id, conversation_id, [msg])
             path = self._msg_path(task_id, conversation_id)
             with open(path, "a", encoding="utf-8") as f:
                 f.write(_message_to_json_line(msg) + "\n")
@@ -599,56 +515,37 @@ class SqliteConversationRepository:
             ).fetchall()
             return [r[0] for r in rows]
 
-    # ── Task Note 增量跟踪状态 (CAS 乐观锁) ──────────────────────────
 
-    async def get_task_note_tracking(self, conversation_id: str) -> tuple[dict | None, int]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT task_note_tracking, task_note_tracking_version FROM conversation_state WHERE conversation_id = ?",
-                (conversation_id,),
-            ).fetchone()
-            if row is None:
-                return None, 0
-            tracking_json, version = row[0], int(row[1] or 0)
-            tracking_dict = json.loads(tracking_json) if tracking_json else None
-            return tracking_dict, version
 
-    async def cas_task_note_tracking(
-        self, conversation_id: str, expected_version: int, tracking: dict
-    ) -> bool:
-        with self._lock:
-            new_version = expected_version + 1
-            tracking_to_save = dict(tracking)
-            tracking_to_save["version"] = new_version
-            tracking_json = json.dumps(tracking_to_save, ensure_ascii=False)
 
-            cur = self._conn.execute(
-                """
-                UPDATE conversation_state
-                SET task_note_tracking = ?, task_note_tracking_version = ?
-                WHERE conversation_id = ? AND task_note_tracking_version = ?
-                """,
-                (tracking_json, new_version, conversation_id, expected_version),
-            )
-            self._conn.commit()
-            if cur.rowcount == 1:
-                return True
-
-            row = self._conn.execute(
-                "SELECT task_note_tracking_version FROM conversation_state WHERE conversation_id = ?",
-                (conversation_id,),
-            ).fetchone()
-            if row is None:
-                logger.warning("cas_task_note_tracking 失败: conversation_state 不存在 (cid=%s)", conversation_id)
-            else:
-                logger.debug(
-                    "cas_task_note_tracking 乐观锁版本冲突 (cid=%s): 期望版本 %d, 当前版本 %d",
-                    conversation_id, expected_version, row[0]
-                )
-            return False
 
     # ── 内部辅助方法 ─────────────────────────────────────────────
 
+    def _append_message_log(self, task_id: str, conversation_id: str, messages: list[UniMessage]) -> None:
+        path = self._data_dir / "messages_log" / task_id / f"{conversation_id}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        seen: set[str] = set()
+        if path.exists():
+            with path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    if line.strip():
+                        seen.add(json.loads(line)["message_id"])
+        # Bootstrap old sessions before the first rewrite, not from compressed output.
+        originals = self._read_messages_file(task_id, conversation_id) if not path.exists() else []
+        with path.open("a", encoding="utf-8") as handle:
+            for message in [*originals, *messages]:
+                if message.message_id not in seen:
+                    handle.write(_message_to_json_line(message) + "\n")
+                    seen.add(message.message_id)
+            handle.flush()
+            os.fsync(handle.fileno())
+    async def list_metadata(self) -> list[dict[str, str]]:
+        with self._lock:
+            return [dict(zip(('id', 'task_id', 'agent_instance_id'), row)) for row in self._conn.execute('SELECT id, task_id, agent_instance_id FROM conversations')]
+
+    async def has_pending_tool_results(self, conversation_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute("SELECT 1 FROM pending_tool_results WHERE conversation_id=? LIMIT 1", (conversation_id,)).fetchone() is not None
     def _msg_path(self, task_id: str, conversation_id: str) -> Path:
         """返回指定会话的 JSONL 消息文件路径。"""
         return self._data_dir / "messages" / task_id / f"{conversation_id}.jsonl"
@@ -699,22 +596,23 @@ class SqliteConversationRepository:
         os.replace(tmp_path, path)
 
     def _upsert_state(self, cid: str, state: ConversationState) -> None:
-        tracking_json = (
-            json.dumps(state.task_note_tracking, ensure_ascii=False)
-            if state.task_note_tracking is not None
+        focus_json = (
+            json.dumps(state.focus_state, ensure_ascii=False)
+            if state.focus_state is not None
             else None
         )
         self._conn.execute(
             "INSERT INTO conversation_state "
-            "(conversation_id, providers, vendors, modalities, image_count, pdf_page_count, last_context_usage, task_note_tracking, task_note_tracking_version) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0) "
+            "(conversation_id, providers, vendors, modalities, image_count, pdf_page_count, last_context_usage, focus_state) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(conversation_id) DO UPDATE SET "
             "providers = excluded.providers, "
             "vendors = excluded.vendors, "
             "modalities = excluded.modalities, "
             "image_count = excluded.image_count, "
             "pdf_page_count = excluded.pdf_page_count, "
-            "last_context_usage = excluded.last_context_usage",
+            "last_context_usage = excluded.last_context_usage, "
+            "focus_state = excluded.focus_state",
             (
                 cid,
                 json.dumps(state.providers, ensure_ascii=False),
@@ -725,7 +623,7 @@ class SqliteConversationRepository:
                 json.dumps(state.last_context_usage, ensure_ascii=False)
                 if state.last_context_usage is not None
                 else None,
-                tracking_json,
+                focus_json,
             ),
         )
 
@@ -763,6 +661,8 @@ class SqliteConversationRepository:
             self._conn.execute("ALTER TABLE conversation_state ADD COLUMN task_note_tracking TEXT")
         if "task_note_tracking_version" not in columns:
             self._conn.execute("ALTER TABLE conversation_state ADD COLUMN task_note_tracking_version INTEGER NOT NULL DEFAULT 0")
+        if "focus_state" not in columns:
+            self._conn.execute("ALTER TABLE conversation_state ADD COLUMN focus_state TEXT")
         tables = {
             row[0]
             for row in self._conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()

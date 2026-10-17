@@ -19,6 +19,7 @@ from agent_runtime.tool.tool_execution_models import (
     BaseToolResult,
     FrontendMessage,
     LoopControl,
+    ProblemScopedToolRequest,
 )
 
 
@@ -40,7 +41,7 @@ class MessageOption(BaseModel):
 
 # ── Tool 1: message_user ─────────────────────────────────────────────
 
-class MessageUserRequest(BaseToolRequest):
+class MessageUserRequest(ProblemScopedToolRequest):
     """向用户发送消息工具请求。"""
 
     action: MessageAction = Field(

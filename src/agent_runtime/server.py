@@ -277,10 +277,10 @@ def create_app(
         ConfigRegistry.instance().conversation_repository.data_dir,
     )
     context_compression_prompt_repository = create_context_compression_worker_prompt_repository(
-        lambda: ConfigRegistry.instance().context_compression.archive_data_dir,
+        lambda: ConfigRegistry.instance().legacy_context_archive_dir,
     )
     context_compression_settings_repository = create_context_compression_settings_repository(
-        lambda: ConfigRegistry.instance().context_compression.archive_data_dir,
+        lambda: ConfigRegistry.instance().legacy_context_archive_dir,
     )
     scene_gateway = SceneFactory.create()
     agent_runtime_gateway = AgentRuntimeFactory.create(
@@ -344,6 +344,8 @@ def create_app(
     config_cache_poll_task: asyncio.Task | None = None
     codex_provider_task: asyncio.Task | None = None
     codex_provider_ready = False
+    focus_recovery_task: asyncio.Task | None = None
+    focus_recovery_engine = None
     codex_provider_lock = asyncio.Lock()
 
     async def auto_connect_mcp_services() -> None:
@@ -472,7 +474,16 @@ def create_app(
 
     def _start_full_mode_background_services_on_loop() -> None:
         nonlocal auto_connect_task, mcp_metadata_start_task, lacp_start_task, config_cache_poll_task
-        nonlocal codex_provider_task
+        nonlocal codex_provider_task, focus_recovery_task, focus_recovery_engine
+
+        service = agent_execution_engine.focus_context_service
+        if service is not focus_recovery_engine:
+            focus_recovery_engine = service
+            focus_recovery_task = get_runtime_task_registry().create_task(
+                service.scheduler.recover_on_startup(),
+                task_name="focus-context-recovery", owner_type="server",
+                owner_id="runtime_lifespan", task_class="focus_context_recovery",
+            )
 
         if (
             not mcp_metadata_management_started
@@ -667,18 +678,10 @@ def create_app(
                 await ensure_codex_builtin_provider()
                 await start_mcp_metadata_management()
                 _start_full_mode_background_services_on_loop()
+                if focus_recovery_task is not None:
+                    await focus_recovery_task
             else:
                 logger.info("Runtime 处于 bootstrap 限制模式，跳过 MCP 自动连接与 LACP 启动。")
-
-            # Task Note 16 张表结构与迁移升级初始化
-            try:
-                from agent_runtime.task_note.infrastructure.task_note_schema import ensure_task_note_schema
-                from agent_runtime.task_note.task_note_store import set_task_note_available
-
-                task_note_ready = ensure_task_note_schema()
-                set_task_note_available(task_note_ready)
-            except Exception as exc:
-                logger.error("Task Note schema 初始化未捕获异常: %s", exc)
 
             logger.info(
                 "Runtime lifespan diagnostic: trace_id=%s stream_id=%s event_type=%s service_id=%s "
@@ -712,6 +715,12 @@ def create_app(
                 event_loop_monitor.snapshot().get("status"),
             )
             scene_session_registry.stop()
+            if focus_recovery_task is not None and not focus_recovery_task.done():
+                focus_recovery_task.cancel()
+                with suppress(Exception, asyncio.CancelledError):
+                    await focus_recovery_task
+            with suppress(Exception, asyncio.CancelledError):
+                await agent_execution_engine.focus_context_service.scheduler.close()
             for task in tuple(detach_tasks):
                 get_runtime_task_registry().cancel(
                     task,
@@ -1272,13 +1281,20 @@ def create_app(
         prefix="/api/file-resources",
         tags=["统一文件资源"],
     )
+    from agent_runtime.focus_context.north_gateway.focus_context_rest_adapter import create_focus_context_router
+    app.include_router(
+        create_focus_context_router(
+            agent_runtime_gateway, lambda: agent_execution_engine.focus_context_service,
+        ),
+        prefix="/api/agent-runtime",
+        tags=["焦点上下文"],
+    )
     app.include_router(
         create_context_compression_router(
             conversation_repository,
             prompt_repository=context_compression_prompt_repository,
             settings_repository=context_compression_settings_repository,
             llm_registry_gateway=llm_model_registry_gateway,
-            config_accessor=lambda: ConfigRegistry.instance().context_compression,
         ),
         prefix="/api/context-compression",
         tags=["上下文压缩"],

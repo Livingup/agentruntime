@@ -44,7 +44,6 @@ from agent_runtime.llm_model_registry.llm_model_registry_config import LlmModelR
 from agent_runtime.llm_http_trace.config import LlmHttpTraceConfig
 from agent_runtime.agent.agent_runtime_config import AgentRuntimeStateConfig
 from agent_runtime.communication.communication_config import CommunicationConfig
-from agent_runtime.context_compression.config import ContextCompressionConfig
 from agent_runtime.terminal.terminal_config import TerminalConfig
 from agent_runtime.lacp.config import LacpConfig
 from agent_runtime.codex_oauth.config import CodexOAuthConfig
@@ -139,9 +138,6 @@ class AgentRuntimeConfig:
         default_factory=LlmHttpTraceConfig,
     )
 
-    context_compression: ContextCompressionConfig = field(
-        default_factory=ContextCompressionConfig,
-    )
 
     lacp: LacpConfig = field(
         default_factory=LacpConfig,
@@ -384,14 +380,13 @@ class ConfigRegistry:
         )
 
     @property
-    def context_compression(self) -> ContextCompressionConfig:
-        if self._config is not None:
-            return self._config.context_compression
-        if self._raw_config_data is not None and "context_compression" not in self._raw_config_data:
-            return ContextCompressionConfig()
-        return self._get_section_config(
-            "context_compression", _build_context_compression_config,
-        )
+    def legacy_context_archive_dir(self) -> str:
+        """Read only the legacy archive path; leave old YAML intact for git rollback."""
+        section = (self._raw_config_data or {}).get("context_compression") or {}
+        raw = section.get("archive_data_dir", "~/.spread-ai/context-compression")
+        if isinstance(raw, str) and "${" in raw:
+            raw = _resolve_env_vars(raw)
+        return str(raw)
 
     @property
     def communication(self) -> CommunicationConfig:
@@ -714,21 +709,6 @@ def _build_llm_http_trace_config(data: dict[str, Any]) -> LlmHttpTraceConfig:
     )
 
 
-def _build_context_compression_config(data: dict[str, Any]) -> ContextCompressionConfig:
-    raw_input_mode = str(data.get("input_mode", "native_multimodal_history")).strip()
-    # 旧配置 transcript_snapshot 一律收敛到 native_multimodal_history。
-    if raw_input_mode in {"", "transcript_snapshot"}:
-        raw_input_mode = "native_multimodal_history"
-    return ContextCompressionConfig(
-        enabled=bool(data.get("enabled", True)),
-        default_threshold_ratio=float(data.get("default_threshold_ratio", 0.75)),
-        max_worker_rounds=int(data.get("max_worker_rounds", data.get("section_worker_max_rounds", 128))),
-        input_mode=raw_input_mode,
-        verifier_enabled=bool(data.get("verifier_enabled", False)),
-        archive_data_dir=str(data.get("archive_data_dir", "~/.spread-ai/context-compression")),
-        observer_trigger_tokens=int(data.get("observer_trigger_tokens", 80000)),
-        observer_min_advance_ratio=float(data.get("observer_min_advance_ratio", 0.5)),
-    )
 
 
 def _build_communication_config(data: dict[str, Any]) -> CommunicationConfig:

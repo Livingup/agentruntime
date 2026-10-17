@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
 from agent_runtime.subprocess_utils import hidden_subprocess_kwargs
 from agent_runtime.tool.tool_decorator import tool
-from agent_runtime.tool.tool_execution_models import BaseToolRequest, BaseToolResult
+from agent_runtime.tool.tool_execution_models import BaseToolRequest, BaseToolResult, ProblemScopedToolRequest
 
 
 MAX_FILE_READ_LINE_COUNT = 1500
@@ -44,7 +44,7 @@ class FileReadFileRequest(BaseModel):
     encoding: str | None = Field(default=None, description="可选的文件编码；为空时自动尝试常见文本编码。")
 
 
-class FileReadRequest(BaseToolRequest):
+class FileReadRequest(ProblemScopedToolRequest):
     model_config = ConfigDict(extra="forbid")
 
     files: list[FileReadFileRequest] = Field(
@@ -54,7 +54,7 @@ class FileReadRequest(BaseToolRequest):
     )
 
 
-class FileReadLineSliceRequest(BaseToolRequest):
+class FileReadLineSliceRequest(ProblemScopedToolRequest):
     model_config = ConfigDict(extra="forbid")
 
     file_path: str = Field(min_length=1, description="要读取大行内容的文件绝对路径或当前进程可解析的文件路径。")
@@ -63,13 +63,13 @@ class FileReadLineSliceRequest(BaseToolRequest):
     encoding: str | None = Field(default=None, description="可选的文件编码；为空时自动尝试常见文本编码。")
 
 
-class ContextDocumentDiscoverRequest(BaseToolRequest):
+class ContextDocumentDiscoverRequest(ProblemScopedToolRequest):
     model_config = ConfigDict(extra="forbid")
 
     project_root: str = Field(min_length=1, description="要查找上下文文档的项目根目录。")
 
 
-class DirectoryExploreRequest(BaseToolRequest):
+class DirectoryExploreRequest(ProblemScopedToolRequest):
     model_config = ConfigDict(extra="forbid")
 
     directory_path: str = Field(min_length=1, description="要探索的目录路径。")
@@ -82,7 +82,7 @@ class DirectoryExploreRequest(BaseToolRequest):
     respect_gitignore: bool = Field(default=True, description="是否按项目 .gitignore 规则过滤遍历路径。")
 
 
-class FileNameSearchRequest(BaseToolRequest):
+class FileNameSearchRequest(ProblemScopedToolRequest):
     model_config = ConfigDict(extra="forbid")
 
     search_root: str = Field(min_length=1, description="文件名搜索根目录。")
@@ -99,7 +99,7 @@ class FileNameSearchRequest(BaseToolRequest):
     respect_gitignore: bool = Field(default=True, description="是否按项目 .gitignore 规则过滤遍历路径。")
 
 
-class TextSearchRequest(BaseToolRequest):
+class TextSearchRequest(ProblemScopedToolRequest):
     model_config = ConfigDict(extra="forbid")
 
     search_root: str = Field(min_length=1, description="文本搜索目标路径：目录或单个普通文件。")

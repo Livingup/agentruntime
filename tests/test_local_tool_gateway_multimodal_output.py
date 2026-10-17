@@ -150,7 +150,7 @@ def test_file_read_output_contains_only_llm_visible_fields(tmp_path):
     target.write_text("alpha\nbeta\n", encoding="utf-8")
 
     result = file_read(
-        FileReadRequest(
+        FileReadRequest(problem_id="P1", 
             files=[
                 FileReadFileRequest(
                     file_path=str(target),
@@ -213,7 +213,7 @@ def test_file_read_fails_when_requested_range_contains_large_lines(tmp_path):
     )
 
     result = file_read(
-        FileReadRequest(
+        FileReadRequest(problem_id="P1", 
             files=[
                 FileReadFileRequest(
                     file_path=str(target),
@@ -246,7 +246,7 @@ def test_file_read_line_slice_output_excludes_encoding_diagnostics(tmp_path):
     target.write_text("abcdef", encoding="utf-8")
 
     result = file_read_line_slice(
-        FileReadLineSliceRequest(
+        FileReadLineSliceRequest(problem_id="P1", 
             file_path=str(target),
             line_number=1,
             char_start=2,

@@ -36,7 +36,7 @@ from agent_runtime.tool.north_gateway.local_tool_contracts import (
     LocalToolGateway,
     ToolExecuteRequest,
 )
-from agent_runtime.task_note.task_note_prompt_provider import TASK_NOTE_TOOL_NAMES
+
 from agent_runtime.tool.tool_execution_models import (
     BaseToolResult,
     LoopControl,
@@ -105,6 +105,8 @@ class AgentToolDispatcher:
         tools: list[LlmToolDefinition] = []
         for tool_name in self._visible_local_tool_names(agent_definition):
             detail = self._local_tool_gateway.get_tool(tool_name)
+            if getattr(detail, "group", None) == "focus_inner_brain":
+                continue
             schema = detail.schemas.get(api_format)
             if schema is None:
                 raise ValueError(f"本地工具 {tool_name} 缺少 {api_format} 协议格式 schema。")
@@ -291,60 +293,6 @@ class AgentToolDispatcher:
             source="tool_dispatcher",
             correlation_id=tool_call_id,
         )
-        is_task_note_mutating = (
-            result.tool_name in TASK_NOTE_TOOL_NAMES
-            or result.tool_name in (
-                "file_create",
-                "file_modify",
-                "file_delete",
-                "file_move",
-                "terminal_execute_command",
-                "create_subagent",
-                "send_agent_message",
-                "end_subagent",
-            )
-        )
-        if result.tool_result.success and is_task_note_mutating and communication_context is not None:
-            try:
-                task_id = metadata.get("task_id")
-                caller_instance_id = metadata.get("agent_instance_id") or instance_id
-                scene_id = metadata.get("scene_id")
-                target_instances: list[str] = [str(caller_instance_id)] if caller_instance_id else []
-
-                tool_output = result.tool_result.output if isinstance(result.tool_result.output, dict) else {}
-                if result.tool_name == "create_subagent":
-                    child_id = tool_output.get("child_agent_instance_id")
-                    if child_id and str(child_id) not in target_instances:
-                        target_instances.append(str(child_id))
-                elif result.tool_name == "send_agent_message":
-                    target_id = tool_output.get("target_agent_instance_id")
-                    if target_id and str(target_id) not in target_instances:
-                        target_instances.append(str(target_id))
-                elif result.tool_name == "end_subagent":
-                    released_ids = tool_output.get("released_agent_instance_ids")
-                    if isinstance(released_ids, (list, tuple)):
-                        for rid in released_ids:
-                            if rid and str(rid) not in target_instances:
-                                target_instances.append(str(rid))
-
-                now_iso = datetime.now(timezone.utc).isoformat()
-                for inst_id in target_instances:
-                    await self._event_publisher.publish(
-                        communication_context,
-                        "task_note.updated",
-                        {
-                            "task_id": task_id,
-                            "agent_instance_id": inst_id,
-                            "scene_id": scene_id,
-                            "tool_name": result.tool_name,
-                            "updated_at": now_iso,
-                        },
-                        source="task_note",
-                        correlation_id=tool_call_id,
-                    )
-            except Exception as e:
-                logger.warning("发布 task_note.updated 事件失败 (已忽略): %s", e)
-
         return result
 
     async def _dispatch_local_tool(
@@ -355,6 +303,8 @@ class AgentToolDispatcher:
     ) -> ToolDispatchResult:
         """执行本地工具调用。"""
         detail = self._local_tool_gateway.get_tool(tool_use.name)
+        if getattr(detail, "group", None) == "focus_inner_brain" or tool_use.name in {"focus", "resolve"}:
+            raise PermissionError("This tool requires its dedicated execution context")
         metadata = communication_context.metadata if communication_context is not None else {}
         instance_id = str(metadata.get("agent_instance_id") or "")
         default_enabled = is_tool_default_enabled_category(detail.category)

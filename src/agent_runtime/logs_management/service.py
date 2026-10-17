@@ -897,7 +897,7 @@ def _paths_from_config() -> LogsStorePaths:
     agent_runtime_dir = Path(config.agent_runtime.data_dir).expanduser()
     communication_dir = Path(config.communication.data_dir).expanduser()
     llm_http_trace_dir = Path(config.llm_http_trace.data_dir).expanduser()
-    context_compression_dir = Path(config.context_compression.archive_data_dir).expanduser()
+    context_compression_dir = Path(config.legacy_context_archive_dir).expanduser()
     terminal_dir = Path(config.terminal.data_dir).expanduser()
     return LogsStorePaths(
         agent_runtime_db=agent_runtime_dir / "agent_runtime.db",

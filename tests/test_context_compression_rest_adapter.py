@@ -59,9 +59,10 @@ class ContextCompressionRestAdapterTests(unittest.TestCase):
         self.assertEqual(empty_resp.status_code, 200)
         self.assertIsNone(empty_resp.json()["llm_policy_group_id"])
 
-    def test_get_observer_prompt(self) -> None:
-        resp = self._client.get("/api/context-compression/observer-prompt")
+    def test_observer_prompt_removed_and_inner_brain_prompt_available(self) -> None:
+        self.assertEqual(self._client.get("/api/context-compression/observer-prompt").status_code, 404)
+        resp = self._client.get("/api/context-compression/inner-brain-prompt")
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
-        self.assertIn("prompt_text", data)
         self.assertTrue(len(data["prompt_text"]) > 0)
+        self.assertTrue(len(data["prompt_version"]) > 0)

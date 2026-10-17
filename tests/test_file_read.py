@@ -27,7 +27,7 @@ def test_file_read_multi_file_multi_range(tmp_path: Path) -> None:
     file_a = _write_lines(tmp_path / "a.txt", 10)
     file_b = _write_lines(tmp_path / "b.txt", 10)
 
-    req = FileReadRequest.model_validate({
+    req = FileReadRequest.model_validate({"problem_id": "P1", 
         "files": [
             {
                 "file_path": str(file_a),
@@ -60,7 +60,7 @@ def test_file_read_multi_file_multi_range(tmp_path: Path) -> None:
 
 def test_file_read_large_file_respects_line_count_1500(tmp_path: Path) -> None:
     test_file = _write_lines(tmp_path / "large.txt", 1200)
-    req = FileReadRequest.model_validate({
+    req = FileReadRequest.model_validate({"problem_id": "P1", 
         "files": [
             {
                 "file_path": str(test_file),
@@ -83,7 +83,7 @@ def test_file_read_large_file_respects_line_count_1500(tmp_path: Path) -> None:
 
 def test_file_read_strictly_requires_ranges() -> None:
     with pytest.raises(ValidationError) as exc_info:
-        FileReadRequest.model_validate({
+        FileReadRequest.model_validate({"problem_id": "P1", 
             "files": [
                 {
                     "file_path": "test.txt",
@@ -96,7 +96,7 @@ def test_file_read_strictly_requires_ranges() -> None:
 
 def test_file_read_strictly_forbids_extra_fields() -> None:
     with pytest.raises(ValidationError) as exc_info:
-        FileReadRequest.model_validate({
+        FileReadRequest.model_validate({"problem_id": "P1", 
             "files": [
                 {
                     "file_path": "test.txt",
@@ -152,7 +152,7 @@ def test_multi_tool_strict_validation_and_extra_forbidden() -> None:
 
     # 1. Terminal: 拒绝未知多余字段与空字符串
     with pytest.raises(ValidationError) as exc:
-        TerminalExecuteCommandToolRequest.model_validate({
+        TerminalExecuteCommandToolRequest.model_validate({"problem_id": "P1", 
             "command_line": "ls -la",
             "terminal_id": "t-1",
             "extra_key": "bad",
@@ -160,7 +160,7 @@ def test_multi_tool_strict_validation_and_extra_forbidden() -> None:
     assert any(err["loc"] == ("extra_key",) and err["type"] == "extra_forbidden" for err in exc.value.errors())
 
     with pytest.raises(ValidationError) as exc:
-        TerminalExecuteCommandToolRequest.model_validate({
+        TerminalExecuteCommandToolRequest.model_validate({"problem_id": "P1", 
             "command_line": "",
             "terminal_id": "t-1",
         })
@@ -168,17 +168,17 @@ def test_multi_tool_strict_validation_and_extra_forbidden() -> None:
 
     # 2. Web: 拒绝未知多余字段与空字符串
     with pytest.raises(ValidationError) as exc:
-        WebSearchToolRequest.model_validate({"query": "test", "bogus": 1})
+        WebSearchToolRequest.model_validate({"problem_id": "P1", "query": "test", "bogus": 1})
     assert any(err["loc"] == ("bogus",) and err["type"] == "extra_forbidden" for err in exc.value.errors())
 
     # 3. MessageUser: 拒绝未知多余字段与空字符串
     with pytest.raises(ValidationError) as exc:
-        MessageUserRequest.model_validate({"action": "notify", "message": "hi", "extra": 1})
+        MessageUserRequest.model_validate({"problem_id": "P1", "action": "notify", "message": "hi", "extra": 1})
     assert any(err["loc"] == ("extra",) and err["type"] == "extra_forbidden" for err in exc.value.errors())
 
     # 4. FileModify: 嵌套编辑块拒绝未知字段
     with pytest.raises(ValidationError) as exc:
-        FileModifyRequest.model_validate({
+        FileModifyRequest.model_validate({"problem_id": "P1", 
             "project_root": "G:/test",
             "file_path": "a.txt",
             "edits": [{"feature_desc": "fix", "search_lines": ["l1"], "bad_nested": 9}],
@@ -187,7 +187,7 @@ def test_multi_tool_strict_validation_and_extra_forbidden() -> None:
 
     # 5. ImageSave: 嵌套保存项拒绝未知字段
     with pytest.raises(ValidationError) as exc:
-        ImageSaveRequest.model_validate({
+        ImageSaveRequest.model_validate({"problem_id": "P1", 
             "project_root": "G:/test",
             "items": [{"url": "http://a.com/1.png", "file_path": "1.png", "extra_opt": True}],
         })

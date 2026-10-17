@@ -6,7 +6,6 @@ from typing import Literal
 
 from pydantic import Field
 
-from agent_runtime.task_note.task_note_event_recorder import get_task_note_event_recorder
 from agent_runtime.terminal.north_gateway.terminal_contracts import (
     CreateTerminalRequest,
     ExecuteTerminalCommandRequest,
@@ -17,21 +16,21 @@ from agent_runtime.terminal.north_gateway.terminal_contracts import (
 from agent_runtime.terminal.terminal_errors import TerminalCapacityExceededError
 from agent_runtime.terminal.terminal_factory import TerminalFactory
 from agent_runtime.tool import tool
-from agent_runtime.tool.tool_execution_models import BaseToolRequest, BaseToolResult, ToolRuntimeContext
+from agent_runtime.tool.tool_execution_models import BaseToolResult, ProblemScopedToolRequest, ToolRuntimeContext
 
 
 
-class TerminalCreateToolRequest(BaseToolRequest):
+class TerminalCreateToolRequest(ProblemScopedToolRequest):
     cwd: str = Field(min_length=1, description="要启动终端的工作目录，必须显式提供。该目录只作为 shell 初始目录；如果你之后在终端内 cd，工具返回的 cwd 不会更新，你需要自己根据对话上下文记住当前目录。")
     shell: str | None = Field(default=None, description="可选 shell；当前平台仅支持唯一可钩子 shell：Windows 10/11=powershell.exe 5.1，macOS=zsh，Linux=bash。不传则使用该平台默认 shell；请求其他 shell 会失败，不会静默切换。")
 
 
-class TerminalExecuteCommandToolRequest(BaseToolRequest):
+class TerminalExecuteCommandToolRequest(ProblemScopedToolRequest):
     command_line: str = Field(min_length=1, description="要在指定终端中输入并回车执行的命令文本。工具只负责发送这段文本，不会替你判断命令是否结束或是否成功。")
     terminal_id: str = Field(min_length=1, description="目标终端 ID，必须来自 terminal_create 或 terminal_list。该字段必填；不要自己编造 terminal_id；如果还没有终端，先调用 terminal_create。")
 
 
-class TerminalReadOutputToolRequest(BaseToolRequest):
+class TerminalReadOutputToolRequest(ProblemScopedToolRequest):
     terminal_id: str = Field(min_length=1, description="要观察的终端 ID，必须来自 terminal_create 或 terminal_list。")
     command_id: str = Field(min_length=1, description="要观察的命令 ID，必须来自 terminal_execute_command 返回的 command_id；用于关联读取该命令产生的终端输出，不表示后端会判断 shell 命令是否完成。")
     mode: Literal["tail", "page", "since", "search"] = Field(default="tail", description="读取方式；可选值仅限 tail、page、since、search。tail 读取终端最新可见输出，page 分页读取输出，since 读取指定输出块之后的新内容，search 搜索输出文本。")
@@ -45,7 +44,7 @@ class TerminalReadOutputToolRequest(BaseToolRequest):
     case_sensitive: bool = Field(default=False, description="search 模式是否区分大小写；true 表示区分大小写，false 表示不区分大小写。")
 
 
-class TerminalWriteInputToolRequest(BaseToolRequest):
+class TerminalWriteInputToolRequest(ProblemScopedToolRequest):
     terminal_id: str = Field(min_length=1, description="要写入交互输入的终端 ID，必须来自 terminal_create 或 terminal_list。")
     text: str | None = Field(default=None, description="要输入到终端的普通文本；发送控制键时可以为空。")
     append_newline: bool = Field(default=False, description="是否在 text 末尾追加换行；true 表示追加换行，false 表示不追加。")
@@ -53,6 +52,10 @@ class TerminalWriteInputToolRequest(BaseToolRequest):
         default=None,
         description="要发送的控制键；可选值仅限 enter、ctrl_c、ctrl_d、escape。ctrl_c 表示中断当前前台进程；如果终端当前没有前台进程，ctrl_c 会安全返回成功但不会产生输出。",
     )
+
+
+class TerminalListToolRequest(ProblemScopedToolRequest):
+    """列出终端；只声明 problem_id。"""
 
 
 @tool(
@@ -116,13 +119,6 @@ async def terminal_execute_command(request: TerminalExecuteCommandToolRequest, c
                 trace_id=ctx.trace_id,
             )
         )
-        if ctx.task_id and ctx.agent_instance_id and result.command_id:
-            await get_task_note_event_recorder().async_record_terminal_command(
-                task_id=ctx.task_id,
-                agent_instance_id=ctx.agent_instance_id,
-                command_id=result.command_id,
-                command_line=request.command_line,
-            )
         return BaseToolResult(
             success=result.accepted,
             execution_status="success" if result.accepted else "failed",
@@ -134,13 +130,6 @@ async def terminal_execute_command(request: TerminalExecuteCommandToolRequest, c
         )
     except TerminalCapacityExceededError as exc:
         fallback_command_id = f"cmd_err_{uuid.uuid4().hex[:12]}"
-        if ctx.task_id and ctx.agent_instance_id:
-            await get_task_note_event_recorder().async_record_terminal_command(
-                task_id=ctx.task_id,
-                agent_instance_id=ctx.agent_instance_id,
-                command_id=fallback_command_id,
-                command_line=request.command_line,
-            )
         metadata = exc.to_metadata()
         output = dict(metadata)
         output["command_id"] = fallback_command_id
@@ -156,13 +145,6 @@ async def terminal_execute_command(request: TerminalExecuteCommandToolRequest, c
         )
     except Exception as exc:
         fallback_command_id = f"cmd_err_{uuid.uuid4().hex[:12]}"
-        if ctx.task_id and ctx.agent_instance_id:
-            await get_task_note_event_recorder().async_record_terminal_command(
-                task_id=ctx.task_id,
-                agent_instance_id=ctx.agent_instance_id,
-                command_id=fallback_command_id,
-                command_line=request.command_line,
-            )
         output = {
             "accepted": False,
             "terminal_id": request.terminal_id,
@@ -248,7 +230,7 @@ async def terminal_write_input(request: TerminalWriteInputToolRequest, ctx: Tool
     group="terminal",
     category="business",
 )
-async def terminal_list(ctx: ToolRuntimeContext) -> BaseToolResult:
+async def terminal_list(request: TerminalListToolRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
     gateway = TerminalFactory.create()
     terminals = gateway.list_terminals(
         ListTerminalsRequest(

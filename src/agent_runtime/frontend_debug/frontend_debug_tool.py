@@ -6,11 +6,11 @@ from agent_runtime.frontend_debug.frontend_debug_factory import FrontendDebugFac
 from agent_runtime.frontend_debug.north_gateway.frontend_debug_contracts import (
     CreateFrontendDebugSessionRequest,
 )
-from agent_runtime.tool import BaseToolRequest, BaseToolResult, FrontendMessage, tool
+from agent_runtime.tool import BaseToolRequest, BaseToolResult, FrontendMessage, ProblemScopedToolRequest, tool
 from agent_runtime.tool.tool_execution_models import ToolRuntimeContext
 
 
-class FrontendDebugOpenToolRequest(BaseToolRequest):
+class FrontendDebugOpenToolRequest(ProblemScopedToolRequest):
     """打开前端调试代理工具请求。"""
 
     target_url: str = Field(

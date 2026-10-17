@@ -14,6 +14,7 @@ from agent_runtime.tool.north_gateway.local_tool_contracts import (
 from agent_runtime.tool.tool_decorator import tool
 from agent_runtime.tool.tool_execution_models import (
     BaseToolRequest,
+    ProblemScopedToolRequest,
     BaseToolResult,
     FrontendMessage,
     LoopControl,
@@ -28,6 +29,7 @@ __all__ = [
     "LocalToolRepository",
     "LocalToolService",
     "BaseToolRequest",
+    "ProblemScopedToolRequest",
     "BaseToolResult",
     "FrontendMessage",
     "LoopControl",

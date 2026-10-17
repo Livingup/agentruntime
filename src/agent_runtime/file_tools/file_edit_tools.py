@@ -19,9 +19,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agent_runtime.file_tools.file_tools import ALWAYS_EXCLUDED_NAMES, _encoding_candidates, _is_binary_file
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
-from agent_runtime.task_note.task_note_event_recorder import get_task_note_event_recorder
 from agent_runtime.tool.tool_decorator import tool
-from agent_runtime.tool.tool_execution_models import BaseToolRequest, BaseToolResult, ToolRuntimeContext
+from agent_runtime.tool.tool_execution_models import BaseToolRequest, BaseToolResult, ProblemScopedToolRequest, ToolRuntimeContext
 
 
 LineEndingName = Literal["LF", "CRLF", "CR"]
@@ -41,7 +40,7 @@ class FileModifyEdit(BaseModel):
     replace_lines: list[str] = Field(default_factory=list, description="替换后的完整文本行；每个元素代表一行且不包含换行符。")
 
 
-class FileModifyRequest(BaseToolRequest):
+class FileModifyRequest(ProblemScopedToolRequest):
     """文本文件内容修改请求。
 
     file_modify 只负责文本内容修改，不负责创建、删除、移动文件。修改方式固定为
@@ -56,7 +55,7 @@ class FileModifyRequest(BaseToolRequest):
     dry_run: bool = Field(default=False, description="为 true 时只校验并计算是否可修改，不实际写入文件。")
 
 
-class FileCreateRequest(BaseToolRequest):
+class FileCreateRequest(ProblemScopedToolRequest):
     """文本文件创建请求。"""
 
     project_root: str = Field(min_length=1, description="项目工作区根目录，创建目标必须位于该目录内。")
@@ -71,7 +70,7 @@ class FileCreateRequest(BaseToolRequest):
     dry_run: bool = Field(default=False, description="为 true 时只校验并计算是否可创建或覆盖，不实际写入文件。")
 
 
-class FileDeleteRequest(BaseToolRequest):
+class FileDeleteRequest(ProblemScopedToolRequest):
     """单文件删除请求。"""
 
     project_root: str = Field(min_length=1, description="项目工作区根目录，删除目标必须位于该目录内。")
@@ -81,7 +80,7 @@ class FileDeleteRequest(BaseToolRequest):
     dry_run: bool = Field(default=False, description="为 true 时只返回将要删除的文件信息，不实际删除。")
 
 
-class FileMoveRequest(BaseToolRequest):
+class FileMoveRequest(ProblemScopedToolRequest):
     """单文件移动或重命名请求。
 
     重命名是同目录下的移动，因此统一由 file_move 承载，避免 file_move/file_rename
@@ -479,29 +478,8 @@ def file_modify(request: FileModifyRequest, ctx: ToolRuntimeContext) -> BaseTool
         new_text = _render_text(current_lines, newline_info["newline_sequence"], final_newline=newline_info["has_final_newline"])
         new_sha256 = _sha256_bytes(new_text.encode(used_encoding))
         modified = old_text != new_text
-        art_id = None
         if modified and not request.dry_run:
             _write_text_atomically(target.path, new_text, used_encoding)
-            if ctx.task_id and ctx.agent_instance_id:
-                detailed_edits = [
-                    {
-                        "feature_desc": edit.feature_desc,
-                        "search_lines": edit.search_lines,
-                        "replace_lines": edit.replace_lines,
-                        "start_line": applied["start_line"],
-                        "end_line": applied["end_line"],
-                        "deleted_lines": applied["deleted_lines"],
-                        "inserted_lines": applied["inserted_lines"],
-                    }
-                    for edit, applied in zip(request.edits, applied_edits)
-                ]
-                art_id = get_task_note_event_recorder().record_file_artifact(
-                    task_id=ctx.task_id,
-                    agent_instance_id=ctx.agent_instance_id,
-                    op_type="file_modify",
-                    file_path=str(target.path),
-                    edits=detailed_edits,
-                )
 
         output = {
             **output_base,
@@ -513,8 +491,6 @@ def file_modify(request: FileModifyRequest, ctx: ToolRuntimeContext) -> BaseTool
             "would_modify": modified and request.dry_run,
             "edit_count": len(applied_edits),
         }
-        if art_id:
-            output["auto_record"] = {"artifact_id": art_id, "type": "artifact"}
         return BaseToolResult(output=output, metadata=_runtime_metadata(ctx, "file_modify"))
     except FileEditBusinessError as exc:
         return _build_failure(exc, output_base)
@@ -559,19 +535,10 @@ def file_create(request: FileCreateRequest, ctx: ToolRuntimeContext) -> BaseTool
             raise FileEditBusinessError("InvalidEncoding", f"无效的文件编码: {request.encoding}") from exc
         new_sha256 = _sha256_bytes(new_bytes)
 
-        art_id = None
         if not request.dry_run:
             if target.path.exists() and not request.overwrite:
                 raise FileEditBusinessError("FileAlreadyExists", f"文件已存在，默认禁止覆盖: {target.path}")
             _write_text_atomically(target.path, new_text, request.encoding)
-            if ctx.task_id and ctx.agent_instance_id:
-                art_id = get_task_note_event_recorder().record_file_artifact(
-                    task_id=ctx.task_id,
-                    agent_instance_id=ctx.agent_instance_id,
-                    op_type="file_create",
-                    file_path=str(target.path),
-                    content_lines=request.content_lines,
-                )
 
         output = {
             **output_base,
@@ -584,8 +551,6 @@ def file_create(request: FileCreateRequest, ctx: ToolRuntimeContext) -> BaseTool
             "new_content_sha256": new_sha256,
             "created_parent_directory_count": len(parent_directories),
         }
-        if art_id:
-            output["auto_record"] = {"artifact_id": art_id, "type": "artifact"}
         return BaseToolResult(output=output, metadata=_runtime_metadata(ctx, "file_create"))
     except FileEditBusinessError as exc:
         return _build_failure(exc, output_base)
@@ -610,7 +575,6 @@ def file_delete(request: FileDeleteRequest, ctx: ToolRuntimeContext) -> BaseTool
         _ensure_existing_regular_file(target, directory_error_code="DirectoryDeletionDenied")
         old_sha256 = _validate_expected_sha256(target.path, request.expected_content_sha256)
 
-        art_id = None
         if not request.dry_run:
             try:
                 target.path.unlink()
@@ -618,14 +582,6 @@ def file_delete(request: FileDeleteRequest, ctx: ToolRuntimeContext) -> BaseTool
                 raise FileEditBusinessError("WritePermissionDenied", f"没有权限删除文件: {target.path}") from exc
             except OSError as exc:
                 raise FileEditBusinessError("FileDeleteFailed", f"删除文件失败: {target.path}: {exc}") from exc
-            if ctx.task_id and ctx.agent_instance_id:
-                art_id = get_task_note_event_recorder().record_file_artifact(
-                    task_id=ctx.task_id,
-                    agent_instance_id=ctx.agent_instance_id,
-                    op_type="file_delete",
-                    file_path=str(target.path),
-                    content=request.reason,
-                )
 
         output = {
             **output_base,
@@ -634,8 +590,6 @@ def file_delete(request: FileDeleteRequest, ctx: ToolRuntimeContext) -> BaseTool
             "would_delete": request.dry_run,
             "old_content_sha256": old_sha256,
         }
-        if art_id:
-            output["auto_record"] = {"artifact_id": art_id, "type": "artifact"}
         return BaseToolResult(output=output, metadata=_runtime_metadata(ctx, "file_delete", request.reason))
     except FileEditBusinessError as exc:
         return _build_failure(exc, output_base)
@@ -707,7 +661,6 @@ def file_move(request: FileMoveRequest, ctx: ToolRuntimeContext) -> BaseToolResu
         parent_directories = _ensure_parent_directory(target, create_parent_directories=request.create_parent_directories, dry_run=request.dry_run)
         operation_kind = "rename" if source.path.parent == target.path.parent else "move"
 
-        art_id = None
         if not request.dry_run:
             try:
                 if request.overwrite:
@@ -718,16 +671,6 @@ def file_move(request: FileMoveRequest, ctx: ToolRuntimeContext) -> BaseToolResu
                 raise FileEditBusinessError("WritePermissionDenied", f"没有权限移动文件: {source.path} -> {target.path}") from exc
             except OSError as exc:
                 raise FileEditBusinessError("FileMoveFailed", f"移动文件失败: {source.path} -> {target.path}: {exc}") from exc
-            if ctx.task_id and ctx.agent_instance_id:
-                art_id = get_task_note_event_recorder().record_file_artifact(
-                    task_id=ctx.task_id,
-                    agent_instance_id=ctx.agent_instance_id,
-                    op_type="file_move",
-                    file_path=str(target.path),
-                    source_path=str(source.path),
-                    target_path=str(target.path),
-                    content=request.reason,
-                )
 
         output = {
             **output_base,
@@ -740,8 +683,6 @@ def file_move(request: FileMoveRequest, ctx: ToolRuntimeContext) -> BaseToolResu
             "target_old_content_sha256": target_sha256,
             "created_parent_directory_count": len(parent_directories),
         }
-        if art_id:
-            output["auto_record"] = {"artifact_id": art_id, "type": "artifact"}
         return BaseToolResult(output=output, metadata=_runtime_metadata(ctx, "file_move", request.reason))
     except FileEditBusinessError as exc:
         return _build_failure(exc, output_base)

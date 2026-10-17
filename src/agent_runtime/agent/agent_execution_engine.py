@@ -82,25 +82,8 @@ from agent_runtime.conversation_message.message.models import (
 )
 from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
 from agent_runtime.conversation_message.message.operations import create_conversation
-from agent_runtime.context_compression.compression_service import ContextCompressionService
-from agent_runtime.context_compression.gate import decide_context_compression, estimate_full_context_tokens
-from agent_runtime.context_compression.models import CompressionDecision
-from agent_runtime.task_note.task_note_prompt_provider import (
-    NOTE_UPDATE_SYSTEM_PROMPT_TEMPLATE_ID,
-    TaskNotePromptProvider,
-)
-from agent_runtime.task_note.task_note_snapshot_service import (
-    TaskNoteSnapshotService,
-    get_task_note_snapshot_service,
-)
-from agent_runtime.task_note.task_note_context_assembler import TaskNoteContextAssembler
-from agent_runtime.task_note.task_note_observer_scheduler import TaskNoteObserverScheduler
-from agent_runtime.task_note.task_note_tracking_coordinator import (
-    TaskNoteTrackingCoordinator,
-    get_task_note_tracking_coordinator,
-)
-from agent_runtime.task_note.task_note_unit_slicer import estimate_message_tokens
-from agent_runtime.task_note.task_note_range import estimate_range_tokens, resolve_range_start
+from agent_runtime.conversation_message.message.context_token_estimator import estimate_full_context_tokens
+from agent_runtime.focus_context.inner_brain_tools import INNER_BRAIN_TOOL_NAMES
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 from agent_runtime.input_modality import INPUT_MODALITY_IMAGE, INPUT_MODALITY_PDF
 from agent_runtime.llm_client.llm_protocol_clients import LlmRequestCancelled
@@ -374,15 +357,9 @@ class AgentExecutionEngine:
         trace_recorder: AgentTraceRecorder,
         communication_gateway: CommunicationGateway | None = None,
         event_publisher: RuntimeEventPublisher | None = None,
-        context_compression_service: ContextCompressionService | None = None,
+        focus_service: Any = None,
         execution_loop_logger: AgentExecutionLoopLogger | NoopAgentExecutionLoopLogger | None = None,
         file_resource_service_getter: Callable[[], Any] | None = None,
-        task_note_prompt_provider: TaskNotePromptProvider | None = None,
-        task_note_snapshot_service: TaskNoteSnapshotService | None = None,
-        task_note_observer_scheduler: TaskNoteObserverScheduler | None = None,
-        task_note_context_assembler: TaskNoteContextAssembler | None = None,
-        task_note_tracking_coordinator: TaskNoteTrackingCoordinator | None = None,
-        swap_wait_timeout_seconds: float = 10.0,
     ) -> None:
         # Agent 运行态网关，负责 task/instance 创建和状态流转。
         self._runtime_gateway = runtime_gateway
@@ -407,30 +384,10 @@ class AgentExecutionEngine:
         self._communication_gateway = communication_gateway
         # 运行时事件发布器。所有 Agent/LLM/Tool 关键节点都通过逻辑 stream_id 发布。
         self._event_publisher = event_publisher or NoopRuntimeEventPublisher()
-        self._context_compression_service = context_compression_service
         self._execution_loop_logger = execution_loop_logger or NoopAgentExecutionLoopLogger()
         self._file_resource_service_getter = file_resource_service_getter
-        self._task_note_prompt_provider = task_note_prompt_provider or TaskNotePromptProvider(
-            prompt_snippet_gateway=prompt_snippet_gateway,
-            local_tool_gateway=local_tool_gateway,
-        )
-        self._task_note_observer_scheduler = task_note_observer_scheduler
-        if task_note_tracking_coordinator is not None:
-            self._task_note_tracking_coordinator = task_note_tracking_coordinator
-        else:
-            try:
-                from agent_runtime.task_note.task_note_tracking_coordinator import (
-                    get_task_note_tracking_coordinator,
-                )
-
-                self._task_note_tracking_coordinator = get_task_note_tracking_coordinator()
-            except RuntimeError:
-                self._task_note_tracking_coordinator = None
-        self._swap_wait_timeout_seconds = swap_wait_timeout_seconds
-        self._task_note_context_assembler = task_note_context_assembler or TaskNoteContextAssembler()
+        self._focus_service = focus_service
         self._background_tasks: set[asyncio.Task[AgentExecutionResult]] = set()
-        # 每个实例最近一次门禁检查得到的压缩阈值，用于触发阈值 T = min(配置值, 门禁阈值 × 0.5)
-        self._last_gate_thresholds: dict[str, int | None] = {}
         self._active_instance_ids: set[str] = set()
         self._active_execution_handles: dict[str, _AgentExecutionHandle] = {}
         self._pause_timeout_handles: dict[str, _PauseTimeoutHandle] = {}
@@ -450,22 +407,8 @@ class AgentExecutionEngine:
                 instance_id,
                 reason=reason,
             ),
-            cleanup_task_notes=self._cleanup_task_notes_with_wait,
         )
 
-    async def _cleanup_task_notes_with_wait(self, task_id: str) -> None:
-        try:
-            task_obj = self._runtime_gateway.get_task(task_id)
-            if task_obj and hasattr(task_obj, "agent_instances"):
-                for inst_item in task_obj.agent_instances:
-                    tid = inst_item.instance_id
-                    if self._task_note_observer_scheduler is not None:
-                        await self._task_note_observer_scheduler.cancel(tid)
-                    if self._task_note_tracking_coordinator is not None:
-                        self._task_note_tracking_coordinator.forget_instance(tid)
-        except Exception as exc:
-            logger.debug("GC 清理 Task Observer 异常: %s", exc)
-        await self._task_note_snapshot_service.async_cleanup_task_note(task_id)
 
     def _resolve_parent_instance_id(self, instance: AgentInstance) -> str | None:
         """查询指定实例的父实例 ID；根实例返回 None。"""
@@ -501,42 +444,6 @@ class AgentExecutionEngine:
             depth += 1
         return chain
 
-    async def _trigger_background_observer_if_needed(
-        self,
-        *,
-        task_id: str,
-        instance: AgentInstance,
-        conversation: Conversation,
-        scene_id: str | None = None,
-    ) -> None:
-        """在业务 Agent 每轮 LLM 或工具批次完成后，检查并触发后台观察者 (D02, U1)。"""
-        if self._task_note_observer_scheduler is None or self._task_note_tracking_coordinator is None:
-            return
-        try:
-            parent_id = self._resolve_parent_instance_id(instance)
-            is_sub = parent_id is not None
-            ticket = await self._task_note_tracking_coordinator.on_round(
-                task_id=task_id,
-                instance_id=instance.instance_id,
-                conversation=conversation,
-                is_subagent=is_sub,
-                gate_threshold=self._last_gate_thresholds.get(instance.instance_id),
-            )
-            if ticket is not None:
-                self._task_note_observer_scheduler.start(
-                    ticket,
-                    target_agent_definition_prompt=conversation.system_prompt,
-                    parent_agent_instance_id=parent_id,
-                    ancestor_chain=self._ancestor_chain(instance),
-                    scene_id=scene_id,
-                )
-        except Exception as exc:
-            logger.warning(
-                "触发后台观察者失败: task=%s instance=%s",
-                task_id,
-                instance.instance_id,
-                exc_info=True,
-            )
 
     def _set_execution_phase(
         self,
@@ -1710,6 +1617,10 @@ class AgentExecutionEngine:
                 exc_info=True,
             )
 
+    @property
+    def focus_context_service(self):
+        return self._focus_service
+
     async def _run_agent_instance(
         self,
         task: AgentTask,
@@ -1757,6 +1668,8 @@ class AgentExecutionEngine:
                 phase="load_conversation",
             )
             conversation = await self._load_or_create_conversation(instance, request)
+            if self._focus_service is not None:
+                self._focus_service.reconcile(conversation)
             self._record_execution_instance_event(
                 instance_id=instance.instance_id,
                 stage="conversation.loaded",
@@ -1850,6 +1763,9 @@ class AgentExecutionEngine:
                     },
                     expected_next="llm_frame_start",
                 )
+                if self._focus_service is not None:
+                    self._focus_service.reconcile(conversation)
+                    await self._focus_service.apply_ready_patches(conversation, communication_context)
                 instance = current_instance_after_drain
                 resolved_candidates, unsupported_modality_strategy = self._resolve_instance_llm_policy(instance)
                 agent_definition = self._load_agent_definition(instance.agent_definition_id)
@@ -2146,12 +2062,6 @@ class AgentExecutionEngine:
                         task, instance, request, conversation, communication_context, trace_path = next_execution
                         plain_text_fallback_count = 0
                         continue
-                    await self._trigger_background_observer_if_needed(
-                        task_id=task.task_id,
-                        instance=instance,
-                        conversation=conversation,
-                        scene_id=getattr(task, "scene_id", None),
-                    )
                     self._end_execution_loop_frame(
                         instance_id=instance.instance_id,
                         frame_id=current_frame_id,
@@ -2211,6 +2121,7 @@ class AgentExecutionEngine:
                         tool_uses,
                         communication_context,
                         conversation_id=conversation.id,
+                        conversation=conversation,
                         assistant_message_index=assistant_message_index,
                         interrupt_state=interrupt_state,
                         instance=instance,
@@ -2299,13 +2210,8 @@ class AgentExecutionEngine:
                 )
                 self._trace_recorder.record_tool_result(trace_path, tool_result_message)
                 loop_decision = _select_loop_decision(tool_results)
-                # 每轮工具执行完成后，检查并触发后台观察者 (D02, U1)
-                await self._trigger_background_observer_if_needed(
-                    task_id=task.task_id,
-                    instance=instance,
-                    conversation=conversation,
-                    scene_id=getattr(task, "scene_id", None),
-                )
+                if self._focus_service is not None:
+                    await self._focus_service.on_batch_saved(conversation, communication_context)
                 self._record_execution_loop_step(
                     instance_id=instance.instance_id,
                     frame_id=current_frame_id,
@@ -2993,8 +2899,7 @@ class AgentExecutionEngine:
                 agent_definition=agent_definition,
                 api_format=resolved_model.api_format,
             )
-            note_tool_names = set(self._task_note_prompt_provider.get_note_tool_names())
-            tools = [t for t in raw_tools if t.name not in note_tool_names]
+            tools = [t for t in raw_tools if t.name not in INNER_BRAIN_TOOL_NAMES]
             tool_source_counts: dict[str, int] = {}
             for tool in tools:
                 tool_source_counts[tool.source] = tool_source_counts.get(tool.source, 0) + 1
@@ -3082,113 +2987,9 @@ class AgentExecutionEngine:
                     "system_prompt_length": len(system_prompt or ""),
                     "execution_substate": instance.execution_substate,
                 },
-                expected_next="context_compression_or_llm_request",
+                expected_next="llm_request",
             )
             try:
-                compression_decision = self._check_compression_gate(conversation, resolved_model)
-                self._last_gate_thresholds[instance.instance_id] = compression_decision.threshold
-                if compression_decision.should_compress:
-                    if self._task_note_context_assembler is not None and self._task_note_tracking_coordinator is not None:
-                        coordinator = self._task_note_tracking_coordinator
-                        scheduler = self._task_note_observer_scheduler
-                        parent_id = self._resolve_parent_instance_id(instance)
-                        is_sub = parent_id is not None
-
-                        # 1. 等待当前运行中的观察者结束
-                        await coordinator.await_running(
-                            instance_id=instance.instance_id,
-                            conversation_id=conversation.id,
-                        )
-
-                        # 2. 获取当前 tracking
-                        tracking = await coordinator.get(conversation.id, is_subagent=is_sub)
-
-                        # 3. 按起算范围（起点中合并的原文 + 起点之后的消息）计算增量；
-                        #    note_version == 0 或增量 >= 门禁阈值时，强制执行一次同步观察
-                        range_start = resolve_range_start(
-                            list(conversation.messages),
-                            covered_until_message_id=tracking.covered_until_message_id,
-                            prefix_end_message_id=tracking.prefix_end_message_id,
-                        )
-                        tokens_after_start = estimate_range_tokens(list(conversation.messages), range_start)
-
-                        if tracking.note_version == 0 or tokens_after_start >= compression_decision.threshold:
-                            ticket = await coordinator.on_round(
-                                task_id=task.task_id,
-                                instance_id=instance.instance_id,
-                                conversation=conversation,
-                                is_subagent=is_sub,
-                                force=True,
-                                gate_threshold=compression_decision.threshold,
-                            )
-                            if ticket is not None and scheduler is not None:
-                                await scheduler.run_sync(
-                                    ticket,
-                                    target_agent_definition_prompt=conversation.system_prompt,
-                                    parent_agent_instance_id=parent_id,
-                                    ancestor_chain=self._ancestor_chain(instance),
-                                    scene_id=getattr(task, "scene_id", None),
-                                )
-                            tracking = await coordinator.get(conversation.id, is_subagent=is_sub)
-
-                        # 4. 执行上下文热组装替换
-                        swap_result = await self._task_note_context_assembler.assemble_context(
-                            messages=conversation.messages,
-                            tracking=tracking,
-                            task_id=task.task_id,
-                            agent_instance_id=instance.instance_id,
-                            current_working_directory=instance.current_working_directory,
-                        )
-
-                        # 5. swapped 为真时推进并持久化
-                        if swap_result.swapped:
-                            conversation.messages = list(swap_result.messages)
-                            # 立刻重置 usage 基线（K2）：基线 = 估算(系统提示词 + 工具 + 新消息)，
-                            # 记录点 = 新消息数；failover 候选的门禁按新基线判断，不会再次替换
-                            _reset_context_usage_baseline(
-                                conversation,
-                                system_prompt=system_prompt,
-                                tools=tools,
-                            )
-                            await self._conversation_repository.save(conversation)
-                            await coordinator.apply_swap(
-                                instance_id=instance.instance_id,
-                                conversation_id=conversation.id,
-                                snapshot_message_id=swap_result.snapshot_message_id,
-                            )
-                            self._trace_recorder.record_event(
-                                trace_path,
-                                "task_note_context_swapped",
-                                {
-                                    "task_id": task.task_id,
-                                    "agent_instance_id": instance.instance_id,
-                                    "note_version": swap_result.note_version,
-                                    "snapshot_message_id": swap_result.snapshot_message_id,
-                                    "tail_message_count": swap_result.tail_message_count,
-                                },
-                            )
-                            await self._event_publisher.publish(
-                                communication_context,
-                                "agent.task_note.context_swapped",
-                                {
-                                    "task_id": task.task_id,
-                                    "agent_instance_id": instance.instance_id,
-                                    "conversation_id": conversation.id,
-                                    "note_version": swap_result.note_version,
-                                    "snapshot_message_id": swap_result.snapshot_message_id,
-                                },
-                                source="agent_execution_engine",
-                            )
-                        elif tracking.note_version == 0:
-                            self._trace_recorder.record_event(
-                                trace_path,
-                                "task_note.swap_skipped",
-                                {
-                                    "task_id": task.task_id,
-                                    "agent_instance_id": instance.instance_id,
-                                    "reason": "no_note",
-                                },
-                            )
                 if interrupt_state.requested:
                     raise LlmRequestCancelled("LLM request cancelled.")
                 self._set_execution_phase(
@@ -3433,21 +3234,6 @@ class AgentExecutionEngine:
         await self._conversation_repository.save(conversation)
         return len(pending_messages)
 
-    def _check_compression_gate(
-        self,
-        conversation: Conversation,
-        resolved_model: ResolvedLlmProviderModel,
-    ) -> CompressionDecision:
-        if self._context_compression_service is not None:
-            try:
-                config = replace(
-                    self._context_compression_service._config_accessor(),
-                    input_mode="native_multimodal_history",
-                )
-                return decide_context_compression(conversation, resolved_model, config)
-            except Exception as exc:
-                logger.warning("检查上下文压缩门禁异常: %s", exc)
-        return CompressionDecision(False, "no_compression_service")
 
     def _render_system_prompt(
         self,
@@ -3887,8 +3673,8 @@ class AgentExecutionEngine:
     ) -> ToolDispatchResult:
         """执行单个工具调用，调度层异常也转换为 LLM 可见的工具错误结果。"""
         try:
-            if tool_use.name in self._task_note_prompt_provider.get_note_tool_names():
-                raise PermissionError(f"业务 Agent 严禁直接调用 Task Note 工具: {tool_use.name} (D06)")
+            if tool_use.name in INNER_BRAIN_TOOL_NAMES:
+                raise PermissionError(f"Inner-brain tools are not business tools: {tool_use.name}")
             effective_definition = definition
 
             return await self._tool_dispatcher.dispatch_tool_call(
@@ -3936,6 +3722,7 @@ class AgentExecutionEngine:
         communication_context: RuntimeCommunicationContext,
         *,
         conversation_id: str | None = None,
+        conversation: Conversation | None = None,
         assistant_message_index: int | None = None,
         interrupt_state: _AgentExecutionInterruptState,
         instance: AgentInstance | None = None,
@@ -4000,6 +3787,35 @@ class AgentExecutionEngine:
                         },
                         expected_next="tool_batch.continue_dispatch",
                     )
+                continue
+            direct_result = None
+            focus_service = getattr(self, '_focus_service', None)
+            if tool_use.name in {'focus', 'resolve'}:
+                if len(tool_uses) != 1:
+                    direct_result = build_tool_error_result(error_code='FOCUS_CALL_MUST_BE_ALONE', error_message='FOCUS_CALL_MUST_BE_ALONE')
+                elif focus_service is None or conversation is None:
+                    direct_result = build_tool_error_result(error_code='FOCUS_CONTEXT_UNAVAILABLE', error_message='Focus context service unavailable')
+                else:
+                    direct_result = focus_service.handle_lifecycle_call(conversation, tool_use)
+            elif focus_service is not None and conversation is not None:
+                # problem_id 必须指向进行中的问题，否则按参数校验失败跳过执行。
+                direct_result = focus_service.validate_problem_reference(conversation, tool_use)
+            if direct_result is not None:
+                await self._event_publisher.publish(communication_context, 'tool.call.started', {
+                    'tool_call_id': _tool_use_ref(tool_use), 'tool_name': tool_use.name,
+                    'source': 'local', 'input': tool_use.input, 'llm_call_id': llm_call_id,
+                    'llm_request_id': llm_request_id,
+                }, source='agent_execution_engine')
+                part = ToolResultPart(tool_use_ref=_tool_use_ref(tool_use), is_error=not direct_result.success, output=normalize_tool_result_output(direct_result.output if direct_result.success else direct_result.error_message))
+                results_by_ref[_tool_use_ref(tool_use)] = ToolDispatchResult(tool_name=tool_use.name, source='local', result_part=part, tool_result=direct_result)
+                await self._persist_pending_tool_result(conversation_id, assistant_message_index, part)
+                await self._event_publisher.publish(communication_context, 'tool.call.completed', {
+                    'tool_call_id': _tool_use_ref(tool_use), 'tool_name': tool_use.name, 'source': 'local',
+                    'success': direct_result.success, 'execution_status': direct_result.execution_status,
+                    'loop_decision': 'continue', 'error_code': direct_result.error_code,
+                    'error_message': direct_result.error_message, 'result_preview': direct_result.output,
+                    'llm_call_id': llm_call_id, 'llm_request_id': llm_request_id,
+                }, source='agent_execution_engine')
                 continue
             running_tools.append({
                 "tool_call_id": _tool_use_ref(tool_use),
@@ -4345,25 +4161,6 @@ class AgentExecutionEngine:
                 else:
                     self._runtime_gateway.pause_agent_instance(instance_id)
                 self._trace_recorder.record_completed(trace_path)
-                if self._task_note_snapshot_service is not None:
-                    targets = set(released_agent_instance_ids) | {instance_id}
-                    for tid in targets:
-                        if self._task_note_observer_scheduler is not None:
-                            try:
-                                await self._task_note_observer_scheduler.cancel(tid)
-                            except Exception:
-                                pass
-                        if self._task_note_tracking_coordinator is not None:
-                            try:
-                                self._task_note_tracking_coordinator.forget_instance(tid)
-                            except Exception:
-                                pass
-                        try:
-                            await self._task_note_snapshot_service.async_cleanup_agent_instance_note(
-                                task_id=task_id, agent_instance_id=tid
-                            )
-                        except Exception as exc:
-                            logger.error("清理子 Agent Note 记录异常: %s", exc, exc_info=True)
                 await self._publish_loop_decision_event(
                     communication_context,
                     "agent.subagent.completed",
@@ -4399,25 +4196,6 @@ class AgentExecutionEngine:
                 else:
                     self._runtime_gateway.fail_agent_instance(instance_id, failure_message)
                 self._trace_recorder.record_failure(trace_path, failure_message)
-                if self._task_note_snapshot_service is not None:
-                    targets = set(released_agent_instance_ids) | {instance_id}
-                    for tid in targets:
-                        if self._task_note_observer_scheduler is not None:
-                            try:
-                                await self._task_note_observer_scheduler.cancel(tid)
-                            except Exception:
-                                pass
-                        if self._task_note_tracking_coordinator is not None:
-                            try:
-                                self._task_note_tracking_coordinator.forget_instance(tid)
-                            except Exception:
-                                pass
-                        try:
-                            await self._task_note_snapshot_service.async_cleanup_agent_instance_note(
-                                task_id=task_id, agent_instance_id=tid
-                            )
-                        except Exception as exc:
-                            logger.error("清理失败子 Agent Note 记录异常: %s", exc, exc_info=True)
                 await self._publish_loop_decision_event(
                     communication_context,
                     "agent.subagent.failed",
@@ -4430,11 +4208,6 @@ class AgentExecutionEngine:
                 )
                 return
             await self._delete_task_terminals(task_id)
-            if self._task_note_snapshot_service is not None:
-                try:
-                    await self._task_note_snapshot_service.async_cleanup_task_note(task_id=task_id)
-                except Exception as exc:
-                    logger.error("失败清理 Task Note 记录异常: %s", exc, exc_info=True)
             self._runtime_gateway.fail_agent_instance(instance_id, failure_message)
             self._runtime_gateway.fail_task(task_id, failure_message)
             self._trace_recorder.record_failure(trace_path, failure_message)
@@ -4595,25 +4368,6 @@ def _int_or_none_usage(value: Any) -> int | None:
         return None
 
 
-def _reset_context_usage_baseline(
-    conversation: Any,
-    *,
-    system_prompt: str | None,
-    tools: Any,
-) -> None:
-    """替换后重置 usage 基线：基线 = 估算(系统提示词 + 工具 + 新消息)，记录点 = 新消息数。"""
-    previous = dict(getattr(conversation.state, "last_context_usage", None) or {})
-    baseline = estimate_full_context_tokens(conversation, system_prompt=system_prompt, tools=tools)
-    previous.update(
-        {
-            "token_usage": {},
-            "context_window_used_tokens": int(baseline),
-            "recorded_message_count": len(getattr(conversation, "messages", [])),
-            "baseline_source": "task_note_swap_estimate",
-        }
-    )
-    previous.pop("recorded_message_index", None)
-    conversation.state.last_context_usage = previous
 
 
 def _extract_tool_uses(message: UniMessage) -> list[ToolUsePart]:

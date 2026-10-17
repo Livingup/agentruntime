@@ -60,7 +60,7 @@ class ImageGenerationToolResultTests(unittest.TestCase):
             service = _ImageGenerationService(_result())
             with patch("agent_runtime.image_generation.image_generation_tool.get_image_generation_service", lambda: service):
                 result = await generate_image(
-                    GenerateImageRequest(prompt="Create an enterprise SaaS dashboard"),
+                    GenerateImageRequest(problem_id="P1", prompt="Create an enterprise SaaS dashboard"),
                     ToolRuntimeContext(
                         request_id="request-1",
                         task_id="task-1",
@@ -87,7 +87,7 @@ class ImageGenerationToolResultTests(unittest.TestCase):
             service = _ImageGenerationService(_result(revised_prompt="A refined prompt"))
             with patch("agent_runtime.image_generation.image_generation_tool.get_image_generation_service", lambda: service):
                 return await generate_image(
-                    GenerateImageRequest(prompt="Create an enterprise SaaS dashboard"),
+                    GenerateImageRequest(problem_id="P1", prompt="Create an enterprise SaaS dashboard"),
                     ToolRuntimeContext(request_id="request-1", task_id="task-1", agent_instance_id="agent-1"),
                 )
 
@@ -107,7 +107,7 @@ class ImageGenerationToolResultTests(unittest.TestCase):
             service = _ImageGenerationService(_result())
             with patch("agent_runtime.image_generation.image_generation_tool.get_image_generation_service", lambda: service):
                 res = await generate_image(
-                    GenerateImageRequest(
+                    GenerateImageRequest(problem_id="P1", 
                         prompt="Edit this image",
                         mode="edit",
                         image_urls=["https://example.test/img.png"],

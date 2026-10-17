@@ -63,7 +63,7 @@ def test_file_create_blank_expected_hash_requires_overwrite_hash(tmp_path: Path)
     target = tmp_path / "exists.txt"
     _write(target, "old\n")
     result = file_create(
-        FileCreateRequest(
+        FileCreateRequest(problem_id="P1", 
             project_root=str(tmp_path),
             file_path="exists.txt",
             content_lines=["new"],
@@ -82,7 +82,7 @@ def test_file_create_invalid_and_stale_and_correct_hash(tmp_path: Path) -> None:
     digest = _write(target, "old\n")
 
     invalid = file_create(
-        FileCreateRequest(
+        FileCreateRequest(problem_id="P1", 
             project_root=str(tmp_path),
             file_path="exists.txt",
             content_lines=["new"],
@@ -96,7 +96,7 @@ def test_file_create_invalid_and_stale_and_correct_hash(tmp_path: Path) -> None:
     assert invalid.error_code == "InvalidExpectedHash"
 
     stale = file_create(
-        FileCreateRequest(
+        FileCreateRequest(problem_id="P1", 
             project_root=str(tmp_path),
             file_path="exists.txt",
             content_lines=["new"],
@@ -110,7 +110,7 @@ def test_file_create_invalid_and_stale_and_correct_hash(tmp_path: Path) -> None:
     assert stale.error_code == "HashMismatch"
 
     ok = file_create(
-        FileCreateRequest(
+        FileCreateRequest(problem_id="P1", 
             project_root=str(tmp_path),
             file_path="exists.txt",
             content_lines=["new"],
@@ -131,7 +131,7 @@ def test_file_modify_blank_invalid_stale_correct(tmp_path: Path) -> None:
     edit = FileModifyEdit(feature_desc="replace hello", search_lines=["hello"], replace_lines=["world"])
 
     blank = file_modify(
-        FileModifyRequest(
+        FileModifyRequest(problem_id="P1", 
             project_root=str(tmp_path),
             file_path="mod.txt",
             edits=[edit],
@@ -144,7 +144,7 @@ def test_file_modify_blank_invalid_stale_correct(tmp_path: Path) -> None:
     assert blank.output["would_modify"] is True
 
     invalid = file_modify(
-        FileModifyRequest(
+        FileModifyRequest(problem_id="P1", 
             project_root=str(tmp_path),
             file_path="mod.txt",
             edits=[edit],
@@ -157,7 +157,7 @@ def test_file_modify_blank_invalid_stale_correct(tmp_path: Path) -> None:
     assert invalid.error_code == "InvalidExpectedHash"
 
     stale = file_modify(
-        FileModifyRequest(
+        FileModifyRequest(problem_id="P1", 
             project_root=str(tmp_path),
             file_path="mod.txt",
             edits=[edit],
@@ -170,7 +170,7 @@ def test_file_modify_blank_invalid_stale_correct(tmp_path: Path) -> None:
     assert stale.error_code == "HashMismatch"
 
     ok = file_modify(
-        FileModifyRequest(
+        FileModifyRequest(problem_id="P1", 
             project_root=str(tmp_path),
             file_path="mod.txt",
             edits=[edit],
@@ -188,7 +188,7 @@ def test_file_delete_blank_invalid_stale_correct(tmp_path: Path) -> None:
     digest = _write(target, "remove-me\n")
 
     blank = file_delete(
-        FileDeleteRequest(
+        FileDeleteRequest(problem_id="P1", 
             project_root=str(tmp_path),
             file_path="del.txt",
             reason="probe blank",
@@ -201,7 +201,7 @@ def test_file_delete_blank_invalid_stale_correct(tmp_path: Path) -> None:
     assert blank.output["would_delete"] is True
 
     invalid = file_delete(
-        FileDeleteRequest(
+        FileDeleteRequest(problem_id="P1", 
             project_root=str(tmp_path),
             file_path="del.txt",
             reason="probe invalid",
@@ -214,7 +214,7 @@ def test_file_delete_blank_invalid_stale_correct(tmp_path: Path) -> None:
     assert invalid.error_code == "InvalidExpectedHash"
 
     stale = file_delete(
-        FileDeleteRequest(
+        FileDeleteRequest(problem_id="P1", 
             project_root=str(tmp_path),
             file_path="del.txt",
             reason="probe stale",
@@ -227,7 +227,7 @@ def test_file_delete_blank_invalid_stale_correct(tmp_path: Path) -> None:
     assert stale.error_code == "HashMismatch"
 
     ok = file_delete(
-        FileDeleteRequest(
+        FileDeleteRequest(problem_id="P1", 
             project_root=str(tmp_path),
             file_path="del.txt",
             reason="delete with correct hash",
@@ -247,7 +247,7 @@ def test_file_move_source_and_target_hash_branches(tmp_path: Path) -> None:
     target_digest = _write(existing_target, "target\n")
 
     blank_source = file_move(
-        FileMoveRequest(
+        FileMoveRequest(problem_id="P1", 
             project_root=str(tmp_path),
             source_path="src.txt",
             target_path="new.txt",
@@ -261,7 +261,7 @@ def test_file_move_source_and_target_hash_branches(tmp_path: Path) -> None:
     assert blank_source.output["would_move"] is True
 
     invalid_source = file_move(
-        FileMoveRequest(
+        FileMoveRequest(problem_id="P1", 
             project_root=str(tmp_path),
             source_path="src.txt",
             target_path="new.txt",
@@ -275,7 +275,7 @@ def test_file_move_source_and_target_hash_branches(tmp_path: Path) -> None:
     assert invalid_source.error_code == "InvalidExpectedHash"
 
     stale_source = file_move(
-        FileMoveRequest(
+        FileMoveRequest(problem_id="P1", 
             project_root=str(tmp_path),
             source_path="src.txt",
             target_path="new.txt",
@@ -289,7 +289,7 @@ def test_file_move_source_and_target_hash_branches(tmp_path: Path) -> None:
     assert stale_source.error_code == "HashMismatch"
 
     blank_target_existing = file_move(
-        FileMoveRequest(
+        FileMoveRequest(problem_id="P1", 
             project_root=str(tmp_path),
             source_path="src.txt",
             target_path="dst.txt",
@@ -304,7 +304,7 @@ def test_file_move_source_and_target_hash_branches(tmp_path: Path) -> None:
     assert blank_target_existing.error_code == "ExpectedHashRequiredForOverwrite"
 
     invalid_target = file_move(
-        FileMoveRequest(
+        FileMoveRequest(problem_id="P1", 
             project_root=str(tmp_path),
             source_path="src.txt",
             target_path="dst.txt",
@@ -319,7 +319,7 @@ def test_file_move_source_and_target_hash_branches(tmp_path: Path) -> None:
     assert invalid_target.error_code == "InvalidExpectedHash"
 
     stale_target = file_move(
-        FileMoveRequest(
+        FileMoveRequest(problem_id="P1", 
             project_root=str(tmp_path),
             source_path="src.txt",
             target_path="dst.txt",
@@ -334,7 +334,7 @@ def test_file_move_source_and_target_hash_branches(tmp_path: Path) -> None:
     assert stale_target.error_code == "HashMismatch"
 
     blank_target_missing = file_move(
-        FileMoveRequest(
+        FileMoveRequest(problem_id="P1", 
             project_root=str(tmp_path),
             source_path="src.txt",
             target_path="missing.txt",
@@ -348,7 +348,7 @@ def test_file_move_source_and_target_hash_branches(tmp_path: Path) -> None:
     assert blank_target_missing.output["would_move"] is True
 
     provided_target_missing = file_move(
-        FileMoveRequest(
+        FileMoveRequest(problem_id="P1", 
             project_root=str(tmp_path),
             source_path="src.txt",
             target_path="missing.txt",
@@ -362,7 +362,7 @@ def test_file_move_source_and_target_hash_branches(tmp_path: Path) -> None:
     assert provided_target_missing.error_code == "TargetHashProvidedButMissing"
 
     ok_overwrite = file_move(
-        FileMoveRequest(
+        FileMoveRequest(problem_id="P1", 
             project_root=str(tmp_path),
             source_path="src.txt",
             target_path="dst.txt",

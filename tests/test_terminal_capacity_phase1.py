@@ -419,7 +419,7 @@ def test_terminal_execute_command_tool_rejects_foreign_agent_instance(monkeypatc
 
         # 1. agent-1 创建终端
         create_res = await terminal_create(
-            TerminalCreateToolRequest(cwd=str(tmp_path)),
+            TerminalCreateToolRequest(problem_id="P1", cwd=str(tmp_path)),
             ctx_agent_1,
         )
         assert create_res.success is True
@@ -427,7 +427,7 @@ def test_terminal_execute_command_tool_rejects_foreign_agent_instance(monkeypatc
 
         # 2. agent-2 尝试在 agent-1 创建的终端执行命令，必须被校验拦截
         exec_res_agent_2 = await terminal_execute_command(
-            TerminalExecuteCommandToolRequest(command_line="echo hello", terminal_id=term_id),
+            TerminalExecuteCommandToolRequest(problem_id="P1", command_line="echo hello", terminal_id=term_id),
             ctx_agent_2,
         )
         assert exec_res_agent_2.success is False
@@ -436,7 +436,7 @@ def test_terminal_execute_command_tool_rejects_foreign_agent_instance(monkeypatc
 
         # 3. agent-1 自己调用该终端执行命令正常成功
         exec_res_agent_1 = await terminal_execute_command(
-            TerminalExecuteCommandToolRequest(command_line="echo hello", terminal_id=term_id),
+            TerminalExecuteCommandToolRequest(problem_id="P1", command_line="echo hello", terminal_id=term_id),
             ctx_agent_1,
         )
         assert exec_res_agent_1.success is True

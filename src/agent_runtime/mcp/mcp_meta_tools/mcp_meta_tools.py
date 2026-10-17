@@ -15,9 +15,9 @@ from typing import Any
 from pydantic import Field
 
 from agent_runtime.tool.tool_execution_models import (
-    BaseToolRequest,
     BaseToolResult,
     LoopControl,
+    ProblemScopedToolRequest,
     build_tool_error_result,
 )
 from agent_runtime.tool.tool_decorator import tool
@@ -59,25 +59,25 @@ def _tool_error(message: str, *, error_code: str = "McpMetaToolError") -> BaseTo
     )
 
 
-class McpGetServiceDetailRequest(BaseToolRequest):
+class McpGetServiceDetailRequest(ProblemScopedToolRequest):
     service_id: str = Field(min_length=1, description="MCP 服务唯一标识；必须与已配置或已注册的 MCP 服务 service_id 完全一致。")
 
 
-class McpListResourcesRequest(BaseToolRequest):
+class McpListResourcesRequest(ProblemScopedToolRequest):
     service_id: str = Field(min_length=1, description="MCP 服务唯一标识；必须与已配置或已注册的 MCP 服务 service_id 完全一致。")
 
 
-class McpReadResourceRequest(BaseToolRequest):
+class McpReadResourceRequest(ProblemScopedToolRequest):
     service_id: str = Field(min_length=1, description="MCP 服务唯一标识；必须与已配置或已注册的 MCP 服务 service_id 完全一致。")
     uri: str = Field(min_length=1, description="要读取的资源 URI；必须使用 mcp_list_resources 返回的资源 uri。")
 
 
-class McpGetToolDetailRequest(BaseToolRequest):
+class McpGetToolDetailRequest(ProblemScopedToolRequest):
     service_id: str = Field(min_length=1, description="MCP 服务唯一标识；必须与已配置或已注册的 MCP 服务 service_id 完全一致。")
     tool_names: str = Field(min_length=1, description="要查询详情的 MCP 工具名列表；多个工具名用英文逗号分隔，例如 create_task,list_tasks。")
 
 
-class McpCallToolRequest(BaseToolRequest):
+class McpCallToolRequest(ProblemScopedToolRequest):
     service_id: str = Field(min_length=1, description="MCP 服务唯一标识；必须与已配置或已注册的 MCP 服务 service_id 完全一致。")
     tool_name: str = Field(min_length=1, description="要执行的 MCP 工具名称；必须是 mcp_get_tool_detail 返回过的工具名。")
     arguments: str = Field(min_length=1, description="MCP 工具参数，必须是合法 JSON 对象字符串；字段结构必须符合 mcp_get_tool_detail 返回的 input_schema。")

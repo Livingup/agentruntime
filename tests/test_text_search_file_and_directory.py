@@ -29,7 +29,7 @@ def _request(search_root: str | Path, query: str = "needle", **kwargs) -> TextSe
         "respect_gitignore": False,
     }
     payload.update(kwargs)
-    return TextSearchRequest(**payload)
+    return TextSearchRequest(problem_id="P1", **payload)
 
 
 def test_directory_mode_finds_matches_across_files(tmp_path: Path) -> None:

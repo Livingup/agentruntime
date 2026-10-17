@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from agent_runtime.task_note.task_note_event_recorder import get_task_note_event_recorder
 from agent_runtime.tool import tool
-from agent_runtime.tool.tool_execution_models import BaseToolRequest, BaseToolResult, ToolRuntimeContext
+from agent_runtime.tool.tool_execution_models import BaseToolResult, ProblemScopedToolRequest, ToolRuntimeContext
 from agent_runtime.subagent.subagent_runtime import get_subagent_runtime
 
 
@@ -24,7 +23,7 @@ class SubagentMessageAttachmentRequest(BaseModel):
     mime_type: str | None = Field(default=None, description="可选 MIME 类型，例如 image/png 或 application/pdf；为空时由 URL 响应或后缀推断。")
 
 
-class CreateSubagentRequest(BaseToolRequest):
+class CreateSubagentRequest(ProblemScopedToolRequest):
     """创建直接子 Agent。"""
 
     agent_definition_id: str = Field(min_length=1, description="要创建的子 AgentDefinition ID，必须包含在当前 AgentDefinition.available_sub_agent_ids 中。")
@@ -33,7 +32,7 @@ class CreateSubagentRequest(BaseToolRequest):
     initial_message_attachments: list[SubagentMessageAttachmentRequest] = Field(default_factory=list, description="可选初始消息附件 URL 列表，支持图片或 PDF。")
 
 
-class SendAgentMessageRequest(BaseToolRequest):
+class SendAgentMessageRequest(ProblemScopedToolRequest):
     """向直接父/子 Agent 发送消息。"""
 
     to_agent_instance_id: str = Field(min_length=1, description="目标 Agent 实例 ID，必须是未释放的直接父 Agent 或直接子 Agent。")
@@ -41,17 +40,21 @@ class SendAgentMessageRequest(BaseToolRequest):
     attachments: list[SubagentMessageAttachmentRequest] = Field(default_factory=list, description="可选协作附件 URL 列表，支持图片或 PDF。")
 
 
-class GetAgentStatusRequest(BaseToolRequest):
+class GetAgentStatusRequest(ProblemScopedToolRequest):
     """查询同一任务内直接父/子 Agent 的公开状态。"""
 
     agent_instance_id: str = Field(min_length=1, description="要查询的 Agent 实例 ID；可为自身、直接父 Agent 或直接子 Agent。")
 
 
-class EndSubagentRequest(BaseToolRequest):
+class EndSubagentRequest(ProblemScopedToolRequest):
     """释放当前 Agent 直接创建的一个或多个子 Agent。"""
 
     child_agent_instance_ids: list[str] = Field(min_length=1, description="要释放的直接子 Agent 实例 ID 列表；只释放一个子 Agent 时传入单元素列表。每个条目都必须是当前 Agent 直接创建且尚未释放的子 Agent。")
     reason: str = Field(default="parent_agent_ended_subagent", description="释放原因摘要。")
+
+
+class ListSubagentsRequest(ProblemScopedToolRequest):
+    """列出直接子 Agent；只声明 problem_id。"""
 
 
 
@@ -79,28 +82,6 @@ async def create_subagent(request: CreateSubagentRequest, ctx: ToolRuntimeContex
         parent_conversation_id=ctx.conversation_id,
         conversation_history_copy_message_count=ctx.conversation_history_copy_message_count,
     )
-    task_id = output.get("task_id") or ctx.task_id
-    child_id = output.get("child_agent_instance_id")
-    fork_message_id = output.get("fork_message_id")
-    if task_id and ctx.agent_instance_id and child_id:
-        rel_id = await get_task_note_event_recorder().async_record_subagent_relationship(
-            task_id=task_id,
-            parent_instance_id=ctx.agent_instance_id,
-            child_instance_id=child_id,
-            delegation_content=request.initial_message,
-            fork_message_id=fork_message_id,
-        )
-        if rel_id:
-            output["auto_record"] = {"relationship_id": rel_id, "type": "agent_relationship"}
-
-        if request.initial_message and request.initial_message.strip():
-            await get_task_note_event_recorder().async_record_agent_message(
-                task_id=task_id,
-                from_instance_id=ctx.agent_instance_id,
-                to_instance_id=child_id,
-                target_agent_type="child",
-                message=request.initial_message.strip(),
-            )
     return BaseToolResult(output=output, metadata={"subagent_action": "create_subagent"})
 
 
@@ -123,29 +104,6 @@ async def send_agent_message(request: SendAgentMessageRequest, ctx: ToolRuntimeC
         content=request.content,
         attachments=[item.model_dump() for item in request.attachments],
     )
-    target_agent_type = "child"
-    task_id = ctx.task_id
-    try:
-        subagent_rt = get_subagent_runtime()
-        source = subagent_rt._runtime_gateway.get_agent_instance(ctx.agent_instance_id)
-        task = subagent_rt._runtime_gateway.get_task(source.task_id)
-        rel = task.child_relation_of(request.to_agent_instance_id)
-        if rel and rel.parent_agent_instance_id == ctx.agent_instance_id:
-            target_agent_type = "child"
-        else:
-            target_agent_type = "parent"
-        task_id = source.task_id
-    except Exception:
-        pass
-
-    if task_id and ctx.agent_instance_id and request.to_agent_instance_id and request.content:
-        await get_task_note_event_recorder().async_record_agent_message(
-            task_id=task_id,
-            from_instance_id=ctx.agent_instance_id,
-            to_instance_id=request.to_agent_instance_id,
-            target_agent_type=target_agent_type,
-            message=request.content,
-        )
     return BaseToolResult(output=output, metadata={"subagent_action": "send_agent_message"})
 
 
@@ -181,14 +139,6 @@ async def end_subagent(request: EndSubagentRequest, ctx: ToolRuntimeContext) -> 
         child_instance_ids=request.child_agent_instance_ids,
         reason=request.reason,
     )
-    task_id = output.get("task_id") or ctx.task_id
-    released_ids = output.get("released_agent_instance_ids") or request.child_agent_instance_ids
-    if task_id and ctx.agent_instance_id and released_ids:
-        await get_task_note_event_recorder().async_record_subagents_released(
-            task_id=task_id,
-            parent_instance_id=ctx.agent_instance_id,
-            child_instance_ids=released_ids,
-        )
     return BaseToolResult(output=output, metadata={"subagent_action": "end_subagent"})
 
 
@@ -199,7 +149,7 @@ async def end_subagent(request: EndSubagentRequest, ctx: ToolRuntimeContext) -> 
     category="system",
     allowed_loop_decisions=("continue",),
 )
-def list_subagents(ctx: ToolRuntimeContext) -> BaseToolResult:
+def list_subagents(request: ListSubagentsRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
     if not ctx.agent_instance_id:
         raise ValueError("缺少当前 Agent 实例上下文，不能列出子 Agent。")
     output = get_subagent_runtime().list_subagents(ctx.agent_instance_id)

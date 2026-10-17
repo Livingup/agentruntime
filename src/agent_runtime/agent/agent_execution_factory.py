@@ -2,6 +2,7 @@
 """Agent 执行循环引擎工厂。"""
 from __future__ import annotations
 
+from agent_runtime.focus_context.focus_context_factory import create_focus_context_service
 from agent_runtime.agent.agent_execution_engine import AgentExecutionEngine
 from agent_runtime.agent.agent_runtime_factory import AgentRuntimeFactory
 from agent_runtime.agent.agent_trace_recorder import AgentTraceRecorder
@@ -13,8 +14,6 @@ from agent_runtime.agent.tool_dispatch.tool_dispatcher import AgentToolDispatche
 from agent_runtime.agent_definition.agent_definition_factory import AgentDefinitionFactory
 from agent_runtime.communication.communication_factory import CommunicationFactory
 from agent_runtime.communication.runtime_event_publisher import CommunicationRuntimeEventPublisher
-from agent_runtime.context_compression.compression_service import ContextCompressionService
-from agent_runtime.context_compression.prompt_repository import create_context_compression_worker_prompt_repository
 from agent_runtime.context_compression.settings_repository import create_context_compression_settings_repository
 from agent_runtime.conversation_message.infrastructure import SqliteConversationRepository
 
@@ -33,18 +32,6 @@ from agent_runtime.mcp.mcp_client.north_gateway.mcp_client_contracts import (
 )
 from agent_runtime.prompt_template import PromptTemplateFactory
 from agent_runtime.skill.skill_factory import SkillFactory
-from agent_runtime.task_note.task_note_prompt_provider import TaskNotePromptProvider
-from agent_runtime.task_note.task_note_snapshot_service import (
-    TaskNoteSnapshotService,
-    get_task_note_snapshot_service,
-)
-from agent_runtime.task_note.task_note_observer_runner import TaskNoteObserverRunner
-from agent_runtime.task_note.task_note_observer_scheduler import TaskNoteObserverScheduler
-from agent_runtime.task_note.task_note_context_assembler import TaskNoteContextAssembler
-from agent_runtime.task_note.task_note_tracking_coordinator import (
-    TaskNoteTrackingCoordinator,
-    set_task_note_tracking_coordinator,
-)
 from agent_runtime.tool.local_tool_factory import LocalToolFactory
 
 
@@ -169,48 +156,19 @@ class AgentExecutionFactory:
         )
         llm_registry_gateway = LlmModelRegistryFactory.create()
         context_compression_settings_repository = create_context_compression_settings_repository(
-            lambda: ConfigRegistry.instance().context_compression.archive_data_dir,
+            lambda: config.conversation_repository.data_dir,
         )
-        context_compression_prompt_repository = create_context_compression_worker_prompt_repository(
-            lambda: ConfigRegistry.instance().context_compression.archive_data_dir,
-        )
-        context_compression_service = ContextCompressionService(
-            llm_request_service=llm_request_service,
+        focus_service = create_focus_context_service(
+            data_dir=config.conversation_repository.data_dir,
             conversation_repository=conversation_repository,
-            runtime_gateway=runtime_gateway,
+            llm_request_service=llm_request_service,
+            local_tool_gateway=local_tool_gateway,
             llm_registry_gateway=llm_registry_gateway,
-            resource_resolver=resource_resolver,
-            event_publisher=event_publisher,
-            config_accessor=lambda: ConfigRegistry.instance().context_compression,
+            runtime_gateway=runtime_gateway,
             settings_repository=context_compression_settings_repository,
-            prompt_repository=context_compression_prompt_repository,
+            event_publisher=event_publisher,
         )
         prompt_snippet_gateway = PromptTemplateFactory.create()
-        task_note_prompt_provider = TaskNotePromptProvider(
-            prompt_snippet_gateway=prompt_snippet_gateway,
-            local_tool_gateway=local_tool_gateway,
-        )
-        task_note_snapshot_service = get_task_note_snapshot_service()
-        task_note_tracking_coordinator = TaskNoteTrackingCoordinator(
-            conversation_repository=conversation_repository,
-            trigger_threshold_tokens=config.context_compression.observer_trigger_tokens,
-        )
-        set_task_note_tracking_coordinator(task_note_tracking_coordinator)
-        task_note_observer_runner = TaskNoteObserverRunner(
-            llm_request_service=llm_request_service,
-            prompt_provider=task_note_prompt_provider,
-            local_tool_gateway=local_tool_gateway,
-            llm_registry_gateway=llm_registry_gateway,
-            runtime_gateway=runtime_gateway,
-            event_publisher=event_publisher,
-            observer_min_advance_ratio=config.context_compression.observer_min_advance_ratio,
-        )
-        task_note_observer_scheduler = TaskNoteObserverScheduler(
-            observer_runner=task_note_observer_runner,
-            prompt_provider=task_note_prompt_provider,
-            trigger_threshold_tokens=config.context_compression.observer_trigger_tokens,
-        )
-        task_note_context_assembler = TaskNoteContextAssembler()
         engine = AgentExecutionEngine(
             runtime_gateway=runtime_gateway,
             agent_definition_gateway=agent_definition_gateway,
@@ -225,14 +183,9 @@ class AgentExecutionFactory:
             trace_recorder=trace_recorder,
             communication_gateway=communication_gateway,
             event_publisher=event_publisher,
-            context_compression_service=context_compression_service,
+            focus_service=focus_service,
             execution_loop_logger=execution_loop_logger,
             file_resource_service_getter=get_file_resource_service,
-            task_note_prompt_provider=task_note_prompt_provider,
-            task_note_snapshot_service=task_note_snapshot_service,
-            task_note_observer_scheduler=task_note_observer_scheduler,
-            task_note_tracking_coordinator=task_note_tracking_coordinator,
-            task_note_context_assembler=task_note_context_assembler,
         )
         LacpFactory.create_bridge(
             runtime_gateway=runtime_gateway,

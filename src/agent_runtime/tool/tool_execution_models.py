@@ -46,6 +46,19 @@ class BaseToolRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ProblemScopedToolRequest(BaseToolRequest):
+    """问题驱动工具请求基类：声明必填的 problem_id。
+
+    每次调用都要说明它在推进哪个问题（focus 返回的问题 ID）。工具 schema 由扫描本模型自动生成，
+    业务工具只需继承本类，不必处理该字段；运行时从会话 tool_use.input 读取它做问题归属。
+    """
+
+    problem_id: str = Field(
+        min_length=1,
+        description="本次调用所推进的问题 ID，原样填写 focus 返回的问题 ID。",
+    )
+
+
 class ToolRuntimeContext(BaseModel):
     """工具 Runtime 上下文，由 Agent 调度链路注入工具实现函数。
 

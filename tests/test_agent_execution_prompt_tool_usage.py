@@ -489,7 +489,7 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
         service.start_agent_instance("agent-instance-running-child")
 
         tool_result = asyncio.run(end_subagent_tool(
-            EndSubagentRequest(child_agent_instance_ids=["agent-instance-running-child"]),
+            EndSubagentRequest(problem_id="P1", child_agent_instance_ids=["agent-instance-running-child"]),
             ToolRuntimeContext(agent_instance_id="agent-instance-root"),
         ))
 
@@ -524,7 +524,7 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
         )
 
         tool_result = asyncio.run(end_subagent_tool(
-            EndSubagentRequest(child_agent_instance_ids=["agent-instance-ready-child"]),
+            EndSubagentRequest(problem_id="P1", child_agent_instance_ids=["agent-instance-ready-child"]),
             ToolRuntimeContext(agent_instance_id="agent-instance-root"),
         ))
 
@@ -579,7 +579,7 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
         service.start_agent_instance("agent-instance-running-grandchild")
 
         tool_result = asyncio.run(end_subagent_tool(
-            EndSubagentRequest(
+            EndSubagentRequest(problem_id="P1", 
                 child_agent_instance_ids=["agent-instance-blocked-child", "agent-instance-valid-child"],
             ),
             ToolRuntimeContext(agent_instance_id="agent-instance-root"),

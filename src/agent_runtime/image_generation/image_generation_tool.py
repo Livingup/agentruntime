@@ -9,7 +9,7 @@ from agent_runtime.conversation_message.message.tool_result_output import normal
 from agent_runtime.image_generation.models import ImageGenerationRequest
 from agent_runtime.image_generation.shared_service import get_image_generation_service
 from agent_runtime.tool import tool
-from agent_runtime.tool.tool_execution_models import BaseToolRequest, BaseToolResult, ToolRuntimeContext
+from agent_runtime.tool.tool_execution_models import BaseToolRequest, BaseToolResult, ProblemScopedToolRequest, ToolRuntimeContext
 
 
 GENERATE_IMAGE_TOOL_DESCRIPTION = """Generate, edit, or extend one or more images using the configured image generation policy, then store generated images as file resources.
@@ -38,7 +38,7 @@ Runtime-fixed parameters:
 - stream and partial_images are not used by this tool; arbitrary request_params, moderation, and user are not accepted."""
 
 
-class GenerateImageRequest(BaseToolRequest):
+class GenerateImageRequest(ProblemScopedToolRequest):
     prompt: str = Field(min_length=1, description="Image description generated from the user's visual intent.")
     mode: Literal["generate", "edit"] | None = Field(
         default=None,

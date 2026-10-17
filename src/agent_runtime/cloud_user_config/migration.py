@@ -394,7 +394,7 @@ def _migrate_context_compression_settings(
     from agent_runtime.config import ConfigRegistry
 
     source = ContextCompressionSettingsRepository(
-        lambda: ConfigRegistry.instance().context_compression.archive_data_dir,
+        lambda: ConfigRegistry.instance().legacy_context_archive_dir,
     )
     target = PostgresContextCompressionSettingsRepository(lambda: store)
     _migrate_singleton(
@@ -423,7 +423,7 @@ def _migrate_context_compression_worker_prompts(
     from agent_runtime.config import ConfigRegistry
 
     source = ContextCompressionWorkerPromptRepository(
-        lambda: ConfigRegistry.instance().context_compression.archive_data_dir,
+        lambda: ConfigRegistry.instance().legacy_context_archive_dir,
     )
     target = PostgresContextCompressionWorkerPromptRepository(lambda: store)
     _migrate_collection(

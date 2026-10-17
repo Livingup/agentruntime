@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""上下文压缩与观察者 REST API 适配器 (Context Compression REST Adapter)."""
+"""上下文压缩与内脑 REST API 适配器 (Context Compression REST Adapter)."""
 from __future__ import annotations
 
 import logging
@@ -10,7 +10,6 @@ from typing import Any
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from agent_runtime.context_compression.config import ContextCompressionConfig
 from agent_runtime.context_compression.settings_repository import (
     ContextCompressionSettingsRepository,
 )
@@ -32,22 +31,13 @@ class ContextCompressionSettingsUpdateBody(BaseModel):
     llm_policy_group_id: str | None = None
 
 
-class ObserverPromptResponse(BaseModel):
-    """上下文观察者系统提示词响应。"""
+class InnerBrainPromptResponse(BaseModel):
+    """上下文内脑系统提示词响应。"""
 
     prompt_text: str
+    prompt_version: str
 
 
-def _load_system_note_update_prompt() -> str:
-    """从 TaskNotePromptProvider 严格读取正本系统提示词模板 (D07/D19)。"""
-    try:
-        from agent_runtime.task_note.task_note_prompt_provider import TaskNotePromptProvider
-
-        provider = TaskNotePromptProvider()
-        return provider.load_raw_template()
-    except Exception as exc:
-        logger.error("读取 system_note_update 模板正本失败: %s", exc)
-        return f"# 读取提示词失败: {exc}"
 
 
 def create_context_compression_router(
@@ -57,21 +47,15 @@ def create_context_compression_router(
     settings_repository: ContextCompressionSettingsRepository | None = None,
     llm_registry_gateway: Any = None,
     archive_repository: Any = None,
-    config_accessor: Callable[[], ContextCompressionConfig] | None = None,
 ) -> APIRouter:
-    """创建上下文压缩与观察者 REST API 路由器。"""
+    """创建上下文压缩与内脑 REST API 路由器。"""
     del conversation_repository, prompt_repository, llm_registry_gateway, archive_repository
     router = APIRouter()
 
     @router.get("/settings", response_model=ContextCompressionSettingsResponse)
     async def get_settings() -> ContextCompressionSettingsResponse:
-        """获取当前观察者 LLM 驱动策略设置。"""
+        """获取当前内脑 LLM 驱动策略设置。"""
         enabled = True
-        if config_accessor is not None:
-            try:
-                enabled = config_accessor().enabled
-            except Exception:
-                pass
 
         policy_id = None
         updated_at = None
@@ -90,14 +74,9 @@ def create_context_compression_router(
     async def update_settings(
         body: ContextCompressionSettingsUpdateBody,
     ) -> ContextCompressionSettingsResponse:
-        """更新观察者绑定的 LLM 执行策略组。"""
+        """更新内脑绑定的 LLM 执行策略组。"""
         policy_id = body.llm_policy_group_id.strip() if body.llm_policy_group_id else None
         enabled = True
-        if config_accessor is not None:
-            try:
-                enabled = config_accessor().enabled
-            except Exception:
-                pass
 
         updated_at = None
         if settings_repository is not None:
@@ -111,10 +90,10 @@ def create_context_compression_router(
             updated_at=updated_at,
         )
 
-    @router.get("/observer-prompt", response_model=ObserverPromptResponse)
-    async def get_observer_prompt() -> ObserverPromptResponse:
-        """获取 Task Note 观察者系统提示词全文。"""
-        prompt_text = _load_system_note_update_prompt()
-        return ObserverPromptResponse(prompt_text=prompt_text)
+    @router.get("/inner-brain-prompt", response_model=InnerBrainPromptResponse)
+    async def get_inner_brain_prompt() -> InnerBrainPromptResponse:
+        """获取 内脑系统提示词全文。"""
+        from agent_runtime.focus_context.inner_brain_prompt import INNER_BRAIN_PROMPT, PROMPT_VERSION
+        return InnerBrainPromptResponse(prompt_text=INNER_BRAIN_PROMPT, prompt_version=PROMPT_VERSION)
 
     return router
