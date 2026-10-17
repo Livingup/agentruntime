@@ -147,6 +147,30 @@ Phase-1 访问模型是单 Runtime 主机的多端接入：后端 runtime-local 
 
 负责真实 LLM API 请求编排，屏蔽不同 API 协议的请求细节。`LlmRequestService` 接收 `LlmPromptRequest`，使用 `conversation_message.render_messages()` 渲染目标 `api_format` 的历史消息，合并 `ResolvedLlmProviderModel` 中的 `model_alias`、`api_base_url`、`api_keys`、`custom_headers`、`retry`、`tool_choice`、`thinking`、`custom_request_params` 和本轮覆盖参数，按 API Key 列表轮换并按 `LlmRetryPolicy` 对 429/5xx 等临时错误做重试；成功后调用 `conversation_message.ingest_response()` 归一化 assistant 响应并写回 Conversation。南向协议客户端当前实现三类已具备 message adapter 的 API 格式：`openai_responses`、`anthropic_messages`、`gemini_generate_content`。全局枚举中存在但本轮未实现真实调用的 `openai_chat_completions` 与 `zhipu_chat_completions` 需要先补齐 conversation_message 协议适配器后再接入。
 
+#### 上游主流服务商 OpenAI Responses 协议实测兼容性约束
+
+针对接入第三方服务商提供的 OpenAI Responses 兼容端点（如 `/responses` 或 `/v1/responses`）时，各家底层实现与 OpenAI 进阶规范存在显著差异，请求编排必须遵守以下实测约束：
+
+1. **DeepSeek（端点 `https://api.deepseek.com/responses`）**：
+   - **`developer` 提示词**：支持 `role: "developer"`（纯文本与 `input_text` 数组均可生效）。
+   - **工具声明位置**：**不支持 `input.additional_tools`**（服务端静默丢弃，导致模型收到工具列表为空）；**函数工具必须声明在最顶层 `body["tools"]` 中**。若未在顶层传 tools 且系统 Prompt 强行要求调用工具，模型在无 API 工具通道下会向回复文本直接泄露底层原生 `<｜｜DSML｜｜ calls>` 标记。
+   - **`tool_choice` 限制**：开启思考（Thinking mode）时 **严禁传入 `"tool_choice": "required"`**，服务端会直接抛出 HTTP 400 校验异常（`Thinking mode does not support this tool_choice`）；必须使用 `"auto"`。
+
+2. **智谱 AI（GLM-5.3 系列，端点 `https://open.bigmodel.cn/api/v1/responses`）**：
+   - **`developer` 提示词**：完整支持 `role: "developer"`（纯文本与 `input_text` 数组均可严格遵守）。
+   - **工具声明位置**：**不支持 `input.additional_tools`**（同样静默忽略）；**函数工具必须声明在最顶层 `body["tools"]` 中**。
+   - **`tool_choice` 行为**：传 `"required"` 时服务端返回 200 不报错，但未强行强制调用工具，会宽容降级为普通回复。
+
+3. **Moonshot AI（Kimi-k3 系列，端点 `https://api.moonshot.cn/v1/responses`）**：
+   - **`developer` 提示词**：完整支持 `role: "developer"`（纯文本与 `input_text` 数组均可严格遵守）。
+   - **工具声明位置**：**原生且深度支持 `input.additional_tools`**（服务端内部称为 message tools，可直接在会话流中动态挂载工具并触发结构化 `function_call`）。
+   - **工具排重约束**：**严禁在顶层 `tools` 和 `input.additional_tools` 中同时传入同名工具**，否则服务端会抛出 HTTP 400 异常（`duplicate tool name ... between request-level tools and message tools`）。
+   - **`tool_choice` 限制**：**严禁传入 `"tool_choice": "required"`**，服务端会抛出 HTTP 400 异常（`unsupported tool_choice value: "required"`）；必须使用 `"auto"`。
+
+4. **通用编排防御规范**：
+   - **策略降级**：面向第三方 Responses 端点时，`tool_choice` 默认应安全收敛为 `"auto"`，杜绝硬发 `"required"` 引发 400 阻断；
+   - **跨 Agent 接力与缓存平衡**：DeepSeek 与智谱只支持顶层 `tools`，替换顶层 tools 会打破最长公共前缀 KV Cache。若需跨 Agent 动态接力且锁定历史消息缓存，推荐在顶层声明工具并集超集 + `developer` 权限门禁，或采用单一元工具代理模式（`call_tool`）。面向 Kimi-k3 则可直接沿用 `additional_tools` 时间线接力。
+
 ### LLM 服务商与模型注册模块（llm_model_registry）
 
 负责用户自定义的 LLM 模型型号元数据、服务商定义、服务商模型接入项和执行策略组管理。运行期权威数据存储在 `llm_model_registry.registry_dir/llm_model_registry.sqlite3`，legacy YAML 只作为一次性迁移输入。服务商级 API Key、模型接入项 API Key、模型接入项列表和执行策略候选项列表的顺序均有业务含义，仓储必须保序。对外管理入口是 REST `/api/llm-registry/models`、`/providers`、`/execution-policies` 与 provider model resolved 端点；list 支持 `summary=true`，provider/detail/resolved 默认脱敏 API Key，只有受控调用显式 `include_secrets=true` 才返回明文。保存与更新操作中，客户端回传的脱敏占位符 API Key 必须通过智能消解机制安全还原为已有真实密钥；严禁将未成功还原的脱敏占位符字面量写入仓储，无法匹配时必须抛出校验错误阻止脏数据落库。
