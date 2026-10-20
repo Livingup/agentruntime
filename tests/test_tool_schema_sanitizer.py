@@ -398,7 +398,9 @@ def test_gemini_protocol_sends_cached_standard_json_schema_as_raw_http_json(monk
     before = deepcopy(schemas)
 
     body = _capture_gemini_http_body(monkeypatch, schemas)
-    declarations = body["tools"][0]["functionDeclarations"]
+    assert set(body["tools"][0]) == {"function_declarations"}
+    assert "functionDeclarations" not in body["tools"][0]
+    declarations = body["tools"][0]["function_declarations"]
 
     assert declarations == before
     assert schemas == before
@@ -418,7 +420,7 @@ def test_gemini_protocol_sends_cached_standard_json_schema_as_raw_http_json(monk
     ]
     print(
         f"Captured {len(declarations)} declarations at the offline HTTP transport; "
-        "tools[0].functionDeclarations uses parametersJsonSchema; "
+        "tools[0].function_declarations uses parametersJsonSchema; "
         "type=object, additionalProperties=false, summary.minLength=1, nested anyOf retained"
     )
 
@@ -427,7 +429,9 @@ def test_gemini_protocol_preserves_business_fields_and_example_data_in_http_json
     schema = GeminiSchemaGenerator().generate(_tool_definition(_business_names_tool))
 
     body = _capture_gemini_http_body(monkeypatch, [schema])
-    declaration = body["tools"][0]["functionDeclarations"][0]
+    assert set(body["tools"][0]) == {"function_declarations"}
+    assert "functionDeclarations" not in body["tools"][0]
+    declaration = body["tools"][0]["function_declarations"][0]
 
     assert declaration == schema
     assert set(declaration) == {"name", "description", "parametersJsonSchema"}
@@ -438,9 +442,10 @@ def test_gemini_protocol_preserves_business_fields_and_example_data_in_http_json
     assert parameters["properties"]["payload"]["example"] == _PAYLOAD
 
 
-def test_gemini_protocol_keeps_explicit_request_tools_override(monkeypatch):
+@pytest.mark.parametrize("declarations_key", ["function_declarations", "functionDeclarations"])
+def test_gemini_protocol_keeps_explicit_request_tools_override(monkeypatch, declarations_key):
     generated = GeminiSchemaGenerator().generate(_tool_definition())
-    override = [{"functionDeclarations": [{
+    override = [{declarations_key: [{
         "name": "explicit_override",
         "parametersJsonSchema": {"type": "object", "properties": {}},
     }]}]

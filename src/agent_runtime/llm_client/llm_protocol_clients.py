@@ -316,7 +316,7 @@ class GeminiGenerateContentProtocolClient:
         if rendered_messages.cached_content:
             body.setdefault("cachedContent", rendered_messages.cached_content)
         if tools:
-            body.setdefault("tools", [{"functionDeclarations": list(tools)}])
+            body.setdefault("tools", [{"function_declarations": list(tools)}])
             # Gemini generateContent 默认支持并发 functionCall（响应里多个 functionCall part 会平铺到 candidates[0].content.parts），
             # 协议未提供并发开关，无字段可设；如需限制为单工具调用需在 system prompt 中要求模型每轮只输出一个 functionCall。
         method_name = "streamGenerateContent" if stream_requested else "generateContent"
