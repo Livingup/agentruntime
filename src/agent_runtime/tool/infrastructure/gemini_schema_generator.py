@@ -54,8 +54,40 @@ class GeminiSchemaGenerator:
             description=tool_def.description,
             parameters=gemini_parameters,
         )
-        # 返回可序列化的字典形式。
-        return declaration.model_dump(exclude_none=True)
+        # SDK 支持 additional-properties，但 Gemini 的 parameters 不接受该约束。
+        schema = declaration.model_dump(exclude_none=True)
+        schema["parameters"] = _strip_gemini_additional_properties(schema["parameters"])
+        return schema
+
+
+def _strip_gemini_additional_properties(schema: dict[str, Any]) -> dict[str, Any]:
+    """仅在 Schema 节点去掉 Gemini parameters 不支持的 additional-properties 约束。
+
+    properties 的键是业务字段名；default/example 等值是业务数据，不递归清理。
+    返回新字典，不修改 SDK 输出或其中的嵌套 Schema。
+    """
+    result = {
+        key: value
+        for key, value in schema.items()
+        if key not in {"additional_properties", "additionalProperties"}
+    }
+    properties = result.get("properties")
+    if isinstance(properties, dict):
+        result["properties"] = {
+            name: _strip_gemini_additional_properties(child) if isinstance(child, dict) else child
+            for name, child in properties.items()
+        }
+    items = result.get("items")
+    if isinstance(items, dict):
+        result["items"] = _strip_gemini_additional_properties(items)
+    for key in ("any_of", "anyOf"):
+        variants = result.get(key)
+        if isinstance(variants, list):
+            result[key] = [
+                _strip_gemini_additional_properties(child) if isinstance(child, dict) else child
+                for child in variants
+            ]
+    return result
 
 
 def _inline_json_schema_refs(schema: dict[str, Any]) -> dict[str, Any]:
