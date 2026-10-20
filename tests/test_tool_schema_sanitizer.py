@@ -1,11 +1,15 @@
+import asyncio
 import json
 from copy import deepcopy
+from types import SimpleNamespace
 from typing import Any, Literal
 
+import httpx
 import pytest
-from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from agent_runtime.conversation_message.message.gemini_protocol import GeminiRenderResult
+from agent_runtime.llm_client import llm_protocol_clients
 from agent_runtime.llm_api_protocol import (
     API_FORMAT_ANTHROPIC_MESSAGES,
     API_FORMAT_CODEX_RESPONSES,
@@ -15,6 +19,7 @@ from agent_runtime.llm_api_protocol import (
     API_FORMAT_ZHIPU_CHAT_COMPLETIONS,
 )
 from agent_runtime.tool._global_registry import get_global_repository
+from agent_runtime.tool.infrastructure._pydantic_model_builder import build_pydantic_model
 from agent_runtime.tool.infrastructure.claude_schema_generator import ClaudeSchemaGenerator
 from agent_runtime.tool.infrastructure.gemini_schema_generator import GeminiSchemaGenerator
 from agent_runtime.tool.infrastructure.openai_responses_schema_generator import (
@@ -54,6 +59,8 @@ def _walk_keys(value):
 def _parameters_for_platform(platform: str, schema: dict):
     if platform == API_FORMAT_ANTHROPIC_MESSAGES:
         return schema["input_schema"]
+    if platform == API_FORMAT_GEMINI_GENERATE_CONTENT:
+        return schema["parametersJsonSchema"]
     if platform in {API_FORMAT_OPENAI_CHAT_COMPLETIONS, API_FORMAT_ZHIPU_CHAT_COMPLETIONS}:
         return schema["function"]["parameters"]
     return schema["parameters"]
@@ -143,130 +150,135 @@ def _tool_definition(fn=_nested_tool) -> LocalToolDefinition:
     )
 
 
-def _schema_nodes(schema, path="parameters"):
+def _schema_nodes(schema, path="parametersJsonSchema"):
     """Visit schema positions, never business names or default/example dictionaries."""
     yield path, schema
     for name, child in (schema.get("properties") or {}).items():
         yield from _schema_nodes(child, f"{path}.properties.{name}")
-    if isinstance(schema.get("items"), dict):
-        yield from _schema_nodes(schema["items"], f"{path}.items")
-    for key in ("any_of", "anyOf"):
-        for index, child in enumerate(schema.get(key) or []):
-            yield from _schema_nodes(child, f"{path}.{key}[{index}]")
+    for key in ("items", "additionalProperties"):
+        if isinstance(schema.get(key), dict):
+            yield from _schema_nodes(schema[key], f"{path}.{key}")
+    for index, child in enumerate(schema.get("anyOf") or []):
+        yield from _schema_nodes(child, f"{path}.anyOf[{index}]")
 
 
-def _unsupported_paths(schema):
-    return [
-        f"{path}.{key}"
-        for path, node in _schema_nodes(schema)
-        for key in ("additional_properties", "additionalProperties")
-        if key in node
-    ]
+def _gemini_schema_violations(schema):
+    violations = []
+    if set(schema) != {"name", "description", "parametersJsonSchema"}:
+        violations.append("declaration must use parametersJsonSchema as its only parameter carrier")
+    if "parametersJsonSchema" not in schema:
+        return violations
+    legacy_keys = {
+        "additional_properties", "any_of", "min_length", "max_length",
+        "min_items", "max_items", "$defs", "$ref", "const", "title",
+    }
+    for path, node in _schema_nodes(schema["parametersJsonSchema"]):
+        violations.extend(f"{path}.{key}" for key in sorted(legacy_keys.intersection(node)))
+        if "type" in node and node["type"] not in {
+            "object", "array", "string", "integer", "number", "boolean", "null",
+        }:
+            violations.append(f"{path}.type={node['type']!r}")
+    return violations
 
 
-def test_sdk_accepts_forbidden_extra_constraint_but_dumps_unsupported_keyword():
+def test_generation_wraps_standard_pydantic_schema_without_sdk_conversion():
+    def simple_tool(request: _ChildRequest) -> None:
+        raise AssertionError("Schema generation must not execute the tool.")
+
     source = _ChildRequest.model_json_schema()
+    schema = GeminiSchemaGenerator().generate(_tool_definition(simple_tool))
 
-    assert source["additionalProperties"] is False
-    assert types.Schema.model_validate(source).model_dump(exclude_none=True)[
-        "additional_properties"
-    ] is False
+    assert schema == {
+        "name": "schema_regression",
+        "description": "Schema regression tool.",
+        "parametersJsonSchema": source,
+    }
+    assert "parameters" not in schema
+    assert "parameters_json_schema" not in schema
+    assert schema["parametersJsonSchema"]["additionalProperties"] is False
 
 
-def test_generation_strips_extra_constraints_and_preserves_nested_schema():
+def test_generation_preserves_standard_constraints_and_nested_schema():
     schema = GeminiSchemaGenerator().generate(_tool_definition())
-    parameters = schema["parameters"]
+    parameters = schema["parametersJsonSchema"]
 
     assert schema["name"] == "schema_regression"
     assert schema["description"] == "Schema regression tool."
-    assert "parameters_json_schema" not in schema
-    assert _unsupported_paths(parameters) == []
-    assert parameters["type"] == "OBJECT"
+    assert set(schema) == {"name", "description", "parametersJsonSchema"}
+    assert parameters["type"] == "object"
+    assert parameters["additionalProperties"] is False
     assert parameters["required"] == ["child", "children", "choice", "kind", "labels"]
     properties = parameters["properties"]
     for child in (
         properties["child"],
         properties["children"]["items"],
-        properties["choice"]["any_of"][0],
+        properties["choice"]["anyOf"][0],
     ):
-        assert child["type"] == "OBJECT"
+        assert child["type"] == "object"
+        assert child["additionalProperties"] is False
         assert child["required"] == ["summary"]
-        assert child["properties"]["summary"]["type"] == "STRING"
+        assert child["properties"]["summary"]["type"] == "string"
         assert child["properties"]["summary"]["description"] == "Child summary."
-        assert child["properties"]["summary"]["min_length"] == 1
-        assert child["properties"]["summary"]["max_length"] == 20
-    assert properties["children"]["type"] == "ARRAY"
-    assert properties["children"]["min_items"] == 1
-    assert properties["children"]["max_items"] == 3
-    assert properties["choice"]["any_of"][1]["type"] == "STRING"
-    assert properties["choice"]["any_of"][2]["type"] == "NULL"
+        assert child["properties"]["summary"]["minLength"] == 1
+        assert child["properties"]["summary"]["maxLength"] == 20
+    assert properties["children"]["type"] == "array"
+    assert properties["children"]["minItems"] == 1
+    assert properties["children"]["maxItems"] == 3
+    assert properties["choice"]["anyOf"][1]["type"] == "string"
+    assert properties["choice"]["anyOf"][2]["type"] == "null"
     assert properties["kind"]["enum"] == ["fixed"]
     assert properties["limit"]["default"] == 2
     assert properties["limit"]["minimum"] == 1
     assert properties["limit"]["maximum"] == 5
-    assert properties["labels"]["type"] == "OBJECT"
+    assert properties["labels"]["type"] == "object"
+    assert properties["labels"]["additionalProperties"] == {"type": "string"}
     for path, node in _schema_nodes(parameters):
         assert not {"$defs", "$ref", "const"}.intersection(node), path
 
 
 def test_generation_preserves_business_names_required_default_and_example():
     schema = GeminiSchemaGenerator().generate(_tool_definition(_business_names_tool))
-    parameters = schema["parameters"]
+    parameters = schema["parametersJsonSchema"]
     properties = parameters["properties"]
 
-    assert _unsupported_paths(parameters) == []
+    assert parameters["additionalProperties"] is False
     assert parameters["required"] == ["additionalProperties", "additional_properties"]
-    assert properties["additionalProperties"]["type"] == "STRING"
-    assert properties["additional_properties"]["type"] == "OBJECT"
+    assert properties["additionalProperties"]["type"] == "string"
+    assert properties["additional_properties"]["type"] == "object"
+    assert properties["additional_properties"]["additionalProperties"] is False
     assert properties["additional_properties"]["required"] == ["summary"]
+    assert properties["payload"]["additionalProperties"] is True
     assert properties["payload"]["default"] == _PAYLOAD
     assert properties["payload"]["example"] == _PAYLOAD
 
 
-@pytest.mark.parametrize("keyword", ["additionalProperties", "additional_properties"])
-@pytest.mark.parametrize("restriction", [False, True, {"type": "STRING"}])
-@pytest.mark.parametrize("union_keyword", ["anyOf", "any_of"])
-def test_schema_node_cleanup_handles_aliases_values_and_does_not_mutate_input(
-    keyword, restriction, union_keyword
+@pytest.mark.parametrize("restriction", [False, True, {"type": "string"}])
+def test_generation_preserves_standard_additional_properties_values_and_input(
+    restriction, monkeypatch
 ):
-    from agent_runtime.tool.infrastructure.gemini_schema_generator import (
-        _strip_gemini_additional_properties,
-    )
-
-    leaf = {"type": "OBJECT", keyword: restriction}
     source = {
-        "type": "OBJECT",
-        keyword: restriction,
+        "type": "object",
+        "additionalProperties": restriction,
         "properties": {
-            "additionalProperties": deepcopy(leaf),
-            "additional_properties": {"type": "ARRAY", "items": deepcopy(leaf)},
-            "choice": {union_keyword: [deepcopy(leaf), {"type": "NULL"}]},
+            "additionalProperties": {"type": "string", "minLength": 1},
+            "additional_properties": {"type": "array", "items": {"type": "string"}},
+            "choice": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         },
         "required": ["additionalProperties", "additional_properties", "choice"],
         "default": deepcopy(_PAYLOAD),
         "example": deepcopy(_PAYLOAD),
         "examples": [deepcopy(_PAYLOAD)],
-        "enum": [deepcopy(_PAYLOAD)],
-        "const": deepcopy(_PAYLOAD),
-        "description": "Keep additionalProperties data and business names.",
     }
     before = deepcopy(source)
+    monkeypatch.setattr(
+        "agent_runtime.tool.infrastructure.gemini_schema_generator.build_pydantic_model",
+        lambda fn: SimpleNamespace(model_json_schema=lambda: source),
+    )
 
-    result = _strip_gemini_additional_properties(source)
+    schema = GeminiSchemaGenerator().generate(_tool_definition())
 
-    assert result is not source
+    assert schema["parametersJsonSchema"] == before
     assert source == before
-    assert _unsupported_paths(result) == []
-    assert set(result["properties"]) == set(source["properties"])
-    assert result["required"] == source["required"]
-    assert result["properties"]["additionalProperties"]["type"] == "OBJECT"
-    assert result["properties"]["additional_properties"]["items"] == {"type": "OBJECT"}
-    assert result["properties"]["choice"][union_keyword] == [
-        {"type": "OBJECT"},
-        {"type": "NULL"},
-    ]
-    for key in ("default", "example", "examples", "enum", "const", "description"):
-        assert result[key] == source[key]
 
 
 @pytest.mark.parametrize(
@@ -294,12 +306,13 @@ def test_other_protocols_keep_additional_properties_constraints(generator):
         _ChildRequest.model_validate({"summary": "valid", "unknown": "rejected"})
 
 
-def test_factory_caches_clean_gemini_schema_without_changing_other_protocols():
+def test_factory_caches_gemini_json_schema_and_keeps_other_protocols_unchanged():
     gateway = LocalToolFactory.create()
     schemas = gateway.get_tool("message_user").schemas
-    parameters = schemas[API_FORMAT_GEMINI_GENERATE_CONTENT]["parameters"]
+    parameters = schemas[API_FORMAT_GEMINI_GENERATE_CONTENT]["parametersJsonSchema"]
 
-    assert _unsupported_paths(parameters) == []
+    assert _gemini_schema_violations(schemas[API_FORMAT_GEMINI_GENERATE_CONTENT]) == []
+    assert parameters["additionalProperties"] is False
     for path, node in _schema_nodes(parameters):
         assert "title" not in node, path
     assert gateway.get_tool("message_user").schemas == schemas
@@ -313,16 +326,125 @@ def test_factory_caches_clean_gemini_schema_without_changing_other_protocols():
         assert other_parameters["additionalProperties"] is False, platform
 
 
-def test_all_registered_gemini_tool_schemas_have_no_additional_properties():
+def test_all_registered_gemini_tools_use_standard_json_schema():
     gateway = LocalToolFactory.create()
     definitions = get_global_repository().list_all()
     assert definitions
     failures = {}
     for definition in definitions:
         schema = gateway.get_tool(definition.tool_name).schemas[API_FORMAT_GEMINI_GENERATE_CONTENT]
-        violations = _unsupported_paths(schema["parameters"])
+        violations = _gemini_schema_violations(schema)
         if violations:
             failures[definition.tool_name] = violations
+        parameters = schema["parametersJsonSchema"]
+        source = build_pydantic_model(definition.fn).model_json_schema()
+        assert set(parameters.get("properties", {})) == set(source.get("properties", {})), definition.tool_name
+        assert parameters.get("required", []) == source.get("required", []), definition.tool_name
+        assert parameters.get("additionalProperties") == source.get("additionalProperties"), definition.tool_name
 
-    print(f"Scanned {len(definitions)} registered Gemini tool schemas; violations={failures}")
+    print(f"Scanned {len(definitions)} registered Gemini JSON Schema declarations; violations={failures}")
     assert failures == {}
+
+
+def _capture_gemini_http_body(monkeypatch, tools, request_params=None):
+    """Keep the real client, _post_json and JSON serialization; replace only HTTP I/O."""
+    captured = []
+    response_body = {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "offline ok"}]}}],
+    }
+
+    def handle(request):
+        assert request.method == "POST"
+        assert str(request.url) == "https://gemini.invalid/v1beta/models/schema-test:generateContent"
+        assert isinstance(request.content, bytes)
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json=response_body)
+
+    async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(
+        llm_protocol_clients.httpx,
+        "AsyncClient",
+        lambda **kwargs: async_client(transport=transport, **kwargs),
+    )
+    result = asyncio.run(
+        llm_protocol_clients.GeminiGenerateContentProtocolClient().request(
+            resolved_model=SimpleNamespace(
+                model_alias="schema-test",
+                api_base_url="https://gemini.invalid",
+                custom_headers={},
+            ),
+            rendered_messages=GeminiRenderResult(
+                contents=[{"role": "user", "parts": [{"text": "Validate tool declarations."}]}],
+            ),
+            system_prompt=None,
+            tools=tuple(tools),
+            request_params=request_params or {},
+            api_key=None,
+        )
+    )
+    assert result == response_body
+    assert len(captured) == 1
+    return captured[0]
+
+
+def test_gemini_protocol_sends_cached_standard_json_schema_as_raw_http_json(monkeypatch):
+    gateway = LocalToolFactory.create()
+    definitions = get_global_repository().list_all()
+    schemas = [
+        gateway.get_tool(definition.tool_name).schemas[API_FORMAT_GEMINI_GENERATE_CONTENT]
+        for definition in definitions
+    ]
+    before = deepcopy(schemas)
+
+    body = _capture_gemini_http_body(monkeypatch, schemas)
+    declarations = body["tools"][0]["functionDeclarations"]
+
+    assert declarations == before
+    assert schemas == before
+    assert len(declarations) == len(definitions)
+    for declaration in declarations:
+        assert _gemini_schema_violations(declaration) == []
+    by_name = {declaration["name"]: declaration for declaration in declarations}
+    end_task_parameters = by_name["end_task"]["parametersJsonSchema"]
+    assert end_task_parameters["type"] == "object"
+    assert end_task_parameters["additionalProperties"] is False
+    assert end_task_parameters["properties"]["summary"]["minLength"] == 1
+    options = by_name["message_user"]["parametersJsonSchema"]["properties"]["options"]
+    assert options["type"] == "array"
+    assert options["items"]["additionalProperties"] is False
+    assert options["items"]["properties"]["description"]["anyOf"] == [
+        {"type": "string"}, {"type": "null"},
+    ]
+    print(
+        f"Captured {len(declarations)} declarations at the offline HTTP transport; "
+        "tools[0].functionDeclarations uses parametersJsonSchema; "
+        "type=object, additionalProperties=false, summary.minLength=1, nested anyOf retained"
+    )
+
+
+def test_gemini_protocol_preserves_business_fields_and_example_data_in_http_json(monkeypatch):
+    schema = GeminiSchemaGenerator().generate(_tool_definition(_business_names_tool))
+
+    body = _capture_gemini_http_body(monkeypatch, [schema])
+    declaration = body["tools"][0]["functionDeclarations"][0]
+
+    assert declaration == schema
+    assert set(declaration) == {"name", "description", "parametersJsonSchema"}
+    parameters = declaration["parametersJsonSchema"]
+    assert parameters["required"] == ["additionalProperties", "additional_properties"]
+    assert parameters["properties"]["additional_properties"]["additionalProperties"] is False
+    assert parameters["properties"]["payload"]["default"] == _PAYLOAD
+    assert parameters["properties"]["payload"]["example"] == _PAYLOAD
+
+
+def test_gemini_protocol_keeps_explicit_request_tools_override(monkeypatch):
+    generated = GeminiSchemaGenerator().generate(_tool_definition())
+    override = [{"functionDeclarations": [{
+        "name": "explicit_override",
+        "parametersJsonSchema": {"type": "object", "properties": {}},
+    }]}]
+
+    body = _capture_gemini_http_body(monkeypatch, [generated], {"tools": override})
+
+    assert body["tools"] == override
