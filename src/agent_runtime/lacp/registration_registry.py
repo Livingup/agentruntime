@@ -1,10 +1,20 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import logging
+import os
 from pathlib import Path
 from threading import RLock
+import time
+from typing import Any
 
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 from agent_runtime.lacp.models import LacpInstanceRegistration
+
+logger = logging.getLogger(__name__)
 
 
 class LacpRegistrationRegistry:
@@ -12,6 +22,9 @@ class LacpRegistrationRegistry:
         self._data_dir_accessor = data_dir_accessor
         self._lock = RLock()
         self._items: dict[str, LacpInstanceRegistration] | None = None
+        self._dirty = False
+        self._flush_task: asyncio.Task[None] | None = None
+        self._flush_lock = asyncio.Lock()
 
     def list_registrations(self) -> list[LacpInstanceRegistration]:
         with self._lock:
@@ -98,10 +111,72 @@ class LacpRegistrationRegistry:
         return self._items
 
     def _save(self, items: dict[str, LacpInstanceRegistration]) -> None:
+        with self._lock:
+            self._dirty = True
+        self._schedule_save()
+
+    def _schedule_save(self) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self.flush_sync()
+            return
+
+        if self._flush_task is None or self._flush_task.done():
+            self._flush_task = get_runtime_task_registry().create_task(
+                self._debounced_flush(),
+                task_name="lacp-registration-registry-flush",
+                owner_type="lacp_registration_registry",
+                owner_id="global",
+                task_class="flush_worker",
+                diagnostic_context={"phase": "flush.scheduled"},
+            )
+
+    async def _debounced_flush(self) -> None:
+        await asyncio.sleep(0.05)
+        await self.flush()
+
+    async def flush(self) -> None:
+        async with self._flush_lock:
+            while True:
+                with self._lock:
+                    if not self._dirty or self._items is None:
+                        return
+                    self._dirty = False
+                    snapshot = {instance_id: item.to_dict() for instance_id, item in sorted(self._items.items())}
+
+                await monitored_to_thread(
+                    self._write_snapshot_sync,
+                    snapshot,
+                    operation="lacp.registration_registry.save",
+                    caller="LacpRegistrationRegistry.flush",
+                    pool=BlockingPool.FILE_RESOURCE,
+                    log=logger,
+                    diagnostic_context={"item_count": len(snapshot)},
+                )
+
+    def flush_sync(self) -> None:
+        with self._lock:
+            if not self._dirty or self._items is None:
+                return
+            self._dirty = False
+            snapshot = {instance_id: item.to_dict() for instance_id, item in sorted(self._items.items())}
+        self._write_snapshot_sync(snapshot)
+
+    def _write_snapshot_sync(self, snapshot: dict[str, Any]) -> None:
         path = self._file_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        data = {instance_id: item.to_dict() for instance_id, item in sorted(items.items())}
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        if path.parent and not path.parent.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+        content = json.dumps(snapshot, ensure_ascii=False, indent=2)
+        temp_path = path.with_suffix(f".tmp.{os.getpid()}.{time.monotonic_ns()}")
+        try:
+            temp_path.write_text(content, encoding="utf-8")
+            os.replace(temp_path, path)
+        except Exception:
+            if temp_path.exists():
+                with contextlib.suppress(OSError):
+                    temp_path.unlink()
+            raise
 
     def _file_path(self) -> Path:
         return Path(str(self._data_dir_accessor())).expanduser() / "registrations.json"

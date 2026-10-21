@@ -405,6 +405,10 @@ class McpSessionManager:
                     "timeout_seconds": _MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS,
                 },
             )
+            self.mark_connection_lost_nowait(
+                service_id,
+                f"MCP tool call '{tool_name}' timed out after {_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS}s",
+            )
             raise TimeoutError(
                 f"MCP 服务 '{service_id}' 工具 '{tool_name}' 执行超时：超过 {_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS}s 未返回"
             )
@@ -1417,11 +1421,20 @@ class McpSessionManager:
                     stdio_client(params)
                 )
             elif isinstance(tc, StreamableHttpTransportConfig):
-                # streamable_http_client 不直接接受 headers，需通过 httpx.AsyncClient 传入
-                http_client = None
-                if tc.headers:
-                    import httpx
-                    http_client = httpx.AsyncClient(headers=tc.headers)
+                from mcp.client.streamable_http import create_mcp_http_client
+                import httpx
+
+                http_client = await exit_stack.enter_async_context(
+                    create_mcp_http_client(
+                        headers=tc.headers if tc.headers else None,
+                        timeout=httpx.Timeout(
+                            connect=15.0,
+                            read=_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS,
+                            write=30.0,
+                            pool=30.0,
+                        ),
+                    )
+                )
                 read_stream, write_stream, _ = await exit_stack.enter_async_context(
                     streamable_http_client(
                         tc.url,

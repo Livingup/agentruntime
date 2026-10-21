@@ -11,6 +11,6 @@ class LacpConfig:
     api_key: str | None = None
     data_dir: str = "~/.spread-ai/lacp"
     connect_timeout_seconds: float = 10.0
-    request_timeout_seconds: float = 5.0
+    request_timeout_seconds: float = 15.0
     reconnect_initial_delay_seconds: float = 1.0
     reconnect_max_delay_seconds: float = 30.0

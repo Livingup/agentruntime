@@ -125,6 +125,8 @@ class LacpClient:
             )
             with contextlib_suppress(Exception, asyncio.CancelledError):
                 await task
+        with contextlib_suppress(Exception):
+            await self._registration_registry.flush()
 
     async def register_instance(self, registration: LacpInstanceRegistration) -> LacpInstanceRegistration:
         self._validate_registration_config()

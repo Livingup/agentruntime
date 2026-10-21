@@ -502,6 +502,11 @@ class StreamableHttpTransportConfig:
     headers: dict[str, str] = field(default_factory=dict)
 ```
 
+### Streamable HTTP 传输与会话超时约束
+- `StreamableHttpTransport` 基于 SSE / HTTP 维持长连接流。使用 Python MCP SDK 的 `streamable_http_client` 时，若需要传递 headers 或设置网络超时，必须使用 `mcp.client.streamable_http.create_mcp_http_client` 包装并在进入 session 前由 `exit_stack` 管理。
+- `httpx.AsyncClient` 默认的 read timeout 为 5.0 秒；如果未显式将其配置为匹配业务工具超时（`_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS`，30 分钟），上游工具响应若超过 5 秒，httpx 将切断底层 SSE 流，而 Python MCP SDK 会静默忽略该 ReadTimeout 异常，导致 `session.call_tool` 永久挂起并触发 30 分钟硬超时。
+- 业务工具调用发生超时时，必须通过 `mark_connection_lost_nowait` 将该服务失效的 session 立即从连接池驱逐，防止后续请求复用已断流的坏 session。
+
 ---
 
 ## mcp_meta_tools 子模块详细设计
