@@ -1,0 +1,36 @@
+# Agent 执行 agent_execution · 技术设计
+
+## 任务与实例状态
+- 方案：Task 只保留 unfinished/completed/failed 三态，Instance 只保留 ready/running 两态；读取历史状态时归一化。
+- 不变量：Task 仅限从 unfinished 进入终态，任务状态不得由实例状态推导。
+- 不变量：每个 Task 恰有一个根实例；非根实例恰有一个父实例，关系树单根、无环、全部可达。
+- 不变量：父子关系作为事实保留，释放只写 released_at、release_reason、released_by_instance_id。
+
+## 执行循环
+- 方案：单实例单循环，轮次为 drain 用户消息 → 解析执行策略 → 构建提示词与工具 → LLM 请求 → 工具批次 → loop_control。
+- 不变量：用户消息只在完整轮次边界 drain；工具批次结束后统一按 fail > complete > pause > continue 决策（依据 AGENT_EXECUTION-01、AGENT_EXECUTION-02）。
+- 不变量：assistant 已落库但工具未执行时被中断，必须为该批全部 tool_use 补齐中断结果（依据 AGENT_EXECUTION-07）。
+- 禁止：plain-text fallback 达到阈值后不得继续请求，必须暂停 task 与 instance。
+
+## 完成提交
+- 方案：root end_task 与用户完成入口汇入 AgentTaskCompletionCoordinator，按 scene 或 task 加进程内操作锁串行提交。
+- 不变量：只有 root Agent 能完成整个 Task；子 Agent end_task 只释放自身租约并发布 agent.subagent.completed（依据 AGENT_EXECUTION-03）。
+- 不变量：task 终态、Scene root 重置、子租约释放、终端清理与完成事件必须在同一临界区提交（依据 AGENT_EXECUTION-06）。
+- 禁止：用户完成入口不得在存在 running 实例、活跃执行或待处理消息时执行（依据 AGENT_EXECUTION-04）。
+
+## 暂停与中断
+- 方案：pause_task 由工具结果 loop_control 触发；timeout>0 注册进程内定时唤醒，与外部消息形成双通道，timeout=-1 只等外部事件。
+- 方案：用户中断取消当前 LLM 请求；已产出 assistant 消息则落库，未执行工具补齐中断结果后暂停。
+- 方案：超时唤醒是进程内定时器，Runtime 重启后不恢复。
+
+## 子 Agent 协作
+- 方案：create_subagent 从父会话前缀派生独立子会话并追加父子历史边界消息；子 Agent 继承父工作目录，LLM 策略按子定义授权解析。
+- 不变量：创建权限由父定义 available_sub_agent_ids 决定；协作消息仅限未释放的直接父子；释放子树存在 running 实例时必须拒绝（依据 AGENT_EXECUTION-08）。
+- 不变量：释放子 Agent 必须级联释放其未释放后代。
+
+## Scene attach 与停止
+- 方案：attach 先拒绝 archived 场景；存在非终态任务时复用其 root 实例，否则复用最近 root 实例，仅首次 attach 创建任务与 root 实例（依据 AGENT_EXECUTION-09）。
+- 不变量：fallback LLM 仅在首次创建路径读取，复用路径不得解析 fallback LLM（依据 AGENT_EXECUTION-10）。
+- 方案：场景通信流固定为 `stream-scene-{scene_id}`，首次 attach 创建并写入场景与任务元数据，后续任务复用（依据 SCENE-08）。
+- 方案：显式 stop 遍历场景下未终态任务，取消实例后把任务置为失败；已终态任务跳过（依据 AGENT_EXECUTION-11）。
+- 方案：前端 detach 只关闭客户端连接，不调用 stop（依据 SCENE-06）。

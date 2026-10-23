@@ -2,7 +2,7 @@
 
 ## 边界
 - 负责：问题生命周期、problem_id 声明与引用校验、工具保留级别、单元切分与归属、快照、内脑、Patch 与写回、协议终检、故障对账、内脑模型选择、/focus 视图与 agent.focus.updated 事件
-- 不负责：Agent 循环与调用时机（→ agent 执行引擎）、消息持久化与消息日志（→ conversation_message）、LLM 调用（→ llm_client）、问题驱动工作方式的提示词（→ AgentDefinition 挂载的提示词模板）
+- 不负责：Agent 循环与调用时机（→ agent_execution）、消息持久化与消息日志（→ conversation_message）、LLM 调用（→ llm）、问题驱动工作方式的提示词（→ agent_definition 挂载的提示词模板）
 
 ## 关键概念
 - 问题：业务 Agent 声明的当前关注点，大小相当于待办清单中的一项，含 problem_id、title、parent_id、state、outcome、compaction；problem_id 为 focus 时分配的 UUID，旧会话中已有的 P 号照常识别
