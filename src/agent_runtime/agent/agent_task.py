@@ -174,10 +174,14 @@ class AgentTask:
             object.__setattr__(self, "status", normalized_status)
         if normalized_status == AGENT_TASK_STATUS_FAILED and not self.failure_message:
             object.__setattr__(self, "failure_message", "任务已失败或被取消。")
-        if self.status == AGENT_TASK_STATUS_FAILED:
-            _require_non_blank(self.failure_message or "", "failure_message")
-        if self.failure_message is not None and not self.failure_message.strip():
-            raise ValueError("failure_message 不能是空白字符串。")
+        if self.failure_message is not None:
+            cleaned_failure_message = self.failure_message.strip()
+            if not cleaned_failure_message:
+                raise ValueError("failure_message 不能是空白字符串。")
+            if cleaned_failure_message != self.failure_message:
+                object.__setattr__(self, "failure_message", cleaned_failure_message)
+        if self.status == AGENT_TASK_STATUS_FAILED and not self.failure_message:
+            raise ValueError("failure_message 不能为空。")
         if self.scene_id is not None:
             _require_non_blank(self.scene_id, "scene_id")
         if not self.agent_instance_ids:
@@ -273,9 +277,11 @@ class AgentTask:
             values["finished_at"] = now
             values["failure_message"] = None
         elif target_status == AGENT_TASK_STATUS_FAILED:
-            _require_non_blank(failure_message or "", "failure_message")
+            cleaned_failure_message = (failure_message or "").strip()
+            if not cleaned_failure_message:
+                raise ValueError("failure_message 不能是空白字符串。")
             values["failed_at"] = now
-            values["failure_message"] = failure_message
+            values["failure_message"] = cleaned_failure_message
         return replace(self, **values)
 
     def parent_of(self, instance_id: str, *, include_released: bool = True) -> str | None:

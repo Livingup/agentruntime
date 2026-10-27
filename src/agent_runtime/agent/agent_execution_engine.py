@@ -1364,7 +1364,7 @@ class AgentExecutionEngine:
         with suppress(asyncio.CancelledError):
             exc = task.exception()
             if exc is not None:
-                failure_message = str(exc) or exc.__class__.__name__
+                failure_message = (str(exc) or exc.__class__.__name__).strip() or exc.__class__.__name__
                 self._record_execution_instance_event(
                     instance_id=instance_id,
                     stage="background_task.done",
@@ -1419,8 +1419,9 @@ class AgentExecutionEngine:
             return
         if instance.status != AGENT_INSTANCE_STATUS_RUNNING:
             return
+        cleaned_failure_message = (failure_message or "").strip() or error_type
         try:
-            self._runtime_gateway.interrupt_agent_instance(instance_id, failure_message)
+            self._runtime_gateway.interrupt_agent_instance(instance_id, cleaned_failure_message)
         except Exception:
             logger.exception(
                 "恢复异常结束的 Agent 实例状态失败: instance_id=%s, error_type=%s",
@@ -2343,7 +2344,7 @@ class AgentExecutionEngine:
         except BaseException as exc:
             if _is_process_control_exception(exc):
                 raise
-            failure_message = str(exc) or exc.__class__.__name__
+            failure_message = (str(exc) or exc.__class__.__name__).strip() or exc.__class__.__name__
             self._set_execution_phase(
                 task_id=task.task_id,
                 instance_id=instance.instance_id,
@@ -4498,10 +4499,10 @@ def _completion_summary_from_tool_results(tool_results: list[BaseToolResult]) ->
 def _failure_message_from_tool_results(tool_results: list[BaseToolResult]) -> str:
     """从工具结果中提取失败原因。"""
     for result in tool_results:
-        if result.error_message:
-            return result.error_message
-        if result.loop_decision == "fail" and isinstance(result.output, str):
-            return result.output
+        if result.error_message and result.error_message.strip():
+            return result.error_message.strip()
+        if result.loop_decision == "fail" and isinstance(result.output, str) and result.output.strip():
+            return result.output.strip()
     return "工具返回 fail 循环决策。"
 
 

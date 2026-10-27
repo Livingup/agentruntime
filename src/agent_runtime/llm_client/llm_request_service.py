@@ -799,9 +799,11 @@ class LlmProviderModelServiceUnavailable(RuntimeError):
         )
         if diagnostic is not None:
             self.diagnostic = diagnostic
+        cause_text = str(cause).strip()
+        cause_detail = f"{cause.__class__.__name__}: {cause_text}" if cause_text else cause.__class__.__name__
         super().__init__(
             f"LLM 服务商模型调用未成功响应: provider={provider_id}, binding={binding_id}, "
-            f"attempt_count={attempt_count}, cause={cause.__class__.__name__}: {cause}"
+            f"attempt_count={attempt_count}, cause={cause_detail}"
         )
 
 

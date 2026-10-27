@@ -221,8 +221,12 @@ class AgentInstance:
         for pending_message in self.pending_user_messages:
             if not isinstance(pending_message, PendingAgentUserMessage):
                 raise ValueError("pending_user_messages 必须由 PendingAgentUserMessage 组成。")
-        if self.failure_message is not None and not self.failure_message.strip():
-            raise ValueError("failure_message 不能是空白字符串。")
+        if self.failure_message is not None:
+            cleaned_failure_message = self.failure_message.strip()
+            if not cleaned_failure_message:
+                raise ValueError("failure_message 不能是空白字符串。")
+            if cleaned_failure_message != self.failure_message:
+                object.__setattr__(self, "failure_message", cleaned_failure_message)
         if self.created_at is None:
             object.__setattr__(self, "created_at", _utc_now())
         if self.updated_at is None:
@@ -448,9 +452,11 @@ class AgentInstance:
         else:
             values["paused_at"] = now
             if failure_message is not None:
-                _require_non_blank(failure_message, "failure_message")
+                cleaned_failure_message = failure_message.strip()
+                if not cleaned_failure_message:
+                    raise ValueError("failure_message 不能是空白字符串。")
                 values["failed_at"] = now
-                values["failure_message"] = failure_message
+                values["failure_message"] = cleaned_failure_message
         if target_status == self.status and failure_message is None:
             return self
         return replace(self, **values)

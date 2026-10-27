@@ -668,9 +668,10 @@ class AgentRuntimeService:
         """执行任务状态流转并保存。"""
         with self._lock:
             task = self._get_required_task(task_id)
+            cleaned_failure_message = failure_message.strip() if failure_message is not None else None
             updated = task.transition_to(
                 target_status,
-                failure_message=failure_message,
+                failure_message=cleaned_failure_message,
             )
             if target_status in {AGENT_TASK_STATUS_COMPLETED, AGENT_TASK_STATUS_FAILED}:
                 release_reason = (
@@ -703,9 +704,10 @@ class AgentRuntimeService:
         """执行 Agent 实例状态流转并保存。"""
         with self._lock:
             instance = self._get_required_instance(instance_id)
+            cleaned_failure_message = failure_message.strip() if failure_message is not None else None
             updated = instance.transition_to(
                 target_status,
-                failure_message=failure_message,
+                failure_message=cleaned_failure_message,
             )
             self._repository.save_agent_instance(updated)
             return updated

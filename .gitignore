@@ -145,6 +145,7 @@ Desktop.ini
 !/tests/test_web_tools.py
 !/tests/test_image_generation_*.py
 !/tests/test_llm_registry_api_key_restore.py
+!/tests/test_failure_message_normalization.py
 
 /web-frontend/
 
