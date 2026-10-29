@@ -32,3 +32,4 @@ Instance：ready →(执行循环启动) running →(暂停、完成、失败或
 - AGENT_EXECUTION-11 场景显式停止必须把未终态任务置为失败并取消其 Agent 实例；已终态任务不得受影响。
 - AGENT_EXECUTION-12 Agent 实例当前会话已存在消息且绑定了开启云端上下文压缩的策略组时，禁止中途切换至未开启云端上下文压缩的策略组。
 - AGENT_EXECUTION-13 绑定开启 OpenAI Responses 云端上下文压缩策略组的 Agent 实例，必须禁用并跳过后台内脑整理（Focus Context）的 Worker 压缩作业与 Patch 写回，但必须完整保留问题列表（Focus Problem）的生命周期、状态对齐与事件广播；在上下文达到压缩阈值时，必须通过倒序寻界向底层发送流内压缩请求，且若末尾单一 assistant 消息及其工具结果超过 40k tokens 时必须全量送去压缩。
+- AGENT_EXECUTION-14 支持配置全局 OpenAI Responses 原生云端流内压缩策略组（openai_responses_compaction_policy_group_id），使云端流内压缩服务商与业务 Agent 大模型服务商解耦；压缩请求必须使用 stream=True 消费 SSE 流并实时推送 llm.request.* 事件至前端 LLM TimeLine 面板。

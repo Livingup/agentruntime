@@ -7,14 +7,19 @@
    - 保留切片的第一条消息必须是 assistant 消息；
    - 若末尾单一 assistant 连带其 tool 结果即超过 40k，直接全量送去压缩（保留切片为空）。
 2. 云端压缩执行与重装：
-   - 调用 OpenAI Responses 接口，在 input 尾部压入 compaction_trigger；
+   - 支持独立全局配置的云端流内压缩策略组（多服务商候选、多 Key 轮换与重试）；
+   - 在 input 尾部压入 compaction_trigger；
+   - 调度请求向前端实时广播 llm.request.started / llm.response.completed 事件驱动 LLM TimeLine 展示；
    - 提取 compaction.encrypted_content；
    - 构造携带 raw compaction 块的 assistant 快照消息重装会话真相源并持久化。
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
+import time
+import uuid
 from typing import Any, Sequence
 
 from agent_runtime.conversation_message.message.context_token_estimator import (
@@ -59,34 +64,27 @@ def split_messages_for_openai_responses_compaction(
     if not msg_list:
         return [], []
 
-    # 预计算各条消息的估算 token 数
     msg_tokens = [_estimate_message_tokens(m) for m in msg_list]
 
-    # 找到所有 assistant 消息的索引
     assistant_indices = [
         i for i, m in enumerate(msg_list) if m.role == ROLE_ASSISTANT
     ]
 
     if not assistant_indices:
-        # 没有 assistant 消息，全量送去压缩
         return msg_list, []
 
     last_assistant_idx = assistant_indices[-1]
-    # 计算从最后一个 assistant 消息到末尾的所有消息的 token 之和
     last_assistant_suffix_tokens = sum(msg_tokens[last_assistant_idx:])
 
-    # 核心边界：若最后一个 assistant + 对应工具结果就已经 > 40k，直接全部拿去压缩！
     if last_assistant_suffix_tokens > max_preserved_tokens:
         return msg_list, []
 
-    # 倒序向前寻找最靠前的合法 assistant 作为断点
     best_cut_idx = last_assistant_idx
     for idx in reversed(assistant_indices[:-1]):
         suffix_tokens = sum(msg_tokens[idx:])
         if suffix_tokens <= max_preserved_tokens:
             best_cut_idx = idx
         else:
-            # 已经超过 40k，停止向前搜索
             break
 
     to_compress = msg_list[:best_cut_idx]
@@ -98,17 +96,31 @@ async def execute_openai_responses_compaction(
     *,
     to_compress_messages: Sequence[UniMessage],
     preserved_messages: Sequence[UniMessage],
-    resolved_model: ResolvedLlmProviderModel,
     conversation: Conversation,
     llm_request_service: Any,
+    resolved_model: ResolvedLlmProviderModel | None = None,
+    candidates: Sequence[ResolvedLlmProviderModel] | None = None,
+    communication_context: Any = None,
+    event_publisher: Any = None,
 ) -> Conversation:
     """通过系统统一 LLM 客户端向底层的 OpenAI Responses 发送流内原生压缩分支请求，并重装会话。
 
     请求 payload 在 input 末尾追加: {"type": "compaction_trigger"}
     返回提取: {"type": "compaction", "encrypted_content": "..."}
+    支持多候选服务商重试与多 API Key 轮换，并通过 event_publisher 驱动右侧 LLM TimeLine 展示过程。
     """
     if not to_compress_messages:
         return conversation
+
+    # 规范化候选模型列表
+    candidate_list: list[ResolvedLlmProviderModel] = []
+    if candidates:
+        candidate_list = [c for c in candidates if c is not None]
+    elif resolved_model is not None:
+        candidate_list = [resolved_model]
+
+    if not candidate_list:
+        raise ValueError("execute_openai_responses_compaction 需要至少一个候选模型。")
 
     resolver = getattr(llm_request_service, "_resource_resolver", None)
     if resolver is None:
@@ -129,67 +141,179 @@ async def execute_openai_responses_compaction(
     # 在历史消息 input 数组末尾压入 OpenAI 官方协议的 compaction_trigger 标记
     input_items.append({"type": "compaction_trigger"})
 
-    # 提取 API Keys 字符串列表（支持多 Key 轮换容灾）
-    raw_api_keys = [
-        k.key if hasattr(k, "key") else str(k)
-        for k in (resolved_model.api_keys or [])
-        if (k.key if hasattr(k, "key") else str(k))
-    ]
-    if not raw_api_keys:
-        raw_api_keys = [None]
-
-    logger.info(
-        "通过统一 LLM 客户端触发 OpenAI Responses 云端上下文压缩分支请求: model=%s, to_compress_count=%d, preserved_count=%d, key_count=%d",
-        resolved_model.model_alias or resolved_model.model_id,
-        len(to_compress_messages),
-        len(preserved_messages),
-        len(raw_api_keys),
-    )
-
+    llm_call_id = f"llm-call-compact-{uuid.uuid4().hex[:12]}"
+    attempt_count = 0
     data = None
     last_resp_error = None
-    for key in raw_api_keys:
-        try:
-            data = await llm_request_service.request_standard_responses(
-                resolved_model=resolved_model,
-                conversation_id=conversation.id,
-                input_items=input_items,
-                system_prompt=None,
-                tools=(),
-                request_params={"store": False},
-                api_key=key,
-                input_configuration_capability=False,
-            )
-            if data:
+    successful_model: ResolvedLlmProviderModel | None = None
+    compaction_item: dict[str, Any] | None = None
+
+    logger.info(
+        "触发 OpenAI Responses 云端上下文压缩: 候选数=%d, 待压缩消息数=%d, 保留消息数=%d",
+        len(candidate_list),
+        len(to_compress_messages),
+        len(preserved_messages),
+    )
+
+    for candidate_index, current_model in enumerate(candidate_list):
+        raw_api_keys = [
+            k.key if hasattr(k, "key") else str(k)
+            for k in (current_model.api_keys or [])
+            if (k.key if hasattr(k, "key") else str(k))
+        ]
+        if not raw_api_keys:
+            raw_api_keys = [None]
+
+        max_retries = getattr(getattr(current_model, "retry", None), "max_retries_per_key", 1) or 1
+
+        for key_index, key_str in enumerate(raw_api_keys):
+            raw_key_obj = current_model.api_keys[key_index] if current_model.api_keys and key_index < len(current_model.api_keys) else None
+            key_label = getattr(raw_key_obj, "label", None) or (f"key-{key_index + 1}" if key_str else "default")
+
+            for retry_index in range(max_retries + 1):
+                attempt_count += 1
+                attempt_start_time = time.perf_counter()
+                llm_request_id = f"{llm_call_id}:retry-{attempt_count - 1}"
+
+                # 向通信流广播 llm.request.started，驱动前端 LLM TimeLine 展示执行状态
+                if event_publisher is not None and communication_context is not None:
+                    try:
+                        await event_publisher.publish(
+                            communication_context,
+                            "llm.request.started",
+                            {
+                                "llm_call_id": llm_call_id,
+                                "llm_request_id": llm_request_id,
+                                "provider_id": current_model.provider_id,
+                                "model_binding_id": current_model.binding_id,
+                                "model": current_model.model_alias or current_model.model_id,
+                                "model_alias": current_model.model_alias or current_model.model_id,
+                                "candidate_index": candidate_index,
+                                "api_key_index": key_index,
+                                "api_key_label": key_label,
+                                "retry_index": retry_index,
+                                "attempt_count": attempt_count,
+                                "tool_count": 0,
+                                "api_key_count": len(raw_api_keys),
+                                "status": "waiting",
+                                "label": "云端流内压缩请求中...",
+                                "purpose": "context_compression",
+                            },
+                            source="llm_client",
+                            metadata={"conversation_id": conversation.id},
+                        )
+                    except Exception as pub_err:
+                        logger.debug("发布压缩 llm.request.started 失败: %s", pub_err)
+
+                try:
+                    data = await llm_request_service.request_standard_responses(
+                        resolved_model=current_model,
+                        conversation_id=conversation.id,
+                        input_items=input_items,
+                        system_prompt=None,
+                        tools=(),
+                        request_params={"store": False, "stream": True},
+                        api_key=key_str,
+                        input_configuration_capability=False,
+                    )
+
+                    # 提取 compaction item
+                    output_items = data.get("output") or []
+                    target_item = None
+                    for item in output_items:
+                        if isinstance(item, dict) and item.get("type") == "compaction":
+                            target_item = item
+                            break
+                    if not target_item and isinstance(data.get("compaction"), dict):
+                        target_item = data["compaction"]
+
+                    if target_item and target_item.get("encrypted_content"):
+                        compaction_item = target_item
+                        successful_model = current_model
+                        duration_ms = int((time.perf_counter() - attempt_start_time) * 1000)
+
+                        if event_publisher is not None and communication_context is not None:
+                            try:
+                                await event_publisher.publish(
+                                    communication_context,
+                                    "llm.response.completed",
+                                    {
+                                        "llm_call_id": llm_call_id,
+                                        "llm_request_id": llm_request_id,
+                                        "provider_id": current_model.provider_id,
+                                        "model_binding_id": current_model.binding_id,
+                                        "model": current_model.model_alias or current_model.model_id,
+                                        "model_alias": current_model.model_alias or current_model.model_id,
+                                        "candidate_index": candidate_index,
+                                        "api_key_index": key_index,
+                                        "api_key_label": key_label,
+                                        "retry_index": retry_index,
+                                        "attempt_count": attempt_count,
+                                        "duration_ms": duration_ms,
+                                        "tool_use_part_count": 0,
+                                        "thinking_part_count": 0,
+                                        "token_usage": data.get("usage") or {},
+                                        "context_window_max": current_model.context_window,
+                                        "label": "云端上下文压缩完成",
+                                        "purpose": "context_compression",
+                                    },
+                                    source="llm_client",
+                                    metadata={"conversation_id": conversation.id},
+                                )
+                            except Exception as pub_err:
+                                logger.debug("发布压缩 llm.response.completed 失败: %s", pub_err)
+                        break
+                    else:
+                        raise RuntimeError(
+                            "底层服务商响应中未找到有效的 compaction.encrypted_content，"
+                            "请确认该服务商渠道是否原生支持 OpenAI Responses 流内压缩。"
+                        )
+                except Exception as exc:
+                    last_resp_error = exc
+                    duration_ms = int((time.perf_counter() - attempt_start_time) * 1000)
+                    logger.warning(
+                        "OpenAI Responses 云端压缩尝试未成功: model=%s, key=%s, retry=%d, error=%s",
+                        current_model.model_alias or current_model.model_id,
+                        key_label,
+                        retry_index,
+                        exc,
+                    )
+                    if event_publisher is not None and communication_context is not None:
+                        try:
+                            await event_publisher.publish(
+                                communication_context,
+                                "llm.request.failed",
+                                {
+                                    "llm_call_id": llm_call_id,
+                                    "llm_request_id": llm_request_id,
+                                    "provider_id": current_model.provider_id,
+                                    "model_binding_id": current_model.binding_id,
+                                    "model": current_model.model_alias or current_model.model_id,
+                                    "model_alias": current_model.model_alias or current_model.model_id,
+                                    "candidate_index": candidate_index,
+                                    "api_key_index": key_index,
+                                    "api_key_label": key_label,
+                                    "retry_index": retry_index,
+                                    "attempt_count": attempt_count,
+                                    "duration_ms": duration_ms,
+                                    "error_message": str(exc),
+                                    "will_retry": True,
+                                    "label": f"云端压缩失败准备重试: {exc}",
+                                    "purpose": "context_compression",
+                                },
+                                source="llm_client",
+                                metadata={"conversation_id": conversation.id},
+                            )
+                        except Exception as pub_err:
+                            logger.debug("发布压缩 llm.request.failed 失败: %s", pub_err)
+
+            if compaction_item:
                 break
-        except Exception as exc:
-            last_resp_error = exc
-            logger.warning(
-                "OpenAI Responses 云端压缩统一客户端单 Key 请求失败 (key_prefix=%s): %s",
-                (key[:8] + "...") if key else "none",
-                exc,
-            )
-
-    if data is None:
-        raise RuntimeError(f"OpenAI Responses 云端压缩请求失败: {last_resp_error}")
-
-    # 从响应中提取 compaction item
-    output_items = data.get("output") or []
-    compaction_item = None
-    for item in output_items:
-        if isinstance(item, dict) and item.get("type") == "compaction":
-            compaction_item = item
+        if compaction_item:
             break
 
-    if not compaction_item or not compaction_item.get("encrypted_content"):
-        # 部分网关可能将 compaction 放在 response 根级
-        if isinstance(data.get("compaction"), dict) and data["compaction"].get("encrypted_content"):
-            compaction_item = data["compaction"]
-        else:
-            raise RuntimeError(
-                "底层服务商响应中未找到有效的 compaction.encrypted_content，"
-                "请确认该服务商渠道是否原生支持 OpenAI Responses 流内压缩。"
-            )
+    if not compaction_item or not compaction_item.get("encrypted_content") or successful_model is None:
+        raise RuntimeError(f"OpenAI Responses 云端压缩请求失败: {last_resp_error}")
 
     encrypted_blob = compaction_item["encrypted_content"]
 
@@ -219,16 +343,17 @@ async def execute_openai_responses_compaction(
     conversation.state.last_context_usage = {
         "token_usage": {"total_tokens": new_total_tokens},
         "context_window_used_tokens": int(new_total_tokens),
-        "context_window_max": resolved_model.context_window,
-        "provider_id": resolved_model.provider_id,
-        "binding_id": resolved_model.binding_id,
-        "model_id": resolved_model.model_id,
-        "model_alias": resolved_model.model_alias,
+        "context_window_max": successful_model.context_window,
+        "provider_id": successful_model.provider_id,
+        "binding_id": successful_model.binding_id,
+        "model_id": successful_model.model_id,
+        "model_alias": successful_model.model_alias,
         "recorded_message_count": len(conversation.messages),
     }
 
     logger.info(
-        "OpenAI Responses 云端上下文压缩成功重装: 新消息总数=%d, 估算Token=%d",
+        "OpenAI Responses 云端上下文压缩成功重装: 模型=%s, 新消息总数=%d, 估算Token=%d",
+        successful_model.model_alias or successful_model.model_id,
         len(conversation.messages),
         new_total_tokens,
     )

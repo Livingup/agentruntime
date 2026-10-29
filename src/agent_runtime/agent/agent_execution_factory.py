@@ -186,6 +186,7 @@ class AgentExecutionFactory:
             focus_service=focus_service,
             execution_loop_logger=execution_loop_logger,
             file_resource_service_getter=get_file_resource_service,
+            context_compression_settings_repository=context_compression_settings_repository,
         )
         LacpFactory.create_bridge(
             runtime_gateway=runtime_gateway,

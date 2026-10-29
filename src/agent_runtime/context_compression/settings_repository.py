@@ -8,6 +8,9 @@ from typing import Any
 from pathlib import Path
 
 
+_UNSET: Any = object()
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS context_compression_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -28,6 +31,7 @@ class ContextCompressionRuntimeSettings:
     input_mode: str | None
     active_profile_id: str | None
     updated_at: str | None
+    openai_responses_compaction_policy_group_id: str | None = None
 
 
 class ContextCompressionSettingsRepository:
@@ -47,7 +51,7 @@ class ContextCompressionSettingsRepository:
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT llm_policy_group_id, input_mode, active_profile_id, updated_at "
+                "SELECT llm_policy_group_id, input_mode, active_profile_id, updated_at, openai_responses_compaction_policy_group_id "
                 "FROM context_compression_settings WHERE id = 1"
             ).fetchone()
         finally:
@@ -58,6 +62,7 @@ class ContextCompressionSettingsRepository:
                 input_mode=None,
                 active_profile_id=None,
                 updated_at=None,
+                openai_responses_compaction_policy_group_id=None,
             )
         raw_policy_value = row[0]
         raw_input_mode = row[1]
@@ -69,6 +74,7 @@ class ContextCompressionSettingsRepository:
             input_mode=input_mode,
             active_profile_id=_normalize_active_profile_id(row[2] if len(row) > 2 else None),
             updated_at=str(row[3] if len(row) > 3 else row[2]),
+            openai_responses_compaction_policy_group_id=_normalize_optional_text(row[4] if len(row) > 4 else None),
         )
 
     def get_llm_policy_group_id(self) -> str | None:
@@ -83,22 +89,25 @@ class ContextCompressionSettingsRepository:
         llm_policy_group_id: str | None,
         input_mode: str | None,
         active_profile_id: str | None = None,
+        openai_responses_compaction_policy_group_id: str | None = None,
     ) -> ContextCompressionRuntimeSettings:
         normalized_policy = _normalize_optional_text(llm_policy_group_id)
         normalized_input_mode = _normalize_input_mode(input_mode)
         normalized_profile = _normalize_active_profile_id(active_profile_id)
+        normalized_openai_compact_policy = _normalize_optional_text(openai_responses_compaction_policy_group_id)
         now = _utc_now_text()
         conn = self._connect()
         try:
             conn.execute(
-                "INSERT INTO context_compression_settings (id, llm_policy_group_id, input_mode, active_profile_id, updated_at) "
-                "VALUES (1, ?, ?, ?, ?) "
+                "INSERT INTO context_compression_settings (id, llm_policy_group_id, input_mode, active_profile_id, updated_at, openai_responses_compaction_policy_group_id) "
+                "VALUES (1, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET "
                 " llm_policy_group_id = excluded.llm_policy_group_id, "
                 " input_mode = excluded.input_mode, "
                 " active_profile_id = excluded.active_profile_id, "
-                " updated_at = excluded.updated_at",
-                (normalized_policy, normalized_input_mode, normalized_profile, now),
+                " updated_at = excluded.updated_at, "
+                " openai_responses_compaction_policy_group_id = excluded.openai_responses_compaction_policy_group_id",
+                (normalized_policy, normalized_input_mode, normalized_profile, now, normalized_openai_compact_policy),
             )
             conn.commit()
         finally:
@@ -116,9 +125,16 @@ class ContextCompressionSettingsRepository:
     def update_settings(
         self,
         *,
-        llm_policy_group_id: str | None = None,
+        llm_policy_group_id: Any = _UNSET,
+        openai_responses_compaction_policy_group_id: Any = _UNSET,
     ) -> ContextCompressionRuntimeSettings:
-        return self.set_llm_policy_group_id(llm_policy_group_id)
+        current = self.get_settings()
+        return self.set_settings(
+            llm_policy_group_id=current.llm_policy_group_id if llm_policy_group_id is _UNSET else llm_policy_group_id,
+            input_mode=current.input_mode,
+            active_profile_id=current.active_profile_id,
+            openai_responses_compaction_policy_group_id=current.openai_responses_compaction_policy_group_id if openai_responses_compaction_policy_group_id is _UNSET else openai_responses_compaction_policy_group_id,
+        )
 
     def get_active_profile_id(self) -> str | None:
         return self.get_settings().active_profile_id
@@ -155,6 +171,7 @@ class PostgresContextCompressionSettingsRepository:
                 input_mode=None,
                 active_profile_id=None,
                 updated_at=None,
+                openai_responses_compaction_policy_group_id=None,
             )
         return _settings_from_payload(payload)
 
@@ -173,12 +190,14 @@ class PostgresContextCompressionSettingsRepository:
         llm_policy_group_id: str | None,
         input_mode: str | None,
         active_profile_id: str | None = None,
+        openai_responses_compaction_policy_group_id: str | None = None,
     ) -> ContextCompressionRuntimeSettings:
         settings = ContextCompressionRuntimeSettings(
             llm_policy_group_id=_normalize_optional_text(llm_policy_group_id),
             input_mode=_normalize_input_mode(input_mode),
             active_profile_id=_normalize_active_profile_id(active_profile_id),
             updated_at=_utc_now_text(),
+            openai_responses_compaction_policy_group_id=_normalize_optional_text(openai_responses_compaction_policy_group_id),
         )
         self._store_accessor().save_payload(
             self._NAMESPACE,
@@ -198,9 +217,16 @@ class PostgresContextCompressionSettingsRepository:
     def update_settings(
         self,
         *,
-        llm_policy_group_id: str | None = None,
+        llm_policy_group_id: Any = _UNSET,
+        openai_responses_compaction_policy_group_id: Any = _UNSET,
     ) -> ContextCompressionRuntimeSettings:
-        return self.set_llm_policy_group_id(llm_policy_group_id)
+        current = self.get_settings()
+        return self.set_settings(
+            llm_policy_group_id=current.llm_policy_group_id if llm_policy_group_id is _UNSET else llm_policy_group_id,
+            input_mode=current.input_mode,
+            active_profile_id=current.active_profile_id,
+            openai_responses_compaction_policy_group_id=current.openai_responses_compaction_policy_group_id if openai_responses_compaction_policy_group_id is _UNSET else openai_responses_compaction_policy_group_id,
+        )
 
     def save_settings_snapshot(
         self,
@@ -252,6 +278,7 @@ def _settings_from_payload(payload: dict[str, Any]) -> ContextCompressionRuntime
         input_mode=_normalize_input_mode(payload.get("input_mode") if payload.get("input_mode") is not None else None),
         active_profile_id=_normalize_active_profile_id(payload.get("active_profile_id")),
         updated_at=str(payload["updated_at"]) if payload.get("updated_at") is not None else None,
+        openai_responses_compaction_policy_group_id=_normalize_optional_text(payload.get("openai_responses_compaction_policy_group_id")),
     )
 
 
@@ -261,6 +288,7 @@ def _settings_payload(settings: ContextCompressionRuntimeSettings) -> dict[str, 
         "input_mode": settings.input_mode,
         "active_profile_id": settings.active_profile_id,
         "updated_at": settings.updated_at,
+        "openai_responses_compaction_policy_group_id": settings.openai_responses_compaction_policy_group_id,
     }
 
 
@@ -270,6 +298,8 @@ def _ensure_settings_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE context_compression_settings ADD COLUMN input_mode TEXT")
     if "active_profile_id" not in columns:
         conn.execute("ALTER TABLE context_compression_settings ADD COLUMN active_profile_id TEXT")
+    if "openai_responses_compaction_policy_group_id" not in columns:
+        conn.execute("ALTER TABLE context_compression_settings ADD COLUMN openai_responses_compaction_policy_group_id TEXT")
 
 
 def _normalize_optional_text(value: str | None) -> str | None:

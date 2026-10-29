@@ -22,6 +22,7 @@ class ContextCompressionSettingsResponse(BaseModel):
 
     enabled: bool = True
     llm_policy_group_id: str | None = None
+    openai_responses_compaction_policy_group_id: str | None = None
     updated_at: str | None = None
 
 
@@ -29,6 +30,7 @@ class ContextCompressionSettingsUpdateBody(BaseModel):
     """上下文压缩设置更新请求体。"""
 
     llm_policy_group_id: str | None = None
+    openai_responses_compaction_policy_group_id: str | None = None
 
 
 class InnerBrainPromptResponse(BaseModel):
@@ -58,15 +60,18 @@ def create_context_compression_router(
         enabled = True
 
         policy_id = None
+        openai_compact_policy_id = None
         updated_at = None
         if settings_repository is not None:
             settings = settings_repository.get_settings()
             policy_id = settings.llm_policy_group_id
+            openai_compact_policy_id = settings.openai_responses_compaction_policy_group_id
             updated_at = settings.updated_at
 
         return ContextCompressionSettingsResponse(
             enabled=enabled,
             llm_policy_group_id=policy_id,
+            openai_responses_compaction_policy_group_id=openai_compact_policy_id,
             updated_at=updated_at,
         )
 
@@ -75,18 +80,31 @@ def create_context_compression_router(
         body: ContextCompressionSettingsUpdateBody,
     ) -> ContextCompressionSettingsResponse:
         """更新内脑绑定的 LLM 执行策略组。"""
-        policy_id = body.llm_policy_group_id.strip() if body.llm_policy_group_id else None
-        enabled = True
+        fields_set = body.model_fields_set
+        update_kwargs: dict[str, Any] = {}
+        if "llm_policy_group_id" in fields_set:
+            update_kwargs["llm_policy_group_id"] = body.llm_policy_group_id.strip() if body.llm_policy_group_id else None
+        if "openai_responses_compaction_policy_group_id" in fields_set:
+            update_kwargs["openai_responses_compaction_policy_group_id"] = (
+                body.openai_responses_compaction_policy_group_id.strip()
+                if body.openai_responses_compaction_policy_group_id
+                else None
+            )
 
+        enabled = True
+        policy_id = None
+        openai_compact_policy_id = None
         updated_at = None
         if settings_repository is not None:
-            saved = settings_repository.set_llm_policy_group_id(policy_id)
+            saved = settings_repository.update_settings(**update_kwargs)
             policy_id = saved.llm_policy_group_id
+            openai_compact_policy_id = saved.openai_responses_compaction_policy_group_id
             updated_at = saved.updated_at
 
         return ContextCompressionSettingsResponse(
             enabled=enabled,
             llm_policy_group_id=policy_id,
+            openai_responses_compaction_policy_group_id=openai_compact_policy_id,
             updated_at=updated_at,
         )
 

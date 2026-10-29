@@ -360,6 +360,7 @@ class AgentExecutionEngine:
         focus_service: Any = None,
         execution_loop_logger: AgentExecutionLoopLogger | NoopAgentExecutionLoopLogger | None = None,
         file_resource_service_getter: Callable[[], Any] | None = None,
+        context_compression_settings_repository: Any = None,
     ) -> None:
         # Agent 运行态网关，负责 task/instance 创建和状态流转。
         self._runtime_gateway = runtime_gateway
@@ -387,6 +388,7 @@ class AgentExecutionEngine:
         self._execution_loop_logger = execution_loop_logger or NoopAgentExecutionLoopLogger()
         self._file_resource_service_getter = file_resource_service_getter
         self._focus_service = focus_service
+        self._context_compression_settings_repository = context_compression_settings_repository
         self._background_tasks: set[asyncio.Task[AgentExecutionResult]] = set()
         self._active_instance_ids: set[str] = set()
         self._active_execution_handles: dict[str, _AgentExecutionHandle] = {}
@@ -1775,7 +1777,7 @@ class AgentExecutionEngine:
                     await self._maybe_trigger_openai_responses_compact(
                         instance=instance,
                         conversation=conversation,
-                        resolved_model=resolved_candidates[0],
+                        resolved_candidates=resolved_candidates,
                         communication_context=communication_context,
                     )
                 agent_definition = self._load_agent_definition(instance.agent_definition_id)
@@ -2810,13 +2812,33 @@ class AgentExecutionEngine:
             },
         )
 
+        candidates_to_use = list(resolved_candidates) if resolved_candidates else ([resolved_model] if resolved_model else [])
+        if getattr(self, "_context_compression_settings_repository", None) is not None and getattr(self, "_llm_registry_gateway", None) is not None:
+            try:
+                settings = self._context_compression_settings_repository.get_settings()
+                custom_policy_id = settings.openai_responses_compaction_policy_group_id
+                if custom_policy_id:
+                    resolved_policy = self._llm_registry_gateway.resolve_execution_policy(custom_policy_id)
+                    custom_candidates = tuple(candidate.resolved_model for candidate in resolved_policy.candidates)
+                    if custom_candidates:
+                        candidates_to_use = list(custom_candidates)
+                        logger.info(
+                            "使用全局配置的 OpenAI Responses 云端压缩策略组: policy_id=%s, 候选数=%d",
+                            custom_policy_id,
+                            len(candidates_to_use),
+                        )
+            except Exception as exc:
+                logger.warning("解析全局 OpenAI Responses 云端压缩策略组失败，回退使用 Agent 策略: %s", exc)
+
         try:
             await execute_openai_responses_compaction(
                 to_compress_messages=to_compress,
                 preserved_messages=preserved,
-                resolved_model=resolved_model,
+                candidates=candidates_to_use,
                 conversation=conversation,
                 llm_request_service=self._llm_request_service,
+                communication_context=communication_context,
+                event_publisher=self._event_publisher,
             )
         except Exception as exc:
             logger.warning("OpenAI Responses 云端上下文压缩失败，降级为保持当前上下文继续执行: %s", exc)
