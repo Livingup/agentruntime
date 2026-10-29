@@ -17,8 +17,6 @@ import json
 import logging
 from typing import Any, Sequence
 
-import httpx
-
 from agent_runtime.conversation_message.message.context_token_estimator import (
     _estimate_message_tokens,
     estimate_full_context_tokens,
@@ -102,16 +100,20 @@ async def execute_openai_responses_compaction(
     preserved_messages: Sequence[UniMessage],
     resolved_model: ResolvedLlmProviderModel,
     conversation: Conversation,
-    resource_resolver: ResourceResolver,
-    client_timeout: float = 120.0,
+    llm_request_service: Any,
 ) -> Conversation:
-    """向底层 OpenAI Responses 服务商发送流内原生压缩请求，并重装会话。
+    """通过系统统一 LLM 客户端向底层的 OpenAI Responses 发送流内原生压缩分支请求，并重装会话。
 
     请求 payload 在 input 末尾追加: {"type": "compaction_trigger"}
     返回提取: {"type": "compaction", "encrypted_content": "..."}
     """
     if not to_compress_messages:
         return conversation
+
+    resolver = getattr(llm_request_service, "_resource_resolver", None)
+    if resolver is None:
+        from agent_runtime.llm_client.llm_client_factory import _TextOnlyResourceResolver
+        resolver = _TextOnlyResourceResolver()
 
     adapter = OpenAIAdapter()
     temp_conv = Conversation(
@@ -121,28 +123,13 @@ async def execute_openai_responses_compaction(
         tools=getattr(conversation, "tools", ()),
         timeline=getattr(conversation, "timeline", []),
     )
-    render_result = await adapter.render(temp_conv, resource_resolver)
+    render_result = await adapter.render(temp_conv, resolver)
 
     input_items = list(render_result.input)
     # 在历史消息 input 数组末尾压入 OpenAI 官方协议的 compaction_trigger 标记
     input_items.append({"type": "compaction_trigger"})
 
-    # 确定请求 Base URL
-    base_url = (resolved_model.api_base_url or "").rstrip("/")
-    if not base_url:
-        raise ValueError(
-            f"服务商模型「{resolved_model.provider_id}/{resolved_model.binding_id}」未配置有效的 Base URL"
-        )
-
-    # 规范化端点路径
-    if base_url.endswith("/v1"):
-        endpoint_url = f"{base_url}/responses"
-    elif "/v1" in base_url:
-        endpoint_url = f"{base_url}/responses"
-    else:
-        endpoint_url = f"{base_url}/v1/responses"
-
-    # 提取 API Keys 字符串列表（支持多 Key 轮换重试）
+    # 提取 API Keys 字符串列表（支持多 Key 轮换容灾）
     raw_api_keys = [
         k.key if hasattr(k, "key") else str(k)
         for k in (resolved_model.api_keys or [])
@@ -151,16 +138,9 @@ async def execute_openai_responses_compaction(
     if not raw_api_keys:
         raw_api_keys = [None]
 
-    request_payload = {
-        "model": resolved_model.model_alias or resolved_model.model_id,
-        "input": input_items,
-        "store": False,
-    }
-
     logger.info(
-        "触发 OpenAI Responses 云端上下文压缩: url=%s, model=%s, to_compress_count=%d, preserved_count=%d, key_count=%d",
-        endpoint_url,
-        request_payload["model"],
+        "通过统一 LLM 客户端触发 OpenAI Responses 云端上下文压缩分支请求: model=%s, to_compress_count=%d, preserved_count=%d, key_count=%d",
+        resolved_model.model_alias or resolved_model.model_id,
         len(to_compress_messages),
         len(preserved_messages),
         len(raw_api_keys),
@@ -168,25 +148,26 @@ async def execute_openai_responses_compaction(
 
     data = None
     last_resp_error = None
-    async with httpx.AsyncClient(timeout=client_timeout) as client:
-        for key in raw_api_keys:
-            headers = {"Content-Type": "application/json"}
-            for k, v in resolved_model.custom_headers.items():
-                headers[k] = str(v)
-            if not any(k.lower() == "x-relay-session-id" for k in headers):
-                headers["x-relay-session-id"] = conversation.id
-            if key:
-                headers["Authorization"] = f"Bearer {key}"
-
-            resp = await client.post(endpoint_url, json=request_payload, headers=headers)
-            if resp.status_code == 200:
-                data = resp.json()
+    for key in raw_api_keys:
+        try:
+            data = await llm_request_service.request_standard_responses(
+                resolved_model=resolved_model,
+                conversation_id=conversation.id,
+                input_items=input_items,
+                system_prompt=None,
+                tools=(),
+                request_params={"store": False},
+                api_key=key,
+                input_configuration_capability=False,
+            )
+            if data:
                 break
-            last_resp_error = f"HTTP {resp.status_code} - {resp.text}"
+        except Exception as exc:
+            last_resp_error = exc
             logger.warning(
-                "OpenAI Responses 云端压缩尝试单 Key 失败 (key_prefix=%s): %s",
+                "OpenAI Responses 云端压缩统一客户端单 Key 请求失败 (key_prefix=%s): %s",
                 (key[:8] + "...") if key else "none",
-                last_resp_error,
+                exc,
             )
 
     if data is None:

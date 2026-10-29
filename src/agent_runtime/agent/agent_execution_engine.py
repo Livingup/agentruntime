@@ -2810,17 +2810,12 @@ class AgentExecutionEngine:
             },
         )
 
-        resolver = getattr(self._llm_request_service, "_resource_resolver", None)
-        if resolver is None:
-            from agent_runtime.llm_client.llm_client_factory import _TextOnlyResourceResolver
-            resolver = _TextOnlyResourceResolver()
-
         await execute_openai_responses_compaction(
             to_compress_messages=to_compress,
             preserved_messages=preserved,
             resolved_model=resolved_model,
             conversation=conversation,
-            resource_resolver=resolver,
+            llm_request_service=self._llm_request_service,
         )
 
         self._conversation_repository.save(conversation)
