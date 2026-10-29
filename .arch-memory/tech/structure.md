@@ -59,7 +59,10 @@ src/agent_runtime/communication/north_gateway/communication_rest_adapter.py COMM
 src/agent_runtime/runtime_network_monitor.py                   [公共·认证失败诊断采样]
 src/agent_runtime/logging_setup.py                             TECH-02
 src/agent_runtime/subprocess_utils.py                          TECH-03
-src/agent_runtime/agent/agent_execution_engine.py              FOCUS_CONTEXT-02 FOCUS_CONTEXT-06 [focus_context·reconcile、写回、focus/resolve 拦截与 problem_id 引用校验的调用时机]
+src/agent_runtime/agent/agent_execution_engine.py              FOCUS_CONTEXT-02 FOCUS_CONTEXT-06 AGENT_EXECUTION-13 [focus_context·reconcile、写回、focus/resolve 拦截与 problem_id 引用校验的调用时机；agent_execution·跳过内脑与触发云端压缩]
+src/agent_runtime/agent/openai_responses_compactor.py          AGENT_EXECUTION-13 [agent_execution·倒序寻界切分与云端流内压缩重装]
+src/agent_runtime/agent/north_gateway/agent_runtime_rest_adapter.py AGENT_EXECUTION-12 [agent_execution·切换策略云端压缩前置安全校验]
+src/agent_runtime/llm_model_registry/llm_model_registry_service.py LLM-10 LLM-11 LLM-12 [llm·策略组不可变性与云端压缩候选模型校验]
 src/agent_runtime/agent/tool_dispatch/tool_dispatcher.py       [focus_context·业务侧过滤与拦截内脑工具]
 src/agent_runtime/tool/tool_execution_models.py                FOCUS_CONTEXT-03 [focus_context·ProblemScopedToolRequest 声明必填 problem_id]
 src/agent_runtime/agent/agent_execution_factory.py             [focus_context·组合根，注入 FocusContextService]

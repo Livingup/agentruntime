@@ -30,3 +30,5 @@ Instance：ready →(执行循环启动) running →(暂停、完成、失败或
 - AGENT_EXECUTION-09 场景存在非终态任务时必须复用其 root Agent 实例；否则必须复用最近一次 root Agent 实例；仅限首次 attach 创建任务与 root 实例。
 - AGENT_EXECUTION-10 场景首次 attach 必须提供 fallback LLM；已存在 root Agent 实例时不得要求 fallback LLM。
 - AGENT_EXECUTION-11 场景显式停止必须把未终态任务置为失败并取消其 Agent 实例；已终态任务不得受影响。
+- AGENT_EXECUTION-12 Agent 实例当前会话已存在消息且绑定了开启云端上下文压缩的策略组时，禁止中途切换至未开启云端上下文压缩的策略组。
+- AGENT_EXECUTION-13 绑定开启 OpenAI Responses 云端上下文压缩策略组的 Agent 实例，必须禁用并跳过后台内脑整理（Focus Context）流程；在上下文达到压缩阈值时，必须通过倒序寻界向底层发送流内压缩请求，且若末尾单一 assistant 消息及其工具结果超过 40k tokens 时必须全量送去压缩。

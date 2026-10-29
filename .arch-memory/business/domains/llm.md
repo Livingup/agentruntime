@@ -26,3 +26,6 @@
 - LLM-07 模型元数据被任一模型接入项引用时不得删除。
 - LLM-08 不支持输入模态时必须按策略组的 degrade 或 skip_candidate 处理；skip_candidate 不得向该候选发请求。
 - LLM-09 托管 Codex 的 OAuth 凭据与账号状态必须由本机 Codex SDK 存储独占，Runtime 不得复制、导出或另行持久化凭据。
+- LLM-10 模型接入项声明支持 OpenAI Responses 云端上下文压缩（support_openai_responses_compact）时，其 API 协议仅限 openai_responses。
+- LLM-11 执行策略组开启 OpenAI Responses 云端上下文压缩（enable_openai_responses_compact）仅限在创建时选择，创建后必须保持只读，不得修改。
+- LLM-12 开启 OpenAI Responses 云端上下文压缩的执行策略组，仅限绑定已标记支持该特性的候选模型。

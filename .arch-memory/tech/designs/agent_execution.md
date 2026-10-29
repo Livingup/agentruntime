@@ -34,3 +34,8 @@
 - 方案：场景通信流固定为 `stream-scene-{scene_id}`，首次 attach 创建并写入场景与任务元数据，后续任务复用（依据 SCENE-08）。
 - 方案：显式 stop 遍历场景下未终态任务，取消实例后把任务置为失败；已终态任务跳过（依据 AGENT_EXECUTION-11）。
 - 方案：前端 detach 只关闭客户端连接，不调用 stop（依据 SCENE-06）。
+
+## OpenAI Responses 云端上下文压缩
+- 方案：当策略组开启 enable_openai_responses_compact 时，完全跳过内脑 focus_service 的 reconcile、apply_ready_patches 与 on_batch_saved 调度（依据 AGENT_EXECUTION-13）。
+- 方案：在发送 LLM 提示词前检测上下文 Tokens 达到 compression_threshold 时，调用 openai_responses_compactor 进行倒序寻界切分：保留切片总 token <= 40k 且首条消息为 assistant；若最后一条 assistant 连带其工具结果超过 40k 则全量送去压缩；向底层 POST /v1/responses 追加 compaction_trigger，提取 encrypted_content 构造 raw 密文快照消息重装会话并原子持久化（依据 AGENT_EXECUTION-13）。
+- 不变量：会话已有消息且当前策略开启云端压缩时，REST 切换策略接口必须前置拦截切换到未开启云端压缩的策略组（依据 AGENT_EXECUTION-12）。

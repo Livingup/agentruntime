@@ -6,6 +6,8 @@
 - 不变量：执行策略组至少一个候选；保存时每个候选必须解析到已注册的 provider/binding（依据 LLM-01）。
 - 不变量：禁用策略组与无启用候选的策略组不得发起请求（依据 LLM-01）。
 - 不变量：不支持输入模态按策略组的 degrade 或 skip_candidate 处理；skip_candidate 不得向该候选发请求（依据 LLM-08）。
+- 不变量：模型接入项声明 support_openai_responses_compact 时，api_format 必须为 openai_responses（依据 LLM-10）。
+- 不变量：执行策略组 enable_openai_responses_compact 创建后不可变；开启该开关时所有候选模型必须支持云端压缩（依据 LLM-11、LLM-12）。
 
 ## 请求执行
 - 方案：统一请求服务负责渲染、鉴权、重试、流式事件、留痕与响应归一化；各 api_format 使用独立协议客户端。
