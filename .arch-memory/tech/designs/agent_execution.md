@@ -36,6 +36,6 @@
 - 方案：前端 detach 只关闭客户端连接，不调用 stop（依据 SCENE-06）。
 
 ## OpenAI Responses 云端上下文压缩
-- 方案：当策略组开启 enable_openai_responses_compact 时，完全跳过内脑 focus_service 的 reconcile、apply_ready_patches 与 on_batch_saved 调度（依据 AGENT_EXECUTION-13）。
+- 方案：当策略组开启 enable_openai_responses_compact 时，仅跳过内脑 focus_service 的后台 Worker 作业生成（ensure_jobs）、调度唤起（scheduler.kick）与本地 Patch 写回（apply_ready_patches），但严格保留会话生命周期的 reconcile 对齐与 on_batch_saved 事件发布（agent.focus.updated），保证右侧边栏问题列表及状态正常展示与流转（依据 AGENT_EXECUTION-13）。
 - 方案：在发送 LLM 提示词前检测上下文 Tokens 达到 compression_threshold 时，调用 openai_responses_compactor 进行倒序寻界切分：保留切片总 token <= 40k 且首条消息为 assistant；若最后一条 assistant 连带其工具结果超过 40k 则全量送去压缩；向底层 POST /v1/responses 追加 compaction_trigger，提取 encrypted_content 构造 raw 密文快照消息重装会话并原子持久化（依据 AGENT_EXECUTION-13）。
 - 不变量：会话已有消息且当前策略开启云端压缩时，REST 切换策略接口必须前置拦截切换到未开启云端压缩的策略组（依据 AGENT_EXECUTION-12）。

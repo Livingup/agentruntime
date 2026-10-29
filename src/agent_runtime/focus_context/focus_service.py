@@ -25,7 +25,7 @@ def new_problem_id() -> str:
 def reconcile_state(conversation) -> FocusState:
     previous = FocusState.from_dict(conversation.state.focus_state)
     old = {p.problem_id: p for p in previous.problems}
-    problems: dict[str, Problem] = {}
+    problems: dict[str, Problem] = dict(old)
     boundary = previous.inherited_until_message_id
     active = boundary is None
     messages = conversation.messages
@@ -54,7 +54,8 @@ def reconcile_state(conversation) -> FocusState:
         elif call.name == 'resolve' and params.get('problem_id') in problems:
             pid = params['problem_id']
             p = problems[pid]
-            problems[pid] = replace(p, state='closed', outcome=params['outcome'], resolve_message_id=message.message_id, compaction=old[pid].compaction if pid in old else 'pending')
+            compaction_val = 'none' if old.get(pid) and old[pid].compaction == 'none' else (old[pid].compaction if pid in old else 'pending')
+            problems[pid] = replace(p, state='closed', outcome=params['outcome'], resolve_message_id=message.message_id, compaction=compaction_val)
     return replace(previous, problems=tuple(problems.values()))
 
 class FocusContextService:
@@ -69,7 +70,7 @@ class FocusContextService:
         conversation.state.focus_state = state.to_dict()
         return state
 
-    def handle_lifecycle_call(self, conversation, tool_use) -> BaseToolResult:
+    def handle_lifecycle_call(self, conversation, tool_use, is_cloud_compact: bool = False) -> BaseToolResult:
         state = FocusState.from_dict(conversation.state.focus_state)
         by_id = {p.problem_id: p for p in state.problems}
         try:
@@ -88,7 +89,8 @@ class FocusContextService:
                     return build_tool_error_result(error_code='FOCUS_PROBLEM_NOT_FOUND', error_message='FOCUS_PROBLEM_NOT_FOUND')
                 if p.state == 'closed':
                     return build_tool_error_result(error_code='FOCUS_PROBLEM_ALREADY_CLOSED', error_message='FOCUS_PROBLEM_ALREADY_CLOSED')
-                state = replace(state, problems=tuple(replace(item, state='closed', outcome=request.outcome, compaction='pending', resolve_message_id=message_id) if item.problem_id == p.problem_id else item for item in state.problems), session_version=state.session_version+1)
+                compaction_val = 'none' if is_cloud_compact else 'pending'
+                state = replace(state, problems=tuple(replace(item, state='closed', outcome=request.outcome, compaction=compaction_val, resolve_message_id=message_id) if item.problem_id == p.problem_id else item for item in state.problems), session_version=state.session_version+1)
                 text = f'{p.problem_id} 已结束'
             conversation.state.focus_state = state.to_dict()
             return BaseToolResult(output=text)
@@ -128,8 +130,9 @@ class FocusContextService:
             if p.state == 'closed' and p.compaction in {'none', 'pending', 'running'}:
                 self.repository.create_job(conversation_id=conversation.id, problem_id=p.problem_id, task_id=ctx.metadata['task_id'], agent_instance_id=ctx.metadata['agent_instance_id'], scene_id=ctx.metadata.get('scene_id'))
 
-    async def on_batch_saved(self, conversation, ctx):
-        self.ensure_jobs(conversation, ctx)
+    async def on_batch_saved(self, conversation, ctx, *, skip_inner_brain_jobs: bool = False):
+        if not skip_inner_brain_jobs:
+            self.ensure_jobs(conversation, ctx)
         state = FocusState.from_dict(conversation.state.focus_state)
         if len(conversation.messages) >= 2:
             last = conversation.messages[-2]
@@ -137,7 +140,7 @@ class FocusContextService:
                 change = 'focused' if p.focus_message_id == last.message_id else 'resolved' if p.resolve_message_id == last.message_id else None
                 if change:
                     await self.publish(ctx, conversation.id, p.problem_id, state.session_version, change)
-        if self.scheduler:
+        if not skip_inner_brain_jobs and self.scheduler:
             await self.scheduler.kick()
 
     async def apply_ready_patches(self, conversation, ctx):
@@ -199,5 +202,7 @@ class FocusContextService:
             if job and p.compaction != 'applied':
                 item['compaction'] = {'queued':'pending','running':'running','ready':'running','applied':'applied','failed':'failed','aborted':'failed'}[job.status]
                 item['error'] = job.error
+            elif not job and p.compaction == 'pending':
+                item['compaction'] = 'none'
             items.append(item)
         return dict(task_id=task_id, agent_instance_id=agent_instance_id, conversation_id=conversation_id, session_version=state.session_version, total=len(items), problems=items[offset:offset+limit])

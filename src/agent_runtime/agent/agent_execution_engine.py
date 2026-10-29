@@ -1669,7 +1669,7 @@ class AgentExecutionEngine:
                 phase="load_conversation",
             )
             conversation = await self._load_or_create_conversation(instance, request)
-            if self._focus_service is not None and not self._is_openai_responses_compact_enabled(instance):
+            if self._focus_service is not None:
                 self._focus_service.reconcile(conversation)
             self._record_execution_instance_event(
                 instance_id=instance.instance_id,
@@ -1765,9 +1765,10 @@ class AgentExecutionEngine:
                     expected_next="llm_frame_start",
                 )
                 is_openai_compact_enabled = self._is_openai_responses_compact_enabled(instance)
-                if self._focus_service is not None and not is_openai_compact_enabled:
+                if self._focus_service is not None:
                     self._focus_service.reconcile(conversation)
-                    await self._focus_service.apply_ready_patches(conversation, communication_context)
+                    if not is_openai_compact_enabled:
+                        await self._focus_service.apply_ready_patches(conversation, communication_context)
                 instance = current_instance_after_drain
                 resolved_candidates, unsupported_modality_strategy = self._resolve_instance_llm_policy(instance)
                 if is_openai_compact_enabled and resolved_candidates:
@@ -2219,8 +2220,12 @@ class AgentExecutionEngine:
                 )
                 self._trace_recorder.record_tool_result(trace_path, tool_result_message)
                 loop_decision = _select_loop_decision(tool_results)
-                if self._focus_service is not None and not self._is_openai_responses_compact_enabled(instance):
-                    await self._focus_service.on_batch_saved(conversation, communication_context)
+                if self._focus_service is not None:
+                    await self._focus_service.on_batch_saved(
+                        conversation,
+                        communication_context,
+                        skip_inner_brain_jobs=self._is_openai_responses_compact_enabled(instance),
+                    )
                 self._record_execution_loop_step(
                     instance_id=instance.instance_id,
                     frame_id=current_frame_id,
@@ -3892,7 +3897,11 @@ class AgentExecutionEngine:
                 elif focus_service is None or conversation is None:
                     direct_result = build_tool_error_result(error_code='FOCUS_CONTEXT_UNAVAILABLE', error_message='Focus context service unavailable')
                 else:
-                    direct_result = focus_service.handle_lifecycle_call(conversation, tool_use)
+                    direct_result = focus_service.handle_lifecycle_call(
+                        conversation,
+                        tool_use,
+                        is_cloud_compact=self._is_openai_responses_compact_enabled(instance),
+                    )
             elif focus_service is not None and conversation is not None:
                 # problem_id 必须指向进行中的问题，否则按参数校验失败跳过执行。
                 direct_result = focus_service.validate_problem_reference(conversation, tool_use)
