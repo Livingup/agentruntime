@@ -142,14 +142,14 @@ async def execute_openai_responses_compaction(
     else:
         endpoint_url = f"{base_url}/v1/responses"
 
-    # 构建请求头
-    headers = {"Content-Type": "application/json"}
-    for k, v in resolved_model.custom_headers.items():
-        headers[k] = str(v)
-    if not any(k.lower() == "x-relay-session-id" for k in headers):
-        headers["x-relay-session-id"] = conversation.id
-    if resolved_model.api_keys:
-        headers["Authorization"] = f"Bearer {resolved_model.api_keys[0]}"
+    # 提取 API Keys 字符串列表（支持多 Key 轮换重试）
+    raw_api_keys = [
+        k.key if hasattr(k, "key") else str(k)
+        for k in (resolved_model.api_keys or [])
+        if (k.key if hasattr(k, "key") else str(k))
+    ]
+    if not raw_api_keys:
+        raw_api_keys = [None]
 
     request_payload = {
         "model": resolved_model.model_alias or resolved_model.model_id,
@@ -158,21 +158,39 @@ async def execute_openai_responses_compaction(
     }
 
     logger.info(
-        "触发 OpenAI Responses 云端上下文压缩: url=%s, model=%s, to_compress_count=%d, preserved_count=%d",
+        "触发 OpenAI Responses 云端上下文压缩: url=%s, model=%s, to_compress_count=%d, preserved_count=%d, key_count=%d",
         endpoint_url,
         request_payload["model"],
         len(to_compress_messages),
         len(preserved_messages),
+        len(raw_api_keys),
     )
 
+    data = None
+    last_resp_error = None
     async with httpx.AsyncClient(timeout=client_timeout) as client:
-        resp = await client.post(endpoint_url, json=request_payload, headers=headers)
-        if resp.status_code != 200:
-            error_detail = resp.text
-            raise RuntimeError(
-                f"OpenAI Responses 云端压缩请求失败: HTTP {resp.status_code} - {error_detail}"
+        for key in raw_api_keys:
+            headers = {"Content-Type": "application/json"}
+            for k, v in resolved_model.custom_headers.items():
+                headers[k] = str(v)
+            if not any(k.lower() == "x-relay-session-id" for k in headers):
+                headers["x-relay-session-id"] = conversation.id
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
+
+            resp = await client.post(endpoint_url, json=request_payload, headers=headers)
+            if resp.status_code == 200:
+                data = resp.json()
+                break
+            last_resp_error = f"HTTP {resp.status_code} - {resp.text}"
+            logger.warning(
+                "OpenAI Responses 云端压缩尝试单 Key 失败 (key_prefix=%s): %s",
+                (key[:8] + "...") if key else "none",
+                last_resp_error,
             )
-        data = resp.json()
+
+    if data is None:
+        raise RuntimeError(f"OpenAI Responses 云端压缩请求失败: {last_resp_error}")
 
     # 从响应中提取 compaction item
     output_items = data.get("output") or []
