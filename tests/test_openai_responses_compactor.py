@@ -102,3 +102,106 @@ async def test_execute_compaction_via_unified_llm_request_service():
         {"type": "compaction", "encrypted_content": "gAAAAABfake_compaction_blob"}
     ]
     assert updated_conv.messages[1] == m2
+
+
+@pytest.mark.asyncio
+async def test_execute_compaction_passes_prompt_cache_key():
+    m1 = UniMessage(role=ROLE_USER, content=[TextPart(text="old request")])
+    conv = Conversation(id="conv-test-456", messages=[m1])
+
+    fake_model = MagicMock(spec=ResolvedLlmProviderModel)
+    fake_model.provider_id = "test_provider"
+    fake_model.binding_id = "test_binding"
+    fake_model.model_id = "gpt-6"
+    fake_model.model_alias = "gpt-6"
+    fake_model.context_window = 200_000
+    fake_model.api_keys = (LlmApiKey(key="sk-key1", name="Key 1"),)
+
+    fake_llm_service = MagicMock()
+    fake_llm_service.request_standard_responses = AsyncMock(
+        return_value={
+            "output": [
+                {
+                    "type": "compaction",
+                    "encrypted_content": "gAAAAABfake_compaction_blob",
+                }
+            ]
+        }
+    )
+
+    await execute_openai_responses_compaction(
+        to_compress_messages=[m1],
+        preserved_messages=[],
+        resolved_model=fake_model,
+        conversation=conv,
+        llm_request_service=fake_llm_service,
+        prompt_cache_key="task-custom-cache-key-789",
+    )
+
+    assert fake_llm_service.request_standard_responses.call_count == 1
+    call_kwargs = fake_llm_service.request_standard_responses.call_args.kwargs
+    assert call_kwargs["prompt_cache_key"] == "task-custom-cache-key-789"
+
+
+@pytest.mark.asyncio
+async def test_inner_brain_runner_passes_task_id_prompt_cache_key():
+    from agent_runtime.focus_context.inner_brain_runner import InnerBrainRunner
+    from agent_runtime.focus_context.models import FocusJob, Snapshot, Problem
+
+    fake_llm = MagicMock()
+    fake_resp = MagicMock()
+    # 返回不含 tool use 的 assistant 消息，触发一次后直接提交
+    fake_resp.assistant_message = UniMessage(
+        message_id="msg-1",
+        role=ROLE_ASSISTANT,
+        content=[TextPart(text="done")],
+    )
+    fake_llm.send_prompt = AsyncMock(return_value=fake_resp)
+
+    fake_tools = MagicMock()
+    fake_tool_def = MagicMock()
+    fake_tool_def.schemas = {"openai_responses": {}}
+    fake_tools.get_tool.return_value = fake_tool_def
+
+    runner = InnerBrainRunner(
+        llm_request_service=fake_llm,
+        local_tool_gateway=fake_tools,
+        llm_registry_gateway=MagicMock(),
+        runtime_gateway=MagicMock(),
+        settings_repository=MagicMock(),
+        repository=MagicMock(),
+    )
+
+    job = FocusJob(
+        job_id="job-1",
+        conversation_id="conv-1",
+        problem_id="prob-1",
+        task_id="task-focus-cache-key-999",
+        agent_instance_id="inst-1",
+    )
+    problem = Problem(
+        problem_id="prob-1",
+        title="Test problem",
+        state="resolved",
+        outcome="fixed",
+    )
+    snapshot = Snapshot(
+        problem=problem,
+        units=(),
+        prefix=(),
+        unit_hashes={},
+    )
+    resolved_model = MagicMock(spec=ResolvedLlmProviderModel)
+    resolved_model.api_format = "openai_responses"
+
+    # 执行 1 轮
+    try:
+        await runner.run(job, snapshot, resolved_model=resolved_model)
+    except Exception:
+        pass
+
+    assert fake_llm.send_prompt.call_count >= 1
+    sent_request = fake_llm.send_prompt.call_args[0][0]
+    assert sent_request.render_options.get("prompt_cache_key") == "task-focus-cache-key-999"
+
+

@@ -58,7 +58,16 @@ class InnerBrainRunner:
         try:
             for request_round in range(1, 31):
                 editor.rounds = request_round
-                response = await self.llm.send_prompt(LlmPromptRequest(conversation=conversation, resolved_model=model, system_prompt=INNER_BRAIN_PROMPT, tools=llm_tools))
+                render_opts = {"prompt_cache_key": job.task_id} if getattr(job, "task_id", None) else {}
+                response = await self.llm.send_prompt(
+                    LlmPromptRequest(
+                        conversation=conversation,
+                        resolved_model=model,
+                        system_prompt=INNER_BRAIN_PROMPT,
+                        tools=llm_tools,
+                        render_options=render_opts,
+                    )
+                )
                 assistant = response.assistant_message
                 if not any(m.message_id == assistant.message_id for m in conversation.messages):
                     conversation.append_message(assistant)

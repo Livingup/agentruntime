@@ -4,7 +4,11 @@ from dataclasses import replace
 from typing import Any
 
 from agent_runtime.conversation_message.message.models import Conversation, UniMessage
-from agent_runtime.conversation_message.message.openai_protocol import OpenAIAdapter, OpenAIRenderResult
+from agent_runtime.conversation_message.message.openai_protocol import (
+    OpenAIAdapter,
+    OpenAIRenderResult,
+    _prompt_cache_key,
+)
 from agent_runtime.conversation_message.south_gateway.resource_resolver.contracts import ResourceResolver
 from agent_runtime.llm_api_protocol import API_FORMAT_CODEX_RESPONSES, API_FORMAT_OPENAI_RESPONSES
 
@@ -56,7 +60,7 @@ class CodexAdapter:
         provider_state = dict(conv.provider_state.get(API_FORMAT_CODEX_RESPONSES) or {})
         provider_state.pop("last_response_id", None)
         provider_state.pop("last_message_index", None)
-        provider_state["prompt_cache_key"] = conv.id
+        provider_state["prompt_cache_key"] = _prompt_cache_key(conv, options)
         provider_state["stateless"] = True
         conv.provider_state[API_FORMAT_CODEX_RESPONSES] = provider_state
 

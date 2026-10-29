@@ -102,6 +102,7 @@ async def execute_openai_responses_compaction(
     candidates: Sequence[ResolvedLlmProviderModel] | None = None,
     communication_context: Any = None,
     event_publisher: Any = None,
+    prompt_cache_key: str | None = None,
 ) -> Conversation:
     """通过系统统一 LLM 客户端向底层的 OpenAI Responses 发送流内原生压缩分支请求，并重装会话。
 
@@ -128,6 +129,7 @@ async def execute_openai_responses_compaction(
         resolver = _TextOnlyResourceResolver()
 
     adapter = OpenAIAdapter()
+    cache_key = prompt_cache_key or conversation.id
     temp_conv = Conversation(
         id=conversation.id,
         messages=list(to_compress_messages),
@@ -135,7 +137,11 @@ async def execute_openai_responses_compaction(
         tools=getattr(conversation, "tools", ()),
         timeline=getattr(conversation, "timeline", []),
     )
-    render_result = await adapter.render(temp_conv, resolver)
+    render_result = await adapter.render(
+        temp_conv,
+        resolver,
+        options={"prompt_cache_key": cache_key},
+    )
 
     input_items = list(render_result.input)
     # 在历史消息 input 数组末尾压入 OpenAI 官方协议的 compaction_trigger 标记
@@ -215,6 +221,7 @@ async def execute_openai_responses_compaction(
                         request_params={"store": False, "stream": True},
                         api_key=key_str,
                         input_configuration_capability=False,
+                        prompt_cache_key=cache_key,
                     )
 
                     # 提取 compaction item

@@ -42,3 +42,4 @@
 - 不变量：会话已有消息且当前策略开启云端压缩时，REST 切换策略接口必须前置拦截切换到未开启云端压缩的策略组（依据 AGENT_EXECUTION-12）。
 - 方案：支持配置全局 OpenAI Responses 原生云端流内压缩策略组（openai_responses_compaction_policy_group_id），配置后通过 self._llm_registry_gateway.resolve_execution_policy 解析专用策略组候选模型及多 API Key 派发压缩请求，实现云端压缩服务商与业务 Agent 大模型服务商解耦；未配置时回退使用业务 Agent 自身绑定的策略组（依据 AGENT_EXECUTION-14）。
 - 方案：云端流内压缩派发强制 stream=True 消费 SSE 事件并广播实时的 llm.request.started、llm.request.failed 与 llm.response.completed 事件，使前端右侧 LLM TimeLine 面板同步投影展示云端压缩过程、重试轮次与耗时（依据 AGENT_EXECUTION-14）。
+- 方案：在 _send_prompt_with_policy_failover、InnerBrainRunner.run 以及 execute_openai_responses_compaction 中，默认将 render_options 中的 prompt_cache_key 统一注入为 task.task_id（或 job.task_id），使同一任务下的业务执行与后台辅助作业在 OpenAI 端共享相同的 Prompt Cache Key（依据 AGENT_EXECUTION-15）。

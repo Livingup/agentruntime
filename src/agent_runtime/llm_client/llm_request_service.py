@@ -260,6 +260,7 @@ class LlmRequestService:
         request_params: dict[str, Any],
         api_key: str | None,
         input_configuration_capability: bool = False,
+        prompt_cache_key: str | None = None,
     ) -> Any:
         """Dispatch a raw standard Responses request through the configured protocol client."""
         resolved = resolved_model
@@ -295,6 +296,8 @@ class LlmRequestService:
             if input_configuration_capability:
                 request_params[_OPENAI_RESPONSES_INPUT_CONFIGURATION_OPT_IN] = True
             render_options = _responses_render_options(request_params, {})
+            if prompt_cache_key:
+                render_options["prompt_cache_key"] = prompt_cache_key
             (
                 request_params,
                 render_options,
@@ -321,7 +324,7 @@ class LlmRequestService:
         else:
             rendered_messages = OpenAIRenderResult(
                 input=copy.deepcopy(input_items),
-                prompt_cache_key=conversation_id,
+                prompt_cache_key=prompt_cache_key or conversation_id,
             )
         client_request_kwargs: dict[str, Any] = {
             "resolved_model": resolved,

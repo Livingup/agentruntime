@@ -1779,6 +1779,7 @@ class AgentExecutionEngine:
                         conversation=conversation,
                         resolved_candidates=resolved_candidates,
                         communication_context=communication_context,
+                        task_id=task.task_id,
                     )
                 agent_definition = self._load_agent_definition(instance.agent_definition_id)
                 current_frame_id = self._begin_execution_loop_frame(
@@ -2779,10 +2780,17 @@ class AgentExecutionEngine:
         *,
         instance: AgentInstance,
         conversation: Any,
-        resolved_model: Any,
-        communication_context: RuntimeCommunicationContext,
+        resolved_candidates: Sequence[ResolvedLlmProviderModel] | None = None,
+        resolved_model: ResolvedLlmProviderModel | None = None,
+        communication_context: RuntimeCommunicationContext | None = None,
+        task_id: str | None = None,
     ) -> None:
-        threshold = getattr(resolved_model, "compression_threshold", None)
+        target_model = (
+            resolved_model
+            if resolved_model is not None
+            else (resolved_candidates[0] if resolved_candidates else None)
+        )
+        threshold = getattr(target_model, "compression_threshold", None)
         if not threshold or threshold <= 0:
             return
 
@@ -2830,6 +2838,7 @@ class AgentExecutionEngine:
             except Exception as exc:
                 logger.warning("解析全局 OpenAI Responses 云端压缩策略组失败，回退使用 Agent 策略: %s", exc)
 
+        prompt_cache_key = task_id or instance.task_id or conversation.id
         try:
             await execute_openai_responses_compaction(
                 to_compress_messages=to_compress,
@@ -2839,6 +2848,7 @@ class AgentExecutionEngine:
                 llm_request_service=self._llm_request_service,
                 communication_context=communication_context,
                 event_publisher=self._event_publisher,
+                prompt_cache_key=prompt_cache_key,
             )
         except Exception as exc:
             logger.warning("OpenAI Responses 云端上下文压缩失败，降级为保持当前上下文继续执行: %s", exc)
@@ -2926,6 +2936,9 @@ class AgentExecutionEngine:
         last_error: Exception | None = None
         skipped_for_modalities = False
         llm_call_id = f"llm-call-{uuid.uuid4().hex}"
+        effective_render_options = dict(render_options)
+        if task.task_id and "prompt_cache_key" not in effective_render_options:
+            effective_render_options["prompt_cache_key"] = task.task_id
 
         def _observe_llm_request_attempt(payload: dict[str, Any]) -> None:
             request_payload = dict(payload)
@@ -3073,7 +3086,7 @@ class AgentExecutionEngine:
                     "system_prompt_segment_count": len(agent_definition.system_prompt),
                     "skill_id_count": len(agent_definition.skill_ids),
                     "available_sub_agent_id_count": len(agent_definition.available_sub_agent_ids),
-                    "render_option_keys": sorted(render_options.keys()),
+                    "render_option_keys": sorted(effective_render_options.keys()),
                 },
                 "llm.prompt.agent_segments.start",
             )
@@ -3081,7 +3094,7 @@ class AgentExecutionEngine:
                 agent_definition,
                 instance.instance_id,
                 instance.current_working_directory,
-                render_options,
+                effective_render_options,
                 tools,
                 conversation=conversation,
                 mcp_services_prompt=mcp_services_prompt,
@@ -3192,7 +3205,7 @@ class AgentExecutionEngine:
                         resolved_model=resolved_model,
                         system_prompt=system_prompt,
                         tools=tools,
-                        render_options=render_options,
+                        render_options=effective_render_options,
                         request_overrides=request_overrides,
                         communication_context=communication_context.with_actor(
                             actor_type="llm_client",
