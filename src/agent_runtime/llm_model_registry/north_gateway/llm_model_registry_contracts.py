@@ -154,6 +154,7 @@ class LlmExecutionPolicySaveRequest:
     enabled: bool = True
     unsupported_input_modality_strategy: str = UNSUPPORTED_INPUT_MODALITY_STRATEGY_DEGRADE
     candidates: tuple[LlmExecutionPolicyCandidate, ...] = field(default_factory=tuple)
+    enable_openai_responses_compact: bool = False
 
     def to_policy(self) -> LlmExecutionPolicy:
         return LlmExecutionPolicy(
@@ -164,6 +165,7 @@ class LlmExecutionPolicySaveRequest:
             enabled=self.enabled,
             unsupported_input_modality_strategy=self.unsupported_input_modality_strategy,
             candidates=self.candidates,
+            enable_openai_responses_compact=self.enable_openai_responses_compact,
         )
 
     @classmethod
@@ -176,6 +178,7 @@ class LlmExecutionPolicySaveRequest:
             enabled=policy.enabled,
             unsupported_input_modality_strategy=policy.unsupported_input_modality_strategy,
             candidates=policy.candidates,
+            enable_openai_responses_compact=policy.enable_openai_responses_compact,
         )
 
 

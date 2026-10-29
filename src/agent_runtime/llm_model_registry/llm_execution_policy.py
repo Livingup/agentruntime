@@ -58,6 +58,7 @@ class LlmExecutionPolicy:
     enabled: bool = True
     unsupported_input_modality_strategy: str = UNSUPPORTED_INPUT_MODALITY_STRATEGY_DEGRADE
     candidates: tuple[LlmExecutionPolicyCandidate, ...] = field(default_factory=tuple)
+    enable_openai_responses_compact: bool = False
 
     def __post_init__(self) -> None:
         validate_registry_id(self.policy_group_id, "policy_group_id")
@@ -87,6 +88,7 @@ class LlmExecutionPolicy:
             "enabled": self.enabled,
             "unsupported_input_modality_strategy": self.unsupported_input_modality_strategy,
             "candidates": [item.to_dict() for item in self.candidates],
+            "enable_openai_responses_compact": bool(self.enable_openai_responses_compact),
         }
         if self.name is not None:
             data["name"] = self.name
@@ -116,7 +118,7 @@ class LlmExecutionPolicy:
                 LlmExecutionPolicyCandidate.from_dict(_require_dict(item, "execution_policy.candidates 元素"))
                 for item in candidate_items
             ),
-        )
+            enable_openai_responses_compact=bool(data.get("enable_openai_responses_compact", False)),        )
 
 
 def _require_dict(value: Any, field_name: str) -> dict[str, Any]:

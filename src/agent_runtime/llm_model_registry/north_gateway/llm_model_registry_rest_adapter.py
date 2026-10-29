@@ -123,6 +123,7 @@ class LlmProviderModelBindingBody(BaseModel):
     api_base_url: str | None = None
     custom_headers: dict[str, str] = Field(default_factory=dict)
     api_keys: list[LlmApiKeyBody] = Field(default_factory=list)
+    support_openai_responses_compact: bool = False
 
 
 class LlmProviderBody(BaseModel):
@@ -135,6 +136,7 @@ class LlmProviderBody(BaseModel):
     api_base_url: str
     custom_headers: dict[str, str] = Field(default_factory=dict)
     api_keys: list[LlmApiKeyBody] = Field(default_factory=list)
+    support_openai_responses_compact: bool = False
     retry: LlmRetryPolicyBody = Field(default_factory=LlmRetryPolicyBody)
     models: list[LlmProviderModelBindingBody] = Field(default_factory=list)
 
@@ -146,6 +148,7 @@ class LlmProviderPatchBody(BaseModel):
     api_base_url: str | None = None
     custom_headers: dict[str, str] | None = None
     api_keys: list[LlmApiKeyBody] | None = None
+    support_openai_responses_compact: bool | None = None
     retry: LlmRetryPolicyBody | None = None
 
 
@@ -161,6 +164,7 @@ class LlmProviderModelBindingPatchBody(BaseModel):
     api_base_url: str | None = None
     custom_headers: dict[str, str] | None = None
     api_keys: list[LlmApiKeyBody] | None = None
+    support_openai_responses_compact: bool | None = None
 
 
 class ReorderIdsBody(BaseModel):
@@ -199,6 +203,7 @@ class LlmExecutionPolicyBody(BaseModel):
     enabled: bool = True
     unsupported_input_modality_strategy: str = UNSUPPORTED_INPUT_MODALITY_STRATEGY_DEGRADE
     candidates: list[LlmExecutionPolicyCandidateBody] = Field(default_factory=list)
+    enable_openai_responses_compact: bool = False
 
 
 class LlmExecutionPolicyPatchBody(BaseModel):
@@ -209,6 +214,7 @@ class LlmExecutionPolicyPatchBody(BaseModel):
     group: str | None = None
     enabled: bool | None = None
     unsupported_input_modality_strategy: str | None = None
+    enable_openai_responses_compact: bool | None = None
 
 
 class LlmExecutionPolicyCandidatePatchBody(BaseModel):
@@ -227,6 +233,7 @@ class LlmExecutionPolicyResponse(BaseModel):
     enabled: bool = True
     unsupported_input_modality_strategy: str = UNSUPPORTED_INPUT_MODALITY_STRATEGY_DEGRADE
     candidates: list[dict[str, Any]] = Field(default_factory=list)
+    enable_openai_responses_compact: bool = False
 
 
 class ResolvedLlmExecutionPolicyResponse(BaseModel):
@@ -235,6 +242,7 @@ class ResolvedLlmExecutionPolicyResponse(BaseModel):
     description: str | None = None
     unsupported_input_modality_strategy: str = UNSUPPORTED_INPUT_MODALITY_STRATEGY_DEGRADE
     candidates: list[dict[str, Any]] = Field(default_factory=list)
+    enable_openai_responses_compact: bool = False
 
 
 class ResolvedLlmProviderModelResponse(BaseModel):
@@ -259,6 +267,7 @@ class ResolvedLlmProviderModelResponse(BaseModel):
     supports_tool_calling: bool
     supports_structured_output: bool
     supported_input_modalities: list[str] = Field(default_factory=list)
+    support_openai_responses_compact: bool = False
 
 
 class LlmRegistryMetadataResponse(BaseModel):
@@ -1058,6 +1067,11 @@ def _patch_provider_binding(
             tuple(_body_to_api_key(item) for item in (body.api_keys or []))
             if "api_keys" in fields else current.api_keys
         ),
+        support_openai_responses_compact=(
+            body.support_openai_responses_compact
+            if "support_openai_responses_compact" in fields and body.support_openai_responses_compact is not None
+            else current.support_openai_responses_compact
+        ),
     )
 
 
@@ -1078,6 +1092,11 @@ def _patch_execution_policy_request(
             else current.unsupported_input_modality_strategy
         ),
         candidates=current.candidates,
+        enable_openai_responses_compact=(
+            body.enable_openai_responses_compact
+            if "enable_openai_responses_compact" in fields and body.enable_openai_responses_compact is not None
+            else current.enable_openai_responses_compact
+        ),
     )
 
 
@@ -1452,6 +1471,7 @@ def _body_to_execution_policy_request(
         enabled=body.enabled,
         unsupported_input_modality_strategy=body.unsupported_input_modality_strategy,
         candidates=tuple(_body_to_execution_policy_candidate(item) for item in body.candidates),
+        enable_openai_responses_compact=body.enable_openai_responses_compact,
     )
 
 
@@ -1494,4 +1514,5 @@ def _body_to_binding(body: LlmProviderModelBindingBody) -> LlmProviderModelBindi
         api_base_url=body.api_base_url,
         custom_headers=dict(body.custom_headers),
         api_keys=tuple(_body_to_api_key(item) for item in body.api_keys),
+        support_openai_responses_compact=body.support_openai_responses_compact,
     )

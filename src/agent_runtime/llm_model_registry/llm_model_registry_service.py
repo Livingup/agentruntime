@@ -92,6 +92,7 @@ class ResolvedLlmProviderModel:
 
     # 支持的输入模态。
     supported_input_modalities: tuple[str, ...]
+    support_openai_responses_compact: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """转换为对 CLI/REST 友好的字典结构。"""
@@ -115,6 +116,7 @@ class ResolvedLlmProviderModel:
             "supports_tool_calling": self.supports_tool_calling,
             "supports_structured_output": self.supports_structured_output,
             "supported_input_modalities": list(self.supported_input_modalities),
+            "support_openai_responses_compact": bool(self.support_openai_responses_compact),
         }
 
 
@@ -141,6 +143,7 @@ class ResolvedLlmExecutionPolicy:
     description: str | None
     unsupported_input_modality_strategy: str
     candidates: tuple[ResolvedLlmExecutionPolicyCandidate, ...]
+    enable_openai_responses_compact: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -149,6 +152,7 @@ class ResolvedLlmExecutionPolicy:
             "description": self.description,
             "unsupported_input_modality_strategy": self.unsupported_input_modality_strategy,
             "candidates": [item.to_dict() for item in self.candidates],
+            "enable_openai_responses_compact": bool(self.enable_openai_responses_compact),
         }
 
 
@@ -354,6 +358,7 @@ class LlmModelRegistryService:
             description=policy.description,
             unsupported_input_modality_strategy=policy.unsupported_input_modality_strategy,
             candidates=resolved_candidates,
+            enable_openai_responses_compact=bool(getattr(policy, "enable_openai_responses_compact", False)),
         )
 
     # ── 服务商模型接入项查询与解析 ────────────────────────────
@@ -425,6 +430,7 @@ class LlmModelRegistryService:
             supports_tool_calling=metadata.supports_tool_calling,
             supports_structured_output=metadata.supports_structured_output,
             supported_input_modalities=metadata.supported_input_modalities,
+            support_openai_responses_compact=bool(getattr(binding, "support_openai_responses_compact", False)),
         )
 
     def _validate_execution_policy_references(self, policy: LlmExecutionPolicy) -> None:
@@ -449,6 +455,25 @@ class LlmModelRegistryService:
             )
         if policy.enabled and not policy.enabled_candidates():
             raise ValueError("启用状态的 LLM 执行策略组至少需要一个启用候选项。")
+
+        existing_policy = self._repository.find_execution_policy_by_id(policy.policy_group_id)
+        if existing_policy is not None and existing_policy.enable_openai_responses_compact != policy.enable_openai_responses_compact:
+            raise ValueError("策略组的 enable_openai_responses_compact 开关在创建后不可修改。")
+
+        if policy.enable_openai_responses_compact:
+            unsupported_candidates: list[str] = []
+            for candidate in policy.candidates:
+                provider = self._repository.find_provider_by_id(candidate.provider_id)
+                binding = None
+                if provider is not None:
+                    binding = next((b for b in provider.models if b.id == candidate.model_binding_id), None)
+                if binding is None or not getattr(binding, "support_openai_responses_compact", False):
+                    unsupported_candidates.append(f"{candidate.provider_id}/{candidate.model_binding_id}")
+            if unsupported_candidates:
+                raise ValueError(
+                    "开启 OpenAI Responses 云端上下文压缩的策略组，只允许添加支持该特性的候选模型。以下候选不支持: "
+                    + ", ".join(unsupported_candidates)
+                )
 
     def _has_external_provider_model(self, provider_id: str, binding_id: str) -> bool:
         if self._external_provider_model_resolver is None:

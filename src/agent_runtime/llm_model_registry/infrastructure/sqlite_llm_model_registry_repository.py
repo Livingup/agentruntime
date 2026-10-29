@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS llm_provider_model_bindings (
     custom_request_params               TEXT,
     api_base_url                        TEXT,
     custom_headers_json                 TEXT NOT NULL,
+    support_openai_responses_compact    INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (provider_id, binding_id),
     UNIQUE (provider_id, position),
     FOREIGN KEY (provider_id) REFERENCES llm_provider_definitions(provider_id) ON DELETE CASCADE
@@ -99,7 +100,8 @@ CREATE TABLE IF NOT EXISTS llm_execution_policies (
     description                         TEXT,
     group_name                          TEXT NOT NULL,
     enabled                             INTEGER NOT NULL,
-    unsupported_input_modality_strategy TEXT NOT NULL
+    unsupported_input_modality_strategy TEXT NOT NULL,
+    enable_openai_responses_compact     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_llm_execution_policies_group ON llm_execution_policies(group_name);
 
@@ -286,8 +288,9 @@ class SqliteLlmModelRegistryRepository:
                         """
                         INSERT INTO llm_provider_model_bindings (
                             provider_id, binding_id, position, model_id, model_alias, api_format,
-                            tool_choice, thinking, custom_request_params, api_base_url, custom_headers_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            tool_choice, thinking, custom_request_params, api_base_url, custom_headers_json,
+                            support_openai_responses_compact
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             provider.provider_id,
@@ -301,6 +304,7 @@ class SqliteLlmModelRegistryRepository:
                             binding.custom_request_params,
                             binding.api_base_url,
                             _json_dumps(binding.custom_headers),
+                            _bool_to_int(binding.support_openai_responses_compact),
                         ),
                     )
                     conn.executemany(
@@ -343,7 +347,7 @@ class SqliteLlmModelRegistryRepository:
             rows = self._connection().execute(
                 """
                 SELECT policy_group_id, name, description, group_name, enabled,
-                       unsupported_input_modality_strategy
+                       unsupported_input_modality_strategy, enable_openai_responses_compact
                 FROM llm_execution_policies
                 ORDER BY policy_group_id ASC
                 """
@@ -356,7 +360,7 @@ class SqliteLlmModelRegistryRepository:
             row = self._connection().execute(
                 """
                 SELECT policy_group_id, name, description, group_name, enabled,
-                       unsupported_input_modality_strategy
+                       unsupported_input_modality_strategy, enable_openai_responses_compact
                 FROM llm_execution_policies
                 WHERE policy_group_id = ?
                 """,
@@ -373,14 +377,15 @@ class SqliteLlmModelRegistryRepository:
                     """
                     INSERT INTO llm_execution_policies (
                         policy_group_id, name, description, group_name, enabled,
-                        unsupported_input_modality_strategy
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        unsupported_input_modality_strategy, enable_openai_responses_compact
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(policy_group_id) DO UPDATE SET
                         name = excluded.name,
                         description = excluded.description,
                         group_name = excluded.group_name,
                         enabled = excluded.enabled,
-                        unsupported_input_modality_strategy = excluded.unsupported_input_modality_strategy
+                        unsupported_input_modality_strategy = excluded.unsupported_input_modality_strategy,
+                        enable_openai_responses_compact = excluded.enable_openai_responses_compact
                     """,
                     (
                         policy.policy_group_id,
@@ -389,6 +394,7 @@ class SqliteLlmModelRegistryRepository:
                         policy.group,
                         _bool_to_int(policy.enabled),
                         policy.unsupported_input_modality_strategy,
+                        _bool_to_int(policy.enable_openai_responses_compact),
                     ),
                 )
                 conn.execute(
@@ -490,7 +496,8 @@ class SqliteLlmModelRegistryRepository:
         binding_rows = self._connection().execute(
             """
             SELECT provider_id, binding_id, position, model_id, model_alias, api_format,
-                   tool_choice, thinking, custom_request_params, api_base_url, custom_headers_json
+                   tool_choice, thinking, custom_request_params, api_base_url, custom_headers_json,
+                   support_openai_responses_compact
             FROM llm_provider_model_bindings
             WHERE provider_id = ?
             ORDER BY position ASC
@@ -534,6 +541,7 @@ class SqliteLlmModelRegistryRepository:
             api_base_url=row[9],
             custom_headers=_json_loads_dict(row[10]),
             api_keys=api_keys,
+            support_openai_responses_compact=bool(row[11]) if len(row) > 11 and row[11] is not None else False,
         )
 
     def _row_to_execution_policy(self, row: tuple[Any, ...]) -> LlmExecutionPolicy:
@@ -566,6 +574,7 @@ class SqliteLlmModelRegistryRepository:
                 str(row[5]) if row[5] else UNSUPPORTED_INPUT_MODALITY_STRATEGY_DEGRADE
             ),
             candidates=candidates,
+            enable_openai_responses_compact=bool(row[6]) if len(row) > 6 and row[6] is not None else False,
         )
 
 
@@ -609,6 +618,26 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE llm_model_metadata "
             "ADD COLUMN source TEXT NOT NULL DEFAULT 'custom'"
+        )
+
+    binding_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(llm_provider_model_bindings)").fetchall()
+    }
+    if "support_openai_responses_compact" not in binding_cols:
+        conn.execute(
+            "ALTER TABLE llm_provider_model_bindings "
+            "ADD COLUMN support_openai_responses_compact INTEGER NOT NULL DEFAULT 0"
+        )
+
+    policy_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(llm_execution_policies)").fetchall()
+    }
+    if "enable_openai_responses_compact" not in policy_cols:
+        conn.execute(
+            "ALTER TABLE llm_execution_policies "
+            "ADD COLUMN enable_openai_responses_compact INTEGER NOT NULL DEFAULT 0"
         )
 
 

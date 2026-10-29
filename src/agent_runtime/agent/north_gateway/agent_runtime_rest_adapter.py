@@ -457,6 +457,29 @@ def create_agent_runtime_router(
                 body.llm_policy_group_id,
                 agent_definition_gateway,
             )
+            if instance.llm_policy_group_id and instance.llm_policy_group_id != body.llm_policy_group_id:
+                old_policy = llm_registry_gateway.resolve_execution_policy(instance.llm_policy_group_id)
+                if old_policy and getattr(old_policy, "enable_openai_responses_compact", False):
+                    new_policy = llm_registry_gateway.resolve_execution_policy(body.llm_policy_group_id)
+                    new_enabled = bool(new_policy and getattr(new_policy, "enable_openai_responses_compact", False))
+                    if not new_enabled:
+                        has_messages = False
+                        if instance.active_conversation_id and conversation_repository is not None:
+                            try:
+                                conv = conversation_repository.get(instance.active_conversation_id)
+                                if conv and len(conv.messages) > 0:
+                                    has_messages = True
+                            except Exception:
+                                pass
+                        if has_messages:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=(
+                                    "当前会话已存在消息，且当前使用的是已开启 OpenAI Responses 云端上下文压缩的策略组。"
+                                    "由于历史上下文中可能包含云端专有的压缩密文状态，不支持中途切换到未开启云端压缩的策略组。"
+                                    "请清空当前会话消息后再切换，或切换到同样开启了云端压缩的策略组。"
+                                ),
+                            )
             llm_selection = _resolve_llm_policy_group(
                 body.llm_policy_group_id,
                 llm_registry_gateway,

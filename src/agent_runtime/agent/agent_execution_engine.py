@@ -1669,7 +1669,7 @@ class AgentExecutionEngine:
                 phase="load_conversation",
             )
             conversation = await self._load_or_create_conversation(instance, request)
-            if self._focus_service is not None:
+            if self._focus_service is not None and not self._is_openai_responses_compact_enabled(instance):
                 self._focus_service.reconcile(conversation)
             self._record_execution_instance_event(
                 instance_id=instance.instance_id,
@@ -1764,11 +1764,19 @@ class AgentExecutionEngine:
                     },
                     expected_next="llm_frame_start",
                 )
-                if self._focus_service is not None:
+                is_openai_compact_enabled = self._is_openai_responses_compact_enabled(instance)
+                if self._focus_service is not None and not is_openai_compact_enabled:
                     self._focus_service.reconcile(conversation)
                     await self._focus_service.apply_ready_patches(conversation, communication_context)
                 instance = current_instance_after_drain
                 resolved_candidates, unsupported_modality_strategy = self._resolve_instance_llm_policy(instance)
+                if is_openai_compact_enabled and resolved_candidates:
+                    await self._maybe_trigger_openai_responses_compact(
+                        instance=instance,
+                        conversation=conversation,
+                        resolved_model=resolved_candidates[0],
+                        communication_context=communication_context,
+                    )
                 agent_definition = self._load_agent_definition(instance.agent_definition_id)
                 current_frame_id = self._begin_execution_loop_frame(
                     task=task,
@@ -2211,7 +2219,7 @@ class AgentExecutionEngine:
                 )
                 self._trace_recorder.record_tool_result(trace_path, tool_result_message)
                 loop_decision = _select_loop_decision(tool_results)
-                if self._focus_service is not None:
+                if self._focus_service is not None and not self._is_openai_responses_compact_enabled(instance):
                     await self._focus_service.on_batch_saved(conversation, communication_context)
                 self._record_execution_loop_step(
                     instance_id=instance.instance_id,
@@ -2749,6 +2757,93 @@ class AgentExecutionEngine:
             assistant_message=assistant_message,
             communication_stream_id=communication_context.stream_id,
         )
+
+    def _is_openai_responses_compact_enabled(self, instance: AgentInstance) -> bool:
+        if not instance.llm_policy_group_id:
+            return False
+        try:
+            policy = self._llm_registry_gateway.resolve_execution_policy(instance.llm_policy_group_id)
+            return bool(getattr(policy, "enable_openai_responses_compact", False))
+        except Exception:
+            return False
+
+    async def _maybe_trigger_openai_responses_compact(
+        self,
+        *,
+        instance: AgentInstance,
+        conversation: Any,
+        resolved_model: Any,
+        communication_context: RuntimeCommunicationContext,
+    ) -> None:
+        threshold = getattr(resolved_model, "compression_threshold", None)
+        if not threshold or threshold <= 0:
+            return
+
+        current_tokens = estimate_full_context_tokens(conversation)
+        if current_tokens < threshold:
+            return
+
+        from agent_runtime.agent.openai_responses_compactor import (
+            split_messages_for_openai_responses_compaction,
+            execute_openai_responses_compaction,
+        )
+
+        to_compress, preserved = split_messages_for_openai_responses_compaction(conversation.messages)
+        if not to_compress:
+            return
+
+        self._record_execution_instance_event(
+            instance_id=instance.instance_id,
+            stage="context.openai_compact.start",
+            status="started",
+            summary="上下文 Tokens 达到压缩阈值，触发 OpenAI Responses 原生云端流内压缩。",
+            details={
+                "current_tokens": current_tokens,
+                "compression_threshold": threshold,
+                "to_compress_count": len(to_compress),
+                "preserved_count": len(preserved),
+            },
+        )
+
+        resolver = getattr(self._llm_request_service, "_resource_resolver", None)
+        if resolver is None:
+            from agent_runtime.llm_client.llm_client_factory import _TextOnlyResourceResolver
+            resolver = _TextOnlyResourceResolver()
+
+        await execute_openai_responses_compaction(
+            to_compress_messages=to_compress,
+            preserved_messages=preserved,
+            resolved_model=resolved_model,
+            conversation=conversation,
+            resource_resolver=resolver,
+        )
+
+        self._conversation_repository.save(conversation)
+
+        self._record_execution_instance_event(
+            instance_id=instance.instance_id,
+            stage="context.openai_compact.complete",
+            status="completed",
+            summary="OpenAI Responses 原生云端上下文压缩完成并成功持久化重装。",
+            details={
+                "reloaded_message_count": len(conversation.messages),
+                "reloaded_tokens": (conversation.state.last_context_usage or {}).get("context_window_used_tokens"),
+            },
+        )
+
+        try:
+            await self._event_publisher.publish(
+                communication_context,
+                "context.compacted",
+                {
+                    "conversation_id": conversation.id,
+                    "message_count": len(conversation.messages),
+                    "tokens": (conversation.state.last_context_usage or {}).get("context_window_used_tokens"),
+                },
+                source="agent_execution_engine",
+            )
+        except Exception as e:
+            logger.warning("发布 context.compacted 事件失败: %s", e)
 
     def _load_agent_definition(self, agent_definition_id: str) -> AgentDefinition:
         """加载并校验 Agent 静态定义。"""

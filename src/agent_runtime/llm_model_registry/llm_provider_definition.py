@@ -154,6 +154,9 @@ class LlmProviderModelBinding:
     # 模型接入项专属 API Keys；非空时覆盖服务商默认 api_keys。
     api_keys: tuple[LlmApiKey, ...] = field(default_factory=tuple)
 
+    # 是否支持 OpenAI Responses 云端上下文压缩（通过 compaction_trigger 流内标记触发）
+    support_openai_responses_compact: bool = False
+
     def __post_init__(self) -> None:
         """实体创建时校验服务商模型接入项业务规则。"""
         validate_registry_id(self.id, "provider_model.id")
@@ -161,6 +164,8 @@ class LlmProviderModelBinding:
         if not self.model_alias or not self.model_alias.strip():
             raise ValueError("provider_model.model_alias 不能为空。")
         validate_api_format(self.api_format)
+        if self.support_openai_responses_compact and self.api_format != "openai_responses":
+            raise ValueError("只有 API 协议为 openai_responses 时才允许支持 OpenAI Responses 云端上下文压缩。")
         validate_json_string(self.tool_choice, "tool_choice")
         validate_json_string(self.thinking, "thinking")
         validate_json_string(self.custom_request_params, "custom_request_params")
@@ -192,6 +197,7 @@ class LlmProviderModelBinding:
             data["custom_headers"] = dict(self.custom_headers)
         if self.api_keys:
             data["api_keys"] = [item.to_dict() for item in self.api_keys]
+        data["support_openai_responses_compact"] = bool(self.support_openai_responses_compact)
         return data
 
     @classmethod
@@ -212,6 +218,7 @@ class LlmProviderModelBinding:
                 for item in data.get("api_keys", []) or []
                 if isinstance(item, dict)
             ),
+            support_openai_responses_compact=bool(data.get("support_openai_responses_compact", False)),
         )
 
 

@@ -65,6 +65,7 @@ _OPENAI_REPLAYABLE_OUTPUT_ITEM_TYPES = frozenset({
     "reasoning",
     "message",
     "function_call",
+    "compaction",
 })
 
 OPENAI_HOSTED_TOOL_TYPES: frozenset[str] = frozenset({
@@ -187,6 +188,10 @@ class OpenAIAdapter:
                         input=parsed_input,
                         tool_use_id=item.get("call_id") or item.get("id"),
                     )
+                )
+            elif item_type == "compaction":
+                content.append(
+                    TextPart(text="[OpenAI Responses 云端上下文压缩快照]")
                 )
 
         return UniMessage(
