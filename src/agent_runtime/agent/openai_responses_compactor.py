@@ -146,6 +146,8 @@ async def execute_openai_responses_compaction(
     headers = {"Content-Type": "application/json"}
     for k, v in resolved_model.custom_headers.items():
         headers[k] = str(v)
+    if not any(k.lower() == "x-relay-session-id" for k in headers):
+        headers["x-relay-session-id"] = conversation.id
     if resolved_model.api_keys:
         headers["Authorization"] = f"Bearer {resolved_model.api_keys[0]}"
 
