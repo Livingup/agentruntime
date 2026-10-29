@@ -2810,13 +2810,24 @@ class AgentExecutionEngine:
             },
         )
 
-        await execute_openai_responses_compaction(
-            to_compress_messages=to_compress,
-            preserved_messages=preserved,
-            resolved_model=resolved_model,
-            conversation=conversation,
-            llm_request_service=self._llm_request_service,
-        )
+        try:
+            await execute_openai_responses_compaction(
+                to_compress_messages=to_compress,
+                preserved_messages=preserved,
+                resolved_model=resolved_model,
+                conversation=conversation,
+                llm_request_service=self._llm_request_service,
+            )
+        except Exception as exc:
+            logger.warning("OpenAI Responses 云端上下文压缩失败，降级为保持当前上下文继续执行: %s", exc)
+            self._record_execution_instance_event(
+                instance_id=instance.instance_id,
+                stage="context.openai_compact.failed",
+                status="failed",
+                summary=f"OpenAI Responses 云端压缩失败，已自动降级跳过压缩继续执行: {exc}",
+                details={"error": str(exc)},
+            )
+            return
 
         self._conversation_repository.save(conversation)
 
