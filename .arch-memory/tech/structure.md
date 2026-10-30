@@ -74,7 +74,7 @@ src/agent_runtime/conversation_message/message/normalization.py [conversation_me
 src/agent_runtime/conversation_message/message/tool_pairing.py  [conversation_message·轮次配对与跨协议调用引用映射]
 src/agent_runtime/conversation_message/south_gateway/resource_resolver/media_ingestion.py [conversation_message·外部媒体转资源引用]
 src/agent_runtime/conversation_message/message/message_codec.py [公共·消息序列化]
-src/agent_runtime/conversation_message/message/context_token_estimator.py [公共·全量上下文估算]
+src/agent_runtime/conversation_message/message/context_token_estimator.py [conversation_message·上下文 Token 估算与 tiktoken 分词]
 src/agent_runtime/llm_client/request_definitions.py             CONVERSATION_MESSAGE-01 [llm·请求与重试的当前定义装配]
 src/agent_runtime/llm_client/llm_request_service.py              [llm·上游调用与显式响应采纳]
 src/agent_runtime/llm_client/pythonsdk_bridge/                 [llm·外部多协议 SDK 适配桥接与生命周期事件转换]
