@@ -42,6 +42,29 @@ def test_split_messages_normal():
     assert preserved[0].TYPE == ROLE_ASSISTANT
 
 
+def test_split_messages_limits_to_10_llm_requests():
+    # 构造包含 15 轮问答的消息列表（15 个 assistant 消息），每轮 10 tokens，总量远低于 30k
+    msgs = []
+    for i in range(1, 16):
+        msgs.append(UserMessage(message_id=f"u_{i}", content=[TextPart(text=f"question {i}")]))
+        msgs.append(AssistantMessage(message_id=f"a_{i}", content=[TextPart(text=f"answer {i}")], source_provider="openai_responses"))
+
+    to_compress, preserved = split_messages_for_openai_responses_compaction(msgs)
+
+    # 1. preserved 切片中的 assistant 数量必须严格等于 10
+    preserved_assistants = [m for m in preserved if m.TYPE == ROLE_ASSISTANT]
+    assert len(preserved_assistants) == 10
+    # 2. 保留的必须是尾部的 10 次 LLM 请求（即 a_6 到 a_15）
+    assert [m.message_id for m in preserved_assistants] == [f"a_{i}" for i in range(6, 16)]
+    # 3. preserved 首条消息必须是 assistant (即 a_6)
+    assert preserved[0].TYPE == ROLE_ASSISTANT
+    assert preserved[0].message_id == "a_6"
+    # 4. to_compress 包含前 5 轮问答
+    to_compress_assistants = [m for m in to_compress if m.TYPE == ROLE_ASSISTANT]
+    assert len(to_compress_assistants) == 5
+    assert [m.message_id for m in to_compress_assistants] == [f"a_{i}" for i in range(1, 6)]
+
+
 def test_split_messages_last_assistant_exceeds_threshold():
     # 最后一条 assistant 连带其内容极其庞大，超过 max_preserved_tokens (30k)
     huge_text = "word " * 40_000  # 约 40k tokens，超过 30k 阈值

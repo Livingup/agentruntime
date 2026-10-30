@@ -4,6 +4,7 @@
 实现无状态云端上下文压缩，包括：
 1. 倒序寻界切分算法：
    - 末尾保留不超过 30,000 tokens 的有效最近上下文；
+   - 保留的尾部 30k 区间中不能超过 10 次 LLM 请求（若超过则断点选择保留尾部的 10 次 LLM 请求）；
    - 保留切片的第一条消息必须是 assistant 消息；
    - 若末尾单一 assistant 连带其 tool 结果即超过 30k，直接全量送去压缩（保留切片为空）。
 2. 云端压缩执行与重装：
@@ -46,25 +47,29 @@ from agent_runtime.llm_model_registry.llm_model_registry_service import (
 logger = logging.getLogger(__name__)
 
 MAX_PRESERVED_TOKENS: int = 30_000
+MAX_PRESERVED_LLM_REQUESTS: int = 10
 
 
 def split_messages_for_openai_responses_compaction(
     messages: Sequence[Message],
     max_preserved_tokens: int = MAX_PRESERVED_TOKENS,
+    max_preserved_llm_requests: int = MAX_PRESERVED_LLM_REQUESTS,
 ) -> tuple[list[Message], list[Message]]:
     """倒序寻界切分会话消息。
 
     切分规则：
     1. 保留切片 preserved_messages 的总估算 token 必须 <= max_preserved_tokens (默认 30k)。
-    2. 保留切片如果不为空，其第一条消息（即断点后的首条消息）必须是 assistant 消息。
-    3. 特殊边界规则：如果最后一条 assistant 消息连带其对应的工具执行结果（tool outputs）本身就已经超过了
+    2. 保留切片中的 LLM 请求次数（assistant 消息数）不能超过 max_preserved_llm_requests (默认 10 次)。
+       如果尾部 30k 范围内存在超过 10 次 LLM 请求，则断点选择保留尾部最新的 10 次 LLM 请求。
+    3. 保留切片如果不为空，其第一条消息（即断点后的首条消息）必须是 assistant 消息。
+    4. 特殊边界规则：如果最后一条 assistant 消息连带其对应的工具执行结果（tool outputs）本身就已经超过了
        max_preserved_tokens，直接将全量历史消息送去压缩（保留切片为空），绝不强行保留超额轮次。
 
     返回: (to_compress_messages, preserved_messages)
     """
     msg_list = list(messages)
-    if not msg_list:
-        return [], []
+    if not msg_list or max_preserved_llm_requests <= 0:
+        return msg_list, []
 
     msg_tokens = [_estimate_message_tokens(m) for m in msg_list]
 
@@ -81,8 +86,12 @@ def split_messages_for_openai_responses_compaction(
     if last_assistant_suffix_tokens > max_preserved_tokens:
         return msg_list, []
 
+    # 候选 assistant 消息：从最后一条 assistant 往前最多寻找 max_preserved_llm_requests 条
+    # 例如如果有 15 条 assistant，仅考虑后 10 条（assistant_indices[-10:]），绝不超过 10 次 LLM 请求
+    candidate_assistant_indices = assistant_indices[-max_preserved_llm_requests:]
+
     best_cut_idx = last_assistant_idx
-    for idx in reversed(assistant_indices[:-1]):
+    for idx in reversed(candidate_assistant_indices[:-1]):
         suffix_tokens = sum(msg_tokens[idx:])
         if suffix_tokens <= max_preserved_tokens:
             best_cut_idx = idx

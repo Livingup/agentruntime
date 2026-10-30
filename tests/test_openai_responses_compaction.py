@@ -113,6 +113,39 @@ def test_split_last_turn_exceeds_30k_compresses_all():
 from fastapi import HTTPException
 
 
+def test_split_caps_at_max_10_llm_requests():
+    # 构造 14 次 LLM 交互，每轮 500 tokens，总量 7,000 tokens <= 30k
+    # 规则：30k 区间内最多保留 10 次 LLM 请求
+    msgs = []
+    for i in range(1, 15):
+        msgs.append(_make_msg("user", 50, f"u_{i}"))
+        msgs.append(_make_msg("assistant", 500, f"a_{i}"))
+
+    to_compress, preserved = split_messages_for_openai_responses_compaction(msgs)
+
+    preserved_assistants = [m for m in preserved if m.TYPE == ROLE_ASSISTANT]
+    assert len(preserved_assistants) == 10
+    assert [m.message_id for m in preserved_assistants] == [f"a_{i}" for i in range(5, 15)]
+    assert preserved[0].message_id == "a_5"
+
+
+def test_split_token_limit_takes_precedence_when_tokens_exceed_30k():
+    # 构造 10 次 LLM 请求，但每次请求及其工具结果很大（每轮约 4,500 tokens，10 轮 = 45k tokens > 30k）
+    # 此时受限于 30k token 预算，保留的 LLM 请求数应少于 10 次
+    msgs = []
+    for i in range(1, 11):
+        msgs.append(_make_msg("user", 50, f"u_{i}"))
+        msgs.append(_make_msg("assistant", 4_500, f"a_{i}"))
+
+    to_compress, preserved = split_messages_for_openai_responses_compaction(msgs, max_preserved_tokens=30_000)
+
+    preserved_assistants = [m for m in preserved if m.TYPE == ROLE_ASSISTANT]
+    # 每轮 4550 tokens，30k 预算最多容纳 6 轮（~27.3k tokens <= 30k，7 轮为 ~31.8k > 30k）
+    assert len(preserved_assistants) == 6
+    assert [m.message_id for m in preserved_assistants] == [f"a_{i}" for i in range(5, 11)]
+    assert preserved[0].message_id == "a_5"
+
+
 def test_switch_policy_interception_logic():
     # 模拟 switch_agent_instance_llm_policy 中的拦截逻辑
     mock_llm_registry = MagicMock()
