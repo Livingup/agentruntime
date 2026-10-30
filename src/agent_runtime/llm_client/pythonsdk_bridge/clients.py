@@ -557,20 +557,46 @@ class PythonSdkOpenAIResponsesClient:
         params = dict(request_params)
         params.pop("stream", None)
         params.pop("store", None)
+        params.pop("previous_response_id", None)
 
+        merged_include = list(rendered_messages.include) if rendered_messages.include else []
+        param_include = params.pop("include", None)
+        if param_include:
+            if isinstance(param_include, str):
+                param_include = [param_include]
+            for inc in param_include:
+                if inc not in merged_include:
+                    merged_include.append(inc)
         include_items = _ensure_include_item(
-            params.pop("include", None),
+            merged_include,
             "reasoning.encrypted_content",
         )
+
+        cache_options = copy.deepcopy(rendered_messages.prompt_cache_options)
+        if "prompt_cache_options" in params:
+            requested_cache_options = params.pop("prompt_cache_options")
+            if requested_cache_options is None:
+                cache_options = None
+            elif isinstance(requested_cache_options, dict):
+                cache_options = {
+                    **(cache_options or {}),
+                    **copy.deepcopy(requested_cache_options),
+                }
+            else:
+                raise TypeError("prompt_cache_options 必须是对象或 None。")
+
+        parallel_tool_calls = params.pop("parallel_tool_calls", True) if tools else None
 
         sdk_req = OpenAIResponsesRequest(
             model=resolved_model.model_alias,
             input=rendered_messages.input,
             instructions=system_prompt,
-            tools=rendered_messages.tools or list(tools) or None,
+            tools=list(tools) if tools else None,
+            parallel_tool_calls=parallel_tool_calls,
             store=False,
             include=include_items,
-            prompt_cache_key=rendered_messages.prompt_cache_breakpoint,
+            prompt_cache_key=rendered_messages.prompt_cache_key or None,
+            prompt_cache_options=cache_options,
             max_output_tokens=params.pop("max_output_tokens", resolved_model.max_output_tokens),
             extra_fields=params,
         )

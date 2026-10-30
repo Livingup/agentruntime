@@ -212,3 +212,64 @@ async def test_consume_sdk_stream_event_mapping():
     assert "llm.response.stream.completed" in event_types
     assert usage.input_tokens == 10
     assert usage.output_tokens == 20
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_client_request_construction(monkeypatch):
+    from unittest.mock import AsyncMock
+    from agent_runtime.conversation_message.message.openai_protocol import OpenAIRenderResult
+    from agent_runtime.llm_model_registry.llm_model_registry_service import ResolvedLlmProviderModel
+    from pythonsdk import OpenAIResponsesRequest
+
+    client = PythonSdkOpenAIResponsesClient()
+    captured_req = []
+
+    async def fake_consume(sdk_client, sdk_req, **kwargs):
+        captured_req.append(sdk_req)
+        return [{"role": "assistant", "content": "test output"}], None
+
+    monkeypatch.setattr("agent_runtime.llm_client.pythonsdk_bridge.clients._consume_sdk_stream", fake_consume)
+
+    resolved_model = MagicMock()
+    resolved_model.provider_id = "openai-provider"
+    resolved_model.binding_id = "openai-binding"
+    resolved_model.model_id = "gpt-6-astra"
+    resolved_model.model_alias = "gpt-6-astra"
+    resolved_model.api_base_url = "https://api.openai.com/v1"
+    resolved_model.api_format = API_FORMAT_OPENAI_RESPONSES
+    resolved_model.max_output_tokens = 4096
+    resolved_model.custom_headers = {"X-Test": "Val"}
+
+    rendered_messages = OpenAIRenderResult(
+        input=[{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+        prompt_cache_key="cache_k_123",
+        prompt_cache_options={"mode": "explicit", "ttl": "30m"},
+        include=["reasoning.encrypted_content"],
+    )
+
+    tools = (
+        {"type": "function", "name": "test_tool", "description": "test", "parameters": {}},
+    )
+
+    res = await client.request(
+        resolved_model=resolved_model,
+        rendered_messages=rendered_messages,
+        system_prompt="system instructions",
+        tools=tools,
+        request_params={"temperature": 0.7, "include": ["web_search_call.results"]},
+        api_key="sk-test",
+    )
+
+    assert len(captured_req) == 1
+    req: OpenAIResponsesRequest = captured_req[0]
+    assert req.model == "gpt-6-astra"
+    assert req.instructions == "system instructions"
+    assert req.tools == list(tools)
+    assert req.parallel_tool_calls is True
+    assert req.prompt_cache_key == "cache_k_123"
+    assert req.prompt_cache_options == {"mode": "explicit", "ttl": "30m"}
+    assert "reasoning.encrypted_content" in req.include
+    assert "web_search_call.results" in req.include
+    assert req.extra_fields.get("temperature") == 0.7
+    assert res["output"] == [{"role": "assistant", "content": "test output"}]
+
