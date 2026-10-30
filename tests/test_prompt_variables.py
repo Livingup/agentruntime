@@ -18,10 +18,10 @@ from agent_runtime.prompt_template.prompt_variables import (
 def test_builtin_prompt_variables_count_and_fields() -> None:
     """验证预置变量总数与字段完整性。"""
     variables = get_builtin_prompt_variables()
-    assert len(variables) == 20
+    assert len(variables) == 21
 
     metadata_list = list_builtin_prompt_variables()
-    assert len(metadata_list) == 20
+    assert len(metadata_list) == 21
 
     names = {v.name for v in variables}
     assert "agent_instance_id" in names
@@ -38,6 +38,7 @@ def test_builtin_prompt_variables_count_and_fields() -> None:
     assert "frontend_channel" in names
     assert "supported_text_formats" in names
     assert "preferred_text_format" in names
+    assert "NOTE_SNAPSHOT_JSON" in names
 
     # 验证每一个变量都包含占位符、名称、含义说明与取值逻辑说明字段
     for item in metadata_list:
