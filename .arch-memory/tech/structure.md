@@ -59,8 +59,8 @@ src/agent_runtime/communication/north_gateway/communication_rest_adapter.py COMM
 src/agent_runtime/runtime_network_monitor.py                   [公共·认证失败诊断采样]
 src/agent_runtime/logging_setup.py                             TECH-02
 src/agent_runtime/subprocess_utils.py                          TECH-03
-src/agent_runtime/agent/agent_execution_engine.py              FOCUS_CONTEXT-02 FOCUS_CONTEXT-06 AGENT_EXECUTION-13 [focus_context·reconcile、写回、focus/resolve 拦截与 problem_id 引用校验的调用时机；agent_execution·跳过内脑与触发云端压缩]
-src/agent_runtime/agent/openai_responses_compactor.py          AGENT_EXECUTION-13 [agent_execution·倒序寻界切分与云端流内压缩重装]
+src/agent_runtime/agent/agent_execution_engine.py              FOCUS_CONTEXT-02 FOCUS_CONTEXT-06 AGENT_EXECUTION-13 AGENT_EXECUTION-14 AGENT_EXECUTION-15 [focus_context·reconcile、写回、focus/resolve 拦截与 problem_id 引用校验的调用时机；agent_execution·跳过内脑、触发云端压缩、全局压缩策略组解耦与统一下发 task_id prompt_cache_key]
+src/agent_runtime/agent/openai_responses_compactor.py          AGENT_EXECUTION-13 AGENT_EXECUTION-14 AGENT_EXECUTION-15 [agent_execution·倒序寻界切分、多候选流内压缩重装、时间线事件广播与透传 task_id cache_key]
 src/agent_runtime/agent/north_gateway/agent_runtime_rest_adapter.py AGENT_EXECUTION-12 [agent_execution·切换策略云端压缩前置安全校验]
 src/agent_runtime/llm_model_registry/llm_model_registry_service.py LLM-10 LLM-11 LLM-12 [llm·策略组不可变性与云端压缩候选模型校验]
 src/agent_runtime/agent/tool_dispatch/tool_dispatcher.py       [focus_context·业务侧过滤与拦截内脑工具]
@@ -74,15 +74,15 @@ src/agent_runtime/focus_context/focus_tools.py                 [focus_context·f
 src/agent_runtime/focus_context/retention_policy.py            FOCUS_CONTEXT-07
 src/agent_runtime/focus_context/unit_slicer.py                 FOCUS_CONTEXT-04 FOCUS_CONTEXT-16 [focus_context·单元切分与归属；problem_units_until_resolve 唯一计算点]
 src/agent_runtime/focus_context/job_scheduler.py               FOCUS_CONTEXT-05 FOCUS_CONTEXT-10
-src/agent_runtime/focus_context/inner_brain_runner.py          FOCUS_CONTEXT-08 FOCUS_CONTEXT-14
+src/agent_runtime/focus_context/inner_brain_runner.py          FOCUS_CONTEXT-08 FOCUS_CONTEXT-14 AGENT_EXECUTION-15 [focus_context·编辑循环；agent_execution·透传 job.task_id 作为 prompt_cache_key]
 src/agent_runtime/focus_context/draft_editor.py                [focus_context·内脑草稿操作校验]
 src/agent_runtime/focus_context/patch_applier.py               FOCUS_CONTEXT-09 FOCUS_CONTEXT-11 FOCUS_CONTEXT-15
 src/agent_runtime/subagent/subagent_runtime.py                 FOCUS_CONTEXT-16 [focus_context·seed 时写 inherited_until_message_id]
 src/agent_runtime/focus_context/protocol_check.py              [focus_context·写回协议终检]
 src/agent_runtime/focus_context/inner_brain_tools.py           [focus_context·内脑专属工具]
 src/agent_runtime/focus_context/focus_context_factory.py       [focus_context·模块组合根]
-src/agent_runtime/context_compression/north_gateway/context_compression_rest_adapter.py [focus_context·/settings、/inner-brain-prompt]
-src/agent_runtime/context_compression/settings_repository.py   [focus_context·内脑模型设置存储]
+src/agent_runtime/context_compression/north_gateway/context_compression_rest_adapter.py AGENT_EXECUTION-14 [focus_context·/settings、/inner-brain-prompt；agent_execution·全局云端压缩策略组配置 REST 适配]
+src/agent_runtime/context_compression/settings_repository.py   AGENT_EXECUTION-14 [focus_context·内脑模型设置存储；agent_execution·全局云端压缩策略组持久化存储与迁移]
 src/agent_runtime/tool/local_tool_definition.py                TOOL-01 TOOL-02 TOOL-04
 src/agent_runtime/tool/local_tool_service.py                   TOOL-03 TOOL-04
 src/agent_runtime/tool/infrastructure/_pydantic_model_builder.py [tool·剔除 Runtime 注入参数]
