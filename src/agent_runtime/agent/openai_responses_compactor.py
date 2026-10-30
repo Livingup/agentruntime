@@ -3,9 +3,9 @@
 基于 OpenAI Responses 原生协议（POST /v1/responses + {"type": "compaction_trigger"}），
 实现无状态云端上下文压缩，包括：
 1. 倒序寻界切分算法：
-   - 末尾保留不超过 40,000 tokens 的有效最近上下文；
+   - 末尾保留不超过 30,000 tokens 的有效最近上下文；
    - 保留切片的第一条消息必须是 assistant 消息；
-   - 若末尾单一 assistant 连带其 tool 结果即超过 40k，直接全量送去压缩（保留切片为空）。
+   - 若末尾单一 assistant 连带其 tool 结果即超过 30k，直接全量送去压缩（保留切片为空）。
 2. 云端压缩执行与重装：
    - 支持独立全局配置的云端流内压缩策略组（多服务商候选、多 Key 轮换与重试）；
    - 在 input 尾部压入 compaction_trigger；
@@ -45,7 +45,7 @@ from agent_runtime.llm_model_registry.llm_model_registry_service import (
 
 logger = logging.getLogger(__name__)
 
-MAX_PRESERVED_TOKENS: int = 40_000
+MAX_PRESERVED_TOKENS: int = 30_000
 
 
 def split_messages_for_openai_responses_compaction(
@@ -55,7 +55,7 @@ def split_messages_for_openai_responses_compaction(
     """倒序寻界切分会话消息。
 
     切分规则：
-    1. 保留切片 preserved_messages 的总估算 token 必须 <= max_preserved_tokens (默认 40k)。
+    1. 保留切片 preserved_messages 的总估算 token 必须 <= max_preserved_tokens (默认 30k)。
     2. 保留切片如果不为空，其第一条消息（即断点后的首条消息）必须是 assistant 消息。
     3. 特殊边界规则：如果最后一条 assistant 消息连带其对应的工具执行结果（tool outputs）本身就已经超过了
        max_preserved_tokens，直接将全量历史消息送去压缩（保留切片为空），绝不强行保留超额轮次。

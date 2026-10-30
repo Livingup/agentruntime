@@ -43,13 +43,13 @@ def test_split_messages_normal():
 
 
 def test_split_messages_last_assistant_exceeds_threshold():
-    # 最后一条 assistant 连带其内容极其庞大，超过 max_preserved_tokens
-    huge_text = "x" * 200_000  # 远超 40k tokens
+    # 最后一条 assistant 连带其内容极其庞大，超过 max_preserved_tokens (30k)
+    huge_text = "word " * 40_000  # 约 40k tokens，超过 30k 阈值
     m1 = UserMessage(content=[TextPart(text='hello')])
     m2 = AssistantMessage(content=[TextPart(text=huge_text)], source_provider='openai_responses')
 
     to_compress, preserved = split_messages_for_openai_responses_compaction(
-        [m1, m2], max_preserved_tokens=40_000
+        [m1, m2], max_preserved_tokens=30_000
     )
     # 应直接全量送去压缩，preserved 为空
     assert preserved == []

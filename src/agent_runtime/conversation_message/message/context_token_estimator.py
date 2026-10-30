@@ -1,12 +1,15 @@
-"""Context usage estimates for display (not a compression trigger)."""
+"""Context usage estimates using tiktoken o200k_base with heuristic fallback."""
 from __future__ import annotations
 import json
 from dataclasses import asdict, is_dataclass
 from typing import Any
-from .models import Conversation, Message, TextPart, ThinkingPart, ImagePart, PdfPart, AudioPart, VideoPart, ToolUsePart, ToolResultPart, HostedToolPart, message_parts
+from .models import (
+    Conversation, Message, TextPart, ThinkingPart, ImagePart, PdfPart,
+    AudioPart, VideoPart, ToolUsePart, ToolResultPart, HostedToolPart, message_parts,
+)
 import math
 
-# Display-only heuristics; providers/model tokenization can differ substantially.
+# Display and compaction token heuristics;
 _AUDIO_TOKENS_PER_SECOND = 25
 _VIDEO_TOKENS_PER_SECOND = 200
 from .json_value import thaw_json
@@ -14,6 +17,13 @@ _CHARS_PER_TOKEN = 4
 _MESSAGE_OVERHEAD_TOKENS = 4
 _PART_OVERHEAD_TOKENS = 2
 _RESOURCE_REFERENCE_TOKENS = 16
+
+try:
+    import tiktoken
+    _TIKTOKEN_ENCODING = tiktoken.get_encoding("o200k_base")
+except Exception:
+    _TIKTOKEN_ENCODING = None
+
 
 def estimate_full_context_tokens(
     conversation: Conversation,
@@ -75,6 +85,8 @@ def _estimate_part_tokens(part: object) -> int:
 
 def _estimate_tool_result_output_tokens(output: Any) -> int:
     return sum(_estimate_part_tokens(part) for part in output)
+
+
 def _estimate_value_tokens(value: Any) -> int:
     if value is None:
         return 0
@@ -90,6 +102,17 @@ def _estimate_value_tokens(value: Any) -> int:
 def _estimate_text_tokens(text: str) -> int:
     if not text:
         return 0
+    if _TIKTOKEN_ENCODING is not None:
+        try:
+            chunk_size = 4096
+            if len(text) <= chunk_size:
+                return max(1, len(_TIKTOKEN_ENCODING.encode(text, disallowed_special=())))
+            total = 0
+            for i in range(0, len(text), chunk_size):
+                total += len(_TIKTOKEN_ENCODING.encode(text[i:i + chunk_size], disallowed_special=()))
+            return max(1, total)
+        except Exception:
+            pass
     return max(1, (len(text) + _CHARS_PER_TOKEN - 1) // _CHARS_PER_TOKEN)
 
 
