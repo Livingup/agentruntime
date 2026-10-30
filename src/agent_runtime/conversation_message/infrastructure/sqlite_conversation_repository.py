@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS conversation_state (
  conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
  providers TEXT NOT NULL, vendors TEXT NOT NULL, modalities TEXT NOT NULL,
  image_count INTEGER NOT NULL, pdf_page_count INTEGER NOT NULL,
- audio_duration_seconds REAL NOT NULL, video_duration_seconds REAL NOT NULL,
+ audio_duration_seconds REAL NOT NULL DEFAULT 0, video_duration_seconds REAL NOT NULL DEFAULT 0,
  last_context_usage TEXT, focus_state TEXT
  );
 CREATE TABLE IF NOT EXISTS provider_state (
@@ -57,7 +57,61 @@ class SqliteConversationRepository:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
+        self._migrate_schema()
         self._conn.commit()
+
+    def _migrate_schema(self) -> None:
+        state_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(conversation_state)").fetchall()
+        }
+        if state_cols:
+            if "audio_duration_seconds" not in state_cols:
+                self._conn.execute(
+                    "ALTER TABLE conversation_state ADD COLUMN audio_duration_seconds REAL NOT NULL DEFAULT 0"
+                )
+            if "video_duration_seconds" not in state_cols:
+                self._conn.execute(
+                    "ALTER TABLE conversation_state ADD COLUMN video_duration_seconds REAL NOT NULL DEFAULT 0"
+                )
+            if "last_context_usage" not in state_cols:
+                self._conn.execute("ALTER TABLE conversation_state ADD COLUMN last_context_usage TEXT")
+            if "focus_state" not in state_cols:
+                self._conn.execute("ALTER TABLE conversation_state ADD COLUMN focus_state TEXT")
+
+        config_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(conversation_configuration)").fetchall()
+        }
+        if config_cols:
+            if "general_system_prompt_template_id" not in config_cols:
+                self._conn.execute(
+                    "ALTER TABLE conversation_configuration ADD COLUMN general_system_prompt_template_id TEXT NOT NULL DEFAULT 'default'"
+                )
+            if "tool_ids" not in config_cols:
+                self._conn.execute(
+                    "ALTER TABLE conversation_configuration ADD COLUMN tool_ids TEXT NOT NULL DEFAULT '[]'"
+                )
+
+        pending_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(pending_tool_results)").fetchall()
+        }
+        if pending_cols:
+            if "tool_use_id" not in pending_cols:
+                if "tool_use_ref" in pending_cols:
+                    try:
+                        self._conn.execute(
+                            "ALTER TABLE pending_tool_results RENAME COLUMN tool_use_ref TO tool_use_id"
+                        )
+                    except Exception:
+                        self._conn.execute(
+                            "ALTER TABLE pending_tool_results ADD COLUMN tool_use_id TEXT"
+                        )
+                else:
+                    self._conn.execute(
+                        "ALTER TABLE pending_tool_results ADD COLUMN tool_use_id TEXT"
+                    )
 
     def close(self) -> None:
         with self._lock:
@@ -93,18 +147,24 @@ class SqliteConversationRepository:
                 "video_duration_seconds,last_context_usage,focus_state FROM conversation_state WHERE conversation_id=?",
                 (conversation_id,),
             ).fetchone()
-            values = dict(row)
-            for key in ("providers", "vendors", "modalities", "last_context_usage", "focus_state"):
-                values[key] = json.loads(values[key]) if values[key] is not None else None
+            if row is None:
+                state = ConversationState()
+            else:
+                values = dict(row)
+                for key in ("providers", "vendors", "modalities", "last_context_usage", "focus_state"):
+                    values[key] = json.loads(values[key]) if values.get(key) is not None else None
+                state = ConversationState(**values)
             providers = self._conn.execute(
                 "SELECT provider,state FROM provider_state WHERE conversation_id=?", (conversation_id,),
             ).fetchall()
+            template_id = (config["general_system_prompt_template_id"] if config else None) or "default"
+            tool_ids_raw = (config["tool_ids"] if config else None) or "[]"
             return Conversation(
                 id=conversation_id,
-                general_system_prompt_template_id=config["general_system_prompt_template_id"],
-                tool_ids=tuple(json.loads(config["tool_ids"])),
+                general_system_prompt_template_id=template_id,
+                tool_ids=tuple(json.loads(tool_ids_raw)),
                 messages=self._read_messages_file(task_id, conversation_id),
-                state=ConversationState(**values),
+                state=state,
                 provider_state={r["provider"]: json.loads(r["state"]) for r in providers},
             )
 
