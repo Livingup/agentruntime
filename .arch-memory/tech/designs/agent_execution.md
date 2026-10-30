@@ -41,7 +41,7 @@
 - 方案：压缩触发优先采用上一轮实际上下文用量；切分按 AGENT_EXECUTION-13 执行，压缩请求复用统一 LLM 请求服务，结果以原生压缩消息、当前 Agent 定义引用和保留尾段重装会话后持久化。
 - 方案：含无明文原生压缩消息的会话按来源协议筛选请求候选与子会话目标；策略切换提前校验目标协议的可回放性。
 - 方案：当云端压缩分支请求失败（如上游服务商未配置压缩能力账号返回 502/503 或网络异常）时，执行引擎记录 failed 实例事件并优雅降级为保持当前上下文继续执行，绝不中断正在进行的 Agent 主业务循环（依据 AGENT_EXECUTION-13）。
-- 不变量：会话已有消息且当前策略开启云端压缩时，REST 切换策略接口必须前置拦截切换到未开启云端压缩的策略组（依据 AGENT_EXECUTION-12）。
+- 不变量：会话已有消息且当前策略开启云端压缩时，REST 切换策略接口必须前置拦截切换到未开启云端压缩的策略组；若关联 Task 已处于终态，说明旧会话已终结归档，下一轮任务必起独立新会话，豁免该拦截并规范化待命态（依据 AGENT_EXECUTION-12）。
 - 方案：支持配置全局 OpenAI Responses 原生云端流内压缩策略组（openai_responses_compaction_policy_group_id），配置后通过 self._llm_registry_gateway.resolve_execution_policy 解析专用策略组候选模型及多 API Key 派发压缩请求，实现云端压缩服务商与业务 Agent 大模型服务商解耦；未配置时回退使用业务 Agent 自身绑定的策略组（依据 AGENT_EXECUTION-14）。
 - 方案：云端流内压缩派发强制 stream=True 消费 SSE 事件并广播实时的 llm.request.started、llm.request.failed 与 llm.response.completed 事件，使前端右侧 LLM TimeLine 面板同步投影展示云端压缩过程、重试轮次与耗时（依据 AGENT_EXECUTION-14）。
 - 方案：在 _send_prompt_with_policy_failover、InnerBrainRunner.run 以及 execute_openai_responses_compaction 中，默认将 render_options 中的 prompt_cache_key 统一注入为 task.task_id（或 job.task_id），使同一任务下的业务执行与后台辅助作业在 OpenAI 端共享相同的 Prompt Cache Key（依据 AGENT_EXECUTION-15）。
