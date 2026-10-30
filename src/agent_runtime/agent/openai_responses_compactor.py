@@ -273,6 +273,12 @@ async def execute_openai_responses_compaction(
                 except Exception as exc:
                     last_resp_error = exc
                     duration_ms = int((time.perf_counter() - attempt_start_time) * 1000)
+                    is_last_attempt = (
+                        candidate_index == len(candidate_list) - 1
+                        and key_index == len(raw_api_keys) - 1
+                        and retry_index == max_retries
+                    )
+                    will_retry = not is_last_attempt
                     logger.warning(
                         "OpenAI Responses 云端压缩尝试未成功: model=%s, key=%s, retry=%d, error=%s",
                         current_model.model_alias or current_model.model_id,
@@ -299,8 +305,8 @@ async def execute_openai_responses_compaction(
                                     "attempt_count": attempt_count,
                                     "duration_ms": duration_ms,
                                     "error_message": str(exc),
-                                    "will_retry": True,
-                                    "label": f"云端压缩失败准备重试: {exc}",
+                                    "will_retry": will_retry,
+                                    "label": f"云端压缩失败准备重试: {exc}" if will_retry else "云端压缩请求失败",
                                     "purpose": "context_compression",
                                 },
                                 source="llm_client",
