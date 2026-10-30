@@ -1012,6 +1012,11 @@ def _build_stream_event_handler(
                 for semantic in semantic_events
                 if semantic.event_type not in _SUPPRESSED_FRONTEND_SEMANTIC_EVENTS
             )
+        elif event_type in _PROJECTED_OUTPUT_SEMANTIC_EVENTS or event_type.startswith("llm."):
+            if event_type in _PROJECTED_OUTPUT_SEMANTIC_EVENTS:
+                stream_state["output_projected"] = True
+            if event_type not in _SUPPRESSED_FRONTEND_SEMANTIC_EVENTS:
+                events_to_publish.append((event_type, {**base_payload, **event_payload}))
         try:
             for publish_event_type, publish_payload in events_to_publish:
                 _notify_request_observer(request_event_observer, publish_event_type, publish_payload)

@@ -154,7 +154,7 @@ Phase-1 访问模型是单 Runtime 主机的多端接入：后端 runtime-local 
 
 ### 通用 LLM 请求客户端（llm_client）
 
-负责真实 LLM API 请求编排，屏蔽不同 API 协议的请求细节。`LlmRequestService` 接收 `LlmPromptRequest`，按目标协议解析当前定义并渲染会话，结合服务商配置执行鉴权、重试、流式事件与 HTTP 留痕。当前已装配 `openai_responses`、`codex_responses`、`openai_chat_completions`、`anthropic_messages`、`gemini_generate_content`、`zhipu_chat_completions` 六类协议客户端。普通 API Key 路径按 Key 顺序与重试策略处理临时故障；托管 Codex 使用独立 OAuth/SDK 路径。
+负责真实 LLM API 请求编排，屏蔽不同 API 协议的请求细节。`LlmRequestService` 接收 `LlmPromptRequest`，按目标协议解析当前定义并渲染会话，结合服务商配置执行鉴权、重试、流式事件与 HTTP 留痕。当前已装配 `openai_responses`、`codex_responses`、`openai_chat_completions`、`anthropic_messages`、`gemini_generate_content`、`zhipu_chat_completions` 六类协议客户端。南向协议客户端现默认基于 multi-protocol-llm-client（pythonsdk_bridge）实现流式生命周期事件转换与 Wire 审计，并通过环境变量 SPREAD_AI_USE_PYTHONSDK_CLIENTS（缺省 true）提供回滚保障；重试与 Key 轮换由外层 LlmRequestService 主控，底层 SDK 客户端严格保持单次请求（max_attempts=1）并不在部分流输出后误触发重试。普通 API Key 路径按 Key 顺序与重试策略处理临时故障；托管 Codex 使用独立 OAuth/SDK 路径。
 
 响应归一化与会话采纳分离：请求返回归一化结果，不自动修改 Conversation；执行引擎或其他调用方通过 `accept_prompt_response()` 显式采纳后追加消息并更新协议状态。取消请求或归一化失败不得写入不完整响应；响应媒体归档失败不作为模型重试条件。
 

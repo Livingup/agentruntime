@@ -1,0 +1,608 @@
+# -*- coding: utf-8 -*-
+"""基于 pythonsdk 的 agentruntime 南向协议客户端适配器实现。"""
+from __future__ import annotations
+
+import asyncio
+import copy
+import inspect
+import json
+import logging
+import urllib.parse
+from dataclasses import asdict, is_dataclass
+from typing import Any, Awaitable, Callable, Sequence
+
+from pythonsdk import (
+    BaseProtocolClient,
+    ClaudeMessagesClient,
+    ClaudeMessagesRequest,
+    ClientConfig,
+    GeminiStreamClient,
+    GeminiStreamRequest,
+    OpenAIChatCompletionsClient,
+    OpenAIChatCompletionsRequest,
+    OpenAIResponsesClient,
+    OpenAIResponsesRequest,
+    RequestOptions,
+    RetryPolicy,
+)
+from pythonsdk.base_client import to_serializable_dict
+
+from agent_runtime.conversation_message.message.claude_protocol import ClaudeRenderResult
+from agent_runtime.conversation_message.message.gemini_protocol import GeminiRenderResult
+from agent_runtime.conversation_message.message.openai_chat_protocol import OpenAIChatRenderResult
+from agent_runtime.conversation_message.message.openai_protocol import OpenAIRenderResult
+from agent_runtime.conversation_message.message.zhipu_protocol import ZhipuChatRenderResult
+from agent_runtime.llm_api_protocol import (
+    API_FORMAT_ANTHROPIC_MESSAGES,
+    API_FORMAT_GEMINI_GENERATE_CONTENT,
+    API_FORMAT_OPENAI_CHAT_COMPLETIONS,
+    API_FORMAT_OPENAI_RESPONSES,
+    API_FORMAT_ZHIPU_CHAT_COMPLETIONS,
+)
+from agent_runtime.llm_client.llm_protocol_clients import (
+    CancellationChecker,
+    LlmProviderResponseError,
+    LlmRequestCancelled,
+    StreamEventHandler,
+)
+from agent_runtime.llm_http_trace.models import LlmHttpTraceContext
+from agent_runtime.llm_http_trace.service import LlmHttpTraceService
+from agent_runtime.llm_model_registry.llm_model_registry_service import ResolvedLlmProviderModel
+
+from .cancellation_bridge import CancellationBridge
+from .error_mapper import map_sdk_error_to_runtime_error
+from .trace_inspector import RuntimeHttpTraceInspector
+
+logger = logging.getLogger(__name__)
+
+
+async def _emit_stream_event(
+    handler: StreamEventHandler | None,
+    event_type: str,
+    payload: dict[str, Any],
+) -> None:
+    """向上层生命周期观察器分发语义流事件。"""
+    if handler is None:
+        return
+    res = handler({"event_type": event_type, "payload": payload})
+    if inspect.isawaitable(res):
+        await res
+
+
+async def _consume_sdk_stream(
+    sdk_client: BaseProtocolClient[Any, Any, Any],
+    sdk_request: Any,
+    *,
+    cancel_bridge: CancellationBridge,
+    trace_inspector: RuntimeHttpTraceInspector,
+    stream_event_handler: StreamEventHandler | None,
+    custom_body_json: str | None = None,
+) -> tuple[Any, Any]:
+    """统一消费 pythonsdk 流式生命周期事件，并映射为 agentruntime 内部语义流。"""
+    options = RequestOptions(
+        cancel_token=cancel_bridge.token,
+        custom_body_json=custom_body_json,
+        inspectors=[trace_inspector] if trace_inspector.enabled else None,
+        retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
+    )
+
+    cancel_bridge.start_watchdog()
+    stream_started_emitted = False
+    final_output: Any = None
+    final_usage: Any = None
+    event_count = 0
+
+    try:
+        cancel_bridge.check_and_cancel_if_needed()
+        async for ev in sdk_client.stream(sdk_request, options):
+            cancel_bridge.check_and_cancel_if_needed()
+            event_count += 1
+
+            if not stream_started_emitted and ev.type in (
+                "response_start",
+                "thinking_start",
+                "text_start",
+                "tool_call_start",
+            ):
+                stream_started_emitted = True
+                await _emit_stream_event(
+                    stream_event_handler,
+                    "llm.response.stream.started",
+                    {"content_type": "text/event-stream"},
+                )
+
+            if ev.type == "thinking_start":
+                await _emit_stream_event(
+                    stream_event_handler,
+                    "llm.thinking.started",
+                    {"part_id": str(getattr(ev, "block_index", 0))},
+                )
+            elif ev.type == "thinking_delta":
+                await _emit_stream_event(
+                    stream_event_handler,
+                    "llm.thinking.delta",
+                    {"text_delta": ev.delta},
+                )
+            elif ev.type == "thinking_stop":
+                await _emit_stream_event(
+                    stream_event_handler,
+                    "llm.thinking.completed",
+                    {
+                        "part_id": str(getattr(ev, "block_index", 0)),
+                        "text": getattr(ev, "text", ""),
+                    },
+                )
+            elif ev.type == "text_start":
+                await _emit_stream_event(
+                    stream_event_handler,
+                    "llm.content.started",
+                    {"part_id": str(getattr(ev, "block_index", 0))},
+                )
+            elif ev.type == "text_delta":
+                await _emit_stream_event(
+                    stream_event_handler,
+                    "llm.content.delta",
+                    {"text_delta": ev.delta},
+                )
+            elif ev.type == "text_stop":
+                await _emit_stream_event(
+                    stream_event_handler,
+                    "llm.content.completed",
+                    {
+                        "part_id": str(getattr(ev, "block_index", 0)),
+                        "text": getattr(ev, "text", ""),
+                    },
+                )
+            elif ev.type == "tool_call_start":
+                await _emit_stream_event(
+                    stream_event_handler,
+                    "llm.tool_call.started",
+                    {
+                        "tool_call_id": ev.call_id,
+                        "tool_name": ev.name,
+                        "index": getattr(ev, "block_index", 0),
+                    },
+                )
+            elif ev.type == "tool_call_delta":
+                await _emit_stream_event(
+                    stream_event_handler,
+                    "llm.tool_call.arguments.delta",
+                    {
+                        "tool_call_id": ev.call_id,
+                        "arguments_delta": ev.arguments_delta,
+                    },
+                )
+            elif ev.type == "tool_call_stop":
+                await _emit_stream_event(
+                    stream_event_handler,
+                    "llm.tool_call.completed",
+                    {
+                        "tool_call_id": ev.call_id,
+                        "tool_name": ev.name,
+                        "arguments": getattr(ev, "arguments_raw", "{}"),
+                    },
+                )
+            elif ev.type == "response_complete":
+                final_output = ev.output
+                final_usage = ev.usage
+
+        if not stream_started_emitted:
+            await _emit_stream_event(
+                stream_event_handler,
+                "llm.response.stream.started",
+                {"content_type": "text/event-stream"},
+            )
+
+        await _emit_stream_event(
+            stream_event_handler,
+            "llm.response.stream.completed",
+            {"event_count": event_count},
+        )
+        return final_output, final_usage
+    except Exception as exc:
+        mapped = map_sdk_error_to_runtime_error(exc)
+        await _emit_stream_event(
+            stream_event_handler,
+            "llm.response.stream.failed",
+            {
+                "event_count": event_count,
+                "error_type": mapped.__class__.__name__,
+                "error_message": str(mapped),
+            },
+        )
+        raise mapped from None
+    finally:
+        cancel_bridge.stop_watchdog()
+
+
+class PythonSdkOpenAIChatCompletionsClient:
+    """基于 pythonsdk 的 OpenAI Chat Completions API 协议客户端。"""
+
+    @property
+    def api_format(self) -> str:
+        return API_FORMAT_OPENAI_CHAT_COMPLETIONS
+
+    async def request(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        stream_event_handler: StreamEventHandler | None = None,
+        http_trace_service: LlmHttpTraceService | None = None,
+        http_trace_context: LlmHttpTraceContext | None = None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> Any:
+        if not isinstance(rendered_messages, OpenAIChatRenderResult):
+            raise TypeError("openai_chat_completions 渲染结果类型不正确。")
+
+        messages = list(rendered_messages.messages)
+        if system_prompt:
+            messages.insert(0, {"role": "system", "content": system_prompt})
+
+        params = dict(request_params)
+        max_tokens = params.pop("max_tokens", resolved_model.max_output_tokens)
+        parallel_tool_calls = params.pop("parallel_tool_calls", True) if tools else None
+
+        sdk_req = OpenAIChatCompletionsRequest(
+            model=resolved_model.model_alias,
+            messages=messages,
+            max_tokens=max_tokens,
+            tools=list(tools) if tools else None,
+            parallel_tool_calls=parallel_tool_calls,
+            extra_fields=params,
+        )
+
+        config = ClientConfig(
+            api_key=api_key or "",
+            base_url=resolved_model.api_base_url,
+            custom_headers=resolved_model.custom_headers,
+            retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
+        )
+        client = OpenAIChatCompletionsClient(config)
+        cancel_bridge = CancellationBridge(cancellation_checker)
+        trace_inspector = RuntimeHttpTraceInspector(http_trace_service, http_trace_context, is_stream=True)
+
+        output, usage = await _consume_sdk_stream(
+            client,
+            sdk_req,
+            cancel_bridge=cancel_bridge,
+            trace_inspector=trace_inspector,
+            stream_event_handler=stream_event_handler,
+        )
+
+        first_msg = output[0] if (isinstance(output, Sequence) and output) else {}
+        usage_dict = to_serializable_dict(usage) if usage else {}
+
+        return {
+            "choices": [{"index": 0, "message": to_serializable_dict(first_msg)}],
+            "usage": {
+                "prompt_tokens": usage_dict.get("input_tokens", 0),
+                "completion_tokens": usage_dict.get("output_tokens", 0),
+                "total_tokens": usage_dict.get("total_tokens", 0),
+                "prompt_tokens_details": {"cached_tokens": usage_dict.get("cached_tokens", 0)},
+                "completion_tokens_details": {"reasoning_tokens": usage_dict.get("reasoning_tokens", 0)},
+            },
+        }
+
+
+class PythonSdkZhipuChatCompletionsClient:
+    """基于 pythonsdk 的智谱 GLM Chat Completions API 协议客户端。"""
+
+    @property
+    def api_format(self) -> str:
+        return API_FORMAT_ZHIPU_CHAT_COMPLETIONS
+
+    async def request(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        stream_event_handler: StreamEventHandler | None = None,
+        http_trace_service: LlmHttpTraceService | None = None,
+        http_trace_context: LlmHttpTraceContext | None = None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> Any:
+        if not isinstance(rendered_messages, ZhipuChatRenderResult):
+            raise TypeError("zhipu_chat_completions 渲染结果类型不正确。")
+
+        messages = list(rendered_messages.messages)
+        if system_prompt:
+            messages.insert(0, {"role": "system", "content": system_prompt})
+
+        params = dict(request_params)
+        max_tokens = params.pop("max_tokens", resolved_model.max_output_tokens)
+        parallel_tool_calls = params.pop("parallel_tool_calls", True) if tools else None
+        params.setdefault("thinking", {"type": "enabled", "clear_thinking": False})
+        if tools:
+            params.setdefault("tool_stream", True)
+
+        sdk_req = OpenAIChatCompletionsRequest(
+            model=resolved_model.model_alias,
+            messages=messages,
+            max_tokens=max_tokens,
+            tools=list(tools) if tools else None,
+            parallel_tool_calls=parallel_tool_calls,
+            extra_fields=params,
+        )
+
+        config = ClientConfig(
+            api_key=api_key or "",
+            base_url=resolved_model.api_base_url,
+            custom_headers=resolved_model.custom_headers,
+            retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
+        )
+        client = OpenAIChatCompletionsClient(config)
+        cancel_bridge = CancellationBridge(cancellation_checker)
+        trace_inspector = RuntimeHttpTraceInspector(http_trace_service, http_trace_context, is_stream=True)
+
+        output, usage = await _consume_sdk_stream(
+            client,
+            sdk_req,
+            cancel_bridge=cancel_bridge,
+            trace_inspector=trace_inspector,
+            stream_event_handler=stream_event_handler,
+        )
+
+        first_msg = output[0] if (isinstance(output, Sequence) and output) else {}
+        usage_dict = to_serializable_dict(usage) if usage else {}
+
+        return {
+            "choices": [{"index": 0, "message": to_serializable_dict(first_msg)}],
+            "usage": {
+                "prompt_tokens": usage_dict.get("input_tokens", 0),
+                "completion_tokens": usage_dict.get("output_tokens", 0),
+                "total_tokens": usage_dict.get("total_tokens", 0),
+                "prompt_tokens_details": {"cached_tokens": usage_dict.get("cached_tokens", 0)},
+                "completion_tokens_details": {"reasoning_tokens": usage_dict.get("reasoning_tokens", 0)},
+            },
+        }
+
+
+class PythonSdkClaudeMessagesClient:
+    """基于 pythonsdk 的 Anthropic Claude Messages API 协议客户端。"""
+
+    @property
+    def api_format(self) -> str:
+        return API_FORMAT_ANTHROPIC_MESSAGES
+
+    async def request(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        stream_event_handler: StreamEventHandler | None = None,
+        http_trace_service: LlmHttpTraceService | None = None,
+        http_trace_context: LlmHttpTraceContext | None = None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> Any:
+        if not isinstance(rendered_messages, ClaudeRenderResult):
+            raise TypeError("anthropic_messages 渲染结果类型不正确。")
+
+        from agent_runtime.llm_client.llm_protocol_clients import (
+            _build_claude_cached_system,
+            _build_claude_cached_tools,
+        )
+
+        params = dict(request_params)
+        max_tokens = params.pop("max_tokens", resolved_model.max_output_tokens)
+        system_blocks = _build_claude_cached_system(system_prompt) if system_prompt else None
+        cached_tools = _build_claude_cached_tools(tools) if tools else None
+
+        sdk_req = ClaudeMessagesRequest(
+            model=resolved_model.model_alias,
+            max_tokens=max_tokens,
+            messages=rendered_messages.messages,
+            system=system_blocks,
+            tools=cached_tools,
+            extra_fields=params,
+        )
+
+        custom_headers = dict(resolved_model.custom_headers)
+        custom_headers.setdefault("anthropic-version", "2023-06-01")
+
+        config = ClientConfig(
+            api_key=api_key or "",
+            base_url=resolved_model.api_base_url,
+            custom_headers=custom_headers,
+            retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
+        )
+        client = ClaudeMessagesClient(config)
+        cancel_bridge = CancellationBridge(cancellation_checker)
+        trace_inspector = RuntimeHttpTraceInspector(http_trace_service, http_trace_context, is_stream=True)
+
+        output, usage = await _consume_sdk_stream(
+            client,
+            sdk_req,
+            cancel_bridge=cancel_bridge,
+            trace_inspector=trace_inspector,
+            stream_event_handler=stream_event_handler,
+        )
+
+        content_list = [to_serializable_dict(b) for b in (output or [])]
+        usage_dict = to_serializable_dict(usage) if usage else {}
+
+        return {
+            "content": content_list,
+            "usage": {
+                "input_tokens": usage_dict.get("input_tokens", 0),
+                "output_tokens": usage_dict.get("output_tokens", 0),
+                "cache_read_input_tokens": usage_dict.get("cached_tokens", 0),
+            },
+        }
+
+
+class PythonSdkGeminiStreamClient:
+    """基于 pythonsdk 的 Google Gemini generateContent API 协议客户端。"""
+
+    @property
+    def api_format(self) -> str:
+        return API_FORMAT_GEMINI_GENERATE_CONTENT
+
+    async def request(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        stream_event_handler: StreamEventHandler | None = None,
+        http_trace_service: LlmHttpTraceService | None = None,
+        http_trace_context: LlmHttpTraceContext | None = None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> Any:
+        if not isinstance(rendered_messages, GeminiRenderResult):
+            raise TypeError("gemini_generate_content 渲染结果类型不正确。")
+
+        params = dict(request_params)
+        params.pop("stream", None)
+        system_instruction = (
+            {"parts": [{"text": system_prompt}]} if system_prompt else None
+        )
+
+        gemini_tools = None
+        if tools:
+            gemini_tools = (
+                [{"function_declarations": [copy.deepcopy(t) for t in tools if "name" in t]}]
+                if any("name" in t for t in tools)
+                else []
+            ) + [copy.deepcopy(t) for t in tools if "name" not in t]
+
+        sdk_req = GeminiStreamRequest(
+            model=resolved_model.model_alias,
+            contents=rendered_messages.contents,
+            systemInstruction=system_instruction,
+            tools=gemini_tools,
+            cachedContent=rendered_messages.cached_content,
+            extra_fields=params,
+        )
+
+        config = ClientConfig(
+            api_key=api_key or "",
+            base_url=resolved_model.api_base_url,
+            custom_headers=resolved_model.custom_headers,
+            retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
+        )
+        client = GeminiStreamClient(config)
+        cancel_bridge = CancellationBridge(cancellation_checker)
+        trace_inspector = RuntimeHttpTraceInspector(http_trace_service, http_trace_context, is_stream=True)
+
+        output, usage = await _consume_sdk_stream(
+            client,
+            sdk_req,
+            cancel_bridge=cancel_bridge,
+            trace_inspector=trace_inspector,
+            stream_event_handler=stream_event_handler,
+        )
+
+        model_content = to_serializable_dict(output) if output else {"role": "model", "parts": []}
+        usage_dict = to_serializable_dict(usage) if usage else {}
+
+        return {
+            "candidates": [
+                {
+                    "content": model_content,
+                    "finishReason": "STOP",
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": usage_dict.get("input_tokens", 0),
+                "candidatesTokenCount": usage_dict.get("output_tokens", 0),
+                "totalTokenCount": usage_dict.get("total_tokens", 0),
+                "cachedContentTokenCount": usage_dict.get("cached_tokens", 0),
+                "thoughtsTokenCount": usage_dict.get("reasoning_tokens", 0),
+            },
+        }
+
+
+class PythonSdkOpenAIResponsesClient:
+    """基于 pythonsdk 的 OpenAI Responses API 协议客户端。"""
+
+    @property
+    def api_format(self) -> str:
+        return API_FORMAT_OPENAI_RESPONSES
+
+    async def request(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        stream_event_handler: StreamEventHandler | None = None,
+        http_trace_service: LlmHttpTraceService | None = None,
+        http_trace_context: LlmHttpTraceContext | None = None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> Any:
+        if not isinstance(rendered_messages, OpenAIRenderResult):
+            raise TypeError("openai_responses 渲染结果类型不正确。")
+
+        from agent_runtime.llm_client.llm_protocol_clients import _ensure_include_item
+
+        params = dict(request_params)
+        params.pop("stream", None)
+        params.pop("store", None)
+
+        include_items = _ensure_include_item(
+            params.pop("include", None),
+            "reasoning.encrypted_content",
+        )
+
+        sdk_req = OpenAIResponsesRequest(
+            model=resolved_model.model_alias,
+            input=rendered_messages.input,
+            instructions=system_prompt,
+            tools=rendered_messages.tools or list(tools) or None,
+            store=False,
+            include=include_items,
+            prompt_cache_key=rendered_messages.prompt_cache_breakpoint,
+            max_output_tokens=params.pop("max_output_tokens", resolved_model.max_output_tokens),
+            extra_fields=params,
+        )
+
+        config = ClientConfig(
+            api_key=api_key or "",
+            base_url=resolved_model.api_base_url,
+            custom_headers=resolved_model.custom_headers,
+            retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
+        )
+        client = OpenAIResponsesClient(config)
+        cancel_bridge = CancellationBridge(cancellation_checker)
+        trace_inspector = RuntimeHttpTraceInspector(http_trace_service, http_trace_context, is_stream=True)
+
+        output, usage = await _consume_sdk_stream(
+            client,
+            sdk_req,
+            cancel_bridge=cancel_bridge,
+            trace_inspector=trace_inspector,
+            stream_event_handler=stream_event_handler,
+        )
+
+        output_items = [to_serializable_dict(item) for item in (output or [])]
+        usage_dict = to_serializable_dict(usage) if usage else {}
+
+        return {
+            "output": output_items,
+            "usage": {
+                "input_tokens": usage_dict.get("input_tokens", 0),
+                "output_tokens": usage_dict.get("output_tokens", 0),
+                "total_tokens": usage_dict.get("total_tokens", 0),
+                "input_tokens_details": {"cached_tokens": usage_dict.get("cached_tokens", 0)},
+                "output_tokens_details": {"reasoning_tokens": usage_dict.get("reasoning_tokens", 0)},
+            },
+        }

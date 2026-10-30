@@ -94,6 +94,7 @@ Desktop.ini
 !/tests/test_runtime_task_registry.py
 !/tests/test_communication_sse_contract.py
 !/tests/test_llm_runtime_event_publish_queue.py
+!/tests/test_pythonsdk_bridge.py
 !/tests/test_subagent_conversation_history.py
 !/tests/test_filesystem_skill_repository.py
 !/tests/test_builtin_skill_installer.py

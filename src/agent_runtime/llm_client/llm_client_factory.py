@@ -63,15 +63,36 @@ class LlmClientFactory:
         from .request_definitions import LazyRequestDefinitionResolver
         definition_resolver = definition_resolver or LazyRequestDefinitionResolver()
         media_ingestion = media_ingestion or FileResourceMediaIngestion(get_file_resource_service)
-        return LlmRequestService(
-            protocol_clients=(
+        import os
+        use_pythonsdk = os.environ.get("SPREAD_AI_USE_PYTHONSDK_CLIENTS", "true").strip().lower() in ("1", "true", "yes", "on")
+        if use_pythonsdk:
+            from agent_runtime.llm_client.pythonsdk_bridge import (
+                PythonSdkClaudeMessagesClient,
+                PythonSdkGeminiStreamClient,
+                PythonSdkOpenAIChatCompletionsClient,
+                PythonSdkOpenAIResponsesClient,
+                PythonSdkZhipuChatCompletionsClient,
+            )
+            protocol_clients = (
+                PythonSdkOpenAIResponsesClient(),
+                CodexResponsesProtocolClient(CodexOAuthFactory.create_service()),
+                PythonSdkOpenAIChatCompletionsClient(),
+                PythonSdkClaudeMessagesClient(),
+                PythonSdkGeminiStreamClient(),
+                PythonSdkZhipuChatCompletionsClient(),
+            )
+        else:
+            protocol_clients = (
                 OpenAIResponsesProtocolClient(),
                 CodexResponsesProtocolClient(CodexOAuthFactory.create_service()),
                 OpenAIChatCompletionsProtocolClient(),
                 AnthropicMessagesProtocolClient(),
                 GeminiGenerateContentProtocolClient(),
                 ZhipuChatCompletionsProtocolClient(),
-            ),
+            )
+
+        return LlmRequestService(
+            protocol_clients=protocol_clients,
             resource_resolver=resolver,
             definition_resolver=definition_resolver,
             media_ingestion=media_ingestion,
