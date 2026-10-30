@@ -826,15 +826,12 @@ def _build_parent_history_boundary_message(
     *,
     parent_agent_name: str,
     parent_instance_id: str,
-    child_instance_id: str,
-    working_directory: str,
+    child_instance_id: str | None = None,
+    working_directory: str | None = None,
 ) -> Message:
-    from agent_runtime.agent.runtime_context_message import runtime_context_message
-    context = runtime_context_message(instance_id=child_instance_id, working_directory=working_directory,
-                                      parent_instance_id=parent_instance_id)
     text = (f"The preceding conversation belongs to parent Agent {parent_agent_name} ({parent_instance_id}), not you. "
             "It is background for the assigned subtask only. Report results and blockers to the parent Agent.")
-    return SystemMessage(content=(TextPart(text), *context.content))
+    return SystemMessage(content=(TextPart(text),))
 
 
 def _attachments_metadata(

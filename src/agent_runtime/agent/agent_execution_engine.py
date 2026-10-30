@@ -3206,11 +3206,6 @@ class AgentExecutionEngine:
             return await self._conversation_repository.get(request.conversation_id)
         conversation = create_conversation(GENERAL_TEMPLATE_ID, self._conversation_tool_ids())
         conversation.append_message(AgentDefinitionMessage(agent_definition_id=instance.agent_definition_id))
-        from .runtime_context_message import runtime_context_message
-        conversation.append_message(runtime_context_message(
-            instance_id=instance.instance_id, working_directory=instance.current_working_directory,
-            parent_instance_id=self._resolve_parent_instance_id(instance),
-        ))
         await self._conversation_repository.create(
             conversation,
             task_id=instance.task_id,
