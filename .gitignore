@@ -156,6 +156,7 @@ Desktop.ini
 !/tests/test_agent_execution_prompt_tool_usage.py
 !/tests/test_local_tool_gateway_multimodal_output.py
 !/tests/test_openai_responses_output_filter.py
+!/tests/test_switch_agent_instance_llm_policy.py
 
 /web-frontend/
 

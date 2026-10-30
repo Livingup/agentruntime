@@ -457,13 +457,36 @@ def create_agent_runtime_router(
                 body.llm_policy_group_id,
                 agent_definition_gateway,
             )
-            if instance.active_conversation_id and conversation_repository is not None:
-                conversation = await conversation_repository.get(instance.active_conversation_id)
-                bound = conversation.get_bound_provider()
-                if bound:
-                    policy = llm_registry_gateway.resolve_execution_policy(body.llm_policy_group_id)
-                    if not any(candidate.resolved_model.api_format == bound for candidate in policy.candidates):
-                        raise ValueError(f"Conversation is bound to native compaction protocol: {bound}")
+            # AGENT_EXECUTION-12: 会话已有消息且当前策略开启云端压缩时，禁止切换至未开启云端压缩的策略组
+            if instance.llm_policy_group_id:
+                try:
+                    current_policy = llm_registry_gateway.resolve_execution_policy(instance.llm_policy_group_id)
+                    if current_policy and getattr(current_policy, "enable_openai_responses_compact", False):
+                        target_policy = llm_registry_gateway.resolve_execution_policy(body.llm_policy_group_id)
+                        if target_policy and not getattr(target_policy, "enable_openai_responses_compact", False):
+                            if instance.conversation_id and conversation_repository is not None:
+                                try:
+                                    conv = await conversation_repository.get(instance.conversation_id)
+                                    if conv and getattr(conv, "messages", None):
+                                        raise ValueError(
+                                            "当前会话已存在消息，且当前使用的是已开启 OpenAI Responses 云端上下文压缩的策略组。由于历史上下文中可能包含云端专有的压缩密文状态，不支持中途切换到未开启云端压缩的策略组。请清空当前会话消息后再切换，或切换到同样开启了云端压缩的策略组。"
+                                        )
+                                except KeyError:
+                                    pass
+                except ValueError as policy_err:
+                    if "当前会话已存在消息" in str(policy_err):
+                        raise
+
+            if instance.conversation_id and conversation_repository is not None:
+                try:
+                    conversation = await conversation_repository.get(instance.conversation_id)
+                    bound = conversation.get_bound_provider()
+                    if bound:
+                        policy = llm_registry_gateway.resolve_execution_policy(body.llm_policy_group_id)
+                        if not any(candidate.resolved_model.api_format == bound for candidate in policy.candidates):
+                            raise ValueError(f"Conversation is bound to native compaction protocol: {bound}")
+                except KeyError:
+                    pass
             llm_selection = _resolve_llm_policy_group(
                 body.llm_policy_group_id,
                 llm_registry_gateway,
