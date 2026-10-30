@@ -7,7 +7,7 @@
 - 不变量：循环控制决策白名单在登记时固化，结果越权时转为协议错误（依据 TOOL-04）。
 
 ## Schema 生成
-- 方案：各 LLM 平台注册独立 Schema 生成器，按工具与平台组合缓存。
+- 方案：各 LLM 平台注册独立 Schema 生成器，缓存随工具定义与请求模型修订刷新；刷新失败向请求方报错，不回退旧 Schema（依据 CONVERSATION_MESSAGE-01）。
 - 方案：生成后递归移除 title 注解，保留 properties、required、description、type、enum、items；properties、$defs 与 patternProperties 下的键名不做过滤。
 - 不变量：工具运行上下文不进入 Schema（依据 TOOL-05）。
 

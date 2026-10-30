@@ -22,7 +22,7 @@
 - 方案：本问题单元集合 = 归属本问题且位于 resolve 单元之前（含）的单元，只由 unit_slicer.problem_units_until_resolve 计算，快照收集与 unit_hashes、写回复核、三态判定、嵌套移动共用；resolve 之后仍标本 problem_id 的单元保持原文与原位，不导致复核失败
 - 方案：快照与 Draft 中块到真实对象的映射用 (单元 id, 单元内块序号)，不得用 tool 引用在全会话查找
 - 方案：单进程部署不设租约；启动时 running 改回 queued 并 attempt+1，超过 2 次置为 failed；中途不续跑，重启后从快照重来
-- 方案：每个 Job 一个内存会话；system 提示词是代码常量，prompt_version 取其哈希
+- 方案：每个 Job 使用独立内存会话，内脑提示词按模板引用解析，工具采用内脑专属集合。
 - 方案：内脑工具为 remove / excerpt / replace_result / write_digest / undo 及提交，注册为 business 类、group=focus_inner_brain；业务侧过滤该 group 并拦截调用
 - 方案：LLM 未调用工具时追加提醒，提醒计入 FOCUS_CONTEXT-08 的次数；到上限时草稿通过 commit 校验即提交，否则 aborted
 - 方案：replace_result 的程序校验只做结构检查（非空、短于原文）；“只复述原结果内容”由内脑提示词约束
@@ -30,7 +30,7 @@
 
 ## 写回
 - 方案：轮次开始 drain 之后按创建顺序取本会话 ready 的 Patch：按 result_hashes/unit_hashes 判定三态（未写回→复核并按单元替换或删除 → 嵌套移动；已写回→不改消息、补 applied_patches；其余→failed）→ 协议终检 → save 一次 → Patch/Job 标 applied → 发布 agent.focus.updated（FOCUS_CONTEXT-15）
-- 方案：改写过的 assistant 消息清空 provider_extras、去掉 ThinkingPart，回放走公共层重建；沿用原 message_id 与 tool_use_id
+- 方案：改写的消息产生新身份，Patch 保留新旧身份映射并同步问题引用；assistant 移除思考与原生回放内容，工具调用引用保留。
 - 方案：协议终检：每个 tool_use 在紧随其后的 tool 消息中恰有一个结果、无孤立结果、单元内 tool 引用不重复、全会话 message_id 不重复、无空 content；跨轮次同名引用（如 Gemini gemini_call_{index}_{name}）合法；不通过按 FOCUS_CONTEXT-09 处理
 - 不变量：pending 工具结果日志非空时不写回
 
@@ -49,6 +49,6 @@
 ## 接口与推送
 - 方案：GET /api/agent-runtime/tasks/{task_id}/agents/{agent_instance_id}/focus?offset&limit（limit 默认 200、最大 500）返回 task_id、agent_instance_id、conversation_id、session_version、total、problems；problems 项含 problem_id、title、parent_id、state、outcome、compaction、tokens_before、tokens_after、error，按创建顺序；无会话时 problems 为空；404 detail 含 AGENT_INSTANCE_NOT_FOUND，503 detail 含 FOCUS_CONTEXT_STORAGE_UNAVAILABLE
 - 方案：agent.focus.updated（payload task_id、agent_instance_id、conversation_id、problem_id、session_version、change∈focused/resolved/compaction_started/compaction_applied/compaction_failed；发往 stream-scene-{scene_id}，无 scene 时 stream-agent-task-{task_id}）表示该实例 /focus 已过期
-- 方案：/api/context-compression/settings 字段为 {enabled, llm_policy_group_id, updated_at}，enabled 恒为 true，llm_policy_group_id 为内脑模型策略组（FOCUS_CONTEXT-14）；GET /api/context-compression/inner-brain-prompt 返回 {prompt_text, prompt_version}
+- 方案：设置接口分别保存内脑模型与全局云端压缩策略选择；内脑提示词采用独立只读展示入口（依据 FOCUS_CONTEXT-14、AGENT_EXECUTION-14）。
 - 方案：focus 入参 title（1~200 字符）、parent_id 可选；resolve 入参 problem_id、outcome∈solved/unsolvable/obsolete；错误码 FOCUS_CALL_MUST_BE_ALONE、FOCUS_PARENT_NOT_OPEN、FOCUS_PROBLEM_NOT_FOUND、FOCUS_PROBLEM_ALREADY_CLOSED
 - 方案：GET …/note、GET /api/context-compression/observer-prompt 路由不存在；task_note.updated、agent.task_note.context_swapped、context_compression.* 不发布

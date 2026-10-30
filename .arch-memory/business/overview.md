@@ -33,6 +33,8 @@
 - tool → focus_context：声明，工具请求模型继承 ProblemScopedToolRequest 声明必填 problem_id
 - agent_execution → conversation_message、llm、agent_definition、tool、skill、mcp、terminal：同步，执行循环的消息读写、LLM 调用、定义装配与工具派发
 - agent_execution → scene：同步，attach 读取场景绑定与工作目录，stop 按场景取消未终态任务
+- llm → agent_definition、tool：同步，请求与重试时解析当前模板、Agent 定义和目标协议工具声明
+- conversation_message → file_resource：同步，响应媒体归档与请求媒体资源解析
 - llm → communication：事件，LLM 语义流经发布队列推入 SSE
 - lacp → agent_execution：同步，远程实例注册与消息桥接
 - lacp → file_resource：同步，入站附件经文件资源下载归档

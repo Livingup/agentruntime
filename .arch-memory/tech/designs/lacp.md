@@ -12,7 +12,7 @@
 
 ## 入站桥接
 - 方案：入站消息仅处理目标实例已注册且内容或附件非空的消息；附件经 file_resource 下载，实际类别必须等于声明类别（依据 LACP-02、LACP-03、LACP-04）。
-- 方案：图片附件按图片总量限额、PDF 按单文件限额减 1 校验；消息以【来源】正文作为 user text，metadata 携带 source_type=remote_agent、transport=lacp、远程 Agent 与附件信息（依据 LACP-04、LACP-07）。
+- 方案：入站消息保留原始正文与远端来源信息，由执行引擎转为 RemoteAgentMessage；来源信封在协议投影时生成（依据 LACP-07）。
 - 方案：入站消息经执行引擎提交到目标实例的执行队列（依据 LACP-07）。
 
 ## 执行观察

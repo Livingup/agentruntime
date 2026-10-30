@@ -82,15 +82,16 @@ python scripts/build_desktop_runtime.py --output ..\agent-frontend\build-resourc
 
 统一历史对话消息管理，建立支持多平台（OpenAI / Claude / Gemini / 智谱）的统一历史消息列表模型。包括统一消息模型、协议适配器、会话状态管理。不关心 LLM 调用本身，只关注消息的统一表示和协议转换。会话聚合根的持久化支持 InMemory 内存实现和 SQLite + JSONL 混合持久化实现，仓储接口定义在领域层（conversation_repository.py），实现类位于基础设施层（infrastructure/）。会话组织层级：task_id → thread_id → agent_id → agent_instance_id → conversation_id。
 
-#### 协议与时间线核心约束
-1. 统一会话模型的消息列表（`Conversation.messages`）是通用规范消息列表（只包含 `user`、`assistant`、`tool` 等通用角色），绝对不得直接追加任何 OpenAI Responses 协议的 `developer` 消息或 `additional_tools` 进行污染。
-2. 系统提示词与工具组件的变更记录（时间线）统一由 Agent 维护并记录在 `Conversation.timeline`；会话模型只负责记录，底层根据变更记录和当次请求上下文动态构建适合目标协议的请求结构。
-3. 本项目 OpenAI Responses 路径将公共基座快照放在顶层 `instructions`，业务差异提示词投影到 `input`（`developer` 消息）。工具严格区分类别：客户端自定义函数工具（`type == "function"`）投影到 `input` 中的 `additional_tools`，享受会话时间线缓存断点；模型内置/托管工具（Hosted Tools，如 `web_search`、`file_search`、`computer` 等）必须在请求最顶层的 `tools: [...]` 中声明，禁止投影为 `additional_tools`（上游服务商对 `tool_choice` 的校验及模型原生联网能力的激活严格依赖顶层 `tools`）。客户端禁止直接绕过视图发送顶层自定义函数 tools，但允许在顶层发送托管工具与顶层 `instructions`。未发生切换也可有 start 时间线事件；无时间线时由请求层构造初始配置视图，不能以时间线存在与否决定是否投影。默认不发送 `prompt_cache_options`，也不注入 `prompt_cache_breakpoint`；只有显式提供相应对象时才处理，不得把理论上的 implicit/explicit 模式、TTL 或多断点布局描述为 Runtime 默认行为。
-4. 针对非 OpenAI Responses 协议（Claude、Gemini、Chat Completions 等）：底层自动忽略配置时间线重放，直接按本次请求传入的最新的系统提示词和工具定义处理。
-5. 异构模型接力对话时，各协议适配器遵循“同协议无损原样回灌 raw、跨协议公共层安全降级”原则；跨协议时必须剥离平台私有签名或加密思维链（如 Claude signature、OpenAI encrypted_content），绝不得伪造成目标协议的思维链凭证。
-6. 子 Agent 继承父 Agent 会话前缀时，继承复制消息范围内的父配置事件并冻结为 historical，保留其原锚点与顺序；仅父会话无时间线时才以 start 快照兜底，不得把全部父事件移到 start。子配置锚定在边界消息之后；工具属于父工具名称集合子集时不追加工具事件，否则只按历史名称差集追加，不能据此宣称同名 schema 更新会重发。补充提示词在事件创建时替换父实例 ID，协议渲染时替换当前可用工具名；即使事件已 historical，也不能保证这段动态补充文本不变。工具执行权限仍由当前 Agent allowlist 校验，不能只靠提示词撤权。子会话继承 `instructions_snapshot`，但不默认继承父 `provider_state` 或缓存路由 key，不得承诺跨子会话缓存命中。
-7. 时间线（`Conversation.timeline`）是唯一的位置依据，绝不引入自愈或消息扫描等推测逻辑。时间线生命周期严格跟随会话持久化与物理删除：仓储层通过 `conversation_configuration` 表完整物理持久化时间线与配置快照；当会话消息被截断或重置时，非 start 锚点的孤儿事件物理剔除；时间线与配置清空时物理删除配置记录。进入 Note 更新等运行子状态时，严格基于时间线锚定配置，杜绝在非初始会话中误注入 `anchor='start'`。
-8. 公共基座快照与业务差异提示词必须分离：会话首次渲染时构建 `InstructionsSnapshot`（基座模板为 `General-purpose self-learning agent`、`MCP服务使用`、`生命周期工具调用规范`，未命中则兜底为 `"你是一个善于学习的AI。"`），同一会话不因定义热更新重建快照；差异提示词须过滤已收录模板，避免重复注入。请求层支持显式 `instructions` 覆盖，这会改变实际前缀但不改写快照。时间线历史值使用冻结 snapshot，active 在原锚点取最新内容，不能宣称热更新仍保持整个 input 不变。进入 Note 更新阶段在旧会话冻结并追加配置；Note 完成后新建 Conversation、基座快照与 start 配置，不属于旧长前缀的无条件延续。
+#### 统一消息与协议投影边界
+架构约束见 `.arch-memory/business/domains/conversation_message.md`，实现导航见 `.arch-memory/tech/structure.md`。
+1. `Conversation.messages` 保存 8 类不可变消息事实：`UserMessage`、`SystemMessage`、`AgentDefinitionMessage`、`LocalAgentMessage`、`RemoteAgentMessage`、`AssistantMessage`、`ToolMessage`、`CompactionMessage`。协议专属的 developer/user 投影和来源信封在请求渲染时生成，不作为原始消息正文写回。
+2. 会话只持有通用模板 ID、工具 ID 与 Agent 定义引用；不保存提示词正文或 Tool Schema 的冻结快照，也不存在 `Conversation.timeline`、`instructions_snapshot` 或配置事件重放。
+3. `RequestDefinitionResolver` 在请求及每次重试时读取当前模板、Agent 定义与目标协议工具声明；不能用旧配置快照兜底，也不能通过请求覆盖参数绕过定义解析。
+4. OpenAI Responses 使用顶层 `instructions` 与顶层 `tools`；Agent 定义投影为 developer 消息并声明当前权限，不使用 `input.additional_tools`。其他协议按各自能力承载系统提示词、角色提示词与工具声明；不能把特定供应商能力当作 Runtime 默认行为，也不承诺跨请求或跨子会话缓存命中。
+5. `AssistantMessage` 保存来源协议和原生 `raw`；同协议优先原样回放，跨协议仅使用公共语义，默认不回放思考文本，不伪造私有签名或加密凭证。包含无明文原生压缩消息的会话受来源协议约束，不能静默丢弃密文后继续跨协议请求。
+6. 子会话继承父消息事实与定义引用，追加系统边界消息及子 Agent 定义引用；协议运行状态独立，不复制父配置快照。工具派发重新读取当前 Agent 定义校验本地工具与 MCP 权限，不能只依赖提示词撤权。
+7. SQLite 保存会话身份、定义引用、派生状态与待补工具结果，JSONL 保存活动消息与追加日志。前端 Chat Bubble 独立持久化，不能从 LLM 会话或通信流反推历史气泡。
+8. Runtime 初始化只建表，不自动迁移旧会话格式；运维入口为 `scripts/upgrade_conversations_db.py`。其 clean 模式会清理底层会话及实例绑定，alter 模式只补齐表结构；不能把升级脚本作为普通启动步骤，也不能将其描述为无损消息格式转换。
 
 ### 通用通信模块（communication）
 
@@ -98,7 +99,7 @@ python scripts/build_desktop_runtime.py --output ..\agent-frontend\build-resourc
 
 ### 提示词模板服务（prompt_template）
 
-负责提示词可复用片段的增删改查管理。片段以 YAML 文件存储在 `.spread-ai/prompt-snippets/` 下（文件名 UUID），每个片段自声明唯一描述名，启动时扫描建立索引。Agent 定义通过 `ref` 引用描述名拼接系统提示词。
+负责提示词可复用片段的增删改查管理。启用云端 PostgreSQL 时以云端仓储为权威；非云端模式使用配置指定的 YAML 目录。Agent 定义通过 `template_id` 引用片段唯一描述名，请求时解析当前正文；内置运行时模板仅在缺失时安装，不覆盖已有用户模板。
 
 ### 统一工具模块（tool）
 
@@ -132,7 +133,15 @@ Skill 发现与元数据管理。扫描用户配置的 Skill 仓库目录，解�
 
 负责程序内部动态运行态管理和真正 Agent 执行循环。本模块不提供 REST/CLI 运行态管理接口，只作为程序内部调用入口。一个项目运行时支持无上限多个 task 并发；每个 task 支持无上限多个 Agent 实例并发；每个 task 必须且只能有一个根 Agent 实例入口，并在 task 内维护 Agent 实例父子关系树。核心领域模型包括 `AgentTask`（任务聚合根，字段含 `task_id`、`root_agent_instance_id`、`agent_instance_ids`、`parent_child_relations`、任务状态和时间戳）、`AgentInstance`（运行时实例，字段含 `instance_id`、`task_id`、`thread_id`、`agent_definition_id`、`llm_provider_id`、`llm_model_binding_id`、`conversation_id`、`trace_id`、实例状态和时间戳）、`AgentParentChildRelation`（同一 task 内父子实例关系边）。当前任务生命周期只保留 `unfinished` / `completed` / `failed` 三态，执行循环是否正在运行由 `AgentInstance` 的 `ready` / `running` 两态表达；pause 不会新增 Task 终态，而是让 Task 保持 unfinished、AgentInstance 回到 ready。父子树规则：唯一 root，root 不能有 parent，非 root 必须有且只有一个 parent，父子实例必须属于同一 task，禁止环，所有实例必须从 root 可达。运行态仓储接口为 `AgentRuntimeRepository`，基础设施实现包括线程安全内存仓储 `InMemoryAgentRuntimeRepository` 和 SQLite 共享仓储 `SqliteAgentRuntimeRepository`；`agent_runtime.repository_type=sqlite` 时 task、Agent 实例和父子关系写入 `agent_runtime.data_dir/agent_runtime.db`，开启 WAL，支持本机 FastAPI 多 worker / 多 Python 进程共享运行态。`AgentRuntimeFactory` 根据 ConfigRegistry 装配 memory/sqlite 仓储，并在单 Python 进程内复用同一网关。
 
-`AgentExecutionEngine` 是内部执行循环入口：创建 task + root Agent 实例，加载 `AgentDefinition`，拼接系统提示词（支持 `text` 与 `template_id`，但 Trace 不记录系统提示词），并额外注入 Runtime lifecycle tool policy，指导 LLM 使用 `message_user` / `pause_task` / `end_task` / `fail_task` 与用户沟通和控制生命周期。执行循环创建/加载 Conversation，追加用户消息，解析 LLM provider/binding，构造当前 AgentDefinition 允许的本地工具 schema，调用通用 LLM 请求客户端，收到 assistant 响应后写回 Conversation；如果响应包含 `ToolUsePart`，交给 `AgentToolDispatcher` 执行本地工具，追加 `ToolResultPart` 后读取每个工具返回的 `BaseToolResult.loop_control.decision`，按 fail > complete > pause > continue 优先级控制运行态。`pause_task` 仍走现有 `pause` loop decision，但 `pause_timeout_seconds` / `pause_wake_mode` metadata 会驱动 `AgentExecutionEngine` 以进程内 best-effort 定时器注册双通道唤醒；超时回调会校验 pause token、task/instance/conversation 身份与非运行中状态后，无需伪造用户消息即可恢复同一执行上下文。无工具调用不再自动表示完成，而是作为 plain text fallback 继续提示模型使用生命周期工具；连续达到 `_PLAIN_TEXT_FALLBACK_PAUSE_THRESHOLD` 后暂停 instance/task。工具调用轮数仍受 `agent_execution.max_tool_rounds` 限制。执行失败时显式中断当前实例并保留可恢复状态。`AgentToolDispatcher` 暴露当前 `AgentDefinition.tool_ids` 和 `always_enabled=True` 的本地工具；`AgentDefinition.mcp_tools` 只用于系统提示词中的 MCP 服务与工具摘要，不会把远端 MCP 工具展开为 LLM 请求 `tools`。Agent 使用 MCP 时必须通过 always-enabled 的本地代理工具 `mcp_get_service_detail`、`mcp_list_resources`、`mcp_read_resource`、`mcp_get_tool_detail`、`mcp_call_tool` 发现并调用 MCP 服务。每个 Agent 实例执行过程由 `AgentTraceRecorder` 单独写 Markdown 文件到 `agent_runtime.trace_dir/{task_id}/`，文件名包含 `agent_definition_id`、时间戳、`instance_id`、`trace_id` 和随机后缀；trace 文件只记录 `agent_definition_id`、task/instance/thread/trace ID、用户消息、assistant 消息、工具结果和完成/失败事件，不记录系统提示词、工具 schema、工具清单、API Key 或请求头。
+`AgentExecutionEngine` 创建 task 与根 Agent 实例，并创建或加载 Conversation。新会话持有通用模板与工具 ID，追加 `AgentDefinitionMessage` 和运行环境系统消息；Agent 提示词支持 `text` 与 `template_id` 片段，由请求时定义解析器结合当前权限和运行环境生成，不写入配置快照。
+
+执行循环在完整轮次边界消费输入队列，解析执行策略并调用统一 LLM 请求服务，收到完整归一化响应后显式采纳。`AssistantMessage.tool_calls` 交给 `AgentToolDispatcher` 执行，结果以 `ToolMessage` 追加；工具批次按 `BaseToolResult.loop_control.decision` 的 fail > complete > pause > continue 优先级控制运行态。
+
+`pause_task` 通过 `pause_timeout_seconds` / `pause_wake_mode` metadata 驱动进程内 best-effort 双通道唤醒；超时回调校验 pause token、task/instance/conversation 身份与非运行中状态，不伪造用户消息。无工具调用按 plain text fallback 提醒，连续达到阈值后暂停；工具调用轮数受 `agent_execution.max_tool_rounds` 限制。执行失败时显式中断当前实例并保留可恢复状态。
+
+本地工具可见性由当前 `AgentDefinition.tool_ids` 与 `category` 决定，`lifecycle`/`system` 默认可见，`always_enabled` 是派生展示字段。`AgentDefinition.mcp_tools` 同时约束提示词摘要与实际远端调用权限，不把远端 MCP 工具展开为 LLM 顶层工具；Agent 经 `mcp_get_service_detail`、`mcp_list_resources`、`mcp_read_resource`、`mcp_get_tool_detail`、`mcp_call_tool` 访问 MCP。工具派发再次读取当前定义，不能把请求时 Schema 当作执行授权。
+
+每个 Agent 实例由 `AgentTraceRecorder` 单独写 Markdown 到 `agent_runtime.trace_dir/{task_id}/`，文件名包含 `agent_definition_id`、时间戳、`instance_id`、`trace_id` 和随机后缀。Trace 记录定义及运行标识、用户消息、assistant 消息、工具结果和完成/失败事件，不记录系统提示词、工具 Schema、工具清单、API Key 或请求头。
 
 ### 本地工具设计与校验规范（tool）
 
@@ -145,11 +154,13 @@ Phase-1 访问模型是单 Runtime 主机的多端接入：后端 runtime-local 
 
 ### 通用 LLM 请求客户端（llm_client）
 
-负责真实 LLM API 请求编排，屏蔽不同 API 协议的请求细节。`LlmRequestService` 接收 `LlmPromptRequest`，使用 `conversation_message.render_messages()` 渲染目标 `api_format` 的历史消息，合并 `ResolvedLlmProviderModel` 中的 `model_alias`、`api_base_url`、`api_keys`、`custom_headers`、`retry`、`tool_choice`、`thinking`、`custom_request_params` 和本轮覆盖参数，按 API Key 列表轮换并按 `LlmRetryPolicy` 对 429/5xx 等临时错误做重试；成功后调用 `conversation_message.ingest_response()` 归一化 assistant 响应并写回 Conversation。南向协议客户端当前实现三类已具备 message adapter 的 API 格式：`openai_responses`、`anthropic_messages`、`gemini_generate_content`。全局枚举中存在但本轮未实现真实调用的 `openai_chat_completions` 与 `zhipu_chat_completions` 需要先补齐 conversation_message 协议适配器后再接入。
+负责真实 LLM API 请求编排，屏蔽不同 API 协议的请求细节。`LlmRequestService` 接收 `LlmPromptRequest`，按目标协议解析当前定义并渲染会话，结合服务商配置执行鉴权、重试、流式事件与 HTTP 留痕。当前已装配 `openai_responses`、`codex_responses`、`openai_chat_completions`、`anthropic_messages`、`gemini_generate_content`、`zhipu_chat_completions` 六类协议客户端。普通 API Key 路径按 Key 顺序与重试策略处理临时故障；托管 Codex 使用独立 OAuth/SDK 路径。
+
+响应归一化与会话采纳分离：请求返回归一化结果，不自动修改 Conversation；执行引擎或其他调用方通过 `accept_prompt_response()` 显式采纳后追加消息并更新协议状态。取消请求或归一化失败不得写入不完整响应；响应媒体归档失败不作为模型重试条件。
 
 #### 上游主流服务商 OpenAI Responses 协议实测兼容性约束
 
-针对接入第三方服务商提供的 OpenAI Responses 兼容端点（如 `/responses` 或 `/v1/responses`）时，各家底层实现与 OpenAI 进阶规范存在显著差异，请求编排必须遵守以下实测约束：
+以下是项目记录的供应商兼容性观察，不代表 Runtime 使用对应扩展，也不能替代目标模型当前能力校验。本项目统一采用顶层 `tools`，不因服务商支持 `input.additional_tools` 而恢复配置时间线。
 
 1. **DeepSeek（端点 `https://api.deepseek.com/responses`）**：
    - **`developer` 提示词**：支持 `role: "developer"`（纯文本与 `input_text` 数组均可生效）。
@@ -169,7 +180,7 @@ Phase-1 访问模型是单 Runtime 主机的多端接入：后端 runtime-local 
 
 4. **通用编排防御规范**：
    - **策略降级**：面向第三方 Responses 端点时，`tool_choice` 默认应安全收敛为 `"auto"`，杜绝硬发 `"required"` 引发 400 阻断；
-   - **跨 Agent 接力与缓存平衡**：DeepSeek 与智谱只支持顶层 `tools`，替换顶层 tools 会打破最长公共前缀 KV Cache。若需跨 Agent 动态接力且锁定历史消息缓存，推荐在顶层声明工具并集超集 + `developer` 权限门禁，或采用单一元工具代理模式（`call_tool`）。面向 Kimi-k3 则可直接沿用 `additional_tools` 时间线接力。
+   - **跨 Agent 接力与权限**：通过消息事实与 Agent 定义引用接力，每次请求按当前权限解析顶层工具；不得为缓存命中冻结旧权限或恢复 `additional_tools` 时间线。缓存收益不替代执行时权限校验。
 
 ### LLM 服务商与模型注册模块（llm_model_registry）
 

@@ -122,8 +122,8 @@ def end_task(request: EndTaskRequest, ctx: ToolRuntimeContext) -> BaseToolResult
 
 1. **生成**：由各平台实现 `ToolSchemaGenerator` 接口，从函数签名（类型注解 + Pydantic 模型）生成协议所需的工具声明。Gemini 从 Pydantic 标准 JSON Schema 构建包含 `name`、`description`、`parametersJsonSchema` 的字典，不经过 `google.genai.types.Schema` 或 `FunctionDeclaration`；其他协议沿用现有生成方式。
 2. **净化**：`ToolSchemaCache` 在缓存前统一净化所有 Provider 的 LLM 可见工具 Schema，递归移除 Pydantic / SDK 自动生成的 `title`，避免 LLM 把 schema 标题误当作真实参数名；参数名只能以 `properties` 的 key 和 `required` 为准。
-3. **缓存**：生成并净化后的 Schema 按 `(tool_name, platform)` 索引缓存，同一工具同一平台只生成一次。
-4. **查询**：对外查询工具时返回各平台的净化后 Schema，调用 LLM 时直接取缓存，无需重复生成。
+3. **缓存**：生成并净化后的 Schema 按 `(tool_name, platform)` 索引缓存，同时比较工具定义、函数签名与请求模型 Schema 的修订；修订变化时重新生成，注册或替换生成器时清空缓存。不能按工具名称未变就沿用旧 Schema。
+4. **查询**：查询时校验当前修订，返回净化后 Schema 的深拷贝，避免调用方污染缓存；生成失败向调用方报错，不回退旧 Schema。
 5. **Gemini 嵌套模型兼容**：Gemini 生成器会内联 Pydantic JSON Schema 中的 `$defs/$ref`，以支持 `agent_lifecycle` 这类包含嵌套结构化参数的工具。
 
 ### ToolSchemaGenerator 接口
