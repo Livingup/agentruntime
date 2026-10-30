@@ -121,7 +121,7 @@ async def _consume_sdk_stream(
                 await _emit_stream_event(
                     stream_event_handler,
                     "llm.thinking.delta",
-                    {"text_delta": ev.delta},
+                    {"delta": ev.delta, "text_delta": ev.delta},
                 )
             elif ev.type == "thinking_stop":
                 await _emit_stream_event(
@@ -142,7 +142,7 @@ async def _consume_sdk_stream(
                 await _emit_stream_event(
                     stream_event_handler,
                     "llm.content.delta",
-                    {"text_delta": ev.delta},
+                    {"delta": ev.delta, "text_delta": ev.delta},
                 )
             elif ev.type == "text_stop":
                 await _emit_stream_event(
@@ -169,6 +169,7 @@ async def _consume_sdk_stream(
                     "llm.tool_call.arguments.delta",
                     {
                         "tool_call_id": ev.call_id,
+                        "delta": ev.arguments_delta,
                         "arguments_delta": ev.arguments_delta,
                     },
                 )
@@ -244,8 +245,13 @@ class PythonSdkOpenAIChatCompletionsClient:
             messages.insert(0, {"role": "system", "content": system_prompt})
 
         params = dict(request_params)
+        params.pop("stream", None)
         max_tokens = params.pop("max_tokens", resolved_model.max_output_tokens)
         parallel_tool_calls = params.pop("parallel_tool_calls", True) if tools else None
+
+        base_url = (resolved_model.api_base_url or "").rstrip("/")
+        if base_url.endswith("/chat/completions"):
+            base_url = base_url[:-len("/chat/completions")].rstrip("/")
 
         sdk_req = OpenAIChatCompletionsRequest(
             model=resolved_model.model_alias,
@@ -258,7 +264,7 @@ class PythonSdkOpenAIChatCompletionsClient:
 
         config = ClientConfig(
             api_key=api_key or "",
-            base_url=resolved_model.api_base_url,
+            base_url=base_url or None,
             custom_headers=resolved_model.custom_headers,
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
@@ -283,7 +289,7 @@ class PythonSdkOpenAIChatCompletionsClient:
                 "prompt_tokens": usage_dict.get("input_tokens", 0),
                 "completion_tokens": usage_dict.get("output_tokens", 0),
                 "total_tokens": usage_dict.get("total_tokens", 0),
-                "prompt_tokens_details": {"cached_tokens": usage_dict.get("cached_tokens", 0)},
+                "prompt_tokens_details": {"cached_tokens": usage_dict.get("cache_read_input_tokens", 0)},
                 "completion_tokens_details": {"reasoning_tokens": usage_dict.get("reasoning_tokens", 0)},
             },
         }
@@ -318,11 +324,16 @@ class PythonSdkZhipuChatCompletionsClient:
             messages.insert(0, {"role": "system", "content": system_prompt})
 
         params = dict(request_params)
+        params.pop("stream", None)
         max_tokens = params.pop("max_tokens", resolved_model.max_output_tokens)
         parallel_tool_calls = params.pop("parallel_tool_calls", True) if tools else None
         params.setdefault("thinking", {"type": "enabled", "clear_thinking": False})
         if tools:
             params.setdefault("tool_stream", True)
+
+        base_url = (resolved_model.api_base_url or "").rstrip("/")
+        if base_url.endswith("/chat/completions"):
+            base_url = base_url[:-len("/chat/completions")].rstrip("/")
 
         sdk_req = OpenAIChatCompletionsRequest(
             model=resolved_model.model_alias,
@@ -335,7 +346,7 @@ class PythonSdkZhipuChatCompletionsClient:
 
         config = ClientConfig(
             api_key=api_key or "",
-            base_url=resolved_model.api_base_url,
+            base_url=base_url or None,
             custom_headers=resolved_model.custom_headers,
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
@@ -360,7 +371,7 @@ class PythonSdkZhipuChatCompletionsClient:
                 "prompt_tokens": usage_dict.get("input_tokens", 0),
                 "completion_tokens": usage_dict.get("output_tokens", 0),
                 "total_tokens": usage_dict.get("total_tokens", 0),
-                "prompt_tokens_details": {"cached_tokens": usage_dict.get("cached_tokens", 0)},
+                "prompt_tokens_details": {"cached_tokens": usage_dict.get("cache_read_input_tokens", 0)},
                 "completion_tokens_details": {"reasoning_tokens": usage_dict.get("reasoning_tokens", 0)},
             },
         }
@@ -396,9 +407,16 @@ class PythonSdkClaudeMessagesClient:
         )
 
         params = dict(request_params)
+        params.pop("stream", None)
         max_tokens = params.pop("max_tokens", resolved_model.max_output_tokens)
         system_blocks = _build_claude_cached_system(system_prompt) if system_prompt else None
         cached_tools = _build_claude_cached_tools(tools) if tools else None
+
+        base_url = (resolved_model.api_base_url or "").rstrip("/")
+        if base_url.endswith("/messages"):
+            base_url = base_url[:-len("/messages")].rstrip("/")
+        if base_url and not base_url.endswith("/v1"):
+            base_url = f"{base_url}/v1"
 
         sdk_req = ClaudeMessagesRequest(
             model=resolved_model.model_alias,
@@ -406,6 +424,9 @@ class PythonSdkClaudeMessagesClient:
             messages=rendered_messages.messages,
             system=system_blocks,
             tools=cached_tools,
+            thinking=params.pop("thinking", None),
+            tool_choice=params.pop("tool_choice", None),
+            output_config=params.pop("output_config", None),
             extra_fields=params,
         )
 
@@ -414,7 +435,7 @@ class PythonSdkClaudeMessagesClient:
 
         config = ClientConfig(
             api_key=api_key or "",
-            base_url=resolved_model.api_base_url,
+            base_url=base_url or None,
             custom_headers=custom_headers,
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
@@ -438,7 +459,8 @@ class PythonSdkClaudeMessagesClient:
             "usage": {
                 "input_tokens": usage_dict.get("input_tokens", 0),
                 "output_tokens": usage_dict.get("output_tokens", 0),
-                "cache_read_input_tokens": usage_dict.get("cached_tokens", 0),
+                "cache_read_input_tokens": usage_dict.get("cache_read_input_tokens", 0),
+                "cache_creation_input_tokens": usage_dict.get("cache_creation_input_tokens", 0),
             },
         }
 
@@ -475,24 +497,64 @@ class PythonSdkGeminiStreamClient:
 
         gemini_tools = None
         if tools:
-            gemini_tools = (
-                [{"function_declarations": [copy.deepcopy(t) for t in tools if "name" in t]}]
-                if any("name" in t for t in tools)
-                else []
-            ) + [copy.deepcopy(t) for t in tools if "name" not in t]
+            fn_decls = [copy.deepcopy(t) for t in tools if "name" in t]
+            gemini_tools = []
+            if fn_decls:
+                gemini_tools.append({
+                    "functionDeclarations": fn_decls,
+                    "function_declarations": fn_decls,
+                })
+            gemini_tools.extend([copy.deepcopy(t) for t in tools if "name" not in t])
+
+        generation_config = dict(
+            params.pop("generationConfig", params.pop("generation_config", {})) or {}
+        )
+        if (
+            resolved_model.max_output_tokens
+            and "maxOutputTokens" not in generation_config
+            and "max_output_tokens" not in generation_config
+        ):
+            generation_config["maxOutputTokens"] = resolved_model.max_output_tokens
+
+        for key in ("temperature", "topP", "top_p", "topK", "top_k", "candidateCount", "candidate_count"):
+            if key in params:
+                val = params.pop(key)
+                camel_key = (
+                    "topP" if key == "top_p"
+                    else "topK" if key == "top_k"
+                    else "candidateCount" if key == "candidate_count"
+                    else key
+                )
+                generation_config.setdefault(camel_key, val)
+
+        tool_config = params.pop("toolConfig", params.pop("tool_config", None))
+        safety_settings = params.pop("safetySettings", params.pop("safety_settings", None))
+
+        base_url = (resolved_model.api_base_url or "").rstrip("/")
+        if base_url:
+            for method in (":streamGenerateContent", ":generateContent"):
+                if base_url.endswith(method):
+                    base_url = base_url[:-len(method)].rstrip("/")
+            if base_url.endswith("/models"):
+                base_url = base_url[:-len("/models")].rstrip("/")
+            if not (base_url.endswith("/v1beta") or base_url.endswith("/v1")):
+                base_url = f"{base_url}/v1beta"
 
         sdk_req = GeminiStreamRequest(
             model=resolved_model.model_alias,
             contents=rendered_messages.contents,
             systemInstruction=system_instruction,
             tools=gemini_tools,
+            toolConfig=tool_config,
+            safetySettings=safety_settings,
+            generationConfig=generation_config or None,
             cachedContent=rendered_messages.cached_content,
             extra_fields=params,
         )
 
         config = ClientConfig(
             api_key=api_key or "",
-            base_url=resolved_model.api_base_url,
+            base_url=base_url or None,
             custom_headers=resolved_model.custom_headers,
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
@@ -510,19 +572,26 @@ class PythonSdkGeminiStreamClient:
 
         model_content = to_serializable_dict(output) if output else {"role": "model", "parts": []}
         usage_dict = to_serializable_dict(usage) if usage else {}
+        raw_usage = usage_dict.get("raw_usage") or {}
+
+        candidate: dict[str, Any] = {
+            "content": model_content,
+            "finishReason": "STOP",
+        }
+        if "groundingMetadata" in raw_usage:
+            candidate["groundingMetadata"] = raw_usage["groundingMetadata"]
+        if "urlContextMetadata" in raw_usage:
+            candidate["urlContextMetadata"] = raw_usage["urlContextMetadata"]
+        if "safetyRatings" in raw_usage:
+            candidate["safetyRatings"] = raw_usage["safetyRatings"]
 
         return {
-            "candidates": [
-                {
-                    "content": model_content,
-                    "finishReason": "STOP",
-                }
-            ],
+            "candidates": [candidate],
             "usageMetadata": {
                 "promptTokenCount": usage_dict.get("input_tokens", 0),
                 "candidatesTokenCount": usage_dict.get("output_tokens", 0),
                 "totalTokenCount": usage_dict.get("total_tokens", 0),
-                "cachedContentTokenCount": usage_dict.get("cached_tokens", 0),
+                "cachedContentTokenCount": usage_dict.get("cache_read_input_tokens", 0),
                 "thoughtsTokenCount": usage_dict.get("reasoning_tokens", 0),
             },
         }
@@ -587,6 +656,10 @@ class PythonSdkOpenAIResponsesClient:
 
         parallel_tool_calls = params.pop("parallel_tool_calls", True) if tools else None
 
+        base_url = (resolved_model.api_base_url or "").rstrip("/")
+        if base_url.endswith("/responses"):
+            base_url = base_url[:-len("/responses")].rstrip("/")
+
         sdk_req = OpenAIResponsesRequest(
             model=resolved_model.model_alias,
             input=rendered_messages.input,
@@ -603,7 +676,7 @@ class PythonSdkOpenAIResponsesClient:
 
         config = ClientConfig(
             api_key=api_key or "",
-            base_url=resolved_model.api_base_url,
+            base_url=base_url or None,
             custom_headers=resolved_model.custom_headers,
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
@@ -628,7 +701,7 @@ class PythonSdkOpenAIResponsesClient:
                 "input_tokens": usage_dict.get("input_tokens", 0),
                 "output_tokens": usage_dict.get("output_tokens", 0),
                 "total_tokens": usage_dict.get("total_tokens", 0),
-                "input_tokens_details": {"cached_tokens": usage_dict.get("cached_tokens", 0)},
+                "input_tokens_details": {"cached_tokens": usage_dict.get("cache_read_input_tokens", 0)},
                 "output_tokens_details": {"reasoning_tokens": usage_dict.get("reasoning_tokens", 0)},
             },
         }
