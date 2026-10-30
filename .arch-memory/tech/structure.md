@@ -77,6 +77,8 @@ src/agent_runtime/conversation_message/message/message_codec.py [公共·消息�
 src/agent_runtime/conversation_message/message/context_token_estimator.py [公共·全量上下文估算]
 src/agent_runtime/llm_client/request_definitions.py             CONVERSATION_MESSAGE-01 [llm·请求与重试的当前定义装配]
 src/agent_runtime/llm_client/llm_request_service.py              [llm·上游调用与显式响应采纳]
+src/agent_runtime/llm_client/pythonsdk_bridge/                 [llm·外部多协议 SDK 适配桥接与生命周期事件转换]
+scripts/build_desktop_runtime.py                               [llm·桌面端 Sidecar 可执行文件 PyInstaller 打包]
 src/agent_runtime/prompt_template/runtime_templates.py         [agent_definition·内置模板首装与用户模板保留]
 src/agent_runtime/focus_context/focus_service.py               FOCUS_CONTEXT-01 FOCUS_CONTEXT-16 [focus_context·问题生命周期、problem_id 引用校验与写回入口]
 src/agent_runtime/focus_context/focus_tools.py                 [focus_context·focus/resolve 声明与问题粒度描述]
