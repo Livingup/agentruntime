@@ -260,7 +260,7 @@ async def mcp_call_tool(request: McpCallToolRequest) -> str | BaseToolResult:
         result = await gw.call_tool(request.service_id, request.tool_name, args_dict)
     except (Exception, asyncio.CancelledError) as e:
         return _tool_error(f"MCP 工具执行失败: {e}")
-    output = normalize_mcp_tool_content_for_llm(result.content_blocks, fallback_text=result.content)
+    output = await normalize_mcp_tool_content_for_llm(result.content_blocks, fallback_text=result.content)
     if result.is_error:
         return build_tool_error_result(
             error_code="McpToolError",

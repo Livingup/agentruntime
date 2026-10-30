@@ -26,7 +26,7 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
+from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_output_for_json
 from agent_runtime.file_tools.file_edit_tools import (
     FileEditBusinessError,
     _ensure_existing_regular_file,
@@ -545,7 +545,7 @@ def image_read(request: ImageReadRequest, ctx: ToolRuntimeContext) -> BaseToolRe
     return BaseToolResult(
         success=True,
         execution_status="success",
-        output=normalize_tool_result_output(output_parts),
+        output=normalize_tool_output_for_json(output_parts),
         metadata={
             **_runtime_metadata(ctx, "image_read"),
             "ui_kind": "image_read",

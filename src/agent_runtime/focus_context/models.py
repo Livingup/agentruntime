@@ -2,7 +2,7 @@
 from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
-from agent_runtime.conversation_message.message.models import UniMessage
+from agent_runtime.conversation_message.message.models import Message
 from agent_runtime.conversation_message.message.message_codec import message_to_dict, message_from_dict
 
 ProblemState = Literal['open', 'closed']
@@ -57,7 +57,7 @@ class Block:
 @dataclass(frozen=True)
 class Unit:
     unit_id: str
-    messages: tuple[UniMessage, ...]
+    messages: tuple[Message, ...]
     problem_id: str | None
     kind: str
     blocks: tuple[Block, ...] = ()
@@ -66,7 +66,7 @@ class Unit:
 class Snapshot:
     problem: Problem
     units: tuple[Unit, ...]
-    prefix: tuple[UniMessage, ...]
+    prefix: tuple[Message, ...]
     unit_hashes: dict[str, str]
     anchored_unit_ids: tuple[str, ...] = ()
     prompt_version: str = ''
@@ -76,11 +76,12 @@ class Patch:
     patch_id: str
     job_id: str
     problem_id: str
-    units: dict[str, tuple[UniMessage, ...] | None]
+    units: dict[str, tuple[Message, ...] | None]
     unit_hashes: dict[str, str]
     result_hashes: dict[str, str]
     tokens_before: int
     tokens_after: int
+    message_id_map: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -88,6 +89,7 @@ class Patch:
             'units': {key: [message_to_dict(m) for m in value] if value is not None else None for key, value in self.units.items()},
             'unit_hashes': self.unit_hashes, 'result_hashes': self.result_hashes,
             'tokens_before': self.tokens_before, 'tokens_after': self.tokens_after,
+            'message_id_map': dict(self.message_id_map),
         }
 
     @classmethod

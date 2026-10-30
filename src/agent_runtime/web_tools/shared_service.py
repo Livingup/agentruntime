@@ -19,6 +19,9 @@ def get_web_tools_service() -> WebToolsService:
             from agent_runtime.llm_model_registry.llm_model_registry_factory import LlmModelRegistryFactory
             from agent_runtime.web_tools.settings_repository import create_web_tools_settings_repository
 
+            from agent_runtime.prompt_template import PromptTemplateFactory
+            from agent_runtime.prompt_template.runtime_templates import install_initial_templates
+            install_initial_templates(PromptTemplateFactory.create())
             _web_tools_service = WebToolsService(
                 settings_repository=create_web_tools_settings_repository(
                     data_dir_accessor=lambda: ConfigRegistry.instance().llm_model_registry.registry_dir,

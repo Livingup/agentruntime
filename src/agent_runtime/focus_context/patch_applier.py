@@ -20,11 +20,16 @@ def apply(messages, patches, state: FocusState, anchored_message_ids=()) -> Appl
         if patch.patch_id in state.applied_patches:
             applied.append(patch)
             continue
-        units = slice_units(current, state.problems, state.inherited_until_message_id)
+        present = {message.message_id for message in current}
+        recovered_ids = {old: new for old, new in patch.message_id_map.items()
+                         if old not in present and new in present}
+        check_state = _remap_state(state, recovered_ids)
+        units = slice_units(current, check_state.problems, check_state.inherited_until_message_id)
         by_id = {u.unit_id: u for u in units}
         original = all(key in by_id and unit_hash(by_id[key].messages) == value for key, value in patch.unit_hashes.items())
+        replacement_ids = {key: value[0].message_id for key, value in patch.units.items() if value}
         finished = all(
-            (key not in by_id if patch.result_hashes.get(key) == 'drop' else key in by_id and unit_hash(by_id[key].messages) == patch.result_hashes.get(key, value))
+            (key not in by_id if patch.result_hashes.get(key) == 'drop' else replacement_ids.get(key, key) in by_id and unit_hash(by_id[replacement_ids.get(key, key)].messages) == patch.result_hashes.get(key, value))
             for key, value in patch.unit_hashes.items()
         )
         problem = next((p for p in state.problems if p.problem_id == patch.problem_id), None)
@@ -39,16 +44,19 @@ def apply(messages, patches, state: FocusState, anchored_message_ids=()) -> Appl
                 expected_ids = set(patch.unit_hashes)
                 if finished:
                     expected_ids -= {key for key, value in patch.result_hashes.items() if value == 'drop'}
+                    expected_ids = {replacement_ids.get(key, key) for key in expected_ids}
                 if present_ids != expected_ids:
                     error = 'Problem unit set changed after snapshot'
             except ValueError as exc:
                 error = str(exc)
+        if error is None and finished:
+            state = check_state
         if error is None and not finished:
-            last_assistant = next((m.message_id for m in reversed(current) if m.role == 'assistant'), None)
+            last_assistant = next((m.message_id for m in reversed(current) if m.TYPE == 'assistant'), None)
             if any(m.message_id == last_assistant for key in patch.unit_hashes for m in by_id[key].messages):
                 continue
             if any(value is None and any(m.message_id in anchored_message_ids for m in by_id[key].messages) for key, value in patch.units.items()):
-                error = 'Patch would delete a configuration timeline anchor'
+                error = 'Patch would delete a identity boundary'
             else:
                 rewritten = []
                 for unit in units:
@@ -76,6 +84,7 @@ def apply(messages, patches, state: FocusState, anchored_message_ids=()) -> Appl
                     error = '; '.join(errors)
                 else:
                     current = candidate
+                    state = _remap_state(state, patch.message_id_map)
         if error:
             failed.append((patch, error))
             state = replace(state, problems=tuple(replace(p, compaction='failed', error=error) if p.problem_id == patch.problem_id else p for p in state.problems))
@@ -83,3 +92,12 @@ def apply(messages, patches, state: FocusState, anchored_message_ids=()) -> Appl
             state = replace(state, applied_patches=(*state.applied_patches, patch.patch_id), session_version=state.session_version+1, problems=tuple(replace(p, compaction='applied', tokens_before=patch.tokens_before, tokens_after=patch.tokens_after, error=None) if p.problem_id == patch.problem_id else p for p in state.problems))
             applied.append(patch)
     return ApplyResult(current, state, applied, failed)
+
+
+def _remap_state(state, identities):
+    return replace(state,
+        inherited_until_message_id=identities.get(state.inherited_until_message_id, state.inherited_until_message_id),
+        problems=tuple(replace(problem,
+            focus_message_id=identities.get(problem.focus_message_id, problem.focus_message_id),
+            resolve_message_id=identities.get(problem.resolve_message_id, problem.resolve_message_id))
+            for problem in state.problems))

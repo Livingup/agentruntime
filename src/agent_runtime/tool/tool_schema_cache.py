@@ -6,6 +6,10 @@
 from __future__ import annotations
 
 import logging
+import copy
+import inspect
+from typing import get_type_hints
+import json
 from typing import Any
 
 from agent_runtime.tool.infrastructure.llm_tool_schema_sanitizer import (
@@ -29,6 +33,7 @@ class ToolSchemaCache:
         self._generators: dict[str, ToolSchemaGenerator] = {}
         # (tool_name, platform) → 已生成的 JSON Schema。
         self._cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._revisions = {}
 
     def register_generator(self, generator: ToolSchemaGenerator) -> None:
         """注册一个平台的 Schema 生成器。
@@ -36,6 +41,7 @@ class ToolSchemaCache:
         同一平台重复注册会覆盖旧的生成器。
         """
         self._generators[generator.platform] = generator
+        self.clear()
         logger.info("注册 Schema 生成器: %s", generator.platform)
 
     def get_schema(
@@ -58,17 +64,22 @@ class ToolSchemaCache:
             KeyError: 指定平台的生成器未注册。
         """
         cache_key = (tool_def.tool_name, platform)
-        if cache_key not in self._cache:
+        hints = get_type_hints(tool_def.fn)
+        model_schemas = tuple((name, json.dumps(value.model_json_schema(), sort_keys=True))
+                              for name, value in hints.items() if hasattr(value, "model_json_schema"))
+        revision = (tool_def, str(inspect.signature(tool_def.fn)), model_schemas)
+        if cache_key not in self._cache or self._revisions.get(cache_key) != revision:
             if platform not in self._generators:
                 raise KeyError(f"未注册平台 Schema 生成器: {platform}")
             schema = sanitize_llm_tool_schema(self._generators[platform].generate(tool_def))
             self._cache[cache_key] = schema
+            self._revisions[cache_key] = revision
             logger.debug(
                 "生成并缓存 Schema: tool=%s, platform=%s",
                 tool_def.tool_name,
                 platform,
             )
-        return self._cache[cache_key]
+        return copy.deepcopy(self._cache[cache_key])
 
     def get_all_schemas(
         self,
@@ -97,7 +108,9 @@ class ToolSchemaCache:
         keys_to_remove = [k for k in self._cache if k[0] == tool_name]
         for key in keys_to_remove:
             del self._cache[key]
+            self._revisions.pop(key, None)
 
     def clear(self) -> None:
         """清空所有缓存（仅用于测试）。"""
         self._cache.clear()
+        self._revisions.clear()

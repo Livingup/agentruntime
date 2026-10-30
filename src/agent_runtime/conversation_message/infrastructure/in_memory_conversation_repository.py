@@ -11,7 +11,7 @@ from agent_runtime.conversation_message.message.models import (
     Conversation,
     ConversationState,
     ToolResultPart,
-    UniMessage,
+    Message,
 )
 
 
@@ -50,9 +50,9 @@ class InMemoryConversationRepository:
         self._store.pop(conversation_id, None)
         self._hierarchy.pop(conversation_id, None)
 
-    async def append_message(self, conversation_id: str, msg: UniMessage) -> None:
+    async def append_message(self, conversation_id: str, msg: Message) -> None:
         conv = await self.get(conversation_id)
-        conv.messages.append(msg)
+        conv.append_message(msg)
 
     async def save_state(self, conversation_id: str, state: ConversationState) -> None:
         conv = await self.get(conversation_id)
@@ -71,7 +71,7 @@ class InMemoryConversationRepository:
         result_part: ToolResultPart,
     ) -> None:
         self._pending_tool_results[
-            (conversation_id, assistant_message_index, result_part.tool_use_ref)
+            (conversation_id, assistant_message_index, result_part.tool_use_id)
         ] = result_part
 
     async def list_pending_tool_results(

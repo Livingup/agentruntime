@@ -121,7 +121,7 @@ def test_lacp_bridge_resolves_structured_attachments_before_enqueue(monkeypatch)
     assert len(engine.calls) == 1
     call = engine.calls[0]
     assert call["agent_instance_id"] == "agent-target"
-    assert call["user_text"] == "【@Remote agent-source】- 请查看附件"
+    assert call["user_text"] == "- 请查看附件"
     assert [attachment.kind for attachment in call["attachments"]] == [INPUT_MODALITY_IMAGE, INPUT_MODALITY_PDF]
     assert [attachment.resource_id for attachment in call["attachments"]] == ["resource-1", "resource-2"]
     assert call["attachments"][0].width == 640

@@ -1,61 +1,40 @@
-"""recompute_state: full rebuild of ConversationState from messages.
-
-Only used for data migration or repair. Normal flow uses
-Conversation.append_message() for incremental updates.
-"""
+"""Rebuild media statistics from immutable message facts after edits or ingestion."""
 from __future__ import annotations
 
-from typing import Any
-
-from agent_runtime.conversation_message.message.models import (
-    MODALITY_IMAGE,
-    MODALITY_PDF,
-    MODALITY_TEXT,
-    ConversationState,
-    UniMessage,
-)
+from copy import deepcopy
+from .models import ConversationState, Message, media_parts
 
 
-async def recompute_state(
-    msgs: list[UniMessage],
-    resolver: Any,
-) -> ConversationState:
-    """从消息列表全量重建会话派生状态。
-
-    该函数是异步操作，需要通过 resolver 查询 PDF 资源的页数信息。
-    仅用于数据迁移或修复场景，正常流程走 append_message 增量更新。
-    """
-    state = ConversationState()
-
-    providers: set[str] = set()
-    vendors: set[str] = set()
-    modalities: set[str] = set()
-    image_count = 0
-    pdf_page_count = 0
-
-    for m in msgs:
-        # 仅 assistant 消息有值
-        if m.source_provider:
-            providers.add(m.source_provider)
-        if m.source_vendor:
-            vendors.add(m.source_vendor)
-
-        for p in m.content:
-            if p.kind == "text":
-                modalities.add(MODALITY_TEXT)
-            elif p.kind == "image":
-                modalities.add(MODALITY_IMAGE)
-                image_count += 1
-            elif p.kind == "pdf":
-                modalities.add(MODALITY_PDF)
-                meta = await resolver.get_resource_meta(p.resource_id)
-                if meta is not None and meta.resource_category == "pdf":
-                    pdf_page_count += meta.pdf_page_count or 0
-            # thinking / tool_* 不计入模态或配额
-
-    state.providers = list(providers)
-    state.vendors = list(vendors)
-    state.modalities = list(modalities)
-    state.image_count = image_count
-    state.pdf_page_count = pdf_page_count
+async def recompute_state(msgs: list[Message], resolver, previous: ConversationState | None = None) -> ConversationState:
+    state = ConversationState(
+        last_context_usage=deepcopy(previous.last_context_usage) if previous else None,
+        focus_state=deepcopy(previous.focus_state) if previous else None,
+    )
+    metadata = {}
+    for message in msgs:
+        for field, value in (("providers", getattr(message, "source_provider", None)),
+                             ("vendors", getattr(message, "source_vendor", None))):
+            values = getattr(state, field)
+            if value and value not in values:
+                values.append(value)
+        for part in media_parts(message):
+            if part.kind not in state.modalities:
+                state.modalities.append(part.kind)
+            if part.kind == "image":
+                state.image_count += 1
+            elif part.kind in {"pdf", "audio", "video"}:
+                if part.resource_id not in metadata:
+                    metadata[part.resource_id] = await resolver.get_resource_meta(part.resource_id)
+                meta = metadata[part.resource_id]
+                if part.kind == "pdf":
+                    if meta.pdf_page_count is None:
+                        raise ValueError(f"Missing PDF page count: {part.resource_id}")
+                    state.pdf_page_count += meta.pdf_page_count
+                else:
+                    if meta.duration_seconds is None:
+                        raise ValueError(f"Missing media duration: {part.resource_id}")
+                    if part.kind == "audio":
+                        state.audio_duration_seconds += meta.duration_seconds
+                    else:
+                        state.video_duration_seconds += meta.duration_seconds
     return state

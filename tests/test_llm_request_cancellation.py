@@ -1,3 +1,8 @@
+from agent_runtime.conversation_message.message.models import AssistantMessage, UserMessage, ToolMessage, TextPart, replace_message
+from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
+from types import SimpleNamespace
+from agent_runtime.agent_definition.agent_definition import AgentDefinition
+from agent_runtime.communication.runtime_event_publisher import NoopRuntimeEventPublisher
 import asyncio
 import tempfile
 import unittest
@@ -11,7 +16,7 @@ from agent_runtime.agent.agent_task import AGENT_TASK_STATUS_UNFINISHED, AgentTa
 from agent_runtime.agent.infrastructure.sqlite_agent_runtime_repository import SqliteAgentRuntimeRepository
 from agent_runtime.agent.tool_dispatch.tool_dispatcher import ToolDispatchResult
 from agent_runtime.communication.runtime_event_publisher import RuntimeCommunicationContext
-from agent_runtime.conversation_message.message.models import Conversation, ToolResultPart, ToolUsePart, UniMessage
+from agent_runtime.conversation_message.message.models import Conversation, ToolResultPart, ToolUsePart, Message
 from agent_runtime.conversation_message.infrastructure.sqlite_conversation_repository import SqliteConversationRepository
 from agent_runtime.llm_client.llm_protocol_clients import LlmRequestCancelled, _post_json
 from agent_runtime.llm_client.llm_request_models import LlmPromptRequest
@@ -62,11 +67,7 @@ class _DelayedTwoToolDispatcher:
         return ToolDispatchResult(
             tool_name=tool_use.name,
             source="test",
-            result_part=ToolResultPart(
-                tool_use_ref=tool_use.tool_use_id,
-                is_error=False,
-                output=output,
-            ),
+            result_part=ToolResultPart(tool_use_id=tool_use.tool_use_id, is_error=False, output=normalize_tool_result_output(output)),
             tool_result=BaseToolResult(output=output),
         )
 
@@ -267,24 +268,27 @@ class AgentExecutionFailureBoundaryTests(unittest.TestCase):
             engine = object.__new__(AgentExecutionEngine)
             engine._tool_dispatcher = _DispatchRaisesPanic()
             engine._execution_progress = {}
-            engine._event_publisher = None
+            engine._event_publisher = NoopRuntimeEventPublisher()
+            definition = AgentDefinition(agent_id="test", tool_ids=("panic_tool", "fast_tool", "slow_tool"))
+            engine._agent_definition_gateway = SimpleNamespace(get_agent_definition=lambda _: definition)
+            engine._local_tool_gateway = SimpleNamespace(get_tool=lambda _: SimpleNamespace(category="business"))
             context = RuntimeCommunicationContext(
                 stream_id="stream-1",
                 metadata={"agent_instance_id": "instance-1"},
             )
 
             message, results = await engine._execute_tool_uses(
-                object(),
+                definition,
                 [ToolUsePart(name="panic_tool", input={}, tool_use_id="call-1")],
                 context,
                 interrupt_state=_AgentExecutionInterruptState(),
             )
 
-            self.assertEqual(message.role, "tool")
-            self.assertEqual(len(message.content), 1)
-            part = message.content[0]
+            self.assertEqual(message.TYPE, "tool")
+            self.assertEqual(len(message.results), 1)
+            part = message.results[0]
             self.assertIsInstance(part, ToolResultPart)
-            self.assertEqual(part.tool_use_ref, "call-1")
+            self.assertEqual(part.tool_use_id, "call-1")
             self.assertTrue(part.is_error)
             self.assertEqual(results[0].error_code, "PanicLike")
 
@@ -297,8 +301,12 @@ class AgentExecutionFailureBoundaryTests(unittest.TestCase):
             repository = _ConversationRepository()
             engine._tool_dispatcher = dispatcher
             engine._conversation_repository = repository
+            engine._llm_request_service = None
             engine._execution_progress = {}
-            engine._event_publisher = None
+            engine._event_publisher = NoopRuntimeEventPublisher()
+            definition = AgentDefinition(agent_id="test", tool_ids=("panic_tool", "fast_tool", "slow_tool"))
+            engine._agent_definition_gateway = SimpleNamespace(get_agent_definition=lambda _: definition)
+            engine._local_tool_gateway = SimpleNamespace(get_tool=lambda _: SimpleNamespace(category="business"))
             context = RuntimeCommunicationContext(
                 stream_id="stream-1",
                 metadata={"agent_instance_id": "instance-1"},
@@ -306,7 +314,7 @@ class AgentExecutionFailureBoundaryTests(unittest.TestCase):
 
             batch_task = asyncio.create_task(
                 engine._execute_tool_uses(
-                    object(),
+                    definition,
                     [
                         ToolUsePart(name="fast_tool", input={}, tool_use_id="call-fast"),
                         ToolUsePart(name="slow_tool", input={}, tool_use_id="call-slow"),
@@ -325,12 +333,12 @@ class AgentExecutionFailureBoundaryTests(unittest.TestCase):
                 await asyncio.sleep(0.01)
 
             self.assertFalse(batch_task.done())
-            self.assertEqual([part.tool_use_ref for part in pending], ["call-fast"])
+            self.assertEqual([part.tool_use_id for part in pending], ["call-fast"])
             dispatcher.release_slow.set()
             message, _results = await asyncio.wait_for(batch_task, timeout=2)
-            self.assertEqual(message.role, "tool")
+            self.assertEqual(message.TYPE, "tool")
             self.assertEqual(
-                [part.tool_use_ref for part in message.content],
+                [part.tool_use_id for part in message.results],
                 ["call-fast", "call-slow"],
             )
 
@@ -341,12 +349,10 @@ class AgentExecutionFailureBoundaryTests(unittest.TestCase):
             engine = object.__new__(AgentExecutionEngine)
             repository = _ConversationRepository()
             engine._conversation_repository = repository
-            conversation = Conversation(id="conversation-1")
+            engine._llm_request_service = None
+            conversation = Conversation(id='conversation-1', general_system_prompt_template_id='runtime.general')
             conversation.append_message(
-                UniMessage(
-                    role="assistant",
-                    content=[ToolUsePart(name="terminal_create", input={}, tool_use_id="call-1")],
-                )
+                AssistantMessage(content=[ToolUsePart(name='terminal_create', input={}, tool_use_id='call-1')], source_provider='openai_responses')
             )
 
             repaired = await engine._repair_unmatched_tool_results(
@@ -358,10 +364,10 @@ class AgentExecutionFailureBoundaryTests(unittest.TestCase):
             self.assertEqual(repository.saved, 1)
             self.assertEqual(len(conversation.messages), 2)
             tool_message = conversation.messages[-1]
-            self.assertEqual(tool_message.role, "tool")
-            part = tool_message.content[0]
+            self.assertEqual(tool_message.TYPE, "tool")
+            part = tool_message.results[0]
             self.assertIsInstance(part, ToolResultPart)
-            self.assertEqual(part.tool_use_ref, "call-1")
+            self.assertEqual(part.tool_use_id, "call-1")
             self.assertTrue(part.is_error)
 
         asyncio.run(run_case())
@@ -371,26 +377,20 @@ class AgentExecutionFailureBoundaryTests(unittest.TestCase):
             engine = object.__new__(AgentExecutionEngine)
             repository = _ConversationRepository()
             engine._conversation_repository = repository
-            conversation = Conversation(id="conversation-1")
+            engine._llm_request_service = None
+            conversation = Conversation(id='conversation-1', general_system_prompt_template_id='runtime.general')
             conversation.append_message(
-                UniMessage(
-                    role="assistant",
-                    content=[
-                        ToolUsePart(name="terminal_create", input={}, tool_use_id="call-1"),
-                        ToolUsePart(name="terminal_write", input={}, tool_use_id="call-2"),
-                        ToolUsePart(name="terminal_read", input={}, tool_use_id="call-3"),
-                    ],
-                )
+                AssistantMessage(content=[ToolUsePart(name='terminal_create', input={}, tool_use_id='call-1'), ToolUsePart(name='terminal_write', input={}, tool_use_id='call-2'), ToolUsePart(name='terminal_read', input={}, tool_use_id='call-3')], source_provider='openai_responses')
             )
             await repository.save_pending_tool_result(
                 conversation.id,
                 0,
-                ToolResultPart(tool_use_ref="call-1", is_error=False, output="created"),
+                ToolResultPart(tool_use_id='call-1', is_error=False, output=(TextPart('created'),)),
             )
             await repository.save_pending_tool_result(
                 conversation.id,
                 0,
-                ToolResultPart(tool_use_ref="call-2", is_error=False, output="written"),
+                ToolResultPart(tool_use_id='call-2', is_error=False, output=(TextPart('written'),)),
             )
 
             repaired = await engine._repair_unmatched_tool_results(
@@ -400,14 +400,14 @@ class AgentExecutionFailureBoundaryTests(unittest.TestCase):
 
             self.assertTrue(repaired)
             tool_message = conversation.messages[-1]
-            parts = tool_message.content
-            self.assertEqual([part.tool_use_ref for part in parts], ["call-1", "call-2", "call-3"])
-            self.assertEqual(parts[0].output, "created")
-            self.assertEqual(parts[1].output, "written")
+            parts = tool_message.results
+            self.assertEqual([part.tool_use_id for part in parts], ["call-1", "call-2", "call-3"])
+            self.assertEqual(parts[0].output, (TextPart("created"),))
+            self.assertEqual(parts[1].output, (TextPart("written"),))
             self.assertFalse(parts[0].is_error)
             self.assertFalse(parts[1].is_error)
             self.assertTrue(parts[2].is_error)
-            self.assertIn("interrupted", parts[2].output[0]["text"])
+            self.assertIn("interrupted", parts[2].output[0].text)
             self.assertEqual(repository.pending_tool_results, {})
 
         asyncio.run(run_case())
@@ -495,8 +495,8 @@ class AgentExecutionFailureBoundaryTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 repository = SqliteConversationRepository(Path(tmp))
                 try:
-                    conversation = Conversation(id="conversation-1")
-                    conversation.append_message(UniMessage(role="user", content=[]))
+                    conversation = Conversation(id='conversation-1', general_system_prompt_template_id='runtime.general')
+                    conversation.append_message(UserMessage(content=(TextPart('test input'),)))
                     await repository.create(
                         conversation,
                         task_id="task-1",
@@ -504,7 +504,7 @@ class AgentExecutionFailureBoundaryTests(unittest.TestCase):
                         agent_id="agent-1",
                         agent_instance_id="instance-1",
                     )
-                    conversation.append_message(UniMessage(role="assistant", content=[]))
+                    conversation.append_message(AssistantMessage(content=[], source_provider='openai_responses'))
                     await repository.save(conversation)
                     loaded = await repository.get("conversation-1")
                     self.assertEqual(len(loaded.messages), 2)
@@ -512,12 +512,12 @@ class AgentExecutionFailureBoundaryTests(unittest.TestCase):
                     await repository.save_pending_tool_result(
                         "conversation-1",
                         1,
-                        ToolResultPart(tool_use_ref="call-1", is_error=False, output={"ok": True}),
+                        ToolResultPart(tool_use_id='call-1', is_error=False, output=normalize_tool_result_output({'ok': True})),
                     )
                     pending = await repository.list_pending_tool_results("conversation-1", 1)
                     self.assertEqual(len(pending), 1)
-                    self.assertEqual(pending[0].tool_use_ref, "call-1")
-                    self.assertEqual(pending[0].output, [{"kind": "text", "text": '{\n  "ok": true\n}'}])
+                    self.assertEqual(pending[0].tool_use_id, "call-1")
+                    self.assertEqual(pending[0].output, (TextPart('{"ok": true}'),))
                     await repository.clear_pending_tool_results("conversation-1", 1)
                     self.assertEqual(await repository.list_pending_tool_results("conversation-1", 1), [])
                 finally:

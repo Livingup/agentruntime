@@ -19,8 +19,13 @@ INPUT_MODALITY_IMAGE: Final[str] = "image"
 INPUT_MODALITY_PDF: Final[str] = "pdf"
 
 # 当前系统支持的全部用户输入模态。模型元数据只能从该集合中声明自身支持项。
+INPUT_MODALITY_AUDIO: Final[str] = "audio"
+INPUT_MODALITY_VIDEO: Final[str] = "video"
+
 SUPPORTED_INPUT_MODALITIES: Final[frozenset[str]] = frozenset({
     INPUT_MODALITY_TEXT,
     INPUT_MODALITY_IMAGE,
     INPUT_MODALITY_PDF,
+    INPUT_MODALITY_AUDIO,
+    INPUT_MODALITY_VIDEO,
 })

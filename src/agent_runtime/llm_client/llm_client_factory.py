@@ -53,9 +53,16 @@ class LlmClientFactory:
     def create(
         resource_resolver: Any | None = None,
         event_publisher: RuntimeEventPublisher | None = None,
+        definition_resolver: Any = None,
+        media_ingestion: Any = None,
     ) -> LlmRequestService:
         """创建通用 LLM 请求服务。"""
         resolver = resource_resolver or _TextOnlyResourceResolver()
+        from agent_runtime.conversation_message.south_gateway.resource_resolver.media_ingestion import FileResourceMediaIngestion
+        from agent_runtime.file_resource.shared_service import get_file_resource_service
+        from .request_definitions import LazyRequestDefinitionResolver
+        definition_resolver = definition_resolver or LazyRequestDefinitionResolver()
+        media_ingestion = media_ingestion or FileResourceMediaIngestion(get_file_resource_service)
         return LlmRequestService(
             protocol_clients=(
                 OpenAIResponsesProtocolClient(),
@@ -66,6 +73,8 @@ class LlmClientFactory:
                 ZhipuChatCompletionsProtocolClient(),
             ),
             resource_resolver=resolver,
+            definition_resolver=definition_resolver,
+            media_ingestion=media_ingestion,
             event_publisher=event_publisher,
             http_trace_service=LlmHttpTraceFactory.create(),
         )

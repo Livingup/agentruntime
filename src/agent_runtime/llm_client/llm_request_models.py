@@ -7,8 +7,7 @@ from typing import Any, Callable
 
 from agent_runtime.conversation_message.message.models import (
     Conversation,
-    RequestConfigurationView,
-    UniMessage,
+    AssistantMessage,
 )
 from agent_runtime.communication.runtime_event_publisher import RuntimeCommunicationContext
 from agent_runtime.llm_model_registry.llm_model_registry_service import (
@@ -44,8 +43,8 @@ class LlmToolDefinition:
 class LlmPromptRequest:
     """通用 LLM 单轮请求。
 
-    上层 Agent 执行循环传入已加载的 Conversation、解析后的 provider/binding 配置、系统提示词文本和工具定义。
-    LLM 客户端负责把这些信息与 conversation_message 的协议渲染结果合并后发起真实请求。
+    上层传入包含定义引用的 Conversation 和目标 provider/binding 配置。
+    请求服务按目标协议解析当前模板、工具及 Agent 定义，再构造请求。
     """
 
     # 当前 Agent 实例的完整历史会话。
@@ -54,13 +53,6 @@ class LlmPromptRequest:
     # LLM 注册模块解析出的最终调用配置快照。
     resolved_model: ResolvedLlmProviderModel
 
-    # 本轮请求使用的系统提示词。Trace 不会记录该字段。
-    system_prompt: str | None = None
-
-    # 当前 AgentDefinition 允许暴露给 LLM 的工具声明。
-    tools: tuple[LlmToolDefinition, ...] = field(default_factory=tuple)
-
-    # render_messages 的可选参数，如协议适配器自定义的渲染开关。
     render_options: dict[str, Any] = field(default_factory=dict)
 
     # 本轮请求额外参数，会覆盖 registry 中 custom_request_params 的同名字段。
@@ -83,11 +75,6 @@ class LlmPromptRequest:
 
     request_event_observer: Callable[[str, dict[str, Any]], None] | None = None
 
-    # 上游 Agent/工具模块持有的配置视图。仅 OpenAI Responses 消费其历史事件；
-    # Conversation 不持久化该对象。未提供时请求服务只构造当次初始配置视图。
-    configuration_view: RequestConfigurationView | None = None
-
-
 @dataclass(frozen=True, slots=True)
 class LlmPromptResponse:
     """通用 LLM 请求结果。"""
@@ -95,10 +82,16 @@ class LlmPromptResponse:
     # 原始响应 JSON 对象。
     raw_response: Any
 
-    # 已经由 conversation_message 归一化并追加到 Conversation 的 assistant 消息。
-    assistant_message: UniMessage
+    # 已归一化但尚未追加的 assistant 消息；调用方显式采纳。
+    assistant_message: AssistantMessage
 
     # 本次实际使用的 API Key 序号，用于排障；不暴露 key 明文。
+    normalization_result: Any = None
+
+    render_state: dict[str, Any] = field(default_factory=dict)
+
+    definition_fingerprint: str | None = None
+
     api_key_index: int | None = None
 
     # 本次请求尝试次数。

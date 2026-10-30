@@ -142,11 +142,20 @@ Desktop.ini
 !/tests/test_note_context_compression_flow.py
 !/tests/test_note_state_message_isolation.py
 !/tests/test_prompt_snippet_line_edits.py
-!/tests/test_stable_prefix_prompt.py
 !/tests/test_web_tools.py
 !/tests/test_image_generation_*.py
 !/tests/test_llm_registry_api_key_restore.py
 !/tests/test_failure_message_normalization.py
+!/tests/test_unified_message_contract.py
+!/tests/test_conversation_definition_resolution.py
+!/tests/test_tool_permission_hot_update.py
+!/tests/test_unified_media_ingestion.py
+!/tests/test_image_file_tools.py
+!/tests/test_web_sources_regression.py
+!/tests/test_focus_context.py
+!/tests/test_agent_execution_prompt_tool_usage.py
+!/tests/test_local_tool_gateway_multimodal_output.py
+!/tests/test_openai_responses_output_filter.py
 
 /web-frontend/
 

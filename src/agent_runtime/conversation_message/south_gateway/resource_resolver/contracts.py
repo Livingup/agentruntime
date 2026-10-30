@@ -31,6 +31,7 @@ class ResourceMeta:
     image_width: int | None = None
     image_height: int | None = None
     pdf_page_count: int | None = None
+    duration_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +46,7 @@ class ResolvedResource:
     image_width: int | None = None
     image_height: int | None = None
     pdf_page_count: int | None = None
+    duration_seconds: float | None = None
 
 
 class ResourceResolver(Protocol):
@@ -100,4 +102,5 @@ async def resolve_resource_access(
         image_width=meta.image_width,
         image_height=meta.image_height,
         pdf_page_count=meta.pdf_page_count,
+        duration_seconds=meta.duration_seconds,
     )

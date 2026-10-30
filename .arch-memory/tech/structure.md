@@ -60,15 +60,18 @@ src/agent_runtime/runtime_network_monitor.py                   [公共·认证�
 src/agent_runtime/logging_setup.py                             TECH-02
 src/agent_runtime/subprocess_utils.py                          TECH-03
 src/agent_runtime/agent/agent_execution_engine.py              FOCUS_CONTEXT-02 FOCUS_CONTEXT-06 AGENT_EXECUTION-13 AGENT_EXECUTION-14 AGENT_EXECUTION-15 [focus_context·reconcile、写回、focus/resolve 拦截与 problem_id 引用校验的调用时机；agent_execution·跳过内脑、触发云端压缩、全局压缩策略组解耦与统一下发 task_id prompt_cache_key]
-src/agent_runtime/agent/openai_responses_compactor.py          AGENT_EXECUTION-13 AGENT_EXECUTION-14 AGENT_EXECUTION-15 [agent_execution·倒序寻界切分、多候选流内压缩重装、时间线事件广播与透传 task_id cache_key]
+src/agent_runtime/agent/openai_responses_compactor.py          AGENT_EXECUTION-13 AGENT_EXECUTION-14 AGENT_EXECUTION-15 [agent_execution·倒序寻界切分、多候选流内压缩重装、前端 TimeLine 事件广播与透传 task_id cache_key]
 src/agent_runtime/agent/north_gateway/agent_runtime_rest_adapter.py AGENT_EXECUTION-12 [agent_execution·切换策略云端压缩前置安全校验]
 src/agent_runtime/llm_model_registry/llm_model_registry_service.py LLM-10 LLM-11 LLM-12 [llm·策略组不可变性与云端压缩候选模型校验]
 src/agent_runtime/agent/tool_dispatch/tool_dispatcher.py       [focus_context·业务侧过滤与拦截内脑工具]
 src/agent_runtime/tool/tool_execution_models.py                FOCUS_CONTEXT-03 [focus_context·ProblemScopedToolRequest 声明必填 problem_id]
 src/agent_runtime/agent/agent_execution_factory.py             [focus_context·组合根，注入 FocusContextService]
 src/agent_runtime/conversation_message/infrastructure/sqlite_conversation_repository.py FOCUS_CONTEXT-12 FOCUS_CONTEXT-13 [focus_context·focus_state 列与消息日志]
+src/agent_runtime/conversation_message/message/models.py        CONVERSATION_MESSAGE-01 [conversation_message·8类不可变统一消息模型与MediaPart]
+src/agent_runtime/conversation_message/message/projection.py    CONVERSATION_MESSAGE-01 [conversation_message·多协议请求投影装配]
 src/agent_runtime/conversation_message/message/message_codec.py [公共·消息序列化]
 src/agent_runtime/conversation_message/message/context_token_estimator.py [公共·全量上下文估算]
+src/agent_runtime/llm_client/request_definitions.py             CONVERSATION_MESSAGE-01 [conversation_message·请求时动态定义解析器与权限热生效]
 src/agent_runtime/focus_context/focus_service.py               FOCUS_CONTEXT-01 FOCUS_CONTEXT-16 [focus_context·问题生命周期、problem_id 引用校验与写回入口]
 src/agent_runtime/focus_context/focus_tools.py                 [focus_context·focus/resolve 声明与问题粒度描述]
 src/agent_runtime/focus_context/retention_policy.py            FOCUS_CONTEXT-07

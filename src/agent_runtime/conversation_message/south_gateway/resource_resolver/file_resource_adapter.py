@@ -8,6 +8,7 @@
 即可在不同环境下运行，无需修改本适配器代码。
 """
 from __future__ import annotations
+import asyncio
 
 from agent_runtime.conversation_message.south_gateway.resource_resolver.contracts import (
     ResolvedResource,
@@ -54,10 +55,11 @@ class FileResourceResolverAdapter:
             image_width=resource.image_width,
             image_height=resource.image_height,
             pdf_page_count=resource.pdf_page_count,
+            duration_seconds=resource.duration_seconds,
         )
 
     async def resolve_resource(self, resource_id: str) -> ResolvedResource:
-        results = self._file_resource_service.get_resources([resource_id])
+        results = await asyncio.to_thread(self._file_resource_service.get_resources, [resource_id])
         result = results[0]
         if result is None:
             raise ValueError(f"资源不存在: {resource_id}")
@@ -69,7 +71,9 @@ class FileResourceResolverAdapter:
             object_storage_url=result.object_storage_url,
             base64_content=result.resource_base64_content,
             local_storage_path=result.local_storage_path,
+            size_in_bytes=result.resource_size_in_bytes,
             image_width=getattr(metadata, "image_width", None),
             image_height=getattr(metadata, "image_height", None),
             pdf_page_count=getattr(metadata, "pdf_page_count", None),
+            duration_seconds=getattr(metadata, "duration_seconds", None),
         )

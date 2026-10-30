@@ -6,6 +6,8 @@
 2. 业务执行循环中，各类来源（人类用户、子 Agent、远程 Agent）的消息均正常消费进入业务会话，不进行任何阻断或分流。
 """
 from __future__ import annotations
+from agent_runtime.conversation_message.message.models import AssistantMessage, UserMessage, ToolMessage, TextPart, replace_message
+from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
 
 import asyncio
 from datetime import datetime, timezone
@@ -35,7 +37,7 @@ from agent_runtime.conversation_message.message.models import (
     ROLE_USER,
     TextPart,
     TextPartMeta,
-    UniMessage,
+    Message,
 )
 from agent_runtime.input_modality import INPUT_MODALITY_TEXT
 from agent_runtime.llm_api_protocol import API_FORMAT_OPENAI_RESPONSES
@@ -75,8 +77,8 @@ def test_engine_drains_all_pending_messages_into_conversation() -> None:
     """测试业务执行引擎将队列中所有消息消费追加进会话，不作任何隔离过滤。"""
     async def _run() -> None:
         now = datetime.now(timezone.utc)
-        conv = Conversation(id="conv-001")
-        conv.append_message(UniMessage(role=ROLE_USER, content=[TextPart("初始输入")]), [TextPartMeta()])
+        conv = Conversation(id='conv-001', general_system_prompt_template_id='runtime.general')
+        conv.append_message(UserMessage(content=[TextPart('初始输入')]), [TextPartMeta()])
 
         m1 = PendingAgentUserMessage(message_id="msg-1", user_text="人类指令", received_at=now)
         m2 = PendingAgentUserMessage(message_id="msg-2", user_text="子任务汇报", received_at=now)
@@ -135,12 +137,7 @@ def test_engine_drains_all_pending_messages_into_conversation() -> None:
 
         class _MockLlmRequestService:
             async def send_prompt(self, request):
-                msg = UniMessage(
-                    role=ROLE_ASSISTANT,
-                    content=[TextPart("已处理全部消息。")],
-                    source_provider="openai",
-                )
-                request.conversation.append_message(msg)
+                msg = AssistantMessage(content=[TextPart('已处理全部消息。')], source_provider='openai_responses')
                 return LlmPromptResponse(
                     raw_response={},
                     assistant_message=msg,
@@ -208,17 +205,17 @@ def test_engine_drains_all_pending_messages_into_conversation() -> None:
 
 
 def test_drain_pending_user_messages_event_carries_stable_message_id() -> None:
-    """测试消费待处理用户消息时，user.message.accepted 事件携带的 user_message_id 是稳定的 UniMessage ID，而非数组下标，杜绝与截断前的历史消息碰撞。"""
+    """测试消费待处理用户消息时，user.message.accepted 事件携带的 user_message_id 是稳定的 Message ID，而非数组下标，杜绝与截断前的历史消息碰撞。"""
     async def _run() -> None:
         now = datetime.now(timezone.utc)
-        conv = Conversation(id="conv-stable-id")
-        old_msg_0 = UniMessage(role=ROLE_USER, content=[TextPart("旧历史 0")], message_id="msg_old_0")
-        old_msg_1 = UniMessage(role=ROLE_ASSISTANT, content=[TextPart("旧回答 1")], message_id="msg_old_1")
+        conv = Conversation(id='conv-stable-id', general_system_prompt_template_id='runtime.general')
+        old_msg_0 = UserMessage(content=[TextPart('旧历史 0')], message_id='msg_old_0')
+        old_msg_1 = AssistantMessage(content=[TextPart('旧回答 1')], message_id='msg_old_1', source_provider='openai_responses')
         conv.append_message(old_msg_0, [TextPartMeta()])
         conv.append_message(old_msg_1)
 
         # 模拟 Task Note 快照替换截断：会话被截断重置为只有 1 条手记快照消息
-        snapshot_msg = UniMessage(role=ROLE_USER, content=[TextPart("手记快照")], message_id="msg_snapshot_1")
+        snapshot_msg = UserMessage(content=[TextPart('手记快照')], message_id='msg_snapshot_1')
         conv.messages = [snapshot_msg]
 
         p_msg = PendingAgentUserMessage(message_id="pending-123", user_text="新用户消息", client_message_id="client-456", received_at=now)
@@ -279,11 +276,11 @@ def test_drain_pending_user_messages_event_carries_stable_message_id() -> None:
         assert payload["pending_message_id"] == "pending-123"
         assert payload["client_message_id"] == "client-456"
 
-        # 核心断言：user_message_id 必须是新增 UniMessage 的真实稳定 message_id，
+        # 核心断言：user_message_id 必须是新增 Message 的真实稳定 message_id，
         # 绝不能是类似 'conv-stable-id:message:1' 这样基于截断后下标的伪 ID
         drained_uni_msg = conv.messages[-1]
         assert payload["user_message_id"] == drained_uni_msg.message_id
-        assert payload["user_message_id"].startswith("msg_")
+        assert payload["user_message_id"] == "pending-123"
         assert not payload["user_message_id"].endswith(":message:1")
 
     asyncio.run(_run())

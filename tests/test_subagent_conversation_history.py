@@ -1,3 +1,10 @@
+from agent_runtime.conversation_message.message.models import AssistantMessage, UserMessage, ToolMessage, TextPart, replace_message
+from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
+from dataclasses import FrozenInstanceError
+from unittest.mock import AsyncMock
+import pytest
+from agent_runtime.conversation_message.message.models import AgentDefinitionMessage, SystemMessage
+from agent_runtime.llm_client.llm_request_service import accept_prompt_response
 import asyncio
 from types import SimpleNamespace
 
@@ -13,7 +20,7 @@ from agent_runtime.conversation_message.message.models import (
     TextPart,
     TextPartMeta,
     ToolUsePart,
-    UniMessage,
+    Message,
 )
 from agent_runtime.input_modality import INPUT_MODALITY_TEXT
 from agent_runtime.llm_api_protocol import API_FORMAT_OPENAI_RESPONSES
@@ -39,18 +46,7 @@ class _AppendingLlmRequestService:
     async def send_prompt(self, request):
         self.request_message_count = len(request.conversation.messages)
         self.request_metadata = dict(request.communication_context.metadata)
-        assistant_message = UniMessage(
-            role=ROLE_ASSISTANT,
-            content=[
-                ToolUsePart(
-                    name="create_subagent",
-                    input={"agent_definition_id": "assistant", "initial_message": "处理子任务"},
-                    tool_use_id="tool-call-create-subagent",
-                )
-            ],
-            source_provider=request.resolved_model.api_format,
-        )
-        request.conversation.append_message(assistant_message)
+        assistant_message = AssistantMessage(content=[ToolUsePart(name='create_subagent', input={'agent_definition_id': 'assistant', 'initial_message': '处理子任务'}, tool_use_id='tool-call-create-subagent')], source_provider=request.resolved_model.api_format)
         return LlmPromptResponse(
             raw_response={},
             assistant_message=assistant_message,
@@ -66,7 +62,7 @@ def test_llm_request_base_message_count_is_snapshot_before_assistant_tool_call()
         llm_request_service = _AppendingLlmRequestService()
         engine = AgentExecutionEngine(
             runtime_gateway=object(),
-            agent_definition_gateway=object(),
+            agent_definition_gateway=SimpleNamespace(get_agent_definition=lambda aid: AgentDefinition(agent_id=aid)),
             llm_registry_gateway=object(),
             conversation_repository=object(),
             prompt_snippet_gateway=object(),
@@ -77,16 +73,12 @@ def test_llm_request_base_message_count_is_snapshot_before_assistant_tool_call()
             tool_dispatcher=_NoopToolDispatcher(),
             trace_recorder=object(),
         )
-        conversation = Conversation(id="parent-conversation")
-        conversation.append_message(UniMessage(role=ROLE_USER, content=[TextPart("用户第一轮")]), [TextPartMeta()])
+        conversation = Conversation(id='parent-conversation', general_system_prompt_template_id='runtime.general')
+        conversation.append_message(UserMessage(content=[TextPart('用户第一轮')]), [TextPartMeta()])
         conversation.append_message(
-            UniMessage(
-                role=ROLE_ASSISTANT,
-                content=[TextPart("父 Agent 第一轮回复")],
-                source_provider=API_FORMAT_OPENAI_RESPONSES,
-            )
+            AssistantMessage(content=[TextPart('父 Agent 第一轮回复')], source_provider=API_FORMAT_OPENAI_RESPONSES)
         )
-        conversation.append_message(UniMessage(role=ROLE_USER, content=[TextPart("用户第二轮")]), [TextPartMeta()])
+        conversation.append_message(UserMessage(content=[TextPart('用户第二轮')]), [TextPartMeta()])
         base_message_count = len(conversation.messages)
 
         result = await engine._send_prompt_with_policy_failover(
@@ -141,6 +133,8 @@ def test_llm_request_base_message_count_is_snapshot_before_assistant_tool_call()
         assert llm_request_service.request_metadata is not None
         assert llm_request_service.request_metadata["conversation_history_copy_message_count"] == base_message_count
         assert result.conversation_history_copy_message_count == base_message_count
+        assert len(result.conversation.messages) == base_message_count
+        accept_prompt_response(result.conversation, result.response)
         assert len(result.conversation.messages) == base_message_count + 1
 
     asyncio.run(run_case())
@@ -148,10 +142,10 @@ def test_llm_request_base_message_count_is_snapshot_before_assistant_tool_call()
 
 def test_seed_child_conversation_copies_parent_prefix_into_independent_conversation() -> None:
     async def run_case() -> None:
-        parent_conversation = Conversation(id="parent-conversation")
+        parent_conversation = Conversation(id='parent-conversation', general_system_prompt_template_id='runtime.general')
         for index in range(4):
             parent_conversation.append_message(
-                UniMessage(role=ROLE_USER, content=[TextPart(f"父会话消息 {index}")]),
+                UserMessage(content=[TextPart(f'父会话消息 {index}')]),
                 [TextPartMeta()],
             )
 
@@ -171,9 +165,9 @@ def test_seed_child_conversation_copies_parent_prefix_into_independent_conversat
         repository = _ConversationRepository()
         runtime = SubagentRuntime(
             runtime_gateway=object(),
-            agent_definition_gateway=object(),
+            agent_definition_gateway=SimpleNamespace(get_agent_definition=lambda aid: AgentDefinition(agent_id=aid)),
             llm_registry_gateway=object(),
-            execution_engine=object(),
+            execution_engine=SimpleNamespace(refresh_conversation_statistics=AsyncMock()),
             event_publisher=object(),
             conversation_repository=repository,
         )
@@ -182,6 +176,7 @@ def test_seed_child_conversation_copies_parent_prefix_into_independent_conversat
                 instance_id="agent-parent",
                 task_id="task-parent",
                 conversation_id=parent_conversation.id,
+                current_working_directory="G:/workspace",
             ),
             parent_agent_name="父Agent",
             child_instance_id="agent-child",
@@ -195,24 +190,23 @@ def test_seed_child_conversation_copies_parent_prefix_into_independent_conversat
         child_conversation = repository.created_conversation
         assert child_conversation_id == child_conversation.id
         assert child_conversation.id != parent_conversation.id
-        assert len(child_conversation.messages) == 4
+        assert len(child_conversation.messages) == 5
+        assert isinstance(child_conversation.messages[-1], AgentDefinitionMessage)
+        assert child_conversation.messages[-1].agent_definition_id == "assistant"
+        assert child_conversation.tool_ids == parent_conversation.tool_ids
         assert repository.create_kwargs == {
             "task_id": "task-parent",
             "thread_id": "thread-child",
             "agent_id": "assistant",
             "agent_instance_id": "agent-child",
         }
-        boundary_message = child_conversation.messages[-1]
-        assert boundary_message.role == ROLE_USER
-        assert boundary_message.content[0].text == (
-            "【@本地Agent 父Agent agent-parent】"
-            "上面的历史消息是我父Agent的历史对话消息，"
-            "作为你的任务背景认知上下文，只需要你帮我完成下面的任务。"
-            "任务完成后请向父 Agent 汇报任务结果；"
-            "如果任务执行过程中遇到问题无法确定或解决时，也要向父 Agent 汇报。"
-        )
+        boundary_message = child_conversation.messages[-2]
+        assert isinstance(boundary_message, SystemMessage)
+        assert "agent-parent" in boundary_message.content[0].text
+        assert "not you" in boundary_message.content[0].text
         assert child_conversation.messages[0] is not parent_conversation.messages[0]
-        child_conversation.messages[0].content[0].text = "子会话独立修改"
+        with pytest.raises(FrozenInstanceError):
+            child_conversation.messages[0].content[0].text = "子会话独立修改"
         assert parent_conversation.messages[0].content[0].text == "父会话消息 0"
 
     asyncio.run(run_case())
@@ -220,7 +214,7 @@ def test_seed_child_conversation_copies_parent_prefix_into_independent_conversat
 
 def test_seed_child_conversation_boundary_message_closes_conversation_state() -> None:
     async def run_case() -> None:
-        parent_conversation = Conversation(id="parent-conversation")
+        parent_conversation = Conversation(id='parent-conversation', general_system_prompt_template_id='runtime.general')
 
         class _ConversationRepository:
             def __init__(self) -> None:
@@ -236,9 +230,9 @@ def test_seed_child_conversation_boundary_message_closes_conversation_state() ->
         repository = _ConversationRepository()
         runtime = SubagentRuntime(
             runtime_gateway=object(),
-            agent_definition_gateway=object(),
+            agent_definition_gateway=SimpleNamespace(get_agent_definition=lambda aid: AgentDefinition(agent_id=aid)),
             llm_registry_gateway=object(),
-            execution_engine=object(),
+            execution_engine=SimpleNamespace(refresh_conversation_statistics=AsyncMock()),
             event_publisher=object(),
             conversation_repository=repository,
         )
@@ -247,6 +241,7 @@ def test_seed_child_conversation_boundary_message_closes_conversation_state() ->
                 instance_id="agent-parent",
                 task_id="task-parent",
                 conversation_id=parent_conversation.id,
+                current_working_directory="G:/workspace",
             ),
             parent_agent_name="父Agent",
             child_instance_id="agent-child",
@@ -258,8 +253,8 @@ def test_seed_child_conversation_boundary_message_closes_conversation_state() ->
 
         assert repository.created_conversation is not None
         child_conversation = repository.created_conversation
-        assert len(child_conversation.messages) == 1
-        assert child_conversation.messages[0].role == ROLE_USER
+        assert len(child_conversation.messages) == 2
+        assert isinstance(child_conversation.messages[0], SystemMessage)
         assert child_conversation.state.modalities == [INPUT_MODALITY_TEXT]
 
     asyncio.run(run_case())

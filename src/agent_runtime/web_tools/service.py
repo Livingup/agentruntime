@@ -183,7 +183,8 @@ class WebToolsService:
             try:
                 adapter = self._adapter_registry.get(resolved.api_format)
                 request_overrides = adapter.build_request_overrides(operation=operation, request=request)
-                conversation = create_conversation()
+                request_overrides.pop("tools", None)
+                conversation = create_conversation("runtime." + operation, ("runtime.web.native",))
                 conversation.add_user_message(
                     [TextPart(text=_build_user_prompt(operation, request))],
                     [TextPartMeta()],
@@ -192,7 +193,7 @@ class WebToolsService:
                     LlmPromptRequest(
                         conversation=conversation,
                         resolved_model=resolved,
-                        system_prompt=build_web_tool_system_prompt(operation),
+                        render_options={"web_operation": operation, "web_request": request},
                         request_overrides=request_overrides,
                         communication_context=None,
                         llm_call_id=None,
@@ -204,6 +205,8 @@ class WebToolsService:
                         ),
                     )
                 )
+                from agent_runtime.llm_client.llm_request_service import accept_prompt_response
+                accept_prompt_response(conversation, response)
                 raw_content = _assistant_text(response.assistant_message.content)
                 data = _parse_result_data(raw_content)
                 _enrich_sources(data, response.raw_response, raw_content=raw_content)

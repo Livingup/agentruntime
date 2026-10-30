@@ -1,8 +1,11 @@
+from agent_runtime.conversation_message.message.models import AssistantMessage, UserMessage, ToolMessage, TextPart, replace_message
+from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
+from types import SimpleNamespace
 import asyncio
 import hashlib
 
 from agent_runtime.agent.tool_dispatch.tool_dispatcher import AgentToolDispatcher
-from agent_runtime.conversation_message.message.models import Conversation, ImagePart, ROLE_TOOL, TextPart, ToolUsePart, UniMessage
+from agent_runtime.conversation_message.message.models import Conversation, ImagePart, ROLE_TOOL, TextPart, ToolUsePart, Message
 from agent_runtime.conversation_message.message.openai_protocol import OpenAIAdapter
 from agent_runtime.conversation_message.south_gateway.resource_resolver.contracts import ResolvedResource, ResourceMeta
 from agent_runtime.file_tools.file_tools import (
@@ -40,6 +43,7 @@ class _SchemaCache:
 
 
 class _AgentDefinition:
+    disabled = False
     agent_id = "agent-1"
     tool_ids = ("generate_image",)
 
@@ -115,6 +119,7 @@ def test_local_multimodal_tool_output_renders_to_openai_responses_function_call_
         dispatcher = AgentToolDispatcher(
             local_tool_gateway=gateway,
             event_publisher=_EventPublisher(),
+            agent_definition_gateway=SimpleNamespace(get_agent_definition=lambda _: _AgentDefinition()),
         )
         tool_use = ToolUsePart(name="generate_image", input={}, tool_use_id="call_1")
 
@@ -122,16 +127,11 @@ def test_local_multimodal_tool_output_renders_to_openai_responses_function_call_
             agent_definition=_AgentDefinition(),
             tool_use=tool_use,
         )
-        conv = Conversation(
-            id="conv-local-multimodal-tool-output",
-            messages=[
-                UniMessage(role=ROLE_TOOL, content=[dispatch_result.result_part]),
-            ],
-        )
+        conv = Conversation(id='conv-local-multimodal-tool-output', messages=[AssistantMessage(source_provider="openai_responses", content=(tool_use,)), ToolMessage(results=[dispatch_result.result_part])], general_system_prompt_template_id='runtime.general')
 
         rendered = await OpenAIAdapter().render(conv, _Resolver())
 
-        assert rendered.input == [
+        assert rendered.input[-1:] == [
             {
                 "type": "function_call_output",
                 "call_id": "call_1",

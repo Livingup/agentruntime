@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
+from agent_runtime.conversation_message.message.json_value import thaw_json
 import logging
 import time
 from datetime import datetime, timezone
@@ -20,7 +22,7 @@ from agent_runtime.communication.runtime_event_publisher import (
     RuntimeEventPublisher,
 )
 from agent_runtime.conversation_message.message.models import ImagePart, PdfPart, TextPart, ToolResultPart, ToolUsePart
-from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
+from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output, ingest_tool_result_output
 from agent_runtime.llm_api_protocol import (
     API_FORMAT_ANTHROPIC_MESSAGES,
     API_FORMAT_GEMINI_GENERATE_CONTENT,
@@ -84,9 +86,17 @@ class AgentToolDispatcher:
         mcp_client_gateway: McpClientGateway | None = None,
         event_publisher: RuntimeEventPublisher | None = None,
         execution_loop_logger: AgentExecutionLoopLogger | NoopAgentExecutionLoopLogger | None = None,
+        agent_definition_gateway=None,
+        media_ingestion=None,
     ) -> None:
         # 本地工具北向网关。用于读取本地工具 schema 和执行本地工具函数。
         self._local_tool_gateway = local_tool_gateway
+        self._agent_definition_gateway = agent_definition_gateway
+        if media_ingestion is None:
+            from agent_runtime.conversation_message.south_gateway.resource_resolver.media_ingestion import FileResourceMediaIngestion
+            from agent_runtime.file_resource.shared_service import get_file_resource_service
+            media_ingestion = FileResourceMediaIngestion(get_file_resource_service)
+        self._media_ingestion = media_ingestion
 
         # MCP 客户端北向网关。MCP 元工具和兼容性 MCP 分发路径通过该网关访问远端服务。
         self._mcp_client_gateway = mcp_client_gateway
@@ -95,6 +105,15 @@ class AgentToolDispatcher:
         self._event_publisher = event_publisher or NoopRuntimeEventPublisher()
         self._execution_loop_logger = execution_loop_logger or NoopAgentExecutionLoopLogger()
 
+    def set_definition_gateway(self, gateway) -> None:
+        self._agent_definition_gateway = gateway
+    def _current_definition(self, definition_id):
+        if self._agent_definition_gateway is None:
+            raise RuntimeError("Tool execution requires a current Agent definition gateway")
+        definition = self._agent_definition_gateway.get_agent_definition(definition_id)
+        if definition.disabled:
+            raise PermissionError(f"Agent definition disabled: {definition_id}")
+        return definition
     async def build_llm_tools(
         self,
         *,
@@ -174,7 +193,7 @@ class AgentToolDispatcher:
                 "title": tool_use.name,
                 "source": source,
                 "tool_source": source,
-                "input": tool_use.input,
+                "input": thaw_json(tool_use.input),
                 "arguments_preview": _preview_arguments(tool_use.input),
                 "llm_call_id": effective_llm_call_id,
                 "llm_request_id": effective_llm_request_id,
@@ -189,6 +208,7 @@ class AgentToolDispatcher:
                 source,
                 tool_call_id,
             )
+            agent_definition = self._current_definition(agent_definition.agent_id)
             if source == "mcp":
                 result = await self._dispatch_mcp_tool(agent_definition, tool_use, communication_context)
             else:
@@ -331,6 +351,8 @@ class AgentToolDispatcher:
         if not is_allowed:
             raise PermissionError(f"Agent {agent_definition.agent_id} 无权调用本地工具: {tool_use.name}")
         params = _ensure_dict_arguments(tool_use.input)
+        if tool_use.name.startswith("mcp_"):
+            _ensure_mcp_meta_allowed(agent_definition, tool_use.name, params)
         result = await self._local_tool_gateway.execute_tool(
             ToolExecuteRequest(
                 tool_name=tool_use.name,
@@ -351,9 +373,9 @@ class AgentToolDispatcher:
             tool_name=tool_use.name,
             source="local",
             result_part=ToolResultPart(
-                tool_use_ref=_tool_use_ref(tool_use),
+                tool_use_id=_tool_use_ref(tool_use),
                 is_error=not result.success,
-                output=_extract_llm_visible_content(result),
+                output=await _ingest_llm_visible_content(result, self._media_ingestion),
             ),
             tool_result=result,
         )
@@ -412,7 +434,9 @@ class AgentToolDispatcher:
             )
         params = _ensure_dict_arguments(tool_use.input)
         result = await self._mcp_client_gateway.call_tool(service_id, tool_name, params)
-        output = normalize_mcp_tool_content_for_llm(result.content_blocks, fallback_text=result.content)
+        output = await normalize_mcp_tool_content_for_llm(
+            result.content_blocks, fallback_text=result.content, media_ingestion=self._media_ingestion,
+        )
         if result.is_error:
             tool_result = build_tool_error_result(
                 error_code="McpToolError",
@@ -430,9 +454,9 @@ class AgentToolDispatcher:
             tool_name=tool_use.name,
             source="mcp",
             result_part=ToolResultPart(
-                tool_use_ref=_tool_use_ref(tool_use),
+                tool_use_id=_tool_use_ref(tool_use),
                 is_error=not tool_result.success,
-                output=_extract_llm_visible_content(tool_result),
+                output=await _ingest_llm_visible_content(tool_result, self._media_ingestion),
             ),
             tool_result=tool_result,
         )
@@ -524,55 +548,21 @@ def _ensure_mcp_tool_allowed(bindings: tuple[McpToolBinding, ...], service_id: s
 
 def _ensure_dict_arguments(value: Any) -> dict[str, Any]:
     """把 LLM 返回的工具参数规范为字典。"""
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
-            return {"input": value}
-        if isinstance(parsed, dict):
-            return parsed
-        return {"input": parsed}
-    if value is None:
-        return {}
-    return {"input": value}
+    if not isinstance(value, Mapping):
+        raise TypeError("Tool arguments must be a JSON object")
+    return thaw_json(value)
 
 
 def _tool_use_ref(tool_use: ToolUsePart) -> str:
     """确定工具结果要关联的工具调用引用。"""
-    return tool_use.tool_use_id or tool_use.name
+    return tool_use.tool_use_id
 
 
-def _extract_llm_visible_content(result: BaseToolResult) -> Any:
-    """从 BaseToolResult 中提取 LLM 可见的业务输出。
-
-    Runtime 内部控制字段（loop_control / frontend_message / metadata 等）不暴露给 LLM。
-    成功时返回业务输出 result.output；失败时返回错误信息文本（必要时附带 partial output）。
-    """
+async def _ingest_llm_visible_content(result: BaseToolResult, media_ingestion):
+    parts = await ingest_tool_result_output(result.output, media_ingestion) if result.output is not None else ()
     if result.success:
-        return normalize_tool_result_output(result.output)
-    error_text = f"工具执行失败：{result.error_message or 'Tool execution failed.'}"
-    if result.output is None:
-        return normalize_tool_result_output(error_text)
-    if isinstance(result.output, str):
-        return normalize_tool_result_output(f"{error_text}\n\n{result.output}")
-    if _is_unipart_list(result.output):
-        return normalize_tool_result_output([TextPart(text=error_text), *result.output])
-    return normalize_tool_result_output(f"{error_text}\n\n{_stable_json_text(result.output)}")
-
-
-def _is_unipart_list(value: Any) -> bool:
-    return isinstance(value, list) and all(isinstance(item, (TextPart, ImagePart, PdfPart)) for item in value)
-
-
-def _stable_json_text(value: Any) -> str:
-    try:
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    except TypeError:
-        return str(value)
-
-
+        return parts
+    return (TextPart(f"Tool execution failed: {result.error_message or 'Tool execution failed.'}"), *parts)
 def _preview_tool_result(result: BaseToolResult) -> Any:
     if result.output is not None:
         return _preview_value(result.output)
@@ -604,7 +594,7 @@ def _preview_value(value: Any, *, depth: int = 0) -> Any:
         return f"{value[:TOOL_RESULT_PREVIEW_MAX_STRING_LENGTH]}...<truncated {len(value) - TOOL_RESULT_PREVIEW_MAX_STRING_LENGTH} chars>"
     if depth >= TOOL_RESULT_PREVIEW_MAX_DEPTH:
         return "<truncated: max depth reached>"
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         items = list(value.items())
         preview = {
             str(key): _preview_value(item_value, depth=depth + 1)
@@ -631,8 +621,21 @@ def _preview_value(value: Any, *, depth: int = 0) -> Any:
 
 
 def _preview_arguments(value: Any) -> dict[str, Any]:
-    if isinstance(value, dict):
-        return value
+    if isinstance(value, Mapping):
+        return thaw_json(value)
     if value is None:
         return {}
     return {"input": value}
+
+def _ensure_mcp_meta_allowed(definition, name, params):
+    service_id = params.get("service_id")
+    binding = next((b for b in definition.mcp_tools if b.service_id == service_id), None)
+    if binding is None:
+        raise PermissionError(f"MCP service not authorized: {service_id}")
+    if name == "mcp_call_tool":
+        _ensure_mcp_tool_allowed(definition.mcp_tools, service_id, params.get("tool_name"))
+    elif name == "mcp_get_tool_detail":
+        names = params.get("tool_names", "")
+        names = [s.strip() for s in names.split(",")] if isinstance(names, str) else names
+        if not names or any(n not in binding.tool_ids for n in names):
+            raise PermissionError("MCP tool details outside current permission list")

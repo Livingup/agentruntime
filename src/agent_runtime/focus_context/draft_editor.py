@@ -1,13 +1,14 @@
 """Transactional, block-level edits against an immutable snapshot."""
 from __future__ import annotations
 from copy import deepcopy
+from dataclasses import replace
 import re
 import uuid
 from typing import Any
 from .models import Patch, Snapshot, Unit, Block
 from .unit_slicer import unit_hash, output_text
 from .protocol_check import check_messages
-from agent_runtime.conversation_message.message.models import TextPart, ThinkingPart, ToolUsePart
+from agent_runtime.conversation_message.message.models import TextPart, ThinkingPart, ToolUsePart, AssistantMessage
 from agent_runtime.conversation_message.message.context_token_estimator import estimate_message_tokens
 
 class DraftEditor:
@@ -44,7 +45,7 @@ class DraftEditor:
             raise ValueError('User messages are locked')
         if block is None:
             if unit.unit_id in self.snapshot.anchored_unit_ids:
-                raise ValueError('Configuration timeline anchors cannot be dropped')
+                raise ValueError('Identity boundary messages cannot be dropped')
             for item in unit.blocks:
                 self._can_remove(unit, item)
         elif block.kind == 'call':
@@ -61,7 +62,7 @@ class DraftEditor:
             raise ValueError('Use write_digest for resolve results')
         if block.result_index is None or len(unit.messages) != 2:
             raise ValueError('Missing tool result')
-        text = output_text(unit.messages[1].content[block.result_index].output)
+        text = output_text(unit.messages[1].results[block.result_index].output)
         if text is None:
             raise ValueError('Non-text results cannot be excerpted or rewritten')
         return unit, block, text
@@ -152,7 +153,8 @@ class DraftEditor:
     def _rebuild_all(self, operations: dict[str, tuple[str, Any]], digest: str | None) -> dict[str, tuple | None]:
         result = {}
         for label, unit in self._units.items():
-            messages = deepcopy(list(unit.messages))
+            messages = list(unit.messages)
+            outputs = list(messages[1].results) if len(messages) > 1 else []
             if operations.get(label, (None,))[0] == 'remove':
                 messages = []
             elif unit.kind != 'user':
@@ -168,25 +170,28 @@ class DraftEditor:
                             dropped_results.add(block.result_index)
                         continue
                     if block and block.kind == 'call' and block.result_index is not None:
-                        output = messages[1].content[block.result_index]
+                        output = outputs[block.result_index]
                         if operation and operation[0] == 'replace':
-                            output.output = operation[1]
+                            output = replace(output, output=(TextPart(operation[1]),))
                         if part.name == 'resolve' and digest is not None:
                             original = output_text(output.output)
                             if original is None:
                                 raise ValueError('resolve result is not textual')
-                            output.output = original + '\n' + digest
+                            output = replace(output, output=(TextPart(original + '\n' + digest),))
+                        outputs[block.result_index] = output
                     content.append(part)
                 if (unit.kind == 'round' and not any(isinstance(p, ToolUsePart) for p in content)) or not content:
                     messages = []
                 else:
-                    messages[0].content = content
+                    content = tuple(content)
+                    if content != messages[0].content:
+                        messages[0] = _changed_message(messages[0], self.job_id, content=content, raw=None)
                     if len(messages) > 1:
-                        messages[1].content = [p for j,p in enumerate(messages[1].content) if j not in dropped_results]
-                    if unit_hash(messages) != unit_hash(unit.messages):
-                        messages[0].provider_extras = None
+                        results = tuple(p for j,p in enumerate(outputs) if j not in dropped_results)
+                        if results != messages[1].results:
+                            messages[1] = _changed_message(messages[1], self.job_id, results=results)
             if not messages and unit.unit_id in self.snapshot.anchored_unit_ids:
-                raise ValueError('Configuration timeline anchors cannot be dropped')
+                raise ValueError('Identity boundary messages cannot be dropped')
             errors = check_messages(messages) if messages else []
             if errors:
                 raise ValueError('; '.join(errors))
@@ -207,5 +212,14 @@ class DraftEditor:
             changes, dict(self.snapshot.unit_hashes), {key: unit_hash(value) if value is not None else 'drop' for key, value in changes.items()},
             sum(estimate_message_tokens(m) for u in self.snapshot.units for m in u.messages),
             sum(estimate_message_tokens(m) for value in rebuilt.values() if value for m in value),
+            {old.message_id: new.message_id
+             for unit in self.snapshot.units for old, new in zip(unit.messages, rebuilt[unit.unit_id] or ())
+             if old.message_id != new.message_id},
         )
         return self.committed
+
+def _changed_message(message, job_id, **changes):
+    # Stable within a draft, new identity relative to the immutable original.
+    candidate = replace(message, **changes)
+    digest = unit_hash((candidate,))
+    return replace(candidate, message_id='msg_' + uuid.uuid5(uuid.NAMESPACE_URL, job_id + ':' + message.message_id + ':' + digest).hex)

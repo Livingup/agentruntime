@@ -443,13 +443,34 @@ def test_gemini_protocol_preserves_business_fields_and_example_data_in_http_json
 
 
 @pytest.mark.parametrize("declarations_key", ["function_declarations", "functionDeclarations"])
-def test_gemini_protocol_keeps_explicit_request_tools_override(monkeypatch, declarations_key):
+def test_gemini_protocol_rejects_request_tools_override(monkeypatch, declarations_key):
     generated = GeminiSchemaGenerator().generate(_tool_definition())
     override = [{declarations_key: [{
         "name": "explicit_override",
         "parametersJsonSchema": {"type": "object", "properties": {}},
     }]}]
 
-    body = _capture_gemini_http_body(monkeypatch, [generated], {"tools": override})
+    with pytest.raises(ValueError, match="exactly one resolved source"):
+        _capture_gemini_http_body(monkeypatch, [generated], {"tools": override})
 
-    assert body["tools"] == override
+
+def test_schema_cache_refresh_failure_never_accepts_stale_schema():
+    from dataclasses import replace
+    from unittest.mock import Mock
+    from agent_runtime.tool.tool_schema_cache import ToolSchemaCache
+    cache = ToolSchemaCache()
+    generator = SimpleNamespace(platform='test', generate=Mock(side_effect=lambda definition: {
+        'name': definition.tool_name, 'description': definition.description,
+    }))
+    cache.register_generator(generator)
+    original = _tool_definition()
+    first = cache.get_schema(original, 'test')
+    first['description'] = 'caller mutation'
+    assert cache.get_schema(original, 'test')['description'] == original.description
+    edited = replace(original, description='updated')
+    generator.generate.side_effect = ValueError('schema error')
+    for _ in range(2):
+        with pytest.raises(ValueError, match='schema error'):
+            cache.get_schema(edited, 'test')
+    generator.generate.side_effect = lambda definition: {'name':definition.tool_name,'description':definition.description}
+    assert cache.get_schema(edited, 'test')['description'] == 'updated'

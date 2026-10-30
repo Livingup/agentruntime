@@ -1,3 +1,5 @@
+from agent_runtime.conversation_message.message.models import AssistantMessage, UserMessage, ToolMessage, TextPart, replace_message
+from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
 # -*- coding: utf-8 -*-
 from datetime import datetime, timezone
 from pathlib import Path
@@ -96,7 +98,7 @@ def test_m7_legacy_note_update_instance_reset_on_engine_start(tmp_path: Path) ->
         ROLE_USER,
         TextPart,
         TextPartMeta,
-        UniMessage,
+        Message,
     )
     from agent_runtime.llm_client.llm_request_models import LlmPromptResponse
     from agent_runtime.communication.runtime_event_publisher import NoopRuntimeEventPublisher
@@ -106,8 +108,8 @@ def test_m7_legacy_note_update_instance_reset_on_engine_start(tmp_path: Path) ->
     async def _run() -> None:
         repo = SqliteAgentRuntimeRepository(tmp_path)
         now = datetime.now(timezone.utc)
-        conv = Conversation(id="conv-m7-01")
-        conv.append_message(UniMessage(role=ROLE_USER, content=[TextPart("初始任务")]), [TextPartMeta()])
+        conv = Conversation(id='conv-m7-01', general_system_prompt_template_id='runtime.general')
+        conv.append_message(UserMessage(content=[TextPart('初始任务')]), [TextPartMeta()])
 
         pending_msg = PendingAgentUserMessage(
             message_id="msg-pending-01",
@@ -169,12 +171,7 @@ def test_m7_legacy_note_update_instance_reset_on_engine_start(tmp_path: Path) ->
 
         class _MockLlmRequestService:
             async def send_prompt(self, request):
-                msg = UniMessage(
-                    role=ROLE_ASSISTANT,
-                    content=[TextPart("业务已恢复并继续处理。")],
-                    source_provider="openai",
-                )
-                request.conversation.append_message(msg)
+                msg = AssistantMessage(content=[TextPart('业务已恢复并继续处理。')], source_provider='openai_responses')
                 return LlmPromptResponse(
                     raw_response={},
                     assistant_message=msg,

@@ -31,9 +31,11 @@ from agent_runtime.conversation_message.message.models import (
     ROLE_ASSISTANT,
     Conversation,
     TextPart,
-    UniMessage,
+    Message, CompactionMessage, AgentDefinitionMessage,
 )
-from agent_runtime.conversation_message.message.openai_protocol import OpenAIAdapter
+from agent_runtime.conversation_message.message.operations import render_messages
+from agent_runtime.conversation_message.message.conversation_state import recompute_state
+from agent_runtime.llm_client.llm_request_models import LlmPromptRequest
 from agent_runtime.conversation_message.south_gateway.resource_resolver.contracts import (
     ResourceResolver,
 )
@@ -47,9 +49,9 @@ MAX_PRESERVED_TOKENS: int = 40_000
 
 
 def split_messages_for_openai_responses_compaction(
-    messages: Sequence[UniMessage],
+    messages: Sequence[Message],
     max_preserved_tokens: int = MAX_PRESERVED_TOKENS,
-) -> tuple[list[UniMessage], list[UniMessage]]:
+) -> tuple[list[Message], list[Message]]:
     """倒序寻界切分会话消息。
 
     切分规则：
@@ -67,7 +69,7 @@ def split_messages_for_openai_responses_compaction(
     msg_tokens = [_estimate_message_tokens(m) for m in msg_list]
 
     assistant_indices = [
-        i for i, m in enumerate(msg_list) if m.role == ROLE_ASSISTANT
+        i for i, m in enumerate(msg_list) if m.TYPE == ROLE_ASSISTANT
     ]
 
     if not assistant_indices:
@@ -94,8 +96,8 @@ def split_messages_for_openai_responses_compaction(
 
 async def execute_openai_responses_compaction(
     *,
-    to_compress_messages: Sequence[UniMessage],
-    preserved_messages: Sequence[UniMessage],
+    to_compress_messages: Sequence[Message],
+    preserved_messages: Sequence[Message],
     conversation: Conversation,
     llm_request_service: Any,
     resolved_model: ResolvedLlmProviderModel | None = None,
@@ -128,25 +130,11 @@ async def execute_openai_responses_compaction(
         from agent_runtime.llm_client.llm_client_factory import _TextOnlyResourceResolver
         resolver = _TextOnlyResourceResolver()
 
-    adapter = OpenAIAdapter()
     cache_key = prompt_cache_key or conversation.id
     temp_conv = Conversation(
-        id=conversation.id,
-        messages=list(to_compress_messages),
-        system_prompt=getattr(conversation, "system_prompt", None),
-        tools=getattr(conversation, "tools", ()),
-        timeline=getattr(conversation, "timeline", []),
+        id=conversation.id, general_system_prompt_template_id=conversation.general_system_prompt_template_id,
+        tool_ids=conversation.tool_ids, messages=list(to_compress_messages),
     )
-    render_result = await adapter.render(
-        temp_conv,
-        resolver,
-        options={"prompt_cache_key": cache_key},
-    )
-
-    input_items = list(render_result.input)
-    # 在历史消息 input 数组末尾压入 OpenAI 官方协议的 compaction_trigger 标记
-    input_items.append({"type": "compaction_trigger"})
-
     llm_call_id = f"llm-call-compact-{uuid.uuid4().hex[:12]}"
     attempt_count = 0
     data = None
@@ -212,15 +200,22 @@ async def execute_openai_responses_compaction(
                         logger.debug("发布压缩 llm.request.started 失败: %s", pub_err)
 
                 try:
+                    definitions = await llm_request_service.resolve_request_definitions(
+                        LlmPromptRequest(conversation=temp_conv, resolved_model=current_model,
+                                         communication_context=communication_context), current_model)
+                    rendered = await render_messages(temp_conv, current_model.api_format, resolver, {
+                        "prompt_cache_key": cache_key, "agent_definitions": definitions.agent_definitions,
+                        "supported_input_modalities": current_model.supported_input_modalities,
+                    })
+                    input_items = [*rendered.input, {"type": "compaction_trigger"}]
                     data = await llm_request_service.request_standard_responses(
                         resolved_model=current_model,
                         conversation_id=conversation.id,
                         input_items=input_items,
-                        system_prompt=None,
-                        tools=(),
+                        system_prompt=definitions.instructions,
+                        tools=definitions.tools,
                         request_params={"store": False, "stream": True},
                         api_key=key_str,
-                        input_configuration_capability=False,
                         prompt_cache_key=cache_key,
                     )
 
@@ -322,29 +317,12 @@ async def execute_openai_responses_compaction(
     if not compaction_item or not compaction_item.get("encrypted_content") or successful_model is None:
         raise RuntimeError(f"OpenAI Responses 云端压缩请求失败: {last_resp_error}")
 
-    encrypted_blob = compaction_item["encrypted_content"]
-
-    # 构造挂载原生 compaction 密文快照的 assistant 消息
-    compaction_message = UniMessage(
-        role=ROLE_ASSISTANT,
-        content=[TextPart(text="[OpenAI Responses 云端上下文压缩快照]")],
-        source_provider=PROVIDER_OPENAI,
-        provider_extras={
-            PROVIDER_OPENAI: {
-                "raw": [
-                    {
-                        "type": "compaction",
-                        "encrypted_content": encrypted_blob,
-                    }
-                ],
-            }
-        },
-    )
-
-    # 重装会话真相源
-    new_messages = [compaction_message] + list(preserved_messages)
-    conversation.messages = new_messages
-
+    compaction_message = CompactionMessage(content=(), source_provider=successful_model.api_format, raw=compaction_item)
+    identities = [m for m in conversation.messages if isinstance(m, AgentDefinitionMessage)]
+    preserved_ids = {m.message_id for m in preserved_messages}
+    latest_identity = identities[-1:] if identities and identities[-1].message_id not in preserved_ids else []
+    conversation.messages = [compaction_message, *latest_identity, *preserved_messages]
+    conversation.state = await recompute_state(conversation.messages, resolver, conversation.state)
     # 刷新 token 用量统计
     new_total_tokens = estimate_full_context_tokens(conversation)
     conversation.state.last_context_usage = {

@@ -1,3 +1,6 @@
+from agent_runtime.conversation_message.message.models import AssistantMessage, UserMessage, ToolMessage, TextPart, replace_message
+from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
+from agent_runtime.llm_client.llm_request_models import LlmPromptResponse
 import asyncio
 from types import SimpleNamespace
 
@@ -18,7 +21,7 @@ from agent_runtime.agent.north_gateway.agent_runtime_gateway_impl import AgentRu
 from agent_runtime.agent.task_completion import RUNNING_AGENTS_MESSAGE
 from agent_runtime.agent_lifecycle.agent_lifecycle_tool import PauseTaskRequest, pause_task
 from agent_runtime.communication.runtime_event_publisher import RuntimeCommunicationContext
-from agent_runtime.conversation_message.message.models import Conversation, ROLE_ASSISTANT, TextPart, UniMessage
+from agent_runtime.conversation_message.message.models import Conversation, ROLE_ASSISTANT, TextPart, Message
 from agent_runtime.llm_api_protocol import API_FORMAT_OPENAI_RESPONSES
 from agent_runtime.tool.tool_decorator import get_tool_description
 from agent_runtime.tool.tool_execution_models import BaseToolResult, LoopControl
@@ -27,9 +30,9 @@ from agent_runtime.tool.tool_execution_models import BaseToolResult, LoopControl
 class _NoopTraceRecorder:
     def __init__(self) -> None:
         self.events: list[tuple[str, object]] = []
-        self.user_messages: list[UniMessage] = []
-        self.assistant_messages: list[UniMessage] = []
-        self.tool_messages: list[UniMessage] = []
+        self.user_messages: list[Message] = []
+        self.assistant_messages: list[Message] = []
+        self.tool_messages: list[Message] = []
         self.failures: list[str] = []
         self.completed_count = 0
 
@@ -39,13 +42,13 @@ class _NoopTraceRecorder:
     def record_event(self, _trace_path, event_name: str, details=None) -> None:
         self.events.append((event_name, details))
 
-    def record_user_message(self, _trace_path, message: UniMessage) -> None:
+    def record_user_message(self, _trace_path, message: Message) -> None:
         self.user_messages.append(message)
 
-    def record_llm_response(self, _trace_path, message: UniMessage) -> None:
+    def record_llm_response(self, _trace_path, message: Message) -> None:
         self.assistant_messages.append(message)
 
-    def record_tool_result(self, _trace_path, message: UniMessage) -> None:
+    def record_tool_result(self, _trace_path, message: Message) -> None:
         self.tool_messages.append(message)
 
     def record_failure(self, _trace_path, failure_message: str) -> None:
@@ -102,13 +105,8 @@ class _LlmRequestService:
             self.started_event.set()
         if self.release_event is not None:
             await self.release_event.wait()
-        assistant_message = UniMessage(
-            role=ROLE_ASSISTANT,
-            content=[TextPart("无工具调用")],
-            source_provider=request.resolved_model.api_format,
-        )
-        request.conversation.append_message(assistant_message)
-        return SimpleNamespace(
+        assistant_message = AssistantMessage(content=[TextPart('无工具调用')], source_provider=request.resolved_model.api_format)
+        return LlmPromptResponse(
             raw_response={},
             assistant_message=assistant_message,
             provider_id=request.resolved_model.provider_id,
@@ -189,7 +187,7 @@ def _engine(
         runtime_gateway=runtime_gateway,
         agent_definition_gateway=_AgentDefinitionGateway(),
         llm_registry_gateway=_LlmRegistryGateway(),
-        conversation_repository=_ConversationRepository(conversation or Conversation(id="conversation-timeout")),
+        conversation_repository=_ConversationRepository(conversation or Conversation(id='conversation-timeout', general_system_prompt_template_id='runtime.general')),
         prompt_snippet_gateway=_PromptSnippetGateway(),
         local_tool_gateway=_NoopLocalToolGateway(),
         mcp_client_gateway=None,
@@ -357,8 +355,8 @@ def test_timeout_resume_starts_execution_once_without_visible_user_message() -> 
     async def run_case() -> None:
         service = _service_with_ready_instance()
         service.pause_agent_instance("agent-instance-timeout")
-        conversation = Conversation(id="conversation-timeout")
-        conversation.append_message(UniMessage(role=ROLE_ASSISTANT, content=[TextPart("previous")]))
+        conversation = Conversation(id='conversation-timeout', general_system_prompt_template_id='runtime.general')
+        conversation.append_message(AssistantMessage(content=[TextPart('previous')], source_provider='openai_responses'))
         started_event = asyncio.Event()
         release_event = asyncio.Event()
         llm_request_service = _LlmRequestService(
@@ -392,7 +390,7 @@ def test_timeout_resume_starts_execution_once_without_visible_user_message() -> 
         assert service.get_agent_instance("agent-instance-timeout").status == AGENT_INSTANCE_STATUS_RUNNING
         assert llm_request_service.call_count == 1
         assert llm_request_service.request_message_counts == [1]
-        assert all(message.role != "user" for message in conversation.messages)
+        assert all(message.TYPE != "user" for message in conversation.messages)
         assert [event_type for _ctx, event_type, _payload in event_publisher.events].count(
             "agent.task.pause_timeout.elapsed"
         ) == 1

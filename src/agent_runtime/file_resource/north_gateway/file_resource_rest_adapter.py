@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import asdict
 import json
 import logging
 import mimetypes
@@ -461,4 +462,4 @@ def _metadata_dict(metadata) -> dict[str, Any]:
             "resource_category": metadata.resource_category,
             "page_count": metadata.pdf_page_count,
         }
-    return {}
+    return asdict(metadata)

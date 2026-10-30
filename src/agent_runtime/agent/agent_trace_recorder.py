@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from agent_runtime.conversation_message.message.tool_result_output import _json_value
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ from agent_runtime.conversation_message.message.models import (
     ThinkingPart,
     ToolResultPart,
     ToolUsePart,
-    UniMessage,
+    Message, message_parts,
 )
 
 
@@ -78,15 +79,15 @@ class AgentTraceRecorder:
         trace_path.write_text("\n".join(content), encoding="utf-8")
         return trace_path
 
-    def record_user_message(self, trace_path: Path, message: UniMessage) -> None:
+    def record_user_message(self, trace_path: Path, message: Message) -> None:
         """追加用户输入消息。"""
         self._append_section(trace_path, "user_message", _format_message(message))
 
-    def record_llm_response(self, trace_path: Path, message: UniMessage) -> None:
+    def record_llm_response(self, trace_path: Path, message: Message) -> None:
         """追加 LLM assistant 响应消息。"""
         self._append_section(trace_path, "assistant_message", _format_message(message))
 
-    def record_tool_result(self, trace_path: Path, message: UniMessage) -> None:
+    def record_tool_result(self, trace_path: Path, message: Message) -> None:
         """追加工具执行结果消息。"""
         self._append_section(trace_path, "tool_result", _format_message(message))
 
@@ -124,15 +125,15 @@ class AgentTraceRecorder:
         return root / safe_task_id / f"{safe_agent_id}_{timestamp}_{safe_instance_id}_{safe_trace_id}_{suffix}.md"
 
 
-def _format_message(message: UniMessage) -> str:
+def _format_message(message: Message) -> str:
     """将统一消息格式化为 Markdown，避免记录 provider raw 大对象。"""
-    lines = [f"**role**: `{message.role}`"]
-    if message.source_provider:
+    lines = [f"**role**: `{message.TYPE}`"]
+    if getattr(message, "source_provider", None):
         lines.append(f"**source_provider**: `{message.source_provider}`")
-    if message.source_vendor:
+    if getattr(message, "source_vendor", None):
         lines.append(f"**source_vendor**: `{message.source_vendor}`")
     lines.append("")
-    for index, part in enumerate(message.content, start=1):
+    for index, part in enumerate(message_parts(message), start=1):
         lines.append(f"#### Part {index}: `{getattr(part, 'kind', 'unknown')}`")
         lines.append(_format_part(part))
         lines.append("")
@@ -148,7 +149,7 @@ def _format_part(part: Any) -> str:
     if isinstance(part, ToolUsePart):
         return _format_value({"name": part.name, "input": part.input})
     if isinstance(part, ToolResultPart):
-        return _format_value({"tool_use_ref": part.tool_use_ref, "output": part.output})
+        return _format_value({"tool_use_id": part.tool_use_id, "output": part.output})
     resource_id = getattr(part, "resource_id", None)
     if resource_id is not None:
         return f"resource_id: `{resource_id}`"
@@ -160,7 +161,7 @@ def _format_value(value: Any) -> str:
     if isinstance(value, str):
         return value
     try:
-        text = json.dumps(value, ensure_ascii=False, indent=2, default=str)
+        text = json.dumps(_json_value(value), ensure_ascii=False, indent=2)
     except TypeError:
         text = str(value)
     return "```json\n" + text + "\n```"

@@ -3,8 +3,13 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, is_dataclass
 from typing import Any
-from .models import Conversation, UniMessage, TextPart, ThinkingPart, ImagePart, PdfPart, ToolUsePart, ToolResultPart
-from .tool_result_output import normalize_tool_result_output
+from .models import Conversation, Message, TextPart, ThinkingPart, ImagePart, PdfPart, AudioPart, VideoPart, ToolUsePart, ToolResultPart, HostedToolPart, message_parts
+import math
+
+# Display-only heuristics; providers/model tokenization can differ substantially.
+_AUDIO_TOKENS_PER_SECOND = 25
+_VIDEO_TOKENS_PER_SECOND = 200
+from .json_value import thaw_json
 _CHARS_PER_TOKEN = 4
 _MESSAGE_OVERHEAD_TOKENS = 4
 _PART_OVERHEAD_TOKENS = 2
@@ -20,20 +25,22 @@ def estimate_full_context_tokens(
 
     用于替换后重置 usage 基线（K2），以及响应不带 usage 时的基线（R3）。
     """
-    prompt = system_prompt if system_prompt is not None else getattr(conversation, "system_prompt", None)
-    tool_schemas = tools if tools is not None else getattr(conversation, "tools", None)
+    prompt = system_prompt if system_prompt is not None else None
+    tool_schemas = tools if tools is not None else None
     total = _estimate_text_tokens(str(prompt or ""))
     for tool in tool_schemas or ():
         schema = getattr(tool, "schema", tool)
         total += _estimate_value_tokens(schema)
     for message in conversation.messages:
         total += _estimate_message_tokens(message)
+    total += math.ceil(conversation.state.audio_duration_seconds * _AUDIO_TOKENS_PER_SECOND)
+    total += math.ceil(conversation.state.video_duration_seconds * _VIDEO_TOKENS_PER_SECOND)
     return total
 
 
-def _estimate_message_tokens(message: UniMessage) -> int:
-    total = _MESSAGE_OVERHEAD_TOKENS + _estimate_text_tokens(str(message.role))
-    for part in message.content:
+def _estimate_message_tokens(message: Message) -> int:
+    total = _MESSAGE_OVERHEAD_TOKENS + _estimate_text_tokens(str(message.TYPE))
+    for part in message_parts(message):
         total += _estimate_part_tokens(part)
     return max(1, total)
 
@@ -41,6 +48,8 @@ def _estimate_message_tokens(message: UniMessage) -> int:
 def _estimate_part_tokens(part: object) -> int:
     if isinstance(part, TextPart):
         return _PART_OVERHEAD_TOKENS + _estimate_text_tokens(part.text)
+    if isinstance(part, (AudioPart, VideoPart)):
+        return _PART_OVERHEAD_TOKENS + _RESOURCE_REFERENCE_TOKENS
     if isinstance(part, ImagePart | PdfPart):
         return _PART_OVERHEAD_TOKENS + _RESOURCE_REFERENCE_TOKENS + _estimate_text_tokens(part.resource_id)
     if isinstance(part, ToolUsePart):
@@ -53,37 +62,19 @@ def _estimate_part_tokens(part: object) -> int:
     if isinstance(part, ToolResultPart):
         return (
             _PART_OVERHEAD_TOKENS
-            + _estimate_text_tokens(part.tool_use_ref)
+            + _estimate_text_tokens(part.tool_use_id)
             + (1 if part.is_error else 0)
             + _estimate_tool_result_output_tokens(part.output)
         )
+    if isinstance(part, HostedToolPart):
+        return _estimate_value_tokens(part.input) + _estimate_text_tokens(part.name) + sum(_estimate_part_tokens(p) for p in part.output)
     if isinstance(part, ThinkingPart):
         return _PART_OVERHEAD_TOKENS + _estimate_value_tokens(part)
     return _PART_OVERHEAD_TOKENS + _estimate_value_tokens(part)
 
 
 def _estimate_tool_result_output_tokens(output: Any) -> int:
-    total = 0
-    for item in normalize_tool_result_output(output):
-        total += _estimate_tool_result_item_tokens(item)
-    return total
-
-
-def _estimate_tool_result_item_tokens(item: dict[str, Any]) -> int:
-    kind = item.get("kind")
-    if kind == "text":
-        return _PART_OVERHEAD_TOKENS + _estimate_text_tokens(str(item.get("text") or ""))
-    if kind in {"image", "pdf"}:
-        return (
-            _PART_OVERHEAD_TOKENS
-            + _RESOURCE_REFERENCE_TOKENS
-            + _estimate_text_tokens(str(item.get("resource_id") or ""))
-            + _estimate_text_tokens(str(item.get("url") or ""))
-            + _estimate_text_tokens(str(item.get("path") or ""))
-        )
-    return _PART_OVERHEAD_TOKENS + _estimate_value_tokens(item)
-
-
+    return sum(_estimate_part_tokens(part) for part in output)
 def _estimate_value_tokens(value: Any) -> int:
     if value is None:
         return 0
@@ -105,7 +96,7 @@ def _estimate_text_tokens(text: str) -> int:
 def _stable_json_text(value: Any) -> str:
     try:
         return json.dumps(
-            value,
+            thaw_json(value),
             ensure_ascii=False,
             separators=(",", ":"),
             sort_keys=True,

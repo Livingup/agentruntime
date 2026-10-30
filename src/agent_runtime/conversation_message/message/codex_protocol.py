@@ -1,95 +1,15 @@
 from __future__ import annotations
-
 from dataclasses import replace
 from typing import Any
-
-from agent_runtime.conversation_message.message.models import Conversation, UniMessage
-from agent_runtime.conversation_message.message.openai_protocol import (
-    OpenAIAdapter,
-    OpenAIRenderResult,
-    _prompt_cache_key,
-)
-from agent_runtime.conversation_message.south_gateway.resource_resolver.contracts import ResourceResolver
-from agent_runtime.llm_api_protocol import API_FORMAT_CODEX_RESPONSES, API_FORMAT_OPENAI_RESPONSES
-
-
-class CodexAdapter:
-    @property
-    def provider(self) -> str:
-        return API_FORMAT_CODEX_RESPONSES
-
-    def normalize_response(self, raw_response: Any) -> UniMessage:
-        message = OpenAIAdapter().normalize_response(raw_response)
-        message.source_provider = API_FORMAT_CODEX_RESPONSES
-        message.provider_extras = {
-            API_FORMAT_CODEX_RESPONSES: {
-                "raw": raw_response.get("output") if isinstance(raw_response, dict) else None,
-            },
-        }
-        return message
-
-    async def render(
-        self,
-        conv: Conversation,
-        resolver: ResourceResolver,
-        options: dict[str, Any] | None = None,
-    ) -> OpenAIRenderResult:
-        openai_options = dict(options or {})
-        for key in (
-            "openai_responses_configuration_view",
-            "prompt_cache_breakpoint",
-            "prompt_cache_options",
-        ):
-            openai_options.pop(key, None)
-        rendered = await OpenAIAdapter().render(
-            _codex_as_openai_conversation(conv),
-            resolver,
-            openai_options,
-        )
+from .openai_protocol import OpenAIAdapter
+class CodexAdapter(OpenAIAdapter):
+    provider = "codex_responses"
+    async def render(self, conv, resolver, options=None):
+        options = dict(options or {})
+        options.pop("prompt_cache_breakpoint", None)
+        options.pop("prompt_cache_options", None)
+        rendered = await super().render(conv, resolver, options)
         return replace(rendered, input=_normalize_codex_input(rendered.input))
-
-    def preflight(self, conv: Conversation) -> None:
-        OpenAIAdapter().preflight(conv)
-
-    def update_state(
-        self,
-        conv: Conversation,
-        raw_response: Any,
-        options: dict[str, Any] | None = None,
-    ) -> None:
-        provider_state = dict(conv.provider_state.get(API_FORMAT_CODEX_RESPONSES) or {})
-        provider_state.pop("last_response_id", None)
-        provider_state.pop("last_message_index", None)
-        provider_state["prompt_cache_key"] = _prompt_cache_key(conv, options)
-        provider_state["stateless"] = True
-        conv.provider_state[API_FORMAT_CODEX_RESPONSES] = provider_state
-
-
-def _codex_as_openai_conversation(conv: Conversation) -> Conversation:
-    mapped_messages: list[UniMessage] = []
-    for message in conv.messages:
-        if message.source_provider != API_FORMAT_CODEX_RESPONSES:
-            mapped_messages.append(message)
-            continue
-        codex_extras = (message.provider_extras or {}).get(API_FORMAT_CODEX_RESPONSES)
-        if not codex_extras:
-            mapped_messages.append(message)
-            continue
-        mapped_messages.append(
-            replace(
-                message,
-                source_provider=API_FORMAT_OPENAI_RESPONSES,
-                provider_extras={API_FORMAT_OPENAI_RESPONSES: codex_extras},
-            )
-        )
-    return Conversation(
-        id=conv.id,
-        messages=mapped_messages,
-        state=conv.state,
-        provider_state=conv.provider_state,
-    )
-
-
 def _normalize_codex_input(input_items: list[Any]) -> list[Any]:
     """Normalize only Codex-bound message items to the public InputItem schema.
 

@@ -126,8 +126,7 @@ class AgentRuntimeLacpBridge:
 
     @staticmethod
     def _build_user_text(message: LacpInboundMessage) -> str:
-        source_tag = message.source_tag or f"@{message.from_role_name} {message.from_instance_id}".strip()
-        return f"【{source_tag}】{message.content}"
+        return message.content
 
     async def _resolve_url_attachments(
         self,

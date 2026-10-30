@@ -457,29 +457,13 @@ def create_agent_runtime_router(
                 body.llm_policy_group_id,
                 agent_definition_gateway,
             )
-            if instance.llm_policy_group_id and instance.llm_policy_group_id != body.llm_policy_group_id:
-                old_policy = llm_registry_gateway.resolve_execution_policy(instance.llm_policy_group_id)
-                if old_policy and getattr(old_policy, "enable_openai_responses_compact", False):
-                    new_policy = llm_registry_gateway.resolve_execution_policy(body.llm_policy_group_id)
-                    new_enabled = bool(new_policy and getattr(new_policy, "enable_openai_responses_compact", False))
-                    if not new_enabled:
-                        has_messages = False
-                        if instance.active_conversation_id and conversation_repository is not None:
-                            try:
-                                conv = conversation_repository.get(instance.active_conversation_id)
-                                if conv and len(conv.messages) > 0:
-                                    has_messages = True
-                            except Exception:
-                                pass
-                        if has_messages:
-                            raise HTTPException(
-                                status_code=400,
-                                detail=(
-                                    "当前会话已存在消息，且当前使用的是已开启 OpenAI Responses 云端上下文压缩的策略组。"
-                                    "由于历史上下文中可能包含云端专有的压缩密文状态，不支持中途切换到未开启云端压缩的策略组。"
-                                    "请清空当前会话消息后再切换，或切换到同样开启了云端压缩的策略组。"
-                                ),
-                            )
+            if instance.active_conversation_id and conversation_repository is not None:
+                conversation = await conversation_repository.get(instance.active_conversation_id)
+                bound = conversation.get_bound_provider()
+                if bound:
+                    policy = llm_registry_gateway.resolve_execution_policy(body.llm_policy_group_id)
+                    if not any(candidate.resolved_model.api_format == bound for candidate in policy.candidates):
+                        raise ValueError(f"Conversation is bound to native compaction protocol: {bound}")
             llm_selection = _resolve_llm_policy_group(
                 body.llm_policy_group_id,
                 llm_registry_gateway,
@@ -518,7 +502,11 @@ def create_agent_runtime_router(
                 request_overrides=body.request_overrides,
                 communication_stream_id=body.communication_stream_id,
                 client_message_id=body.client_message_id,
-                message_metadata=body.message_metadata,
+                message_metadata={
+                    **{key: value for key, value in body.message_metadata.items()
+                       if key not in {"source_type", "local_agent", "remote_agent", "transport", "lacp"}},
+                    "source_type": "user",
+                },
             )
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Agent 实例不存在: {instance_id}")

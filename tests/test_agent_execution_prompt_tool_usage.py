@@ -215,25 +215,13 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
 
         self.assertIsNotNone(prompt)
         prompt_text = prompt or ""
-        self.assertTrue(prompt_text.startswith("# 身份id和工作空间"))
-        self.assertNotIn("你自己的 Agent 定义 ID", prompt_text)
-        self.assertIn("你自己的 Agent 实例 ID：`agent-instance-self`", prompt_text)
-        self.assertIn("当前工作目录：`G:\\project\\agent`", prompt_text)
-        self.assertIn("# 系统环境", prompt_text)
-        self.assertIn("- Current working directory: `G:\\project\\agent`", prompt_text)
-        self.assertIn("- Operating system:", prompt_text)
-        self.assertIn("- OS release:", prompt_text)
-        self.assertIn("- OS version:", prompt_text)
-        self.assertIn("- Machine:", prompt_text)
-        self.assertNotIn("系统会自动把他的内容追加到你系统提示词中。", prompt_text)
-        self.assertNotIn("# 沟通环境与身份", prompt_text)
-        self.assertNotIn("MCP 支持说明", prompt_text)
-        self.assertNotIn("# 专属 Skill 使用协议", prompt_text)
-        self.assertNotIn("# 自学习进化协议", prompt_text)
-        self.assertLess(
-            prompt_text.index("# 身份id和工作空间"),
-            prompt_text.index("业务 Agent 自定义系统提示词。"),
-        )
+        self.assertNotIn('agent-instance-self', prompt_text)
+        from agent_runtime.agent.runtime_context_message import runtime_context_message
+        fact = runtime_context_message(instance_id='agent-instance-self', working_directory='G:/project/agent')
+        self.assertEqual(fact.TYPE, 'system')
+        self.assertIn('agent-instance-self', fact.content[0].text)
+        self.assertIn('G:/project/agent', fact.content[0].text)
+        self.assertIn('Operating system:', fact.content[0].text)
 
     def test_system_prompt_appends_dedicated_skill_and_project_memory_contents_at_tail(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -273,7 +261,7 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
         self.assertIn("AgentDefinition 自定义 prompt。", prompt_text)
         self.assertIn(str(skill_file), prompt_text)
         self.assertIn(str(memory_file), prompt_text)
-        self.assertIn("## Runtime lifecycle tool policy", prompt_text)
+        self.assertNotIn("## Runtime lifecycle tool policy", prompt_text)
         self.assertIn("# 工具调用注意事项", prompt_text)
         self.assertNotIn("# 你的专属 Skill 文件内容", prompt_text)
         self.assertNotIn("# Skill Body\n\n- skill tail content", prompt_text)
@@ -299,7 +287,7 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
 
         self.assertIsNotNone(prompt)
         prompt_text = prompt or ""
-        self.assertIn("## Runtime lifecycle tool policy", prompt_text)
+        self.assertNotIn("## Runtime lifecycle tool policy", prompt_text)
         self.assertIn("# 工具调用注意事项", prompt_text)
         self.assertNotIn("# 你的专属 Skill 文件内容", prompt_text)
         self.assertNotIn("# 你的专属项目记忆文件内容", prompt_text)
@@ -319,17 +307,14 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
 
         self.assertIsNotNone(prompt)
         prompt_text = prompt or ""
-        self.assertIn("known delegated result from a local child Agent, remote Agent, or definite async job", prompt_text)
-        self.assertIn("choose a positive checkpoint based on expected complexity", prompt_text)
-        self.assertIn("Do not use `-1` for that wait or assume the completion notification is perfectly reliable", prompt_text)
-        self.assertIn("If the checkpoint expires without a result, inspect", prompt_text)
-        self.assertIn("proactively ask whether it is complete and request progress, blockers, and ETA", prompt_text)
-        self.assertIn("this Agent's assigned work is fully complete", prompt_text)
-        self.assertIn("the final result has already been reported to a parent or remote upstream", prompt_text)
-        self.assertIn("no known subtask or result remains outstanding", prompt_text)
-        self.assertIn("indefinite dormant waiting for uncertain future instructions", prompt_text)
-        self.assertIn("Do not use positive timeouts to create meaningless periodic wake loops", prompt_text)
-        self.assertIn("For waiting on real user replies use `message_user(action=request_response)`, not `pause_task`", prompt_text)
+        from agent_runtime.prompt_template.runtime_templates import GENERAL_TEMPLATE
+        from agent_runtime.tool.local_tool_factory import LocalToolFactory
+        schema = LocalToolFactory.create().get_tool('pause_task').schemas['openai_responses']
+        self.assertIn('pause_task', GENERAL_TEMPLATE)
+        timeout = schema['parameters']['properties']['timeout_seconds']
+        self.assertEqual(timeout['default'], -1)
+        self.assertTrue(timeout['description'])
+        self.assertNotIn('timeout_seconds', prompt_text)
 
     def test_local_subagent_message_uses_distinct_prefix_and_instance_routing(self) -> None:
         execution_engine = _ExecutionEngineSubmissionRecorder()
@@ -355,7 +340,7 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
         self.assertEqual(len(execution_engine.calls), 1)
         call = execution_engine.calls[0]
         self.assertEqual(call["agent_instance_id"], "agent-instance-parent")
-        self.assertEqual(call["user_text"], "【@本地Agent 子助手 agent-instance-child】已完成调研。")
+        self.assertEqual(call["user_text"], '已完成调研。')
         self.assertEqual(call["message_metadata"]["source_type"], "local_agent")
         self.assertEqual(call["message_metadata"]["transport"], "subagent")
         self.assertEqual(call["message_metadata"]["channel"], "subagent")
@@ -776,7 +761,7 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
 
         stages = [item["stage"] for item in records]
         self.assertIn("llm.prompt.agent_segments.start", stages)
-        self.assertIn("llm.prompt.runtime_context.start", stages)
+        self.assertIn("llm.prompt.agent_segments.complete", stages)
         self.assertIn("llm.prompt.mcp_services.start", stages)
         self.assertIn("llm.prompt.tool_usage_notice.start", stages)
         self.assertIn("llm.prompt.assemble.complete", stages)

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Agent 执行循环引擎工厂。"""
 from __future__ import annotations
+import asyncio
 
 from agent_runtime.focus_context.focus_context_factory import create_focus_context_service
 from agent_runtime.agent.agent_execution_engine import AgentExecutionEngine
@@ -63,10 +64,11 @@ class _LazyFileResourceResolver:
             image_width=resource.image_width,
             image_height=resource.image_height,
             pdf_page_count=resource.pdf_page_count,
+            duration_seconds=resource.duration_seconds,
         )
 
     async def resolve_resource(self, resource_id: str) -> ResolvedResource:
-        results = self._service().get_resources([resource_id])
+        results = await asyncio.to_thread(self._service().get_resources, [resource_id])
         result = results[0]
         if result is None:
             raise ValueError(f"资源不存在: {resource_id}")
@@ -78,9 +80,11 @@ class _LazyFileResourceResolver:
             object_storage_url=result.object_storage_url,
             base64_content=result.resource_base64_content,
             local_storage_path=result.local_storage_path,
+            size_in_bytes=result.resource_size_in_bytes,
             image_width=getattr(metadata, "image_width", None),
             image_height=getattr(metadata, "image_height", None),
             pdf_page_count=getattr(metadata, "pdf_page_count", None),
+            duration_seconds=getattr(metadata, "duration_seconds", None),
         )
 
     def _service(self):
@@ -169,6 +173,8 @@ class AgentExecutionFactory:
             event_publisher=event_publisher,
         )
         prompt_snippet_gateway = PromptTemplateFactory.create()
+        from agent_runtime.prompt_template.runtime_templates import install_initial_templates
+        install_initial_templates(prompt_snippet_gateway)
         engine = AgentExecutionEngine(
             runtime_gateway=runtime_gateway,
             agent_definition_gateway=agent_definition_gateway,

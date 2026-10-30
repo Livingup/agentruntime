@@ -18,11 +18,11 @@ from agent_runtime.agent.file_input_policy import (
 from agent_runtime.agent.north_gateway.agent_runtime_contracts import CreateChildAgentInstanceRequest
 from agent_runtime.communication.runtime_event_publisher import RuntimeCommunicationContext
 from agent_runtime.conversation_message.message.models import (
-    ConfigurationComponentEvent,
+    AgentDefinitionMessage, SystemMessage,
     ROLE_USER,
     TextPart,
     TextPartMeta,
-    UniMessage,
+    Message,
 )
 from agent_runtime.conversation_message.message.operations import create_conversation
 from agent_runtime.file_resource.north_gateway.resource_create_contracts import RemoteUrlCreateRequest
@@ -40,12 +40,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-SUBAGENT_SUPPLEMENTARY_PROMPT_TEMPLATE = (
-    "你是由{{父agent实例id}}创建的子agent，上面的对话是父agent在创建你时之前的对话过程，"
-    "仅作为背景知识参考，你只需要完成父agent给你派发的子任务内容，不要去完成父agent的任务内容，"
-    "子任务内容会在下面的对话消息中给到你。注意一定不要把自己当成父agent去完成父agent的任务！"
-    "注意你的任务边界！你现在可用的工具范围是{{available_tools}}"
-)
 class SeededConversationId(str):
     fork_message_id: str | None = None
 
@@ -53,52 +47,6 @@ class SeededConversationId(str):
         instance = super().__new__(cls, conversation_id)
         instance.fork_message_id = fork_message_id
         return instance
-
-
-def _extract_definition_tool_names(definition: Any) -> set[str]:
-    if definition is None:
-        return set()
-    tool_names = set(getattr(definition, "tool_ids", ()))
-    for mcp in getattr(definition, "mcp_tools", ()):
-        tool_names.update(getattr(mcp, "tool_ids", ()))
-    return tool_names
-
-
-def _extract_tool_names_from_tools(tools: Any) -> set[str]:
-    if not tools:
-        return set()
-    names: set[str] = set()
-    for t in tools:
-        if isinstance(t, dict):
-            name = t.get("name") or t.get("function", {}).get("name")
-            if name:
-                names.add(str(name))
-        elif hasattr(t, "name"):
-            names.add(str(t.name))
-    return names
-
-
-def _extract_tool_ids_tuple(tools: Any) -> tuple[str, ...]:
-    if not tools:
-        return ()
-    names: list[str] = []
-    for t in tools if isinstance(tools, (list, tuple)) else (tools,):
-        if isinstance(t, str):
-            tid = t.strip()
-            if tid and tid not in names:
-                names.append(tid)
-        elif isinstance(t, dict):
-            name = t.get("name") or t.get("function", {}).get("name")
-            if name:
-                s_name = str(name).strip()
-                if s_name and s_name not in names:
-                    names.append(s_name)
-        elif hasattr(t, "name") and t.name:
-            s_name = str(t.name).strip()
-            if s_name and s_name not in names:
-                names.append(s_name)
-    return tuple(names)
-
 
 
 class SubagentRuntime:
@@ -173,9 +121,14 @@ class SubagentRuntime:
             conversation_history_copy_message_count=conversation_history_copy_message_count,
             parent_definition=parent_definition,
             child_definition=child_definition,
+            child_llm_selection=selection,
         )
         fork_message_id = getattr(seeded_conversation_id, "fork_message_id", None)
         try:
+            latest_parent = self._agent_definition_gateway.get_agent_definition(parent.agent_definition_id)
+            latest_child = self._agent_definition_gateway.get_agent_definition(agent_definition_id)
+            if latest_parent.disabled or latest_child.disabled or agent_definition_id not in latest_parent.available_sub_agent_ids:
+                raise PermissionError("Child creation authorization changed before execution")
             _updated_task, child, relation = self._runtime_gateway.create_child_agent_instance(
                 CreateChildAgentInstanceRequest(
                     task_id=task.task_id,
@@ -280,7 +233,7 @@ class SubagentRuntime:
             raise PermissionError("只能在未释放的直接父子 Agent 之间发送消息。")
         source_definition = self._agent_definition_gateway.get_agent_definition(source.agent_definition_id)
         source_name = source_definition.name or source_definition.agent_id
-        user_text = f"【@本地Agent {source_name} {source.instance_id}】{content}"
+        user_text = content
         metadata = {
             "source_type": "local_agent",
             "transport": "subagent",
@@ -580,6 +533,7 @@ class SubagentRuntime:
         conversation_history_copy_message_count: int | None,
         parent_definition: Any = None,
         child_definition: Any = None,
+        child_llm_selection: dict[str, str | None] | None = None,
     ) -> str | None:
         if parent_conversation_id is None or conversation_history_copy_message_count is None:
             logger.info(
@@ -610,146 +564,43 @@ class SubagentRuntime:
                 "conversation_history_copy_message_count 超出父会话消息数量，不能复制完整父会话: "
                 f"copy_count={conversation_history_copy_message_count} parent_message_count={parent_message_count}"
             )
-        child_conversation = create_conversation()
-        child_conversation.instructions_snapshot = getattr(parent_conversation, "instructions_snapshot", None)
+        child_conversation = create_conversation(parent_conversation.general_system_prompt_template_id, parent_conversation.tool_ids)
         copied_messages = parent_conversation.messages[:conversation_history_copy_message_count]
         for message in copied_messages:
             child_conversation.append_message(deepcopy(message))
+        bound = child_conversation.get_bound_provider()
+        if bound:
+            if child_llm_selection is None:
+                raise ValueError("A child model selection is required for native compaction history")
+            policy_id = child_llm_selection.get("llm_policy_group_id")
+            if policy_id:
+                models = tuple(candidate.resolved_model for candidate in self._llm_registry_gateway.resolve_execution_policy(policy_id).candidates)
+            else:
+                models = (self._llm_registry_gateway.resolve_provider_model(
+                    child_llm_selection["llm_provider_id"], child_llm_selection["llm_model_binding_id"]),)
+            if not any(model.api_format == bound for model in models):
+                raise ValueError(f"Child policy cannot replay native compaction protocol: {bound}")
         boundary_message = _build_parent_history_boundary_message(
             parent_agent_name=parent_agent_name,
             parent_instance_id=parent.instance_id,
+            child_instance_id=child_instance_id,
+            working_directory=parent.current_working_directory,
         )
         child_conversation.append_message(
             boundary_message,
             [TextPartMeta()],
         )
 
-        # ── 构造子会话配置时间线 ──────────────────────────────────
-        copied_message_ids = {m.message_id for m in copied_messages}
-        child_timeline: list[ConfigurationComponentEvent] = []
-
-        # 1. 继承父会话历史配置并冻结为 historical 快照
-        if getattr(parent_conversation, "timeline", None):
-            for ev in parent_conversation.timeline:
-                if ev.anchor == "start" or (
-                    ev.anchor in {"before_message_id", "after_message_id"}
-                    and ev.anchor_message_id in copied_message_ids
-                ):
-                    snapshot = ev.snapshot
-                    if ev.status == "active" and snapshot is None:
-                        if ev.component == "prompt":
-                            snapshot = getattr(parent_conversation, "system_prompt", "") or ""
-                        elif ev.component == "tool":
-                            snapshot = _extract_tool_ids_tuple(getattr(parent_conversation, "tools", ()))
-                    elif ev.component == "tool" and snapshot is not None:
-                        snapshot = _extract_tool_ids_tuple(snapshot)
-                    child_timeline.append(
-                        ConfigurationComponentEvent(
-                            event_id=ev.event_id,
-                            definition_id=ev.definition_id,
-                            anchor=ev.anchor,
-                            anchor_message_id=ev.anchor_message_id,
-                            sequence=ev.sequence,
-                            status="historical",
-                            snapshot=snapshot if snapshot is not None else ("" if ev.component == "prompt" else ()),
-                            revision=ev.revision,
-                            component=ev.component,
-                            supplementary_prompts=getattr(ev, "supplementary_prompts", ()),
-                        )
-                    )
-        else:
-            parent_def_id = getattr(parent, "agent_definition_id", "parent")
-            parent_tools = getattr(parent_conversation, "tools", ())
-            if parent_tools:
-                child_timeline.append(
-                    ConfigurationComponentEvent(
-                        event_id=f"evt_tool_parent_{uuid4().hex[:8]}",
-                        definition_id=parent_def_id,
-                        anchor="start",
-                        sequence=0,
-                        status="historical",
-                        snapshot=_extract_tool_ids_tuple(parent_tools),
-                        component="tool",
-                    )
-                )
-            parent_prompt = getattr(parent_conversation, "system_prompt", None)
-            if parent_prompt:
-                child_timeline.append(
-                    ConfigurationComponentEvent(
-                        event_id=f"evt_prompt_parent_{uuid4().hex[:8]}",
-                        definition_id=parent_def_id,
-                        anchor="start",
-                        sequence=1,
-                        status="historical",
-                        snapshot=parent_prompt,
-                        component="prompt",
-                    )
-                )
-
-        # 2. 尝试补齐 parent_definition 和 child_definition（若未传入且 gateway 可用）
-        if parent_definition is None and hasattr(self, "_agent_definition_gateway"):
-            parent_def_id = getattr(parent, "agent_definition_id", None)
-            if parent_def_id:
-                try:
-                    parent_definition = self._agent_definition_gateway.get_agent_definition(parent_def_id)
-                except Exception:
-                    parent_definition = None
-        if child_definition is None and hasattr(self, "_agent_definition_gateway"):
-            try:
-                child_definition = self._agent_definition_gateway.get_agent_definition(child_agent_definition_id)
-            except Exception:
-                child_definition = None
-
-        # 3. 统计父子工具集合，判断是否需要 active 工具事件
-        parent_tool_names: set[str] = set()
-        parent_tool_names.update(_extract_tool_names_from_tools(getattr(parent_conversation, "tools", ())))
-        for ev in child_timeline:
-            if ev.component == "tool" and ev.snapshot:
-                parent_tool_names.update(_extract_tool_names_from_tools(ev.snapshot))
-        parent_tool_names.update(_extract_definition_tool_names(parent_definition))
-
-        child_tool_names = _extract_definition_tool_names(child_definition)
-        need_child_tool_event = False
-        if child_tool_names:
-            need_child_tool_event = not child_tool_names.issubset(parent_tool_names)
-
-        if need_child_tool_event:
-            child_timeline.append(
-                ConfigurationComponentEvent(
-                    event_id=f"evt_tool_child_{uuid4().hex[:8]}",
-                    definition_id=child_agent_definition_id,
-                    anchor="after_message_id",
-                    anchor_message_id=boundary_message.message_id,
-                    sequence=0,
-                    status="active",
-                    component="tool",
-                )
-            )
-
-        # 4. 追加子 Agent 活跃系统提示词事件，挂载阶段 ① 替换完成的补充提示词
-        supplementary_prompt = SUBAGENT_SUPPLEMENTARY_PROMPT_TEMPLATE.replace(
-            "{{父agent实例id}}",
-            str(parent.instance_id),
-        )
-        child_timeline.append(
-            ConfigurationComponentEvent(
-                event_id=f"evt_prompt_child_{uuid4().hex[:8]}",
-                definition_id=child_agent_definition_id,
-                anchor="after_message_id",
-                anchor_message_id=boundary_message.message_id,
-                sequence=1,
-                status="active",
-                component="prompt",
-                supplementary_prompts=(supplementary_prompt,),
-            )
-        )
-
-        child_conversation.timeline = child_timeline
+        # 校验继承的工具轮次闭合，并追加子 Agent 定义引用。
+        from agent_runtime.conversation_message.message.tool_pairing import ToolPairIndex
+        ToolPairIndex(copied_messages)
+        child_conversation.append_message(AgentDefinitionMessage(agent_definition_id=child_agent_definition_id))
         child_conversation.state.focus_state = {
             "problems": [], "applied_patches": [], "session_version": 0,
             "inherited_until_message_id": boundary_message.message_id,
         }
 
+        await self._execution_engine.refresh_conversation_statistics(child_conversation)
         await self._conversation_repository.create(
             child_conversation,
             task_id=parent.task_id,
@@ -758,17 +609,17 @@ class SubagentRuntime:
             agent_instance_id=child_instance_id,
         )
         logger.info(
-            "已为子 Agent 创建父会话历史副本并静默追加范围边界消息与配置时间线: "
+            "已为子 Agent 创建父会话历史副本并追加范围边界消息与定义引用: "
             "parent_instance_id=%s child_instance_id=%s parent_conversation_id=%s "
             "child_conversation_id=%s copied_parent_message_count=%s child_message_count=%s "
-            "timeline_events_count=%s",
+            "identity_definition_count=%s",
             parent.instance_id,
             child_instance_id,
             parent_conversation_id,
             child_conversation.id,
             conversation_history_copy_message_count,
             len(child_conversation.messages),
-            len(child_timeline),
+            1,
         )
         return SeededConversationId(child_conversation.id, boundary_message.message_id)
 
@@ -975,15 +826,15 @@ def _build_parent_history_boundary_message(
     *,
     parent_agent_name: str,
     parent_instance_id: str,
-) -> UniMessage:
-    text = (
-        f"【@本地Agent {parent_agent_name} {parent_instance_id}】"
-        f"上面的历史消息是我{parent_agent_name}的历史对话消息，"
-        "作为你的任务背景认知上下文，只需要你帮我完成下面的任务。"
-        "任务完成后请向父 Agent 汇报任务结果；"
-        "如果任务执行过程中遇到问题无法确定或解决时，也要向父 Agent 汇报。"
-    )
-    return UniMessage(role=ROLE_USER, content=[TextPart(text)])
+    child_instance_id: str,
+    working_directory: str,
+) -> Message:
+    from agent_runtime.agent.runtime_context_message import runtime_context_message
+    context = runtime_context_message(instance_id=child_instance_id, working_directory=working_directory,
+                                      parent_instance_id=parent_instance_id)
+    text = (f"The preceding conversation belongs to parent Agent {parent_agent_name} ({parent_instance_id}), not you. "
+            "It is background for the assigned subtask only. Report results and blockers to the parent Agent.")
+    return SystemMessage(content=(TextPart(text), *context.content))
 
 
 def _attachments_metadata(

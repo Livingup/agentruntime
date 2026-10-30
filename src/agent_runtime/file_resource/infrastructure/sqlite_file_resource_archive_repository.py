@@ -11,7 +11,7 @@ from agent_runtime.file_resource.models import (
     FileResourceArchive,
     FileResourceMetadata,
     ImageResourceMetadata,
-    PdfResourceMetadata,
+    PdfResourceMetadata, AudioResourceMetadata, VideoResourceMetadata,
 )
 
 _SCHEMA = """\
@@ -187,4 +187,7 @@ def _metadata_from_dict(data: dict[str, Any]) -> FileResourceMetadata:
         return ImageResourceMetadata(image_width=int(data["image_width"]), image_height=int(data["image_height"]))
     if category == "pdf":
         return PdfResourceMetadata(pdf_page_count=int(data["pdf_page_count"]))
+    if category in {"audio", "video"}:
+        cls = AudioResourceMetadata if category == "audio" else VideoResourceMetadata
+        return cls(duration_seconds=float(data["duration_seconds"]))
     raise ValueError(f"不支持的文件资源元数据类型: {category}")

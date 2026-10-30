@@ -122,7 +122,7 @@ class ImageGenerationToolResultTests(unittest.TestCase):
         self.assertEqual(result.metadata["mode"], "generate")
         self.assertEqual(result.metadata["preview_output"]["mode"], "generate")
 
-    def test_tool_result_multimodal_outputs_are_wrapped_with_multimodal_file_markers(self) -> None:
+    def test_tool_result_media_uses_resource_service_and_native_protocol_blocks(self) -> None:
         resolver = _StubResourceResolver(
             {
                 "resource-image-1": ResolvedResource(
@@ -145,9 +145,7 @@ class ImageGenerationToolResultTests(unittest.TestCase):
             openai_items,
             [
                 {"type": "input_text", "text": "Image generation prompt: Create an enterprise SaaS dashboard"},
-                {"type": "input_text", "text": '<multimodal_file type="image" url="https://example.test/image.png">'},
                 {"type": "input_image", "image_url": "https://example.test/image.png"},
-                {"type": "input_text", "text": "</multimodal_file>"},
             ],
         )
 
@@ -156,17 +154,14 @@ class ImageGenerationToolResultTests(unittest.TestCase):
             claude_blocks,
             [
                 {"type": "text", "text": "Image generation prompt: Create an enterprise SaaS dashboard"},
-                {"type": "text", "text": '<multimodal_file type="image" url="https://example.test/image.png">'},
                 {"type": "image", "source": {"type": "url", "url": "https://example.test/image.png"}},
-                {"type": "text", "text": "</multimodal_file>"},
             ],
         )
 
         gemini_text, gemini_parts = asyncio.run(tool_result_output_to_gemini_response_parts(tool_output, resolver))
         self.assertEqual(
             gemini_text,
-            "Image generation prompt: Create an enterprise SaaS dashboard\n"
-            '<multimodal_file type="image" url="https://example.test/image.png"></multimodal_file>',
+            "Image generation prompt: Create an enterprise SaaS dashboard",
         )
         self.assertEqual(
             gemini_parts,

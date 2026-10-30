@@ -6,8 +6,9 @@ from html import escape
 import json
 from .inner_brain_prompt import PROMPT_VERSION
 from .models import FocusState, Snapshot
+from agent_runtime.conversation_message.message.json_value import thaw_json
 from .unit_slicer import slice_units, unit_hash, output_text, problem_units_until_resolve
-from agent_runtime.conversation_message.message.models import Conversation, TextPart, ThinkingPart, ToolUsePart
+from agent_runtime.conversation_message.message.models import Conversation, TextPart, ThinkingPart, ToolUsePart, AssistantMessage, AgentDefinitionMessage, SystemMessage, replace_message
 
 def build_snapshot(conversation: Conversation, problem_id: str) -> Snapshot:
     state = FocusState.from_dict(conversation.state.focus_state)
@@ -20,7 +21,7 @@ def build_snapshot(conversation: Conversation, problem_id: str) -> Snapshot:
     end = next(i for i, u in enumerate(units) if u.unit_id == selected[-1].unit_id)
     target = []
     prefix = []
-    anchors = {ev.anchor_message_id for ev in conversation.timeline if ev.anchor != 'start'}
+    anchors = {m.message_id for m in conversation.messages if isinstance(m, (AgentDefinitionMessage, SystemMessage))}
     anchored = []
     for unit in units[:end+1]:
         if unit.unit_id in selected_ids:
@@ -31,10 +32,9 @@ def build_snapshot(conversation: Conversation, problem_id: str) -> Snapshot:
                 anchored.append(unit.unit_id)
         else:
             for msg in deepcopy(unit.messages):
-                msg.content = [p for p in msg.content if not isinstance(p, ThinkingPart)]
-                msg.provider_extras = None
-                if not msg.content:
-                    msg.content = [TextPart(text='[思考已省略]')]
+                if isinstance(msg, AssistantMessage):
+                    content = tuple(p for p in msg.content if not isinstance(p, ThinkingPart))
+                    msg = replace_message(msg, content=content or (TextPart('[Thinking omitted]'),))
                 prefix.append(msg)
     return Snapshot(problem, tuple(target), tuple(prefix), {u.unit_id: unit_hash(u.messages) for u in target}, tuple(anchored), PROMPT_VERSION)
 
@@ -60,8 +60,8 @@ def render_snapshot(snapshot: Snapshot) -> str:
                         tags.append('resolve')
                     if b.referenced:
                         tags.append('referenced')
-                    lines.append(f'  {b.label} [{", ".join(tags)}] {part.name} {json.dumps(part.input, ensure_ascii=False)}')
-                    text = output_text(unit.messages[1].content[b.result_index].output) if b.result_index is not None else None
+                    lines.append(f'  {b.label} [{", ".join(tags)}] {part.name} {json.dumps(thaw_json(part.input), ensure_ascii=False)}')
+                    text = output_text(unit.messages[1].results[b.result_index].output) if b.result_index is not None else None
                     lines.append('  → 结果')
                     lines.extend(f'    {i}| {line}' for i, line in enumerate(text.splitlines(), 1)) if text is not None else lines.append('    [非文本结果，只能保留或成对删除]')
     lines.append('</target>')

@@ -12,7 +12,7 @@ from agent_runtime.conversation_message.message.models import (
     Conversation,
     ConversationState,
     ToolResultPart,
-    UniMessage,
+    Message,
 )
 
 
@@ -54,7 +54,7 @@ class ConversationRepository(Protocol):
 
     # ── 增量操作 ─────────────────────────────────────────────────
 
-    async def append_message(self, conversation_id: str, msg: UniMessage) -> None:
+    async def append_message(self, conversation_id: str, msg: Message) -> None:
         """追加一条消息（增量写入，不重写整个文件）。"""
         ...
 

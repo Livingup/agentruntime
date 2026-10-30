@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import base64
+from agent_runtime.file_resource.models import SUPPORTED_MIME_TYPES
 import hashlib
 import logging
 import mimetypes
@@ -521,7 +522,7 @@ def _download_remote_resource(
                 response.headers.get("Content-Type"),
                 resource_url,
             )
-            if mime_type not in {"image/jpeg", "image/png", "image/webp", "application/pdf"}:
+            if mime_type not in SUPPORTED_MIME_TYPES:
                 raise ValueError(f"不支持的远程文件 MIME 类型: {mime_type}")
             length_header = response.headers.get("Content-Length")
             if max_bytes is not None and length_header:

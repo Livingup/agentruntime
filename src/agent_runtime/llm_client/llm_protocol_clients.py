@@ -96,49 +96,19 @@ class OpenAIResponsesProtocolClient:
             raise TypeError("openai_responses 渲染结果类型不正确。")
         if "input" in request_params or "prompt_cache_breakpoint" in request_params:
             raise ValueError("Responses input 和 prompt_cache_breakpoint 必须由消息渲染层提供。")
-        hosted_tools: list[dict[str, Any]] = [
-            copy.deepcopy(item) for item in tools if is_openai_hosted_tool(item)
-        ]
-        function_tools = [
-            item for item in tools if not is_openai_hosted_tool(item)
-        ]
-        if "tools" in request_params:
-            param_tools = request_params.pop("tools")
-            if not isinstance(param_tools, (list, tuple)) or not all(
-                isinstance(item, dict) for item in param_tools
-            ):
-                raise ValueError(
-                    "OpenAI Responses 的 tools 必须是有效工具字典列表。"
-                )
-            if any(not is_openai_hosted_tool(item) for item in param_tools):
-                raise ValueError(
-                    "OpenAI Responses 的普通函数 tools 必须由配置视图投影到 input，"
-                    "不能通过 request_params 发送顶层函数配置。"
-                )
-            hosted_tools.extend(copy.deepcopy(item) for item in param_tools)
-        if "instructions" in request_params:
-            custom_instructions = request_params["instructions"]
-            if custom_instructions is not None and not isinstance(custom_instructions, str):
-                raise TypeError("OpenAI Responses 的 instructions 必须是字符串或 None。")
-        if (system_prompt is not None or function_tools) and not rendered_messages.uses_input_configuration:
-            raise ValueError(
-                "OpenAI Responses 的 system_prompt/tools 必须先渲染为 developer/"
-                "additional_tools input 事件。"
-            )
+        if "tools" in request_params or "instructions" in request_params:
+            raise ValueError("Responses instructions/tools have exactly one resolved source")
         body: dict[str, Any] = {
             "model": resolved_model.model_alias,
-            "input": rendered_messages.input,
+            "input": copy.deepcopy(rendered_messages.input),
             "max_output_tokens": resolved_model.max_output_tokens,
-            "include": rendered_messages.include,
-            **request_params,
+            "include": list(rendered_messages.include),
+            **copy.deepcopy(request_params),
         }
-        if hosted_tools:
-            body["tools"] = hosted_tools
-        custom_instructions = body.get("instructions")
-        if isinstance(custom_instructions, str) and custom_instructions.strip():
-            body["instructions"] = custom_instructions
-        else:
-            body["instructions"] = "你是一个善于学习的AI。"
+        if system_prompt is not None:
+            body["instructions"] = system_prompt
+        if tools:
+            body["tools"] = copy.deepcopy(list(tools))
         body["store"] = False
         body["include"] = _ensure_include_item(body.get("include"), "reasoning.encrypted_content")
         body.pop("previous_response_id", None)
@@ -306,6 +276,8 @@ class GeminiGenerateContentProtocolClient:
     ) -> Any:
         if not isinstance(rendered_messages, GeminiRenderResult):
             raise TypeError("gemini_generate_content 渲染结果类型不正确。")
+        if {"tools", "contents", "systemInstruction", "cachedContent"}.intersection(request_params):
+            raise ValueError("Gemini configuration has exactly one resolved source")
         body: dict[str, Any] = {
             "contents": rendered_messages.contents,
             **request_params,
@@ -316,7 +288,7 @@ class GeminiGenerateContentProtocolClient:
         if rendered_messages.cached_content:
             body.setdefault("cachedContent", rendered_messages.cached_content)
         if tools:
-            body.setdefault("tools", [{"function_declarations": list(tools)}])
+            body["tools"] = ([{"function_declarations": [copy.deepcopy(t) for t in tools if "name" in t]}] if any("name" in t for t in tools) else []) + [copy.deepcopy(t) for t in tools if "name" not in t]
             # Gemini generateContent 默认支持并发 functionCall（响应里多个 functionCall part 会平铺到 candidates[0].content.parts），
             # 协议未提供并发开关，无字段可设；如需限制为单工具调用需在 system prompt 中要求模型每轮只输出一个 functionCall。
         method_name = "streamGenerateContent" if stream_requested else "generateContent"

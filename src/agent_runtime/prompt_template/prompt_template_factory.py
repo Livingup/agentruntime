@@ -37,4 +37,5 @@ class PromptTemplateFactory:
                 snippets_dir_accessor=lambda: ConfigRegistry.instance().prompt_template.snippets_dir,
             )
         service = PromptSnippetService(repo)
-        return PromptSnippetGateway(service)
+        gateway = PromptSnippetGateway(service)
+        return gateway

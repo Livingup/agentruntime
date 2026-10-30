@@ -37,7 +37,7 @@
 
 ## OpenAI Responses 云端上下文压缩
 - 方案：当策略组开启 enable_openai_responses_compact 时，仅跳过内脑 focus_service 的后台 Worker 作业生成（ensure_jobs）、调度唤起（scheduler.kick）与本地 Patch 写回（apply_ready_patches），但严格保留会话生命周期的 reconcile 对齐与 on_batch_saved 事件发布（agent.focus.updated），保证右侧边栏问题列表及状态正常展示与流转（依据 AGENT_EXECUTION-13）。
-- 方案：在发送 LLM 提示词前检测上下文 Tokens 达到 compression_threshold 时，调用 openai_responses_compactor 进行倒序寻界切分：保留切片总 token <= 40k 且首条消息为 assistant；若最后一条 assistant 连带其工具结果超过 40k 则全量送去压缩；复用引擎统一的 self._llm_request_service.request_standard_responses 分派分支压缩请求，追加 compaction_trigger 换取 encrypted_content 密文块，构造 raw 密文快照消息重装会话并原子持久化，自动享受会话路由头注入、API Key 轮换与 HTTP Trace 链路追踪（依据 AGENT_EXECUTION-13）。
+- 方案：在发送 LLM 提示词前检测上下文 Tokens（优先读取上一轮实际 LLM usage 的 context_window_used_tokens）达到 compression_threshold 时，调用 openai_responses_compactor 进行倒序寻界切分：保留切片总 token <= 40k 且首条消息为 assistant；若最后一条 assistant 连带其工具结果超过 40k 则全量送去压缩；复用引擎统一的 self._llm_request_service.request_standard_responses 分派分支压缩请求，追加 compaction_trigger 换取 encrypted_content 密文块，构造 CompactionMessage 重装会话并原子持久化，自动享受会话路由头注入、API Key 轮换与 HTTP Trace 链路追踪（依据 AGENT_EXECUTION-13）。
 - 方案：当云端压缩分支请求失败（如上游服务商未配置压缩能力账号返回 502/503 或网络异常）时，执行引擎记录 failed 实例事件并优雅降级为保持当前上下文继续执行，绝不中断正在进行的 Agent 主业务循环（依据 AGENT_EXECUTION-13）。
 - 不变量：会话已有消息且当前策略开启云端压缩时，REST 切换策略接口必须前置拦截切换到未开启云端压缩的策略组（依据 AGENT_EXECUTION-12）。
 - 方案：支持配置全局 OpenAI Responses 原生云端流内压缩策略组（openai_responses_compaction_policy_group_id），配置后通过 self._llm_registry_gateway.resolve_execution_policy 解析专用策略组候选模型及多 API Key 派发压缩请求，实现云端压缩服务商与业务 Agent 大模型服务商解耦；未配置时回退使用业务 Agent 自身绑定的策略组（依据 AGENT_EXECUTION-14）。

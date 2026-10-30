@@ -12,7 +12,8 @@ from agent_runtime.file_resource.models import (
     SUPPORTED_MIME_TYPES,
     FileResourceMetadata,
     ImageResourceMetadata,
-    PdfResourceMetadata,
+    PdfResourceMetadata, AudioResourceMetadata, VideoResourceMetadata,
+    SUPPORTED_AUDIO_MIME_TYPES, SUPPORTED_VIDEO_MIME_TYPES,
 )
 
 
@@ -46,6 +47,10 @@ class FileResourceMetadataParser:
         validated = self.assert_supported_mime_type(resource_mime_type)
         if validated in SUPPORTED_IMAGE_MIME_TYPES:
             return "image"
+        if validated in SUPPORTED_AUDIO_MIME_TYPES:
+            return "audio"
+        if validated in SUPPORTED_VIDEO_MIME_TYPES:
+            return "video"
         return "pdf"
 
     def parse_metadata(
@@ -63,6 +68,8 @@ class FileResourceMetadataParser:
         category = self.determine_resource_category(resource_mime_type)
         if category == "image":
             return self._parse_image_metadata(resource_content)
+        if category in {"audio", "video"}:
+            return self._parse_timed_metadata(resource_content, category)
         return self._parse_pdf_metadata(resource_content)
 
     def _parse_image_metadata(self, resource_content: bytes) -> ImageResourceMetadata:
@@ -119,3 +126,21 @@ class FileResourceMetadataParser:
                 "统一文件资源服务解析 PDF 元数据时缺少 pypdf 依赖，且无法通过轻量规则识别 PDF 页数。"
             )
         return PdfResourceMetadata(pdf_page_count=pdf_page_count)
+
+    def _parse_timed_metadata(self, resource_content: bytes, category: str):
+        import av
+        try:
+            with av.open(BytesIO(resource_content), mode="r") as container:
+                streams = [stream for stream in container.streams if stream.type == category]
+                if not streams:
+                    raise ValueError(f"Media has no {category} stream")
+                durations = [float(stream.duration * stream.time_base) for stream in streams
+                             if stream.duration is not None and stream.time_base is not None]
+                if container.duration is not None:
+                    durations.append(float(container.duration / av.time_base))
+                if not durations:
+                    raise ValueError("Media duration is unavailable")
+                cls = AudioResourceMetadata if category == "audio" else VideoResourceMetadata
+                return cls(duration_seconds=max(durations))
+        except av.error.FFmpegError as exc:
+            raise ValueError("Invalid audio/video resource") from exc

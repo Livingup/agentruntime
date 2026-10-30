@@ -15,18 +15,20 @@ from contextlib import suppress
 from dataclasses import replace
 from typing import Any, Awaitable, Callable
 
+from agent_runtime.conversation_message.message.normalization import NormalizeContext, ResponseNormalizationError
+
 import httpx
 
 from agent_runtime.conversation_message.message.operations import (
-    ingest_response,
+    normalize_response,
+    adopt_response,
     render_messages,
 )
 from agent_runtime.conversation_message.message.models import (
     Conversation,
     ThinkingPart,
     ToolUsePart,
-    build_current_request_configuration_view,
-    build_request_configuration_view_from_timeline,
+    AssistantMessage,
 )
 from agent_runtime.conversation_message.message.openai_protocol import (
     OpenAIAdapter,
@@ -103,123 +105,6 @@ def _resolve_default_llm_request_attempt_timeout_seconds() -> float:
     return float(_DEFAULT_LLM_REQUEST_ATTEMPT_TIMEOUT_SECONDS)
 
 
-_OPENAI_RESPONSES_INPUT_CONFIGURATION_OPT_IN = "openai_responses_input_configuration"
-_MISSING = object()
-
-
-def _responses_render_options(
-    request_params: dict[str, Any],
-    render_options: dict[str, Any],
-) -> dict[str, Any]:
-    """从当次参数副本提取 Responses input 配置控制项。"""
-    options = dict(render_options)
-    if "prompt_cache_breakpoint" in request_params:
-        marker = request_params.pop("prompt_cache_breakpoint")
-        options.setdefault("prompt_cache_breakpoint", marker)
-    request_opt_in = request_params.pop(_OPENAI_RESPONSES_INPUT_CONFIGURATION_OPT_IN, None)
-    option_opt_in = options.pop(_OPENAI_RESPONSES_INPUT_CONFIGURATION_OPT_IN, None)
-    if request_opt_in is not None and not isinstance(request_opt_in, bool):
-        raise TypeError(f"{_OPENAI_RESPONSES_INPUT_CONFIGURATION_OPT_IN} 必须是 bool。")
-    if option_opt_in is not None and not isinstance(option_opt_in, bool):
-        raise TypeError(f"{_OPENAI_RESPONSES_INPUT_CONFIGURATION_OPT_IN} 必须是 bool。")
-    if request_opt_in is not None and option_opt_in is not None and request_opt_in != option_opt_in:
-        raise ValueError("Responses input 配置能力声明在 request_overrides 与 render_options 中冲突。")
-    options["_openai_responses_input_configuration_enabled"] = bool(
-        request_opt_in if request_opt_in is not None else option_opt_in
-    )
-    return options
-
-
-def _normalize_openai_tools(value: Any, *, field_name: str) -> tuple[dict[str, Any], ...]:
-    if not isinstance(value, (list, tuple)) or not all(isinstance(item, dict) for item in value):
-        raise TypeError(f"{field_name} 必须是工具 schema 字典序列。")
-    return tuple(copy.deepcopy(item) for item in value)
-
-
-def _resolve_openai_request_configuration(
-    *,
-    conversation_id: str,
-    system_prompt: str | None,
-    tools: tuple[dict[str, Any], ...],
-    request_params: dict[str, Any],
-    render_options: dict[str, Any],
-    configuration_view: Any = None,
-    conversation: Any = None,
-    force_input_configuration: bool = False,
- ) -> tuple[dict[str, Any], dict[str, Any], str | None, tuple[dict[str, Any], ...], Any]:
-    """Resolve effective system/tools without leaking legacy top-level fields."""
-    params = request_params
-    options = render_options
-    instructions_override = params.pop("instructions", _MISSING)
-    tools_override = params.pop("tools", _MISSING)
-    if configuration_view is not None and (
-        instructions_override is not _MISSING or tools_override is not _MISSING
-    ):
-        raise ValueError("显式 configuration_view 不能与 request_overrides.instructions/tools 同时使用。")
-    if tools_override is _MISSING:
-        effective_tools = tuple(copy.deepcopy(item) for item in tools)
-    elif tools_override is None:
-        effective_tools = ()
-    else:
-        effective_tools = _normalize_openai_tools(tools_override, field_name="request_overrides.tools")
-    if instructions_override is not _MISSING:
-        if instructions_override is not None and not isinstance(instructions_override, str):
-            raise TypeError("OpenAI Responses 的 instructions 必须是字符串或 None。")
-        params["instructions"] = instructions_override
-    elif conversation is not None and getattr(conversation, "instructions_snapshot", None):
-        params["instructions"] = conversation.instructions_snapshot.content
-
-    effective_system = system_prompt
-    if effective_system is not None and not isinstance(effective_system, str):
-        raise TypeError("OpenAI Responses 的 instructions 必须是字符串或 None。")
-
-    options.pop("_openai_responses_input_configuration_enabled", None)
-
-    if configuration_view is not None:
-        current_prompt = getattr(configuration_view, "current_prompt", None)
-        current_tools = getattr(configuration_view, "current_tools", None)
-        if current_prompt is None:
-            if effective_system is not None:
-                raise ValueError("显式 configuration_view 与 system_prompt 内容冲突。")
-        elif current_prompt.resolved_content != effective_system:
-            raise ValueError("显式 configuration_view 与 system_prompt 内容冲突。")
-
-        effective_tool_names = tuple(
-            str(t.get("name") or t.get("function", {}).get("name"))
-            for t in effective_tools
-            if (t.get("name") or t.get("function", {}).get("name"))
-        )
-        if getattr(configuration_view, "available_tool_names", None):
-            if tuple(configuration_view.available_tool_names) != effective_tool_names:
-                raise ValueError("显式 configuration_view 与 tools 内容冲突。")
-        else:
-            if current_tools is None:
-                if effective_tools:
-                    raise ValueError("显式 configuration_view 与 tools 内容冲突。")
-            elif tuple(current_tools.ordered_definitions) != effective_tools:
-                raise ValueError("显式 configuration_view 与 tools 内容冲突。")
-        return params, options, effective_system, effective_tools, configuration_view
-
-    if conversation is not None:
-        timeline = getattr(conversation, "timeline", None)
-        if timeline:
-            configuration_view = build_request_configuration_view_from_timeline(
-                conversation_id=conversation_id,
-                timeline=timeline,
-                system_prompt=effective_system,
-                tools=effective_tools,
-            )
-            return params, options, effective_system, effective_tools, configuration_view
-
-    if effective_system is not None or effective_tools:
-        configuration_view = build_current_request_configuration_view(
-            conversation_id=conversation_id,
-            system_prompt=effective_system,
-            tools=effective_tools,
-        )
-    return params, options, effective_system, effective_tools, configuration_view
-
-
 class LlmRequestService:
     """通用 LLM 请求服务。
 
@@ -237,6 +122,8 @@ class LlmRequestService:
         resource_resolver: Any,
         event_publisher: RuntimeEventPublisher | None = None,
         http_trace_service: LlmHttpTraceService | None = None,
+        definition_resolver: Any = None,
+        media_ingestion: Any = None,
     ) -> None:
         # 具体 API 协议客户端表。key 是 api_format，如 openai_responses。
         self._protocol_clients = {client.api_format: client for client in protocol_clients}
@@ -248,7 +135,18 @@ class LlmRequestService:
         self._event_publisher = event_publisher or NoopRuntimeEventPublisher()
 
         self._http_trace_service = http_trace_service
+        self._definition_resolver = definition_resolver
+        self._media_ingestion = media_ingestion
 
+    def set_definition_resolver(self, resolver) -> None:
+        self._definition_resolver = resolver
+    async def resolve_request_definitions(self, request, resolved):
+        if self._definition_resolver is None:
+            raise ValueError("A current-definition resolver is required")
+        return await self._definition_resolver.resolve(request, resolved)
+    async def refresh_conversation_statistics(self, conversation) -> None:
+        from agent_runtime.conversation_message.message.conversation_state import recompute_state
+        conversation.state = await recompute_state(conversation.messages, self._resource_resolver, conversation.state)
     async def request_standard_responses(
         self,
         *,
@@ -259,7 +157,6 @@ class LlmRequestService:
         tools: tuple[dict[str, Any], ...],
         request_params: dict[str, Any],
         api_key: str | None,
-        input_configuration_capability: bool = False,
         prompt_cache_key: str | None = None,
     ) -> Any:
         """Dispatch a raw standard Responses request through the configured protocol client."""
@@ -290,42 +187,9 @@ class LlmRequestService:
         request_params = dict(request_params)
         client_system_prompt = system_prompt
         client_tools = tools
-        if resolved.api_format == API_FORMAT_OPENAI_RESPONSES:
-            if not isinstance(input_configuration_capability, bool):
-                raise TypeError("input_configuration_capability 必须是 bool。")
-            if input_configuration_capability:
-                request_params[_OPENAI_RESPONSES_INPUT_CONFIGURATION_OPT_IN] = True
-            render_options = _responses_render_options(request_params, {})
-            if prompt_cache_key:
-                render_options["prompt_cache_key"] = prompt_cache_key
-            (
-                request_params,
-                render_options,
-                client_system_prompt,
-                client_tools,
-                configuration_view,
-            ) = _resolve_openai_request_configuration(
-                conversation_id=conversation_id,
-                system_prompt=system_prompt,
-                tools=tools,
-                request_params=request_params,
-                render_options=render_options,
-            )
-            render_options["openai_responses_configuration_view"] = configuration_view
-            rendered_messages = await OpenAIAdapter().render(
-                Conversation(id=conversation_id),
-                self._resource_resolver,
-                render_options,
-            )
-            rendered_messages = replace(
-                rendered_messages,
-                input=[*rendered_messages.input, *copy.deepcopy(input_items)],
-            )
-        else:
-            rendered_messages = OpenAIRenderResult(
-                input=copy.deepcopy(input_items),
-                prompt_cache_key=prompt_cache_key or conversation_id,
-            )
+        rendered_messages = OpenAIRenderResult(
+            input=copy.deepcopy(input_items), prompt_cache_key=prompt_cache_key or conversation_id,
+        )
         client_request_kwargs: dict[str, Any] = {
             "resolved_model": resolved,
             "rendered_messages": rendered_messages,
@@ -340,7 +204,7 @@ class LlmRequestService:
         return await client.request(**client_request_kwargs)
 
     async def send_prompt(self, request: LlmPromptRequest) -> LlmPromptResponse:
-        """发送一次 LLM 请求，并把 assistant 响应追加到 Conversation。"""
+        """发送请求并返回未采纳响应；调用方负责显式追加和保存。"""
         resolved = request.resolved_model
         if resolved.provider_id == CODEX_PROVIDER_ID and resolved.api_format != API_FORMAT_CODEX_RESPONSES:
             logger.warning(
@@ -366,42 +230,24 @@ class LlmRequestService:
             resolved = _with_default_relay_session_header(request)
 
         request_params = _merge_request_params(request)
-        tool_schemas = tuple(tool.schema for tool in request.tools)
-        if not tool_schemas and getattr(request.conversation, "tools", None):
-            tool_schemas = tuple(request.conversation.tools)
-        raw_system_prompt = (
-            request.system_prompt
-            if request.system_prompt is not None
-            else getattr(request.conversation, "system_prompt", None)
-        )
-        client_system_prompt = raw_system_prompt
-        client_tools = tool_schemas
+        if self._definition_resolver is None:
+            raise ValueError("A current-definition resolver is required")
+        reserved = {"instructions", "system", "systemInstruction", "tools", "messages", "input", "contents", "cachedContent"}
+        conflicts = reserved.intersection(request_params)
+        if conflicts:
+            raise ValueError(f"Message/configuration fields must be resolved by ID, not request overrides: {sorted(conflicts)}")
+        definitions = await self.resolve_request_definitions(request, resolved)
+        client_system_prompt = definitions.instructions
+        client_tools = definitions.tools
         render_options = {
             **request.render_options,
             "request_params": request_params,
             "supported_input_modalities": resolved.supported_input_modalities,
+            "agent_definitions": definitions.agent_definitions,
+            "definition_fingerprint": definitions.fingerprint,
         }
-        if resolved.api_format == API_FORMAT_OPENAI_RESPONSES:
-            render_options = _responses_render_options(request_params, render_options)
-            (
-                request_params,
-                render_options,
-                client_system_prompt,
-                client_tools,
-                configuration_view,
-            ) = _resolve_openai_request_configuration(
-                conversation_id=request.conversation.id,
-                system_prompt=raw_system_prompt,
-                tools=tool_schemas,
-                request_params=request_params,
-                render_options=render_options,
-                configuration_view=request.configuration_view,
-                conversation=request.conversation,
-            )
-            if configuration_view is not None:
-                render_options["openai_responses_configuration_view"] = configuration_view
-        else:
-            render_options.pop("openai_responses_configuration_view", None)
+        if "prompt_cache_breakpoint" in request_params:
+            render_options["prompt_cache_breakpoint"] = request_params.pop("prompt_cache_breakpoint")
         rendered_messages = await render_messages(
             request.conversation,
             resolved.api_format,
@@ -446,7 +292,7 @@ class LlmRequestService:
                     api_key_label=api_key_label,
                     retry_index=retry_index,
                     attempt_count=attempt_count,
-                    tool_count=len(tool_schemas),
+                    tool_count=len(client_tools),
                     api_key_count=len(api_keys),
                 )
                 await self._event_publisher.publish(
@@ -497,7 +343,7 @@ class LlmRequestService:
                 api_key_label=api_key_label,
                 retry_index=retry_index,
                 attempt_count=attempt_count,
-                tool_count=len(tool_schemas),
+                tool_count=len(client_tools),
                 api_key_count=len(api_keys),
             )
             await self._event_publisher.publish(
@@ -530,7 +376,7 @@ class LlmRequestService:
                         api_key_label=api_key_label,
                         retry_index=retry_index,
                         attempt_count=attempt_count,
-                        tool_count=len(tool_schemas),
+                        tool_count=len(client_tools),
                         api_key_count=len(api_keys),
                     )
                     await self._event_publisher.publish(
@@ -549,9 +395,20 @@ class LlmRequestService:
                     "output_projected": False,
                 }
                 api_response_received = False
-                messages_snapshot = len(request.conversation.messages)
-                provider_state_snapshot = copy.deepcopy(request.conversation.provider_state)
-                conversation_state_snapshot = copy.deepcopy(request.conversation.state)
+                if key_index > 0 or retry_index > 0:
+                    definitions = await self.resolve_request_definitions(request, resolved)
+                    client_system_prompt = definitions.instructions
+                    client_tools = definitions.tools
+                    render_options = {
+                        **render_options,
+                        "agent_definitions": definitions.agent_definitions,
+                        "definition_fingerprint": definitions.fingerprint,
+                    }
+                    rendered_messages = await render_messages(
+                        request.conversation, resolved.api_format, self._resource_resolver, render_options,
+                    )
+                request_payload["definition_fingerprint"] = definitions.fingerprint
+                request_payload["tool_count"] = len(client_tools)
                 try:
                     stream_event_handler = _build_stream_event_handler(
                         publisher=self._event_publisher,
@@ -612,26 +469,17 @@ class LlmRequestService:
                             metadata={"conversation_id": request.conversation.id},
                         )
                         _notify_request_event(request, "llm.response.started", response_started_payload)
-                    _apply_render_side_effects(
-                        request.conversation,
-                        resolved.api_format,
-                        rendered_messages,
+                    normalization_result = await normalize_response(
+                        resolved.api_format, raw_response,
+                        NormalizeContext(vendor=resolved.provider_id, request_id=llm_request_id,
+                                         media_ingestion=self._media_ingestion),
                     )
-                    assistant_message = ingest_response(
-                        request.conversation,
-                        resolved.api_format,
-                        raw_response,
-                        {**render_options, "vendor": resolved.provider_id},
-                    )
+                    if request.cancellation_checker is not None and request.cancellation_checker():
+                        raise LlmRequestCancelled("LLM request cancelled.")
+                    assistant_message = normalization_result.message
                     _ensure_complete_assistant_message(assistant_message)
                     token_usage = _extract_token_usage(resolved.api_format, raw_response)
                 except LlmRequestCancelled as exc:
-                    _restore_conversation_snapshot(
-                        request.conversation,
-                        messages_snapshot,
-                        provider_state_snapshot,
-                        conversation_state_snapshot,
-                    )
                     cancelled_payload = {
                         **request_payload,
                         "attempt_count": attempt_count,
@@ -650,13 +498,23 @@ class LlmRequestService:
                     )
                     _notify_request_event(request, "llm.request.cancelled", cancelled_payload)
                     raise
-                except Exception as exc:  # noqa: BLE001 - 需要统一处理不同 SDK/HTTP 异常
-                    _restore_conversation_snapshot(
-                        request.conversation,
-                        messages_snapshot,
-                        provider_state_snapshot,
-                        conversation_state_snapshot,
+                except ResponseNormalizationError as exc:
+                    failed_payload = {
+                        **request_payload,
+                        "attempt_count": attempt_count,
+                        "error_type": type(exc.cause).__name__,
+                        "error_message": str(exc),
+                        "failed_stage": "response_normalization",
+                        "retryable": False,
+                        "response_available": True,
+                    }
+                    await self._event_publisher.publish(
+                        request.communication_context, "llm.request.failed", failed_payload,
+                        source="llm_client", metadata={"conversation_id": request.conversation.id},
                     )
+                    _notify_request_event(request, "llm.request.failed", failed_payload)
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 需要统一处理不同 SDK/HTTP 异常
                     service_failure = (
                         api_response_received
                         or stream_state.get("response_started") is True
@@ -720,6 +578,7 @@ class LlmRequestService:
                 else:
                     completed_payload = {
                         **request_payload,
+                        "definition_fingerprint": definitions.fingerprint,
                         "assistant_part_count": len(assistant_message.content),
                         "thinking_part_count": _count_parts(assistant_message.content, ThinkingPart),
                         "tool_use_part_count": _count_parts(assistant_message.content, ToolUsePart),
@@ -739,6 +598,10 @@ class LlmRequestService:
                     return LlmPromptResponse(
                         raw_response=raw_response,
                         assistant_message=assistant_message,
+                        normalization_result=normalization_result,
+                        render_state={"provider": resolved.api_format, "options": render_options,
+                                      "cache_breakpoint_indexes": getattr(rendered_messages, "applied_cache_breakpoint_indexes", None)},
+                        definition_fingerprint=definitions.fingerprint,
                         api_key_index=key_index,
                         attempt_count=attempt_count,
                         token_usage=token_usage,
@@ -1160,43 +1023,20 @@ def _build_stream_event_handler(
     return handle
 
 
-def _apply_render_side_effects(conversation: Any, api_format: str, rendered_messages: Any) -> None:
-    """把部分 render 结果中的会话状态写回 Conversation。"""
-    applied = getattr(rendered_messages, "applied_cache_breakpoint_indexes", None)
+def accept_prompt_response(conversation, response: LlmPromptResponse) -> None:
+    """Caller-controlled commit after success; diagnostics are durable with provider state."""
+    from agent_runtime.conversation_message.message.normalization import NormalizationResult
+    result = response.normalization_result or NormalizationResult(response.assistant_message)
+    options = response.render_state.get("options", {})
+    adopt_response(conversation, result, response.raw_response, options)
+    applied = response.render_state.get("cache_breakpoint_indexes")
     if applied is not None:
-        conversation.provider_state[api_format] = {
-            **(conversation.provider_state.get(api_format) or {}),
-            "cache_breakpoint_indexes": list(applied),
-        }
-    last_claude_assistant_message_index = getattr(
-        rendered_messages,
-        "last_claude_assistant_message_index",
-        None,
-    )
-    if last_claude_assistant_message_index is not None:
-        conversation.provider_state[api_format] = {
-            **(conversation.provider_state.get(api_format) or {}),
-            "last_claude_assistant_message_index": last_claude_assistant_message_index,
-        }
-
-
-def _restore_conversation_snapshot(
-    conversation: Any,
-    messages_snapshot: int,
-    provider_state_snapshot: dict[str, Any],
-    conversation_state_snapshot: Any,
-) -> None:
-    del conversation.messages[messages_snapshot:]
-    conversation.provider_state.clear()
-    conversation.provider_state.update(provider_state_snapshot)
-    conversation.state = conversation_state_snapshot
-
-
+        conversation.provider_state.setdefault(response.assistant_message.source_provider, {})["cache_breakpoint_indexes"] = list(applied)
 def _ensure_complete_assistant_message(assistant_message: Any) -> None:
-    if getattr(assistant_message, "role", None) != "assistant":
+    if not isinstance(assistant_message, AssistantMessage):
         raise LlmProviderResponseError("LLM 响应未生成 assistant 消息。")
     content = getattr(assistant_message, "content", None)
-    if not isinstance(content, list) or not content:
+    if not isinstance(content, tuple) or not content:
         raise LlmProviderResponseError("LLM 响应未生成有效 assistant 内容。")
 
 

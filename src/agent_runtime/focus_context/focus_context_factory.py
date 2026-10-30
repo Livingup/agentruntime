@@ -6,7 +6,7 @@ from .job_scheduler import FocusJobScheduler
 
 def create_focus_context_service(*, data_dir, conversation_repository, llm_request_service, local_tool_gateway, llm_registry_gateway, runtime_gateway, settings_repository, event_publisher):
     repository = SqliteFocusContextRepository(data_dir)
-    service = FocusContextService(repository=repository, conversation_repository=conversation_repository, event_publisher=event_publisher)
+    service = FocusContextService(repository=repository, conversation_repository=conversation_repository, event_publisher=event_publisher, statistics_refresher=llm_request_service.refresh_conversation_statistics)
     runner = InnerBrainRunner(llm_request_service=llm_request_service, local_tool_gateway=local_tool_gateway, llm_registry_gateway=llm_registry_gateway, runtime_gateway=runtime_gateway, settings_repository=settings_repository, repository=repository)
     service.scheduler = FocusJobScheduler(repository=repository, conversation_repository=conversation_repository, runner=runner, service=service)
     return service

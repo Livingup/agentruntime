@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Final, Protocol, TypeAlias
@@ -25,8 +26,10 @@ SUPPORTED_DOCUMENT_MIME_TYPES: Final[set[str]] = {
     "application/pdf",
 }
 
+SUPPORTED_AUDIO_MIME_TYPES: Final[set[str]] = {"audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp3", "audio/ogg", "audio/flac", "audio/mp4", "audio/aac", "audio/webm"}
+SUPPORTED_VIDEO_MIME_TYPES: Final[set[str]] = {"video/mp4", "video/webm", "video/quicktime", "video/mpeg"}
 SUPPORTED_MIME_TYPES: Final[set[str]] = (
-    SUPPORTED_IMAGE_MIME_TYPES | SUPPORTED_DOCUMENT_MIME_TYPES
+    SUPPORTED_IMAGE_MIME_TYPES | SUPPORTED_DOCUMENT_MIME_TYPES | SUPPORTED_AUDIO_MIME_TYPES | SUPPORTED_VIDEO_MIME_TYPES
 )
 
 MIME_TYPE_TO_EXTENSION: Final[dict[str, str]] = {
@@ -34,6 +37,9 @@ MIME_TYPE_TO_EXTENSION: Final[dict[str, str]] = {
     "image/png": "png",
     "image/webp": "webp",
     "application/pdf": "pdf",
+    "audio/wav": "wav", "audio/x-wav": "wav", "audio/mpeg": "mp3", "audio/mp3": "mp3",
+    "audio/ogg": "ogg", "audio/flac": "flac", "audio/mp4": "m4a", "audio/aac": "aac", "audio/webm": "webm",
+    "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov", "video/mpeg": "mpeg",
 }
 
 
@@ -71,7 +77,17 @@ class PdfResourceMetadata:
 
 
 # 统一文件资源元数据联合类型。
-FileResourceMetadata: TypeAlias = ImageResourceMetadata | PdfResourceMetadata
+@dataclass(frozen=True, slots=True)
+class AudioResourceMetadata:
+    duration_seconds: float
+    resource_category: str = field(default="audio", init=False)
+    def __post_init__(self):
+        if not math.isfinite(self.duration_seconds) or self.duration_seconds < 0:
+            raise ValueError("Media duration must be a finite nonnegative number")
+@dataclass(frozen=True, slots=True)
+class VideoResourceMetadata(AudioResourceMetadata):
+    resource_category: str = field(default="video", init=False)
+FileResourceMetadata: TypeAlias = ImageResourceMetadata | PdfResourceMetadata | AudioResourceMetadata | VideoResourceMetadata
 
 
 # ── 资源档案主模型 ─────────────────────────────────────────────

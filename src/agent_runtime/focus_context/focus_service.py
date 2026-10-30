@@ -9,7 +9,7 @@ from .models import FocusState, Problem
 from .focus_tools import FocusRequest, ResolveRequest
 from .unit_slicer import arguments, output_text
 from .patch_applier import apply
-from agent_runtime.conversation_message.message.models import ToolUsePart, ToolResultPart
+from agent_runtime.conversation_message.message.models import ToolUsePart, ToolResultPart, AgentDefinitionMessage, SystemMessage
 from agent_runtime.tool.tool_execution_models import BaseToolResult, build_tool_error_result
 from agent_runtime.communication.runtime_event_publisher import RuntimeCommunicationContext
 
@@ -34,13 +34,13 @@ def reconcile_state(conversation) -> FocusState:
             if message.message_id == boundary:
                 active = True
             continue
-        if message.role != 'assistant' or index+1 >= len(messages) or messages[index+1].role != 'tool':
+        if message.TYPE != 'assistant' or index+1 >= len(messages) or messages[index+1].TYPE != 'tool':
             continue
         calls = [p for p in message.content if isinstance(p, ToolUsePart)]
         if len(calls) != 1:
             continue
         call = calls[0]
-        results = [p for p in messages[index+1].content if isinstance(p, ToolResultPart) and p.tool_use_ref == (call.tool_use_id or call.name)]
+        results = [p for p in messages[index+1].results if isinstance(p, ToolResultPart) and p.tool_use_id == (call.tool_use_id)]
         if len(results) != 1 or results[0].is_error:
             continue
         params = arguments(call.input)
@@ -59,11 +59,12 @@ def reconcile_state(conversation) -> FocusState:
     return replace(previous, problems=tuple(problems.values()))
 
 class FocusContextService:
-    def __init__(self, *, repository, conversation_repository, event_publisher, scheduler=None):
+    def __init__(self, *, repository, conversation_repository, event_publisher, scheduler=None, statistics_refresher=None):
         self.repository = repository
         self.conversations = conversation_repository
         self.events = event_publisher
         self.scheduler = scheduler
+        self.statistics_refresher = statistics_refresher
 
     def reconcile(self, conversation):
         state = reconcile_state(conversation)
@@ -158,15 +159,18 @@ class FocusContextService:
             problems.append(p)
         state = replace(old_state, problems=tuple(problems))
         patches = self.repository.list_ready_patches(conversation.id)
-        result = apply(conversation.messages, patches, state, {ev.anchor_message_id for ev in conversation.timeline if ev.anchor != 'start'})
+        result = apply(conversation.messages, patches, state, {m.message_id for m in conversation.messages if isinstance(m, (AgentDefinitionMessage, SystemMessage))})
         if result.applied or result.failed or result.state != old_state:
-            old_messages, raw_state = conversation.messages, conversation.state.focus_state
+            from copy import deepcopy
+            old_messages, old_conversation_state = conversation.messages, deepcopy(conversation.state)
             conversation.messages = result.messages
             conversation.state.focus_state = result.state.to_dict()
             try:
+                if self.statistics_refresher is not None:
+                    await self.statistics_refresher(conversation)
                 await self.conversations.save(conversation)
             except BaseException:
-                conversation.messages, conversation.state.focus_state = old_messages, raw_state
+                conversation.messages, conversation.state = old_messages, old_conversation_state
                 raise
         self.repository.mark_applied(result.applied)
         for patch, error in result.failed:

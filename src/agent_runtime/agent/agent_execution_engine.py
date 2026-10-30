@@ -15,7 +15,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, TypeVar
+from typing import Sequence, Any, Awaitable, Callable, TypeVar
 
 from agent_runtime.agent.agent_instance import (
     AGENT_INSTANCE_STATUS_READY,
@@ -63,8 +63,7 @@ from agent_runtime.prompt_template.prompt_variables import (
 from agent_runtime.conversation_message.conversation_repository import ConversationRepository
 from agent_runtime.conversation_message.message.models import (
     Conversation,
-    ConfigurationComponentEvent,
-    InstructionsSnapshot,
+    AgentDefinitionMessage, AssistantMessage, ToolMessage, SystemMessage, UserMessage, LocalAgentMessage, RemoteAgentMessage,
     PartMeta,
     ImagePart,
     ImagePartMeta,
@@ -74,14 +73,17 @@ from agent_runtime.conversation_message.message.models import (
     TextPartMeta,
     ToolResultPart,
     ToolUsePart,
-    UniMessage,
-    UniPart,
+    Message,
+    Part,
     ROLE_USER,
     ROLE_ASSISTANT,
     ROLE_TOOL,
 )
 from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
 from agent_runtime.conversation_message.message.operations import create_conversation
+from agent_runtime.conversation_message.message.json_value import thaw_json
+from agent_runtime.prompt_template.runtime_templates import GENERAL_TEMPLATE_ID
+from agent_runtime.llm_client.request_definitions import RequestDefinitionResolver
 from agent_runtime.conversation_message.message.context_token_estimator import estimate_full_context_tokens
 from agent_runtime.focus_context.inner_brain_tools import INNER_BRAIN_TOOL_NAMES
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
@@ -95,6 +97,7 @@ from agent_runtime.llm_client.llm_request_models import (
 from agent_runtime.llm_client.llm_request_service import (
     LlmProviderModelServiceUnavailable,
     LlmRequestService,
+    accept_prompt_response,
 )
 from agent_runtime.llm_model_registry.llm_execution_policy import (
     UNSUPPORTED_INPUT_MODALITY_STRATEGY_DEGRADE,
@@ -121,14 +124,6 @@ _AGENT_STAGE_PROGRESS_LOG_INTERVAL_SECONDS = 30.0
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
-STABLE_PREFIX_BASE_TEMPLATES: frozenset[str] = frozenset({
-    "General-purpose self-learning agent",
-    "MCP服务使用",
-    "生命周期工具调用规范",
-})
-DEFAULT_INSTRUCTIONS_FALLBACK = "你是一个善于学习的AI。"
-
-
 def _safe_runtime_task_label(value: str | None, *, max_length: int = 80) -> str:
     raw = (value or "unknown").strip()
     safe = "".join(char if char.isalnum() or char in {".", "_", "-"} else "-" for char in raw)
@@ -154,7 +149,7 @@ class AgentExecutionRequest:
     llm_model_binding_id: str
 
     # 用户输入内容块。纯文本场景可使用 from_text 构造。
-    user_parts: tuple[UniPart, ...]
+    user_parts: tuple[Part, ...]
 
     # 用户输入内容块元数据。图片/PDF 场景调用方应传入准确页数等信息。
     user_parts_meta: tuple[PartMeta, ...]
@@ -233,7 +228,7 @@ class AgentExecutionResult:
     trace_file_path: str
 
     # 最后一条 assistant 消息。
-    assistant_message: UniMessage | None
+    assistant_message: Message | None
 
     # 本次执行关联的逻辑通信流 ID。前端/CLI UI 通过该 ID 订阅实时事件。
     communication_stream_id: str | None = None
@@ -377,8 +372,15 @@ class AgentExecutionEngine:
         self._skill_gateway = skill_gateway
         # 通用 LLM 请求服务，负责真实请求和响应归一化。
         self._llm_request_service = llm_request_service
+        if isinstance(llm_request_service, LlmRequestService):
+            llm_request_service.set_definition_resolver(RequestDefinitionResolver(
+                prompt_gateway=prompt_snippet_gateway, tool_gateway=local_tool_gateway,
+                agent_gateway=agent_definition_gateway, agent_renderer=self._render_request_agent_definition,
+            ))
         # 工具调度器，负责工具 schema 构建和工具调用执行。
         self._tool_dispatcher = tool_dispatcher
+        if isinstance(tool_dispatcher, AgentToolDispatcher):
+            tool_dispatcher.set_definition_gateway(agent_definition_gateway)
         # Agent 实例 Markdown Trace 记录器。
         self._trace_recorder = trace_recorder
         # 通用通信网关。用于在未传 communication_stream_id 时自动创建 agent.task 逻辑流。
@@ -1881,6 +1883,8 @@ class AgentExecutionEngine:
                     conversation_id=conversation.id,
                     conversation_history_copy_message_count=prompt_result.conversation_history_copy_message_count,
                 )
+                accept_prompt_response(conversation, llm_response)
+                await self.refresh_conversation_statistics(conversation)
                 assistant_message = llm_response.assistant_message
                 self._record_execution_loop_step(
                     instance_id=instance.instance_id,
@@ -1970,6 +1974,7 @@ class AgentExecutionEngine:
                             llm_request_id=llm_response.llm_request_id,
                         )
                         conversation.append_message(tool_result_message)
+                        await self.refresh_conversation_statistics(conversation)
                         await self._conversation_repository.save(conversation)
                         self._trace_recorder.record_tool_result(trace_path, tool_result_message)
                     self._end_execution_loop_frame(
@@ -2165,7 +2170,7 @@ class AgentExecutionEngine:
                         "loop_index": loop_index,
                         "assistant_message_index": assistant_message_index,
                         "tool_result_count": len(tool_results),
-                        "tool_result_refs": [part.tool_use_ref for part in tool_result_message.content],
+                        "tool_result_refs": [part.tool_use_id for part in tool_result_message.results],
                         "loop_decisions": [result.loop_decision for result in tool_results],
                         "conversation_message_count_before_aggregated_tool_message": len(conversation.messages),
                         "next_durability_step": "append_and_save_aggregated_role_tool_message",
@@ -2182,6 +2187,7 @@ class AgentExecutionEngine:
                 )
                 tool_message_index = len(conversation.messages)
                 conversation.append_message(tool_result_message)
+                await self.refresh_conversation_statistics(conversation)
                 await self._conversation_repository.save(conversation)
                 self._record_execution_loop_step(
                     instance_id=instance.instance_id,
@@ -2195,11 +2201,11 @@ class AgentExecutionEngine:
                         "loop_index": loop_index,
                         "assistant_message_index": assistant_message_index,
                         "aggregated_tool_message_index": tool_message_index,
-                        "tool_result_part_count": len(tool_result_message.content),
+                        "tool_result_part_count": len(tool_result_message.results),
                         "message_count_after_save": len(conversation.messages),
                         "invariants": {
                             "tool_result_count_matches_tool_uses": len(tool_results) == len(tool_uses),
-                            "tool_result_part_count_matches_tool_uses": len(tool_result_message.content) == len(tool_uses),
+                            "tool_result_part_count_matches_tool_uses": len(tool_result_message.results) == len(tool_uses),
                             "tool_message_follows_assistant_message": tool_message_index == assistant_message_index + 1,
                         },
                     },
@@ -2441,7 +2447,7 @@ class AgentExecutionEngine:
             return False
         assistant_message_index = len(conversation.messages) - 1
         last_message = conversation.messages[assistant_message_index]
-        if last_message.role != "assistant":
+        if last_message.TYPE != "assistant":
             return False
         tool_uses = _extract_tool_uses(last_message)
         if not tool_uses:
@@ -2451,7 +2457,7 @@ class AgentExecutionEngine:
             assistant_message_index,
         )
         pending_tool_results_by_ref = {
-            result.tool_use_ref: result
+            result.tool_use_id: result
             for result in pending_tool_results
         }
         result_parts: list[ToolResultPart] = []
@@ -2463,7 +2469,7 @@ class AgentExecutionEngine:
                 continue
             result_parts.append(
                 ToolResultPart(
-                    tool_use_ref=tool_use_ref,
+                    tool_use_id=tool_use_ref,
                     is_error=True,
                     output=normalize_tool_result_output(
                         "工具执行失败：Tool execution did not complete because the previous Agent execution was interrupted. "
@@ -2471,11 +2477,11 @@ class AgentExecutionEngine:
                     ),
                 )
             )
-        tool_message = UniMessage(
-            role=ROLE_TOOL,
-            content=result_parts,
+        tool_message = ToolMessage(
+            results=tuple(result_parts),
         )
         conversation.append_message(tool_message)
+        await self.refresh_conversation_statistics(conversation)
         await self._conversation_repository.save(conversation)
         await self._clear_pending_tool_results(conversation.id, assistant_message_index)
         logger.warning(
@@ -2733,7 +2739,7 @@ class AgentExecutionEngine:
         trace_path: Any,
         communication_context: RuntimeCommunicationContext,
         interrupt_state: _AgentExecutionInterruptState,
-        assistant_message: UniMessage | None,
+        assistant_message: Message | None,
     ) -> AgentExecutionResult:
         self._runtime_gateway.pause_agent_instance(instance.instance_id)
         self._runtime_gateway.pause_task(task.task_id)
@@ -2794,7 +2800,17 @@ class AgentExecutionEngine:
         if not threshold or threshold <= 0:
             return
 
-        current_tokens = estimate_full_context_tokens(conversation)
+        last_usage = getattr(getattr(conversation, "state", None), "last_context_usage", None) or {}
+        real_tokens = last_usage.get("context_window_used_tokens")
+        if real_tokens and real_tokens > 0:
+            current_tokens = int(real_tokens)
+            recorded_count = last_usage.get("recorded_message_count")
+            if isinstance(recorded_count, int) and recorded_count < len(conversation.messages):
+                from agent_runtime.conversation_message.message.context_token_estimator import _estimate_message_tokens
+                current_tokens += sum(_estimate_message_tokens(m) for m in conversation.messages[recorded_count:])
+        else:
+            current_tokens = estimate_full_context_tokens(conversation)
+
         if current_tokens < threshold:
             return
 
@@ -2933,6 +2949,11 @@ class AgentExecutionEngine:
         interrupt_state: _AgentExecutionInterruptState,
         execution_frame_id: str | None,
     ) -> _PromptWithConversationResult:
+        bound = conversation.get_bound_provider()
+        if bound:
+            resolved_candidates = tuple(candidate for candidate in resolved_candidates if candidate.api_format == bound)
+            if not resolved_candidates:
+                raise ValueError(f"Conversation is bound to native compaction protocol: {bound}")
         last_error: Exception | None = None
         skipped_for_modalities = False
         llm_call_id = f"llm-call-{uuid.uuid4().hex}"
@@ -3025,112 +3046,11 @@ class AgentExecutionEngine:
                 self._runtime_gateway.update_agent_instance_execution_substate(instance.instance_id, None)
                 instance = instance.exit_note_update()
 
-            _record_prompt_preparation_step(
-                "llm.prompt.tools.build.start",
-                "started",
-                "开始按 AgentDefinition 本地工具能力边界构建 LLM 可见工具 schema。",
-                {
-                    "agent_definition_id": agent_definition.agent_id,
-                    "local_tool_id_count": len(agent_definition.tool_ids),
-                    "bound_mcp_service_count": len(agent_definition.mcp_tools),
-                    "bound_mcp_tool_count": sum(len(binding.tool_ids) for binding in agent_definition.mcp_tools),
-                },
-                "llm.prompt.tools.build.complete",
-            )
-            raw_tools = await self._tool_dispatcher.build_llm_tools(
-                agent_definition=agent_definition,
-                api_format=resolved_model.api_format,
-            )
-            tools = [t for t in raw_tools if t.name not in INNER_BRAIN_TOOL_NAMES]
-            tool_source_counts: dict[str, int] = {}
-            for tool in tools:
-                tool_source_counts[tool.source] = tool_source_counts.get(tool.source, 0) + 1
-            _record_prompt_preparation_step(
-                "llm.prompt.tools.build.complete",
-                "completed",
-                "LLM 可见工具 schema 构建完成。",
-                {
-                    "tool_schema_count": len(tools),
-                    "tool_names": [tool.name for tool in tools],
-                    "tool_source_counts": tool_source_counts,
-                    "mcp_direct_tool_names": [tool.name for tool in tools if tool.source == "mcp"],
-                },
-                "llm.prompt.mcp_services.load.start",
-            )
-            _record_prompt_preparation_step(
-                "llm.prompt.mcp_services.load.start",
-                "started",
-                "开始加载 MCP 服务与工具摘要提示词。",
-                {
-                    "bound_mcp_service_count": len(agent_definition.mcp_tools),
-                    "bound_mcp_tool_count": sum(len(binding.tool_ids) for binding in agent_definition.mcp_tools),
-                },
-                "llm.prompt.mcp_services.load.complete",
-            )
-            mcp_services_prompt = await self._load_mcp_services_prompt(agent_definition)
-            _record_prompt_preparation_step(
-                "llm.prompt.mcp_services.load.complete",
-                "completed",
-                "MCP 服务与工具摘要提示词加载完成。",
-                {
-                    "mcp_services_prompt_present": bool(mcp_services_prompt),
-                    "mcp_services_prompt_length": len(mcp_services_prompt),
-                },
-                "llm.prompt.render.start",
-            )
-            _record_prompt_preparation_step(
-                "llm.prompt.render.start",
-                "started",
-                "开始渲染系统提示词。",
-                {
-                    "system_prompt_segment_count": len(agent_definition.system_prompt),
-                    "skill_id_count": len(agent_definition.skill_ids),
-                    "available_sub_agent_id_count": len(agent_definition.available_sub_agent_ids),
-                    "render_option_keys": sorted(effective_render_options.keys()),
-                },
-                "llm.prompt.agent_segments.start",
-            )
-            system_prompt = self._render_system_prompt(
-                agent_definition,
-                instance.instance_id,
-                instance.current_working_directory,
-                effective_render_options,
-                tools,
-                conversation=conversation,
-                mcp_services_prompt=mcp_services_prompt,
-                prompt_step_recorder=_record_prompt_preparation_step,
-            )
-            _record_prompt_preparation_step(
-                "llm.prompt.render.complete",
-                "completed",
-                "系统提示词渲染完成。",
-                {
-                    "system_prompt_present": system_prompt is not None,
-                    "system_prompt_length": len(system_prompt or ""),
-                },
-                "llm.prompt.prepared",
-            )
-            self._record_execution_loop_step(
-                instance_id=instance.instance_id,
-                stage="llm.prompt.prepared",
-                status="prepared",
-                summary="已为当前候选构建 LLM 可见工具 schema 并渲染系统提示词。",
-                details={
-                    "task_id": task.task_id,
-                    "conversation_id": conversation.id,
-                    "candidate_index": candidate_index,
-                    "provider_id": resolved_model.provider_id,
-                    "binding_id": resolved_model.binding_id,
-                    "model_id": resolved_model.model_id,
-                    "api_format": resolved_model.api_format,
-                    "tool_schema_count": len(tools),
-                    "tool_names": [tool.name for tool in tools],
-                    "system_prompt_present": system_prompt is not None,
-                    "system_prompt_length": len(system_prompt or ""),
-                    "execution_substate": instance.execution_substate,
-                },
-                expected_next="llm_request",
-            )
+            agent_definition = self._load_agent_definition(instance.agent_definition_id)
+            current_ids = tuple(dict.fromkeys((*conversation.tool_ids, *self._conversation_tool_ids())))
+            if current_ids != conversation.tool_ids:
+                conversation.tool_ids = current_ids
+                await self._conversation_repository.save(conversation)
             try:
                 if interrupt_state.requested:
                     raise LlmRequestCancelled("LLM request cancelled.")
@@ -3171,40 +3091,10 @@ class AgentExecutionEngine:
                     },
                     expected_next="llm.candidate.response",
                 )
-                conversation.system_prompt = system_prompt
-                conversation.tools = tuple(
-                    deepcopy(t.schema) if hasattr(t, "schema") else deepcopy(t)
-                    for t in tools
-                )
-                if not getattr(conversation, "timeline", None):
-                    if system_prompt is not None:
-                        conversation.record_configuration_event(
-                            ConfigurationComponentEvent(
-                                event_id=f"evt_prompt_{uuid.uuid4().hex[:8]}",
-                                definition_id=agent_definition.agent_id,
-                                anchor="start",
-                                sequence=1,
-                                status="active",
-                                component="prompt",
-                            )
-                        )
-                    if tools:
-                        conversation.record_configuration_event(
-                            ConfigurationComponentEvent(
-                                event_id=f"evt_tool_{uuid.uuid4().hex[:8]}",
-                                definition_id=agent_definition.agent_id,
-                                anchor="start",
-                                sequence=0,
-                                status="active",
-                                component="tool",
-                            )
-                        )
                 response = await self._llm_request_service.send_prompt(
                     LlmPromptRequest(
                         conversation=conversation,
                         resolved_model=resolved_model,
-                        system_prompt=system_prompt,
-                        tools=tools,
                         render_options=effective_render_options,
                         request_overrides=request_overrides,
                         communication_context=communication_context.with_actor(
@@ -3314,7 +3204,13 @@ class AgentExecutionEngine:
         """加载已有会话或为当前 Agent 实例创建新会话。"""
         if request.conversation_id:
             return await self._conversation_repository.get(request.conversation_id)
-        conversation = create_conversation()
+        conversation = create_conversation(GENERAL_TEMPLATE_ID, self._conversation_tool_ids())
+        conversation.append_message(AgentDefinitionMessage(agent_definition_id=instance.agent_definition_id))
+        from .runtime_context_message import runtime_context_message
+        conversation.append_message(runtime_context_message(
+            instance_id=instance.instance_id, working_directory=instance.current_working_directory,
+            parent_instance_id=self._resolve_parent_instance_id(instance),
+        ))
         await self._conversation_repository.create(
             conversation,
             task_id=instance.task_id,
@@ -3351,10 +3247,7 @@ class AgentExecutionEngine:
             return 0
         for pending_message in pending_messages:
             parts, parts_meta = _pending_user_message_parts(pending_message)
-            conversation.add_user_message(
-                parts,
-                parts_meta,
-            )
+            conversation.append_message(_pending_message_fact(pending_message, instance_id, parts), parts_meta)
             user_message = conversation.messages[-1]
             self._trace_recorder.record_user_message(trace_path, user_message)
             await self._event_publisher.publish(
@@ -3373,10 +3266,38 @@ class AgentExecutionEngine:
                 },
                 source="agent_execution_engine",
             )
+        await self.refresh_conversation_statistics(conversation)
         await self._conversation_repository.save(conversation)
         return len(pending_messages)
 
 
+    async def refresh_conversation_statistics(self, conversation):
+        if isinstance(self._llm_request_service, LlmRequestService):
+            await self._llm_request_service.refresh_conversation_statistics(conversation)
+    def _conversation_tool_ids(self) -> tuple[str, ...]:
+        return tuple(item.tool_name for item in self._local_tool_gateway.list_tools(public_only=False, group_by=False)
+                     if item.tool_name not in INNER_BRAIN_TOOL_NAMES)
+    async def _render_request_agent_definition(self, definition, allowed, request, resolved):
+        metadata = request.communication_context.metadata if request.communication_context else {}
+        instance_id = metadata.get("agent_instance_id")
+        instance = self._runtime_gateway.get_agent_instance(instance_id) if instance_id else None
+        while instance is not None and instance.agent_definition_id != definition.agent_id:
+            parent_id = self._resolve_parent_instance_id(instance)
+            instance = self._runtime_gateway.get_agent_instance(parent_id) if parent_id else None
+        if instance is None:
+            return render_prompt_variables(
+                "\n\n".join(segment.text for segment in definition.system_prompt),
+                {"agent_name": definition.name or definition.agent_id,
+                 "available_tools": json.dumps(allowed, ensure_ascii=False)},
+            )
+        tools = tuple(LlmToolDefinition(name=name, schema={}) for name in allowed)
+        options = dict(request.render_options)
+        if instance is not None:
+            options["parent_agent_instance_id"] = self._resolve_parent_instance_id(instance) or ""
+        return self._render_system_prompt(
+            definition, instance.instance_id if instance else "", instance.current_working_directory if instance else "",
+            options, tools, mcp_services_prompt=await self._load_mcp_services_prompt(definition),
+        )
     def _render_system_prompt(
         self,
         definition: AgentDefinition,
@@ -3389,18 +3310,7 @@ class AgentExecutionEngine:
         mcp_services_prompt: str | None = None,
         prompt_step_recorder: Callable[[str, str, str, dict[str, Any] | None, str | None], None] | None = None,
     ) -> str | None:
-        """按运行时上下文、AgentDefinition.system_prompt 和工具提示顺序拼接最终系统提示词。
-
-        稳定前缀机制：
-        - 若 conversation.instructions_snapshot 尚未建立（首次 Agent 启动）：
-          扫描 definition.system_prompt，提取命中的 3 大基座模板（STABLE_PREFIX_BASE_TEMPLATES），
-          渲染变量后构造 InstructionsSnapshot 存入 conversation；若无命中，则存入默认兜底。
-        - 若 conversation.instructions_snapshot 已存在：保持快照不变（终身不可变）。
-        - 在渲染当前 Agent 的差异系统提示词时，过滤掉已在快照 template_names 中的模板。
-        - 移除原硬编码的前置运行时上下文与后置英文 lifecycle / MCP / Skill 兜底追加，
-          仅保留当前 Agent 的差异模板内容与针对其可见工具集的 tool_usage_notice。
-        """
-
+        """Render current Agent-specific segments and runtime variables; never snapshot configuration."""
         def _record_prompt_step(
             stage: str,
             status: str,
@@ -3516,34 +3426,7 @@ class AgentExecutionEngine:
         )
         variable_values = build_prompt_variable_values(var_context)
 
-        # 2. 建立或读取 instructions 稳定前缀快照
-        system_prompt_segments = getattr(definition, "system_prompt", ()) or ()
-        snapshot_template_names: set[str] = set()
-        if conversation is not None:
-            if conversation.instructions_snapshot is None:
-                base_texts: list[str] = []
-                matched_names: list[str] = []
-                for segment in system_prompt_segments:
-                    template_id = getattr(segment, "template_id", None)
-                    if template_id and template_id in STABLE_PREFIX_BASE_TEMPLATES:
-                        snippet = self._prompt_snippet_gateway.get_snippet(template_id)
-                        base_texts.append(snippet.text)
-                        matched_names.append(template_id)
-                if matched_names:
-                    raw_base = "\n\n".join(item for item in base_texts if item.strip())
-                    rendered_base = render_prompt_variables(raw_base, variable_values)
-                    conversation.instructions_snapshot = InstructionsSnapshot(
-                        template_names=tuple(matched_names),
-                        content=rendered_base,
-                    )
-                else:
-                    conversation.instructions_snapshot = InstructionsSnapshot(
-                        template_names=(),
-                        content=DEFAULT_INSTRUCTIONS_FALLBACK,
-                    )
-            snapshot_template_names = set(conversation.instructions_snapshot.template_names)
-
-        # 3. 读取 AgentDefinition 片段并过滤掉已在 instructions 快照中的基座模板
+        system_prompt_segments = definition.system_prompt
         template_ids = tuple(
             getattr(segment, "template_id", None)
             for segment in system_prompt_segments
@@ -3557,14 +3440,11 @@ class AgentExecutionEngine:
                 "system_prompt_segment_count": len(system_prompt_segments),
                 "template_segment_count": len(template_ids),
                 "template_ids": list(template_ids),
-                "filtered_out_template_count": len([tid for tid in template_ids if tid in snapshot_template_names]),
             },
             "llm.prompt.agent_segments.complete",
         )
         segments: list[str] = []
         for segment in definition.system_prompt:
-            if segment.template_id and segment.template_id in snapshot_template_names:
-                continue
             if segment.text is not None:
                 segments.append(segment.text)
             elif segment.template_id is not None:
@@ -3601,6 +3481,13 @@ class AgentExecutionEngine:
 
         # 5. 拼装当前 Agent 的差异系统提示词并执行占位符替换
         assembled_parts = [text]
+        for variable, heading, value in (
+            ("available_mcp_services", "# 可用的 MCP 服务列表", rendered_mcp_services_prompt),
+            ("available_subagents", "# 可用子 Agent", available_subagents_prompt),
+            ("available_skills", "# 可用专家 Skill 列表", skills_prompt),
+        ):
+            if value and "{{" + variable + "}}" not in text:
+                assembled_parts.append(heading + "\n" + value)
         if tool_usage_notice.strip():
             assembled_parts.append(tool_usage_notice)
 
@@ -3817,7 +3704,7 @@ class AgentExecutionEngine:
         try:
             if tool_use.name in INNER_BRAIN_TOOL_NAMES:
                 raise PermissionError(f"Inner-brain tools are not business tools: {tool_use.name}")
-            effective_definition = definition
+            effective_definition = self._load_agent_definition(definition.agent_id)
 
             return await self._tool_dispatcher.dispatch_tool_call(
                 agent_definition=effective_definition,
@@ -3850,7 +3737,7 @@ class AgentExecutionEngine:
                 tool_name=tool_use.name,
                 source="tool_dispatcher",
                 result_part=ToolResultPart(
-                    tool_use_ref=tool_call_id,
+                    tool_use_id=tool_call_id,
                     is_error=True,
                     output=normalize_tool_result_output(f"工具执行失败：{tool_result.error_message or 'Tool dispatch failed.'}"),
                 ),
@@ -3870,7 +3757,7 @@ class AgentExecutionEngine:
         instance: AgentInstance | None = None,
         llm_call_id: str | None = None,
         llm_request_id: str | None = None,
-    ) -> tuple[UniMessage, list[BaseToolResult]]:
+    ) -> tuple[Message, list[BaseToolResult]]:
         """执行 assistant 消息中的全部工具调用并生成 tool 消息。"""
         started_at = time.perf_counter()
         logger.info(
@@ -3931,8 +3818,22 @@ class AgentExecutionEngine:
                     )
                 continue
             direct_result = None
+            try:
+                current_definition = self._load_agent_definition(definition.agent_id)
+                detail = self._local_tool_gateway.get_tool(tool_use.name)
+                if tool_use.name in INNER_BRAIN_TOOL_NAMES or not (tool_use.name in current_definition.tool_ids or is_tool_default_enabled_category(detail.category)):
+                    raise PermissionError(f"Tool not authorized by current Agent definition: {tool_use.name}")
+                if conversation is not None:
+                    if tool_use.name not in conversation.tool_ids:
+                        raise PermissionError(f"Tool not present in conversation definitions: {tool_use.name}")
+                    owner = conversation.messages[assistant_message_index] if assistant_message_index is not None else conversation.messages[-1]
+                    diagnostic = conversation.provider_state.get("normalization_diagnostics", {}).get(owner.message_id, {}).get(tool_use.tool_use_id)
+                    if diagnostic:
+                        raise ValueError(f"Invalid tool arguments: {diagnostic}")
+            except Exception as exc:
+                direct_result = build_tool_error_result(error_code=type(exc).__name__, error_message=str(exc))
             focus_service = getattr(self, '_focus_service', None)
-            if tool_use.name in {'focus', 'resolve'}:
+            if direct_result is None and tool_use.name in {'focus', 'resolve'}:
                 if len(tool_uses) != 1:
                     direct_result = build_tool_error_result(error_code='FOCUS_CALL_MUST_BE_ALONE', error_message='FOCUS_CALL_MUST_BE_ALONE')
                 elif focus_service is None or conversation is None:
@@ -3943,16 +3844,16 @@ class AgentExecutionEngine:
                         tool_use,
                         is_cloud_compact=self._is_openai_responses_compact_enabled(instance),
                     )
-            elif focus_service is not None and conversation is not None:
+            elif direct_result is None and focus_service is not None and conversation is not None:
                 # problem_id 必须指向进行中的问题，否则按参数校验失败跳过执行。
                 direct_result = focus_service.validate_problem_reference(conversation, tool_use)
             if direct_result is not None:
                 await self._event_publisher.publish(communication_context, 'tool.call.started', {
                     'tool_call_id': _tool_use_ref(tool_use), 'tool_name': tool_use.name,
-                    'source': 'local', 'input': tool_use.input, 'llm_call_id': llm_call_id,
+                    'source': 'local', 'input': thaw_json(tool_use.input), 'llm_call_id': llm_call_id,
                     'llm_request_id': llm_request_id,
                 }, source='agent_execution_engine')
-                part = ToolResultPart(tool_use_ref=_tool_use_ref(tool_use), is_error=not direct_result.success, output=normalize_tool_result_output(direct_result.output if direct_result.success else direct_result.error_message))
+                part = ToolResultPart(tool_use_id=_tool_use_ref(tool_use), is_error=not direct_result.success, output=normalize_tool_result_output(direct_result.output if direct_result.success else direct_result.error_message))
                 results_by_ref[_tool_use_ref(tool_use)] = ToolDispatchResult(tool_name=tool_use.name, source='local', result_part=part, tool_result=direct_result)
                 await self._persist_pending_tool_result(conversation_id, assistant_message_index, part)
                 await self._event_publisher.publish(communication_context, 'tool.call.completed', {
@@ -4017,7 +3918,7 @@ class AgentExecutionEngine:
                             if _is_process_control_exception(exc):
                                 raise
                             result = self._build_exception_tool_dispatch_result(tool_use, exc)
-                        results_by_ref[result.result_part.tool_use_ref] = result
+                        results_by_ref[result.result_part.tool_use_id] = result
                         await self._persist_pending_tool_result(
                             conversation_id,
                             assistant_message_index,
@@ -4032,7 +3933,7 @@ class AgentExecutionEngine:
                                 details={
                                     "conversation_id": conversation_id,
                                     "assistant_message_index": assistant_message_index,
-                                    "tool_call_id": result.result_part.tool_use_ref,
+                                    "tool_call_id": result.result_part.tool_use_id,
                                     "tool_name": result.tool_name,
                                     "source": result.source,
                                     "success": result.tool_result.success,
@@ -4073,7 +3974,7 @@ class AgentExecutionEngine:
         for result in results:
             result_parts.append(result.result_part)
             tool_results.append(result.tool_result)
-            await self._publish_tool_frontend_message(result.tool_result, result.result_part.tool_use_ref, communication_context)
+            await self._publish_tool_frontend_message(result.tool_result, result.result_part.tool_use_id, communication_context)
         if instance_id:
             self._record_execution_loop_step(
                 instance_id=instance_id,
@@ -4084,7 +3985,7 @@ class AgentExecutionEngine:
                     "conversation_id": conversation_id,
                     "assistant_message_index": assistant_message_index,
                     "tool_count": len(tool_results),
-                    "tool_result_refs": [part.tool_use_ref for part in result_parts],
+                    "tool_result_refs": [part.tool_use_id for part in result_parts],
                     "loop_decisions": [result.loop_decision for result in tool_results],
                     "frontend_message_count": sum(1 for result in tool_results if result.frontend_message is not None),
                 },
@@ -4096,7 +3997,7 @@ class AgentExecutionEngine:
             [result.loop_decision for result in tool_results],
             int((time.perf_counter() - started_at) * 1000),
         )
-        return UniMessage(role=ROLE_TOOL, content=result_parts), tool_results
+        return ToolMessage(results=result_parts), tool_results
 
     def _build_exception_tool_dispatch_result(
         self,
@@ -4113,7 +4014,7 @@ class AgentExecutionEngine:
             tool_name=tool_use.name,
             source="tool_dispatcher",
             result_part=ToolResultPart(
-                tool_use_ref=tool_call_id,
+                tool_use_id=tool_call_id,
                 is_error=True,
                 output=normalize_tool_result_output(f"工具执行失败：{tool_result.error_message or 'Tool dispatch failed.'}"),
             ),
@@ -4129,7 +4030,7 @@ class AgentExecutionEngine:
         phase: str,
         llm_call_id: str | None = None,
         llm_request_id: str | None = None,
-    ) -> tuple[UniMessage, list[BaseToolResult]]:
+    ) -> tuple[Message, list[BaseToolResult]]:
         results = [
             await self._build_cancelled_tool_dispatch_result(
                 tool_use,
@@ -4142,7 +4043,7 @@ class AgentExecutionEngine:
             for tool_use in tool_uses
         ]
         return (
-            UniMessage(role=ROLE_TOOL, content=[result.result_part for result in results]),
+            ToolMessage(results=[result.result_part for result in results]),
             [result.tool_result for result in results],
         )
 
@@ -4185,7 +4086,7 @@ class AgentExecutionEngine:
             tool_name=tool_use.name,
             source=_tool_source(tool_use),
             result_part=ToolResultPart(
-                tool_use_ref=tool_call_id,
+                tool_use_id=tool_call_id,
                 is_error=True,
                 output=normalize_tool_result_output(f"工具执行失败：{tool_result.error_message or 'Tool execution cancelled.'}"),
             ),
@@ -4435,7 +4336,7 @@ def _request_user_attachments(
     attachments: list[PendingUserMessageAttachment] = []
     for index, part in enumerate(request.user_parts):
         part_meta = request.user_parts_meta[index] if index < len(request.user_parts_meta) else None
-        if isinstance(part, ImagePart):
+        if type(part) is ImagePart:
             attachments.append(
                 PendingUserMessageAttachment(
                     kind=INPUT_MODALITY_IMAGE,
@@ -4455,8 +4356,8 @@ def _request_user_attachments(
 
 def _pending_user_message_parts(
     pending_message: PendingAgentUserMessage,
-) -> tuple[list[UniPart], list[PartMeta]]:
-    parts: list[UniPart] = []
+) -> tuple[list[Part], list[PartMeta]]:
+    parts: list[Part] = []
     parts_meta: list[PartMeta] = []
     if pending_message.user_text.strip():
         parts.append(TextPart(text=pending_message.user_text))
@@ -4516,14 +4417,14 @@ def _int_or_none_usage(value: Any) -> int | None:
 
 
 
-def _extract_tool_uses(message: UniMessage) -> list[ToolUsePart]:
+def _extract_tool_uses(message: Message) -> list[ToolUsePart]:
     """从 assistant 消息中提取工具调用。"""
     return [part for part in message.content if isinstance(part, ToolUsePart)]
 
 
 def _tool_use_ref(tool_use: ToolUsePart) -> str:
     """确定工具结果要关联的工具调用引用。"""
-    return tool_use.tool_use_id or tool_use.name
+    return tool_use.tool_use_id
 
 
 def _tool_source(tool_use: ToolUsePart) -> str:
@@ -4544,16 +4445,12 @@ def _missing_input_modalities(
     conversation: Any,
     resolved_model: ResolvedLlmProviderModel,
 ) -> list[str]:
-    conversation_modalities = getattr(getattr(conversation, "state", None), "modalities", [])
-    supported_modalities = set(resolved_model.supported_input_modalities)
-    return sorted(
-        str(modality)
-        for modality in conversation_modalities
-        if str(modality) not in supported_modalities
-    )
+    from agent_runtime.conversation_message.message.projection import native_input_modalities
+    return sorted(native_input_modalities(conversation, resolved_model.api_format)
+                  - set(resolved_model.supported_input_modalities))
 
 
-def _message_text(message: UniMessage) -> str:
+def _message_text(message: Message) -> str:
     texts = [
         part.text
         for part in message.content
@@ -4717,3 +4614,17 @@ async def _await_with_progress_logging(
 
 def _datetime_from_timestamp(value: float) -> str:
     return datetime.fromtimestamp(value, timezone.utc).isoformat()
+
+def _pending_message_fact(pending, target_instance_id, parts):
+    metadata = pending.metadata
+    common = dict(content=tuple(parts), message_id=pending.message_id, created_at=pending.received_at.isoformat())
+    source = metadata.get("source_type")
+    if source == "local_agent":
+        sender = metadata["local_agent"]
+        return LocalAgentMessage(**common, sender_name=sender["name"], sender_instance_id=sender["instance_id"], target_instance_id=target_instance_id)
+    if source == "remote_agent":
+        sender = metadata["remote_agent"]
+        return RemoteAgentMessage(**common, sender_name=sender["name"], sender_instance_id=sender["instance_id"], target_instance_id=target_instance_id)
+    if source == "system":
+        return SystemMessage(**common)
+    return UserMessage(**common)
