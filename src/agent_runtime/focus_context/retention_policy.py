@@ -186,6 +186,7 @@ def collect_used_call_ids(messages: Sequence[Message]) -> set[str]:
 def normalize_assistant_message_for_enqueue(
     assistant_message: AssistantMessage,
     existing_messages: Sequence[Message] = (),
+    invalid_tool_use_ids: Any = (),
 ) -> AssistantMessage:
     """Enforce deterministic type and globally unique call_id at enqueue time.
 
@@ -196,8 +197,12 @@ def normalize_assistant_message_for_enqueue(
     new_content = []
     modified = False
 
+    invalid_set = set(invalid_tool_use_ids or ())
     for part in assistant_message.content:
         if isinstance(part, ToolUsePart):
+            if part.tool_use_id in invalid_set:
+                new_content.append(part)
+                continue
             params = _parse_input_dict(part.input)
             part_modified = False
 
@@ -261,7 +266,7 @@ def normalize_assistant_message_for_enqueue(
 
     if not modified:
         return assistant_message
-    return replace_message(assistant_message, content=tuple(new_content), raw=None)
+    return replace(assistant_message, content=tuple(new_content), raw=None)
 
 
 def apply_unified_assistant_message_rule_to_message(

@@ -119,6 +119,9 @@ class InnerBrainRunner:
                 raise ValueError('Current Agent execution policy has no candidates')
             return policy.candidates[0].resolved_model
         provider_id = getattr(instance, 'llm_provider_id', None)
+        binding_id = getattr(instance, 'llm_model_binding_id', None)
+        if provider_id and binding_id and hasattr(self.registry, 'resolve_provider_model'):
+            return self.registry.resolve_provider_model(provider_id, binding_id)
         if provider_id:
             return self.registry.resolve_default_model(provider_id)
         raise ValueError('Current Agent has no LLM execution policy or provider configured')

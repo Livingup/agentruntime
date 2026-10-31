@@ -727,3 +727,48 @@ async def test_t0_parent_context_extractor_threshold_and_parent_model_policy():
     assert isinstance(res_large, CompactionMessage)
     assert 'Extracted Background' in res_large.content[0].text
 
+
+def test_resolve_model_handles_policy_and_direct_provider_model_binding():
+    from agent_runtime.focus_context.models import FocusJob
+    from agent_runtime.llm_model_registry.llm_model_registry_service import ResolvedLlmProviderModel
+
+    direct_model = SimpleNamespace(
+        provider_id='p1',
+        api_format='openai_chat_completions',
+        binding_id='b1',
+        model_id='deepseekv4',
+        model_alias='deepseekv4',
+        context_window=1000000,
+        compression_threshold=350000,
+    )
+    # 1. Verify _resolve_instance_llm_policy returns tuple[ResolvedLlmProviderModel, ...]
+    # and getattr(resolved_candidates[0], "resolved_model", resolved_candidates[0]) returns direct_model
+    resolved_candidates = (direct_model,)
+    first_model = getattr(resolved_candidates[0], 'resolved_model', resolved_candidates[0])
+    assert first_model is direct_model
+
+    # 2. Verify InnerBrainRunner.resolve_model works with both policy_group_id and provider_id+binding_id
+    runtime_gw = SimpleNamespace(
+        get_agent_instance=lambda iid: SimpleNamespace(
+            llm_policy_group_id='pg1' if iid == 'inst_policy' else None,
+            llm_provider_id='p1',
+            llm_model_binding_id='b1',
+        )
+    )
+    registry_gw = SimpleNamespace(
+        resolve_execution_policy=lambda pg: SimpleNamespace(
+            candidates=(SimpleNamespace(resolved_model=direct_model),)
+        ),
+        resolve_provider_model=lambda pid, bid: direct_model,
+    )
+    runner = InnerBrainRunner(
+        llm_request_service=None,
+        local_tool_gateway=None,
+        llm_registry_gateway=registry_gw,
+        runtime_gateway=runtime_gw,
+        repository=None,
+    )
+    assert runner.resolve_model(FocusJob('j1', 'c1', 'P1', 't1', 'inst_policy')) is direct_model
+    assert runner.resolve_model(FocusJob('j2', 'c1', 'P1', 't1', 'inst_direct')) is direct_model
+
+

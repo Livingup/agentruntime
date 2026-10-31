@@ -185,8 +185,8 @@ class FinishCompactionRequest(BaseToolRequest):
         "仅限系统后台辅助 Agent (context_extractor) 直接调用，无需调用 focus / resolve。"
     ),
     group="context_compaction_internal",
-    category="business",
-    public=False,
+    category="system",
+    public=True,
     allowed_loop_decisions=("continue", "complete"),
 )
 def submit_extracted_context(request: SubmitExtractedContextRequest) -> Any:
@@ -203,8 +203,8 @@ def submit_extracted_context(request: SubmitExtractedContextRequest) -> Any:
         "Runtime 同时合入冻结的 file_modify 净 diff，统一回写后结束。仅限 context_read_extractor。"
     ),
     group="context_compaction_internal",
-    category="business",
-    public=False,
+    category="system",
+    public=True,
     allowed_loop_decisions=("continue", "complete"),
 )
 def submit_read_extraction(request: SubmitReadExtractionRequest) -> Any:
@@ -223,8 +223,8 @@ def submit_read_extraction(request: SubmitReadExtractionRequest) -> Any:
         "单条工作消息删除／替换，以及继承背景整体改写／删除；强制跳过沟通及拓扑。仅限 context_compactor 串行调用。"
     ),
     group="context_compaction_internal",
-    category="business",
-    public=False,
+    category="system",
+    public=True,
     allowed_loop_decisions=("continue",),
 )
 def edit_work(request: EditWorkRequest) -> Any:
@@ -242,8 +242,8 @@ def edit_work(request: EditWorkRequest) -> Any:
         "replace 另给该条完整 new_content。拓扑调用只允许受约束的删除。仅限 context_compactor 串行调用。"
     ),
     group="context_compaction_internal",
-    category="business",
-    public=False,
+    category="system",
+    public=True,
     allowed_loop_decisions=("continue",),
 )
 def edit_communication(request: EditCommunicationRequest) -> Any:
@@ -260,8 +260,8 @@ def edit_communication(request: EditCommunicationRequest) -> Any:
         "无参数。核查编辑副本后用编辑副本原子替换主会话 messages 并解除主会话阻塞。仅限 context_compactor 串行调用。"
     ),
     group="context_compaction_internal",
-    category="business",
-    public=False,
+    category="system",
+    public=True,
     allowed_loop_decisions=("continue", "complete"),
 )
 def finish_compaction(request: FinishCompactionRequest) -> Any:

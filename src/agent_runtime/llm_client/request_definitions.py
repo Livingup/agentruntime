@@ -57,8 +57,9 @@ class RequestDefinitionResolver:
             else:
                 tools_list.append(deepcopy(self.tool_gateway.get_tool(name).schemas[target]))
         tools = tuple(tools_list)
+        from agent_runtime.focus_context.inner_brain_tools import INNER_BRAIN_TOOL_NAMES
         defaults = [item.tool_name for item in self.tool_gateway.list_tools(public_only=False, group_by=False)
-                    if is_tool_default_enabled_category(item.category)]
+                    if is_tool_default_enabled_category(item.category) and item.tool_name not in INNER_BRAIN_TOOL_NAMES]
         from agent_runtime.focus_context.inner_brain_prompt import (
             CONTEXT_COMPACTOR_PROMPT,
             CONTEXT_EXTRACTOR_PROMPT,

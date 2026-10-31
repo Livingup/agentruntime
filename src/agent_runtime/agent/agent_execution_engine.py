@@ -1781,7 +1781,7 @@ class AgentExecutionEngine:
                 instance = current_instance_after_drain
                 resolved_candidates, unsupported_modality_strategy = self._resolve_instance_llm_policy(instance)
                 if not is_openai_compact_enabled and self._focus_service is not None and resolved_candidates:
-                    first_model = resolved_candidates[0].resolved_model
+                    first_model = getattr(resolved_candidates[0], "resolved_model", resolved_candidates[0])
                     hw_tokens = getattr(first_model, "compression_threshold", None) or 350_000
                     await self._focus_service.maybe_run_t2_compaction(
                         conversation,
@@ -1897,8 +1897,29 @@ class AgentExecutionEngine:
                     conversation_id=conversation.id,
                     conversation_history_copy_message_count=prompt_result.conversation_history_copy_message_count,
                 )
+                invalid_tids = (
+                    llm_response.normalization_result.invalid_tool_calls
+                    if getattr(llm_response, "normalization_result", None) is not None
+                    else ()
+                )
+                norm_asst = normalize_assistant_message_for_enqueue(
+                    llm_response.assistant_message,
+                    conversation.messages,
+                    invalid_tool_use_ids=invalid_tids,
+                )
+                if norm_asst != llm_response.assistant_message:
+                    norm_res = (
+                        replace(llm_response.normalization_result, message=norm_asst)
+                        if getattr(llm_response, "normalization_result", None) is not None
+                        else None
+                    )
+                    llm_response = replace(
+                        llm_response,
+                        assistant_message=norm_asst,
+                        normalization_result=norm_res,
+                    )
                 accept_prompt_response(conversation, llm_response)
-                if conversation.messages and conversation.messages[-1].TYPE == "assistant":
+                if False:
                     norm_asst = normalize_assistant_message_for_enqueue(
                         conversation.messages[-1],
                         conversation.messages[:-1],
@@ -3292,8 +3313,7 @@ class AgentExecutionEngine:
         if isinstance(self._llm_request_service, LlmRequestService):
             await self._llm_request_service.refresh_conversation_statistics(conversation)
     def _conversation_tool_ids(self) -> tuple[str, ...]:
-        return tuple(item.tool_name for item in self._local_tool_gateway.list_tools(public_only=False, group_by=False)
-                     if item.tool_name not in INNER_BRAIN_TOOL_NAMES)
+        return tuple(item.tool_name for item in self._local_tool_gateway.list_tools(public_only=False, group_by=False))
     async def _render_request_agent_definition(self, definition, allowed, request, resolved):
         metadata = request.communication_context.metadata if request.communication_context else {}
         instance_id = metadata.get("agent_instance_id")

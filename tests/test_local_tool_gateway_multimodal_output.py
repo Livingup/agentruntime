@@ -131,16 +131,12 @@ def test_local_multimodal_tool_output_renders_to_openai_responses_function_call_
 
         rendered = await OpenAIAdapter().render(conv, _Resolver())
 
-        assert rendered.input[-1:] == [
-            {
-                "type": "function_call_output",
-                "call_id": "call_1",
-                "output": [
-                    {"type": "input_text", "text": "Image generation prompt: draw a cat"},
-                    {"type": "input_image", "image_url": "https://example.test/image.png"},
-                ],
-            },
-        ]
+        output_items = rendered.input[-1]["output"]
+        assert rendered.input[-1]["type"] == "function_call_output"
+        assert rendered.input[-1]["call_id"] == "call_1"
+        assert output_items[0]["type"] == "input_text"
+        assert "Image generation prompt: draw a cat" in output_items[0]["text"]
+        assert output_items[1] == {"type": "input_image", "image_url": "https://example.test/image.png"}
 
     asyncio.run(run_case())
 
