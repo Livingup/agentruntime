@@ -124,7 +124,8 @@ def test_problem_id_declared_required_by_request_models_and_retention():
     for name in UNSCOPED_TOOLS:
         for api_format, schema in gateway.get_tool(name).schemas.items():
             params=_params(schema) or {}
-            if name=='resolve': assert params['properties']['problem_id']['description'].startswith('要结束')
+            if name=='resolve': assert 'problem_id' in params['properties'], (name, api_format)
+            elif name=='focus': assert 'problem_id' in params['properties'] and 'title' in params['properties'], (name, api_format)
             else: assert 'problem_id' not in params.get('properties',{}), (name, api_format)
     for name in RETENTION_TABLE: assert gateway.get_tool(name).tool_name==name
     assert resolve_retention('unregistered',{})=='call_locked'
@@ -145,7 +146,7 @@ def test_lifecycle_reconcile_and_inherited_boundary():
     child.append_message(UserMessage(content=[TextPart(text='boundary')]))
     child.state.focus_state=FocusState(inherited_until_message_id=child.messages[-1].message_id).to_dict()
     assert not service.reconcile(child).problems
-    assert lifecycle(service,child,'focus',{'title':'x','parent_id':inherited}).error_code=='FOCUS_PARENT_NOT_OPEN'
+    assert lifecycle(service,child,'focus',{'problem_id':inherited}).error_code=='FOCUS_PROBLEM_NOT_FOUND'
     assert lifecycle(service,child,'resolve',{'problem_id':inherited,'outcome':'solved'}).error_code=='FOCUS_PROBLEM_NOT_FOUND'
     own=_focused(lifecycle(service,child,'focus',{'title':'own'}))
     assert own!=inherited
@@ -180,6 +181,8 @@ def test_problem_ids_are_unique_uuids_unaffected_by_conversation_content():
     conv=Conversation(id='ids', general_system_prompt_template_id='runtime.general')
     first=_focused(lifecycle(service,conv,'focus',{'title':'first'}))
     add_round(conv,'file_read',{'problem_id':first,'files':[]},'listen on P8080; latency P99 ok')
+    assert lifecycle(service,conv,'focus',{'title':'blocked'}).error_code=='FOCUS_ALREADY_OPEN'
+    assert lifecycle(service,conv,'resolve',{'problem_id':first,'outcome':'shelved','conclusion':'stage 1 done'}).success
     second=_focused(lifecycle(service,conv,'focus',{'title':'second'}))
     assert first!=second
     assert [p.problem_id for p in service.reconcile(conv).problems]==[first,second]
@@ -286,8 +289,8 @@ async def test_inner_brain_bounded_loop(tmp_path,mode):
     async def send(request):
         calls.append(request)
         n=len(calls)
-        if mode!='plain' and n==1: parts=[ToolUsePart(name='write_digest',input={'digest':'found'},tool_use_id='digest')]
-        elif mode=='commit' and n==2: parts=[ToolUsePart(name='commit',input={},tool_use_id='commit')]
+        if mode=='commit' and n==1: parts=[ToolUsePart(name='submit_read_extraction',input={'action':'replace','read_summary':'found line 2','retained_resource_ids':[],'reason':'relevant'},tool_use_id='sub1')]
+        elif False: parts=[]
         else: parts=[TextPart(text='no tools')]
         from agent_runtime.llm_client.llm_request_models import LlmPromptResponse
         assistant=AssistantMessage(content=parts, source_provider='openai_responses')
@@ -295,10 +298,10 @@ async def test_inner_brain_bounded_loop(tmp_path,mode):
     model=SimpleNamespace(api_format='openai_responses')
     runner=InnerBrainRunner(llm_request_service=SimpleNamespace(send_prompt=send),local_tool_gateway=LocalToolFactory.create(),llm_registry_gateway=None,runtime_gateway=None,settings_repository=None,repository=repo)
     try:
-        if mode=='plain':
+        if mode in {'plain','limit'}:
             with pytest.raises(InnerBrainAborted): await runner.run(job,snapshot,model)
-        else: assert (await runner.run(job,snapshot,model)).units
-        assert len(calls)==(2 if mode=='commit' else 30)
+        else: assert (await runner.run(job,snapshot,model)).compaction_message_id is not None
+        assert len(calls)==(1 if mode=='commit' else 30)
         assert len(conv.messages)==10  # original business conversation remains detached
     finally: repo.close()
 
@@ -359,3 +362,368 @@ def test_rest_contract_and_legacy_path():
     assert cfg.legacy_context_archive_dir=='~/old'
     cfg._raw_config_data={}
     assert cfg.legacy_context_archive_dir=='~/.spread-ai/context-compression'
+
+
+def test_shelved_problem_lifecycle_and_turn_exclusivity():
+    service = FocusContextService(
+        repository=None,
+        conversation_repository=None,
+        event_publisher=NoopRuntimeEventPublisher(),
+    )
+    conv = Conversation(id='shelve-conv', general_system_prompt_template_id='runtime.general')
+    # Turn exclusivity check: focus cannot be combined with business tools
+    err = service.validate_turn_exclusivity(
+        [
+            ToolUsePart(name='focus', input={'call_id': 'c1', 'title': 'A', 'problem_id': None}, tool_use_id='u1'),
+            ToolUsePart(name='file_read', input={'call_id': 'c2', 'problem_id': 'p1', 'files': []}, tool_use_id='u2'),
+        ]
+    )
+    assert err is not None and not err.success and '独占' in err.error_message
+
+    p1 = _focused(lifecycle(service, conv, 'focus', {'call_id': 'c1', 'title': 'Problem A', 'problem_id': None}))
+    add_round(conv, 'file_read', {'call_id': 'c2', 'problem_id': p1, 'files': []}, 'read A1')
+    # Shelve P1
+    res_shelve = lifecycle(
+        service,
+        conv,
+        'resolve',
+        {'call_id': 'c3', 'problem_id': p1, 'outcome': 'shelved', 'conclusion': 'Paused A to handle B'},
+    )
+    assert res_shelve.success
+    state = FocusState.from_dict(conv.state.focus_state)
+    assert state.current_problem_id is None
+    assert state.problems[0].state == 'shelved'
+    assert len(state.segments) == 1 and state.segments[0].outcome == 'shelved'
+
+    # Open P2 and solve it
+    p2 = _focused(lifecycle(service, conv, 'focus', {'call_id': 'c4', 'title': 'Problem B', 'problem_id': None}))
+    assert lifecycle(
+        service,
+        conv,
+        'resolve',
+        {'call_id': 'c5', 'problem_id': p2, 'outcome': 'solved', 'conclusion': 'Solved B'},
+    ).success
+
+    # Resume P1 from shelved
+    resumed = _focused(lifecycle(service, conv, 'focus', {'call_id': 'c6', 'title': None, 'problem_id': p1}))
+    assert resumed == p1
+    state = FocusState.from_dict(conv.state.focus_state)
+    assert state.current_problem_id == p1
+    prob_a = next(p for p in state.problems if p.problem_id == p1)
+    assert prob_a.state == 'open'
+    assert len(prob_a.segment_ids) == 2
+
+    # Solve P1
+    assert lifecycle(
+        service,
+        conv,
+        'resolve',
+        {'call_id': 'c7', 'problem_id': p1, 'outcome': 'solved', 'conclusion': 'Completed A'},
+    ).success
+    reconciled = service.reconcile(conv)
+    prob_a_final = next(p for p in reconciled.problems if p.problem_id == p1)
+    assert prob_a_final.state == 'closed' and prob_a_final.outcome == 'solved'
+    assert len([s for s in reconciled.segments if s.problem_id == p1]) == 2
+
+
+def test_enqueue_normalization_preserves_raw_when_valid_and_clears_when_rewritten():
+    from agent_runtime.focus_context.retention_policy import normalize_assistant_message_for_enqueue
+
+    valid_msg = AssistantMessage(
+        content=(
+            ToolUsePart(
+                name='terminal_execute_command',
+                input={'call_id': 'c1', 'type': 'read', 'problem_id': 'P1', 'command_line': 'pytest'},
+                tool_use_id='tu1',
+            ),
+        ),
+        source_provider='openai_responses',
+        raw={'id': 'resp_1'},
+    )
+    norm_valid = normalize_assistant_message_for_enqueue(valid_msg, existing_messages=())
+    assert dict(norm_valid.raw) == {'id': 'resp_1'}
+
+    invalid_msg = AssistantMessage(
+        content=(
+            ToolUsePart(
+                name='terminal_execute_command',
+                input={'call_id': 'c1', 'type': 'invalid_type', 'problem_id': 'P1', 'command_line': 'pytest'},
+                tool_use_id='tu2',
+            ),
+        ),
+        source_provider='openai_responses',
+        raw={'id': 'resp_2'},
+    )
+    norm_fixed = normalize_assistant_message_for_enqueue(invalid_msg, existing_messages=(norm_valid,))
+    assert norm_fixed.raw is None
+    part = norm_fixed.content[0]
+    assert isinstance(part, ToolUsePart)
+    assert part.input['call_id'] != 'c1'
+    assert part.input['type'] == 'write'
+
+
+def test_t1_read_extraction_replace_and_skip_and_file_modify_merge():
+    from agent_runtime.conversation_message.message.models import CompactionMessage
+    from agent_runtime.focus_context.file_modify_cache import (
+        open_segment_file_modify_cache,
+        record_file_modify_diff as record_file_modify_in_segment,
+        freeze_segment_file_modify_cache,
+    )
+    from agent_runtime.focus_context.snapshot_builder import build_t1_patch_from_extraction
+
+    service = FocusContextService(
+        repository=None,
+        conversation_repository=None,
+        event_publisher=NoopRuntimeEventPublisher(),
+    )
+    conv = Conversation(id='t1-conv', general_system_prompt_template_id='runtime.general')
+    pid = _focused(lifecycle(service, conv, 'focus', {'call_id': 'c1', 'title': 'Modify and read', 'problem_id': None}))
+    state = FocusState.from_dict(conv.state.focus_state)
+    seg_id = state.segments[0].segment_id
+    open_segment_file_modify_cache(conv.id, pid, seg_id)
+
+    add_round(conv, 'file_read', {'call_id': 'c2', 'problem_id': pid, 'files': []}, 'big file content ' * 40, text='reading')
+    base_text = ''.join(f'line {i} = {i}\n' for i in range(1, 40))
+    mid_text = base_text.replace('line 10 = 10\n', 'line 10 = 100\n')
+    final_text = mid_text.replace('line 20 = 20\n', 'line 20 = 200\n')
+
+    m1 = add_round(
+        conv,
+        'file_modify',
+        {'call_id': 'c3', 'problem_id': pid, 'file_path': 'a.py', 'replacements': [{'old_text': 'line 10 = 10\n', 'new_text': 'line 10 = 100\n'}] * 5},
+        'modified 1',
+    )
+    record_file_modify_in_segment(
+        conversation_id=conv.id,
+        problem_id=pid,
+        file_path='a.py',
+        before_content=base_text,
+        written_content=mid_text,
+        tool_use_id=m1.content[0].tool_use_id,
+        call_id='c3',
+    )
+    m2 = add_round(
+        conv,
+        'file_modify',
+        {'call_id': 'c4', 'problem_id': pid, 'file_path': 'a.py', 'replacements': [{'old_text': 'line 20 = 20\n', 'new_text': 'line 20 = 200\n'}] * 5},
+        'modified 2',
+    )
+    record_file_modify_in_segment(
+        conversation_id=conv.id,
+        problem_id=pid,
+        file_path='a.py',
+        before_content=mid_text,
+        written_content=final_text,
+        tool_use_id=m2.content[0].tool_use_id,
+        call_id='c4',
+    )
+    assert lifecycle(
+        service,
+        conv,
+        'resolve',
+        {'call_id': 'c5', 'problem_id': pid, 'outcome': 'solved', 'conclusion': 'Updated a.py'},
+    ).success
+    freeze_segment_file_modify_cache(conv.id, pid, seg_id, conv.messages)
+    conv.append_message(AssistantMessage(content=[TextPart(text='next turn')], source_provider='openai_responses'))
+
+    snap = build_snapshot(conv, pid, segment_id=seg_id)
+    assert snap.replaced_read_tool_use_ids
+    patch_replace = build_t1_patch_from_extraction(
+        snap,
+        'job_replace',
+        action='replace',
+        extracted_content='Extracted key read info',
+        retained_resource_ids=(),
+    )
+    assert patch_replace.compaction_message_id is not None
+    applied = apply(conv.messages, [patch_replace], FocusState.from_dict(conv.state.focus_state))
+    assert applied.applied and not applied.failed
+    assert check_messages(applied.messages) == []
+    # CompactionMessage is inserted right after focus's ToolMessage (index 2)
+    assert isinstance(applied.messages[2], CompactionMessage)
+    comp_text = applied.messages[2].content[0].text
+    assert 'Extracted key read info' in comp_text
+    assert '文件净变化' in comp_text
+
+
+@pytest.mark.asyncio
+async def test_t1_deterministic_write_only_bypass_without_llm(tmp_path):
+    repo = SqliteFocusContextRepository(tmp_path)
+    try:
+        service = FocusContextService(
+            repository=repo,
+            conversation_repository=None,
+            event_publisher=NoopRuntimeEventPublisher(),
+        )
+        conv = Conversation(id='write-only', general_system_prompt_template_id='runtime.general')
+        pid = _focused(lifecycle(service, conv, 'focus', {'call_id': 'c1', 'title': 'Write only', 'problem_id': None}))
+        add_round(conv, 'file_create', {'call_id': 'c2', 'problem_id': pid, 'file_path': 'x.py', 'content': 'x=1'}, 'created')
+        assert lifecycle(
+            service,
+            conv,
+            'resolve',
+            {'call_id': 'c3', 'problem_id': pid, 'outcome': 'solved', 'conclusion': 'Created x.py'},
+        ).success
+        snap = build_snapshot(conv, pid)
+        assert snap.replaced_read_tool_use_ids == ()
+        job = repo.create_job(conversation_id=conv.id, problem_id=pid, task_id='t', agent_instance_id='a')
+        llm_called = False
+
+        async def fail_if_called(req):
+            nonlocal llm_called
+            llm_called = True
+            raise AssertionError('LLM should not be called when candidate_read_call_ids is empty')
+
+        runner = InnerBrainRunner(
+            llm_request_service=SimpleNamespace(send_prompt=fail_if_called),
+            local_tool_gateway=LocalToolFactory.create(),
+            llm_registry_gateway=None,
+            runtime_gateway=None,
+            repository=repo,
+        )
+        patch = await runner.run(job, snap, None)
+        assert not llm_called
+        assert patch.problem_id == pid
+    finally:
+        repo.close()
+
+
+def test_t2_staging_editor_work_and_communication_and_auto_subagent_cleanup():
+    from agent_runtime.conversation_message.message.models import LocalAgentMessage, CompactionMessage
+    from agent_runtime.focus_context.t2_compactor import T2StagingEditor
+
+    service = FocusContextService(
+        repository=None,
+        conversation_repository=None,
+        event_publisher=NoopRuntimeEventPublisher(),
+    )
+    conv = Conversation(id='t2-conv', general_system_prompt_template_id='runtime.general')
+    # P1: terminal closed problem with a released subagent
+    p1 = _focused(lifecycle(service, conv, 'focus', {'call_id': 'c1', 'title': 'P1 done', 'problem_id': None}))
+    add_round(conv, 'file_create', {'call_id': 'c2', 'problem_id': p1, 'file_path': 'a.py', 'content': '1'}, 'ok')
+    add_round(conv, 'create_subagent', {'call_id': 'c3', 'problem_id': p1, 'agent_id': 'sub_1'}, '{"agent_instance_id": "inst_sub_1"}')
+    conv.append_message(LocalAgentMessage(message_id='msg_sub_reply', sender_instance_id='inst_sub_1', target_instance_id='inst_parent', sender_name='sub_1', content=(TextPart(text='subagent report'),)))
+    add_round(conv, 'end_subagent', {'call_id': 'c4', 'problem_id': p1, 'agent_id': 'inst_sub_1'}, 'ended')
+    assert lifecycle(service, conv, 'resolve', {'call_id': 'c5', 'problem_id': p1, 'outcome': 'solved', 'conclusion': 'P1 solved'}).success
+
+    # P2: shelved problem (closed segment 1)
+    p2 = _focused(lifecycle(service, conv, 'focus', {'call_id': 'c6', 'title': 'P2 shelved', 'problem_id': None}))
+    add_round(conv, 'file_create', {'call_id': 'c7', 'problem_id': p2, 'file_path': 'b.py', 'content': '2'}, 'ok')
+    assert lifecycle(service, conv, 'resolve', {'call_id': 'c8', 'problem_id': p2, 'outcome': 'shelved', 'conclusion': 'P2 shelved'}).success
+
+    # P3: currently active open problem
+    p3 = _focused(lifecycle(service, conv, 'focus', {'call_id': 'c9', 'title': 'P3 active', 'problem_id': None}))
+    add_round(conv, 'file_create', {'call_id': 'c10', 'problem_id': p3, 'file_path': 'c.py', 'content': '3'}, 'ok')
+
+    editor = T2StagingEditor(conv, target_budget_tokens=1000)
+
+    # 1. Shelved problem cannot use delete_problem_work, and active problem cannot be edited
+    res_reject = editor.edit_work([
+        {'op': 'delete_problem_work', 'problem_ids': [p2]},
+        {'op': 'delete_calls', 'call_ids': ['c10']},
+    ])
+    assert len(res_reject['rejected']) == 2
+
+    # 2. Compact calls in shelved problem's closed segment succeeds
+    res_compact = editor.edit_work([
+        {'op': 'compact_calls', 'call_ids': ['c7'], 'replacement_content': 'Created b.py in shelved P2'},
+    ])
+    assert len(res_compact['applied']) == 1 and not res_compact['rejected']
+
+    # 3. Delete P1 work succeeds (keeps create_subagent/end_subagent while msg_sub_reply still exists)
+    res_del_p1 = editor.edit_work([
+        {'op': 'delete_problem_work', 'problem_ids': [p1]},
+    ])
+    assert len(res_del_p1['applied']) == 1 and not res_del_p1['rejected']
+
+    # 4. Delete the subagent communication message -> auto-cleans create_subagent (c3) and end_subagent (c4)!
+    res_comm = editor.edit_communication([
+        {'op': 'delete', 'message_id': 'msg_sub_reply'},
+    ])
+    assert len(res_comm['applied']) == 1 and not res_comm['rejected']
+    remaining_tool_names = [
+        p.name
+        for m in editor.staging_messages
+        if isinstance(m, AssistantMessage)
+        for p in m.content
+        if isinstance(p, ToolUsePart)
+    ]
+    assert 'create_subagent' not in remaining_tool_names
+    assert 'end_subagent' not in remaining_tool_names
+    assert editor.finish_compaction()['status'] == 'committed'
+
+
+@pytest.mark.asyncio
+async def test_t0_parent_context_extractor_threshold_and_parent_model_policy():
+    from agent_runtime.conversation_message.message.models import AgentDefinitionMessage, CompactionMessage
+    from agent_runtime.focus_context.t0_extractor import run_t0_parent_context_extractor
+
+    small_msgs = [
+        AgentDefinitionMessage(agent_definition_id='parent'),
+        UserMessage(content=(TextPart(text='short parent history'),)),
+    ]
+    llm_calls = []
+
+    async def mock_send_prompt(req):
+        llm_calls.append(req)
+        from agent_runtime.llm_client.llm_request_models import LlmPromptResponse
+        return LlmPromptResponse(
+            assistant_message=AssistantMessage(
+                content=(
+                    ToolUsePart(
+                        name='submit_extracted_context',
+                        input={'background_markdown': '# Extracted Background\nKey facts', 'retained_resource_ids': []},
+                        tool_use_id='t0_call_1',
+                    ),
+                ),
+                source_provider='openai_responses',
+            ),
+            raw_response={},
+        )
+
+    parent_model = SimpleNamespace(api_format='openai_responses', model_id='parent-model')
+    registry = SimpleNamespace(
+        resolve_execution_policy=lambda pid: SimpleNamespace(
+            candidates=[SimpleNamespace(resolved_model=parent_model)]
+        )
+    )
+    # 1. Below 20k tokens: raw inheritance without calling LLM
+    res_small = await run_t0_parent_context_extractor(
+        parent_messages=small_msgs,
+        parent_agent_instance_id='inst_parent',
+        parent_tool_ids=('file_read',),
+        resolved_model=parent_model,
+        target_agent_id='child_id',
+        target_agent_name='child',
+        target_agent_description='desc',
+        initial_prompt='do subtask',
+        task_id='task_1',
+        llm_request_service=SimpleNamespace(send_prompt=mock_send_prompt),
+        local_tool_gateway=LocalToolFactory.create(),
+    )
+    assert len(llm_calls) == 0
+    assert res_small is None
+
+    # 2. >= 20k tokens: runs context_extractor using parent's model policy
+    large_msgs = [
+        AgentDefinitionMessage(agent_definition_id='parent'),
+        UserMessage(content=(TextPart(text='very long history ' * 8000),)),
+    ]
+    res_large = await run_t0_parent_context_extractor(
+        parent_messages=large_msgs,
+        parent_agent_instance_id='inst_parent',
+        parent_tool_ids=('file_read',),
+        resolved_model=parent_model,
+        target_agent_id='child_id',
+        target_agent_name='child',
+        target_agent_description='desc',
+        initial_prompt='do subtask',
+        task_id='task_1',
+        llm_request_service=SimpleNamespace(send_prompt=mock_send_prompt),
+        local_tool_gateway=LocalToolFactory.create(),
+    )
+    assert len(llm_calls) == 1
+    assert llm_calls[0].resolved_model is parent_model
+    assert isinstance(res_large, CompactionMessage)
+    assert 'Extracted Background' in res_large.content[0].text
+

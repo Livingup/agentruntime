@@ -6,6 +6,7 @@ from agent_runtime.tool import tool
 from agent_runtime.tool.tool_execution_models import (
     BaseToolResult,
     ProblemScopedToolRequest,
+    ReadProblemScopedToolRequest,
     ToolRuntimeContext,
     build_tool_error_result,
 )
@@ -24,7 +25,7 @@ The tool is stateless: every call creates an independent underlying LLM conversa
 Use it when the user gives a URL and asks for page context, summary, facts, or source-grounded extraction."""
 
 
-class WebSearchToolRequest(ProblemScopedToolRequest):
+class WebSearchToolRequest(ReadProblemScopedToolRequest):
     query: str = Field(min_length=1, description="Search query to run on the live web.")
     additional_queries: list[str] = Field(default_factory=list, max_length=9, description="Additional live-web search queries to run concurrently in the same tool call.")
     max_results: int = Field(default=8, ge=1, le=50, description="Desired number of source results or source-grounded references.")
@@ -33,7 +34,7 @@ class WebSearchToolRequest(ProblemScopedToolRequest):
     recency: str | None = Field(default=None, description="Optional provider-specific recency filter, such as noLimit or recent time range when supported.")
 
 
-class ReadUrlContextToolRequest(ProblemScopedToolRequest):
+class ReadUrlContextToolRequest(ReadProblemScopedToolRequest):
     url: str = Field(min_length=1, description="HTTP or HTTPS URL to read.")
     additional_urls: list[str] = Field(default_factory=list, max_length=9, description="Additional HTTP(S) URLs to read concurrently in the same tool call.")
     question: str | None = Field(default=None, description="Optional focused question about the URL content.")

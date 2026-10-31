@@ -15,6 +15,8 @@ from agent_runtime.tool.tool_decorator import tool
 from agent_runtime.tool.tool_execution_models import (
     BaseToolRequest,
     ProblemScopedToolRequest,
+    ReadProblemScopedToolRequest,
+    WriteProblemScopedToolRequest,
     BaseToolResult,
     FrontendMessage,
     LoopControl,
@@ -30,6 +32,8 @@ __all__ = [
     "LocalToolService",
     "BaseToolRequest",
     "ProblemScopedToolRequest",
+    "ReadProblemScopedToolRequest",
+    "WriteProblemScopedToolRequest",
     "BaseToolResult",
     "FrontendMessage",
     "LoopControl",

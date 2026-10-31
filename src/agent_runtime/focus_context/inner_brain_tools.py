@@ -1,46 +1,268 @@
-"""Six private editing tools, never exposed to business agents."""
+"""Five private compaction helper tools (T0, T1, T2), never exposed to business agents."""
+
 from __future__ import annotations
-from typing import Annotated
-from pydantic import Field
+
+from typing import Annotated, Any, Literal
+from pydantic import ConfigDict, Field
+
 from agent_runtime.tool import tool
 from agent_runtime.tool.tool_execution_models import BaseToolRequest
-from .inner_brain_binding import get_editor
 
-INNER_BRAIN_TOOL_NAMES = frozenset({'remove', 'excerpt', 'replace_result', 'write_digest', 'undo', 'commit'})
-class IdsRequest(BaseToolRequest):
-    ids: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1, description='单元 mN 或块 mN.k / mN.tK 编号。')
-class ExcerptRequest(BaseToolRequest):
-    id: str = Field(min_length=1, description='调用编号；单调用单元可用 mN。')
-    lines: list[Annotated[list[Annotated[int, Field(ge=1)]], Field(min_length=2, max_length=2)]] = Field(min_length=1, description='原文行号闭区间，每项为 [起,止]，例如 [[40,45]]。')
-class ReplaceResultRequest(BaseToolRequest):
-    id: str = Field(min_length=1, description='调用编号。')
-    text: str = Field(min_length=1, description='比原文短，路径、数字和标识符必须来自原文。')
-class DigestRequest(BaseToolRequest):
-    digest: str = Field(min_length=1, description='结论、关键事实、改动、失败原因、遗留事项；只写原文事实。')
-class CommitRequest(BaseToolRequest):
+from .inner_brain_binding import get_t0_handler, get_t1_handler, get_t2_editor
+
+COMPACTION_HELPER_TOOL_NAMES = frozenset({
+    "submit_extracted_context",
+    "submit_read_extraction",
+    "edit_work",
+    "edit_communication",
+    "finish_compaction",
+})
+T0_HELPER_TOOL_NAMES = frozenset({"submit_extracted_context"})
+T1_HELPER_TOOL_NAMES = frozenset({"submit_read_extraction"})
+T2_HELPER_TOOL_NAMES = frozenset({"edit_work", "edit_communication", "finish_compaction"})
+INNER_BRAIN_TOOL_NAMES = COMPACTION_HELPER_TOOL_NAMES
+
+
+def _ensure_all_props_required(schema: dict[str, Any]) -> None:
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return
+    req = list(schema.get("required") or [])
+    for field_name in props:
+        if field_name not in req:
+            req.append(field_name)
+        if isinstance(props[field_name], dict):
+            props[field_name].pop("default", None)
+    schema["required"] = req
+
+
+class SubmitExtractedContextRequest(BaseToolRequest):
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_ensure_all_props_required)
+
+    background_markdown: str = Field(
+        min_length=1,
+        description=(
+            "结构化的子任务背景知识 Markdown 正文。必须包含："
+            "1.用户原始需求与硬性约束（直接引用原话）；"
+            "2.与本子任务直接相关的已确认事实、架构/业务决定及理由；"
+            "3.精确文件路径、函数/类名、表名/字段名、精确行号、配置项与验证命令；"
+            "4.已证伪的错误路线与注意事项。"
+        ),
+    )
+    retained_resource_ids: list[str] = Field(
+        default_factory=list,
+        description=(
+            "父系历史中与本子任务直接相关、需原样挂载到 CompactionMessage.content 中的"
+            "多模态附件 resource_id 列表（图片 ImagePart / 文档 PdfPart）。"
+            "必须从系统提供的可用 resource_id 列表中选取。"
+        ),
+    )
+
+
+class SubmitReadExtractionRequest(BaseToolRequest):
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_ensure_all_props_required)
+
+    action: Literal["skip", "replace"] = Field(
+        description="skip 表示保留读记录；replace 表示提交提取结果并替换读过程。两者均可由 Runtime 合入文件净变化统一回写。",
+    )
+    read_summary: str = Field(
+        default="",
+        description="当前问题段的核心读信息。skip 必须为空字符串；replace 必须为非空正文。按当前问题相关性过滤噪声，不预测未来用途。",
+    )
+    retained_resource_ids: list[Annotated[str, Field(min_length=1)]] = Field(
+        default_factory=list,
+        description="仅从 Runtime 提供的本次可用资源清单中选择需要保留的多模态 resource_id；skip 必须为空数组。",
+    )
+    reason: str = Field(
+        default="T1 read extraction decision",
+        min_length=1,
+        description="简短说明 skip 或 replace 的依据，仅记 Trace，不写入主会话。",
+    )
+
+
+class DeleteProblemWorkEdit(BaseToolRequest):
+    op: Literal["delete_problem_work"]
+    problem_ids: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1)
+
+
+class DeleteCallsWorkEdit(BaseToolRequest):
+    op: Literal["delete_calls"]
+    call_ids: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1)
+
+
+class CompactCallsWorkEdit(BaseToolRequest):
+    op: Literal["compact_calls"]
+    call_ids: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1)
+    replacement_content: str = Field(
+        min_length=1,
+        description="所选执行共同替换成的一条压缩消息的完整正文，多对一，不逐条复制。",
+    )
+
+
+class DeleteMessageWorkEdit(BaseToolRequest):
+    op: Literal["delete_message"]
+    message_id: str = Field(min_length=1)
+
+
+class ReplaceMessageWorkEdit(BaseToolRequest):
+    op: Literal["replace_message"]
+    message_id: str = Field(min_length=1)
+    new_content: str = Field(
+        min_length=1,
+        description="仅该条工作消息的完整新正文，一对一，不包含消息头。",
+    )
+
+
+class ReplaceInheritedBackgroundWorkEdit(BaseToolRequest):
+    op: Literal["replace_inherited_background"]
+    replacement_content: str = Field(
+        min_length=1,
+        description="站在当前 Agent 任务与当前进度视角，替换整个继承背景区间的一条压缩消息完整正文，不包含消息头。",
+    )
+
+
+class DeleteInheritedBackgroundWorkEdit(BaseToolRequest):
+    op: Literal["delete_inherited_background"]
+
+
+WorkEditItem = (
+    DeleteProblemWorkEdit
+    | DeleteCallsWorkEdit
+    | CompactCallsWorkEdit
+    | DeleteMessageWorkEdit
+    | ReplaceMessageWorkEdit
+    | ReplaceInheritedBackgroundWorkEdit
+    | DeleteInheritedBackgroundWorkEdit
+)
+
+
+class EditWorkRequest(BaseToolRequest):
+    edits: list[WorkEditItem] = Field(min_length=1)
+
+
+class DeleteMessageCommEdit(BaseToolRequest):
+    op: Literal["delete"]
+    message_id: str = Field(min_length=1)
+
+
+class DeleteCallCommEdit(BaseToolRequest):
+    op: Literal["delete"]
+    call_id: str = Field(min_length=1)
+
+
+class ReplaceMessageCommEdit(BaseToolRequest):
+    op: Literal["replace"]
+    message_id: str = Field(min_length=1)
+    new_content: str = Field(min_length=1)
+
+
+class ReplaceCallCommEdit(BaseToolRequest):
+    op: Literal["replace"]
+    call_id: str = Field(min_length=1)
+    new_content: str = Field(min_length=1)
+
+
+CommunicationEditItem = (
+    DeleteMessageCommEdit
+    | DeleteCallCommEdit
+    | ReplaceMessageCommEdit
+    | ReplaceCallCommEdit
+)
+
+
+class EditCommunicationRequest(BaseToolRequest):
+    edits: list[CommunicationEditItem] = Field(min_length=1)
+
+
+class FinishCompactionRequest(BaseToolRequest):
     pass
 
-@tool(name='remove', description='删除单元、自由调用对或文本。锁定、调用锁定、resolve 调用不可删除。调用全部删除时整单元舍去。', group='focus_inner_brain', category='business')
-def remove(request: IdsRequest) -> dict:
-    return get_editor().remove(request.ids)
 
-@tool(name='excerpt', description='只保留调用结果的指定原文行，闭区间可多段；只用于文本型 free/call_locked 结果。', group='focus_inner_brain', category='business')
-def excerpt(request: ExcerptRequest) -> dict:
-    return get_editor().excerpt(request.id, [list(pair) for pair in request.lines])
+@tool(
+    name="submit_extracted_context",
+    description=(
+        "站在子任务视角，提交从父 Agent 历史对话中提取出的任务背景知识并立即结束 T0 提取分支循环。"
+        "仅限系统后台辅助 Agent (context_extractor) 直接调用，无需调用 focus / resolve。"
+    ),
+    group="context_compaction_internal",
+    category="business",
+    public=False,
+    allowed_loop_decisions=("continue", "complete"),
+)
+def submit_extracted_context(request: SubmitExtractedContextRequest) -> Any:
+    return get_t0_handler().submit_extracted_context(
+        background_markdown=request.background_markdown,
+        retained_resource_ids=list(request.retained_resource_ids),
+    )
 
-@tool(name='replace_result', description='用较短文本复述调用结果；不得新增原文没有的路径、数字或标识符。只用于 free/call_locked 结果。', group='focus_inner_brain', category='business')
-def replace_result(request: ReplaceResultRequest) -> dict:
-    return get_editor().replace_result(request.id, request.text)
 
-@tool(name='write_digest', description='把总结追加到本问题 resolve 原结果；可重复调用，以最后一次为准。删除过程中的有用事实须写在这里。', group='focus_inner_brain', category='business')
-def write_digest(request: DigestRequest) -> dict:
-    return get_editor().write_digest(request.digest)
+@tool(
+    name="submit_read_extraction",
+    description=(
+        "提交当前绑定问题段的读信息提取决策。skip 保留读记录；replace 提交核心读信息并替换读过程。"
+        "Runtime 同时合入冻结的 file_modify 净 diff，统一回写后结束。仅限 context_read_extractor。"
+    ),
+    group="context_compaction_internal",
+    category="business",
+    public=False,
+    allowed_loop_decisions=("continue", "complete"),
+)
+def submit_read_extraction(request: SubmitReadExtractionRequest) -> Any:
+    return get_t1_handler().submit_read_extraction(
+        action=request.action,
+        read_summary=request.read_summary,
+        retained_resource_ids=list(request.retained_resource_ids),
+        reason=request.reason,
+    )
 
-@tool(name='undo', description='撤销指定单元或块的全部编辑，恢复原样保留。', group='focus_inner_brain', category='business')
-def undo(request: IdsRequest) -> dict:
-    return get_editor().undo(request.ids)
 
-@tool(name='commit', description='提交草稿；必须先写非空 digest；校验失败可修正后重试。', group='focus_inner_brain', category='business')
-def commit(request: CommitRequest) -> dict:
-    patch = get_editor().commit()
-    return {'patch_id': patch.patch_id, 'tokens_before': patch.tokens_before, 'tokens_after': patch.tokens_after}
+@tool(
+    name="edit_work",
+    description=(
+        "已终结问题整问题删除，已终结问题与挂起问题已闭合段的精确删执行、多对一工作归并、"
+        "单条工作消息删除／替换，以及继承背景整体改写／删除；强制跳过沟通及拓扑。仅限 context_compactor 串行调用。"
+    ),
+    group="context_compaction_internal",
+    category="business",
+    public=False,
+    allowed_loop_decisions=("continue",),
+)
+def edit_work(request: EditWorkRequest) -> Any:
+    edits_payload = [
+        item.model_dump(mode="json") if hasattr(item, "model_dump") else dict(item)
+        for item in request.edits
+    ]
+    return get_t2_editor().edit_work(edits_payload)
+
+
+@tool(
+    name="edit_communication",
+    description=(
+        "独立处理一条来信或一次发信／拓扑。每项 op=delete/replace，恰选 message_id 或 call_id；"
+        "replace 另给该条完整 new_content。拓扑调用只允许受约束的删除。仅限 context_compactor 串行调用。"
+    ),
+    group="context_compaction_internal",
+    category="business",
+    public=False,
+    allowed_loop_decisions=("continue",),
+)
+def edit_communication(request: EditCommunicationRequest) -> Any:
+    edits_payload = [
+        item.model_dump(mode="json") if hasattr(item, "model_dump") else dict(item)
+        for item in request.edits
+    ]
+    return get_t2_editor().edit_communication(edits_payload)
+
+
+@tool(
+    name="finish_compaction",
+    description=(
+        "无参数。核查编辑副本后用编辑副本原子替换主会话 messages 并解除主会话阻塞。仅限 context_compactor 串行调用。"
+    ),
+    group="context_compaction_internal",
+    category="business",
+    public=False,
+    allowed_loop_decisions=("continue", "complete"),
+)
+def finish_compaction(request: FinishCompactionRequest) -> Any:
+    return get_t2_editor().finish_compaction()

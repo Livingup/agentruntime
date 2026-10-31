@@ -13,23 +13,25 @@ from agent_runtime.conversation_message.message.message_codec import message_to_
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS focus_jobs (
     created_order INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL UNIQUE,
-    conversation_id TEXT NOT NULL, problem_id TEXT NOT NULL, task_id TEXT NOT NULL,
-    agent_instance_id TEXT NOT NULL, scene_id TEXT, status TEXT NOT NULL DEFAULT 'queued',
-    attempt INTEGER NOT NULL DEFAULT 0, error TEXT, UNIQUE(conversation_id, problem_id)
-見);
+    conversation_id TEXT NOT NULL, problem_id TEXT NOT NULL, segment_id TEXT NOT NULL DEFAULT '',
+    task_id TEXT NOT NULL, agent_instance_id TEXT NOT NULL, scene_id TEXT,
+    status TEXT NOT NULL DEFAULT 'queued', attempt INTEGER NOT NULL DEFAULT 0, error TEXT,
+    UNIQUE(conversation_id, problem_id, segment_id)
+);
 CREATE TABLE IF NOT EXISTS focus_snapshots (
     job_id TEXT PRIMARY KEY REFERENCES focus_jobs(job_id), payload TEXT NOT NULL
-見);
+);
 CREATE TABLE IF NOT EXISTS focus_edit_log (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL REFERENCES focus_jobs(job_id),
     attempt INTEGER NOT NULL, request_round INTEGER NOT NULL, tool_name TEXT NOT NULL,
     arguments TEXT NOT NULL, result TEXT NOT NULL
-見);
+);
 CREATE TABLE IF NOT EXISTS focus_patches (
     patch_id TEXT PRIMARY KEY, job_id TEXT NOT NULL UNIQUE REFERENCES focus_jobs(job_id),
     status TEXT NOT NULL DEFAULT 'ready', payload TEXT NOT NULL, result_hashes TEXT NOT NULL
-見);
-'''.replace('見', '')
+);
+'''
+
 
 class SqliteFocusContextRepository:
     def __init__(self, data_dir: str | Path) -> None:
@@ -41,22 +43,48 @@ class SqliteFocusContextRepository:
         self._conn.execute('PRAGMA journal_mode=WAL')
         self._conn.execute('PRAGMA foreign_keys=ON')
         self._conn.executescript(SCHEMA)
+        self._ensure_segment_id_column()
         self._conn.commit()
+
+    def _ensure_segment_id_column(self) -> None:
+        cols = {row[1] for row in self._conn.execute("PRAGMA table_info(focus_jobs)").fetchall()}
+        if 'segment_id' not in cols:
+            self._conn.execute("ALTER TABLE focus_jobs ADD COLUMN segment_id TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
     def _job(self, row: sqlite3.Row) -> FocusJob:
-        return FocusJob(**dict(row))
+        data = {k: v for k, v in dict(row).items() if k in FocusJob.__dataclass_fields__}
+        return FocusJob(**data)
 
-    def create_job(self, *, conversation_id: str, problem_id: str, task_id: str, agent_instance_id: str, scene_id: str | None = None) -> FocusJob:
+    def create_job(
+        self,
+        *,
+        conversation_id: str,
+        problem_id: str,
+        task_id: str,
+        agent_instance_id: str,
+        scene_id: str | None = None,
+        segment_id: str = '',
+    ) -> FocusJob:
         with self._lock, self._conn:
             self._conn.execute(
-                'INSERT OR IGNORE INTO focus_jobs(job_id,conversation_id,problem_id,task_id,agent_instance_id,scene_id) VALUES(?,?,?,?,?,?)',
-                ('focus_job_' + uuid.uuid4().hex, conversation_id, problem_id, task_id, agent_instance_id, scene_id),
+                'INSERT OR IGNORE INTO focus_jobs(job_id,conversation_id,problem_id,segment_id,task_id,agent_instance_id,scene_id) VALUES(?,?,?,?,?,?,?)',
+                ('focus_job_' + uuid.uuid4().hex, conversation_id, problem_id, segment_id or '', task_id, agent_instance_id, scene_id),
             )
-            return self._job(self._conn.execute('SELECT * FROM focus_jobs WHERE conversation_id=? AND problem_id=?', (conversation_id, problem_id)).fetchone())
+            row = self._conn.execute(
+                'SELECT * FROM focus_jobs WHERE conversation_id=? AND problem_id=? AND segment_id=?',
+                (conversation_id, problem_id, segment_id or ''),
+            ).fetchone()
+            if row is None:
+                # Fallback if legacy unique constraint on (conversation_id, problem_id) matched
+                row = self._conn.execute(
+                    'SELECT * FROM focus_jobs WHERE conversation_id=? AND problem_id=?',
+                    (conversation_id, problem_id),
+                ).fetchone()
+            return self._job(row)
 
     def get_job(self, job_id: str) -> FocusJob:
         with self._lock:
@@ -68,7 +96,7 @@ class SqliteFocusContextRepository:
     def list_jobs(self, conversation_id: str | None = None) -> list[FocusJob]:
         with self._lock:
             query = 'SELECT * FROM focus_jobs'
-            params = ()
+            params: tuple[Any, ...] = ()
             if conversation_id is not None:
                 query += ' WHERE conversation_id=?'
                 params = (conversation_id,)
@@ -88,10 +116,30 @@ class SqliteFocusContextRepository:
 
     def save_snapshot(self, job_id: str, snapshot: Snapshot, model_version: str = '') -> None:
         payload = {
-            'problem': asdict(snapshot.problem), 'prompt_version': snapshot.prompt_version, 'model_version': model_version,
+            'problem': asdict(snapshot.problem),
+            'prompt_version': snapshot.prompt_version,
+            'model_version': model_version,
             'prefix': [message_to_dict(m) for m in snapshot.prefix],
-            'units': [{'unit_id': u.unit_id, 'kind': u.kind, 'problem_id': u.problem_id, 'blocks': [asdict(b) for b in u.blocks], 'messages': [message_to_dict(m) for m in u.messages]} for u in snapshot.units],
-            'unit_hashes': snapshot.unit_hashes, 'anchored_unit_ids': snapshot.anchored_unit_ids,
+            'units': [
+                {
+                    'unit_id': u.unit_id,
+                    'kind': u.kind,
+                    'problem_id': u.problem_id,
+                    'segment_id': u.segment_id,
+                    'blocks': [asdict(b) for b in u.blocks],
+                    'messages': [message_to_dict(m) for m in u.messages],
+                }
+                for u in snapshot.units
+            ],
+            'unit_hashes': snapshot.unit_hashes,
+            'anchored_unit_ids': snapshot.anchored_unit_ids,
+            'segment_id': snapshot.segment_id,
+            'conclusion': snapshot.conclusion,
+            'file_net_diff_section': snapshot.file_net_diff_section,
+            'replaced_read_tool_use_ids': list(snapshot.replaced_read_tool_use_ids),
+            'replaced_hosted_call_ids': list(snapshot.replaced_hosted_call_ids),
+            'replaced_write_tool_use_ids': list(snapshot.replaced_write_tool_use_ids),
+            'retained_write_resource_ids': list(snapshot.retained_write_resource_ids),
         }
         with self._lock, self._conn:
             self._conn.execute('INSERT OR IGNORE INTO focus_snapshots(job_id,payload) VALUES(?,?)', (job_id, json.dumps(payload, ensure_ascii=False)))
@@ -106,10 +154,29 @@ class SqliteFocusContextRepository:
                 return None
             data = json.loads(row[0])
         return Snapshot(
-            Problem(**data['problem']),
-            tuple(Unit(u['unit_id'], tuple(message_from_dict(m) for m in u['messages']), u['problem_id'], u['kind'], tuple(Block(**b) for b in u['blocks'])) for u in data['units']),
-            tuple(message_from_dict(m) for m in data['prefix']), data['unit_hashes'],
-            tuple(data['anchored_unit_ids']), data['prompt_version'],
+            Problem.from_dict(data['problem']),
+            tuple(
+                Unit(
+                    u['unit_id'],
+                    tuple(message_from_dict(m) for m in u['messages']),
+                    u['problem_id'],
+                    u['kind'],
+                    tuple(Block(**b) for b in u['blocks']),
+                    u.get('segment_id'),
+                )
+                for u in data['units']
+            ),
+            tuple(message_from_dict(m) for m in data['prefix']),
+            data['unit_hashes'],
+            tuple(data['anchored_unit_ids']),
+            data['prompt_version'],
+            segment_id=data.get('segment_id', ''),
+            conclusion=data.get('conclusion'),
+            file_net_diff_section=data.get('file_net_diff_section', ''),
+            replaced_read_tool_use_ids=tuple(data.get('replaced_read_tool_use_ids', ())),
+            replaced_hosted_call_ids=tuple(data.get('replaced_hosted_call_ids', ())),
+            replaced_write_tool_use_ids=tuple(data.get('replaced_write_tool_use_ids', ())),
+            retained_write_resource_ids=tuple(data.get('retained_write_resource_ids', ())),
         )
 
     def append_edit_log(self, job: FocusJob, request_round: int, tool_name: str, arguments: Any, result: Any) -> None:

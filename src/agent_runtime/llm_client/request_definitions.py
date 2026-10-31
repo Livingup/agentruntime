@@ -59,9 +59,40 @@ class RequestDefinitionResolver:
         tools = tuple(tools_list)
         defaults = [item.tool_name for item in self.tool_gateway.list_tools(public_only=False, group_by=False)
                     if is_tool_default_enabled_category(item.category)]
+        from agent_runtime.focus_context.inner_brain_prompt import (
+            CONTEXT_COMPACTOR_PROMPT,
+            CONTEXT_EXTRACTOR_PROMPT,
+            CONTEXT_READ_EXTRACTOR_PROMPT,
+        )
+        builtin_helpers: dict[str, dict[str, Any]] = {
+            "context_extractor": {
+                "system_prompt": CONTEXT_EXTRACTOR_PROMPT,
+                "allowed_tools": ("submit_extracted_context",),
+            },
+            "context_read_extractor": {
+                "system_prompt": CONTEXT_READ_EXTRACTOR_PROMPT,
+                "allowed_tools": ("submit_read_extraction",),
+            },
+            "context_compactor": {
+                "system_prompt": CONTEXT_COMPACTOR_PROMPT,
+                "allowed_tools": ("edit_work", "edit_communication", "finish_compaction"),
+            },
+        }
+        helper_defs = {**builtin_helpers, **(options.get("helper_agent_definitions") or {})}
         definitions = {}
         for message in conversation.messages:
             if not isinstance(message, AgentDefinitionMessage) or message.agent_definition_id in definitions:
+                continue
+            if message.agent_definition_id in helper_defs:
+                h_info = helper_defs[message.agent_definition_id]
+                h_allowed = tuple(
+                    name for name in h_info.get("allowed_tools", ())
+                    if not conversation.tool_ids or name in conversation.tool_ids
+                )
+                h_body = str(h_info.get("system_prompt") or "")
+                definitions[message.agent_definition_id] = (
+                    h_body + "\n当前可用工具权限列表：" + json.dumps(h_allowed, ensure_ascii=False)
+                )
                 continue
             definition = self.agent_gateway.get_agent_definition(message.agent_definition_id)
             allowed = tuple(name for name in dict.fromkeys((*definition.tool_ids, *defaults))

@@ -83,7 +83,8 @@ async def normalize_provider_response(provider: str, response: dict, context: No
 
     def hosted(name, item):
         return HostedToolPart(name=name, input=item.get("input") or item.get("action") or {},
-                              output=(TextPart(json.dumps(item, ensure_ascii=False)),))
+                              output=(TextPart(json.dumps(item, ensure_ascii=False)),),
+                              call_id=str(item.get("call_id") or item.get("id") or "").strip() or f"hosted_{uuid4().hex[:12]}")
 
     if provider in {"openai_responses", "codex_responses"}:
         raw = response.get("output") or []
@@ -130,7 +131,8 @@ async def normalize_provider_response(provider: str, response: dict, context: No
             elif kind == "server_tool_use":
                 result = server_results.get(item.get("id"), {})
                 content.append(HostedToolPart(name=item["name"], input=item.get("input", {}),
-                                              output=(TextPart(json.dumps(result, ensure_ascii=False)),)))
+                                              output=(TextPart(json.dumps(result, ensure_ascii=False)),),
+                                              call_id=str(item.get("id") or "").strip() or f"hosted_{uuid4().hex[:12]}"))
             elif kind and kind.endswith("tool_result"):
                 if not any(p.get("type") == "server_tool_use" and p.get("id") == item.get("tool_use_id") for p in raw):
                     raise ValueError("Unpaired hosted tool result")

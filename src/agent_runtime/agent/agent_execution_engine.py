@@ -85,7 +85,9 @@ from agent_runtime.conversation_message.message.json_value import thaw_json
 from agent_runtime.prompt_template.runtime_templates import GENERAL_TEMPLATE_ID
 from agent_runtime.llm_client.request_definitions import RequestDefinitionResolver
 from agent_runtime.conversation_message.message.context_token_estimator import estimate_full_context_tokens
-from agent_runtime.focus_context.inner_brain_tools import INNER_BRAIN_TOOL_NAMES
+from agent_runtime.focus_context.inner_brain_tools import COMPACTION_HELPER_TOOL_NAMES, INNER_BRAIN_TOOL_NAMES
+from agent_runtime.focus_context.retention_policy import normalize_assistant_message_for_enqueue
+from agent_runtime.focus_context.file_modify_cache import clear_conversation_file_modify_cache
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 from agent_runtime.input_modality import INPUT_MODALITY_IMAGE, INPUT_MODALITY_PDF
 from agent_runtime.llm_client.llm_protocol_clients import LlmRequestCancelled
@@ -1772,9 +1774,21 @@ class AgentExecutionEngine:
                 if self._focus_service is not None:
                     self._focus_service.reconcile(conversation)
                     if not is_openai_compact_enabled:
-                        await self._focus_service.apply_ready_patches(conversation, communication_context)
+                        await self._focus_service.apply_ready_patches(conversation, communication_context, allow_last_assistant=True)
+                        if self._focus_service.check_and_append_active_segment_bloat_reminder(conversation):
+                            await self.refresh_conversation_statistics(conversation)
+                            await self._conversation_repository.save(conversation)
                 instance = current_instance_after_drain
                 resolved_candidates, unsupported_modality_strategy = self._resolve_instance_llm_policy(instance)
+                if not is_openai_compact_enabled and self._focus_service is not None and resolved_candidates:
+                    first_model = resolved_candidates[0].resolved_model
+                    hw_tokens = getattr(first_model, "compression_threshold", None) or 350_000
+                    await self._focus_service.maybe_run_t2_compaction(
+                        conversation,
+                        communication_context,
+                        resolved_model=first_model,
+                        high_water_tokens=hw_tokens,
+                    )
                 if is_openai_compact_enabled and resolved_candidates:
                     await self._maybe_trigger_openai_responses_compact(
                         instance=instance,
@@ -1884,6 +1898,14 @@ class AgentExecutionEngine:
                     conversation_history_copy_message_count=prompt_result.conversation_history_copy_message_count,
                 )
                 accept_prompt_response(conversation, llm_response)
+                if conversation.messages and conversation.messages[-1].TYPE == "assistant":
+                    norm_asst = normalize_assistant_message_for_enqueue(
+                        conversation.messages[-1],
+                        conversation.messages[:-1],
+                    )
+                    if norm_asst != conversation.messages[-1]:
+                        conversation.messages[-1] = norm_asst
+                        llm_response = replace(llm_response, assistant_message=norm_asst)
                 await self.refresh_conversation_statistics(conversation)
                 assistant_message = llm_response.assistant_message
                 self._record_execution_loop_step(
@@ -3697,7 +3719,7 @@ class AgentExecutionEngine:
     ) -> ToolDispatchResult:
         """执行单个工具调用，调度层异常也转换为 LLM 可见的工具错误结果。"""
         try:
-            if tool_use.name in INNER_BRAIN_TOOL_NAMES:
+            if tool_use.name in INNER_BRAIN_TOOL_NAMES or tool_use.name in COMPACTION_HELPER_TOOL_NAMES:
                 raise PermissionError(f"Inner-brain tools are not business tools: {tool_use.name}")
             effective_definition = self._load_agent_definition(definition.agent_id)
 
@@ -3816,7 +3838,7 @@ class AgentExecutionEngine:
             try:
                 current_definition = self._load_agent_definition(definition.agent_id)
                 detail = self._local_tool_gateway.get_tool(tool_use.name)
-                if tool_use.name in INNER_BRAIN_TOOL_NAMES or not (tool_use.name in current_definition.tool_ids or is_tool_default_enabled_category(detail.category)):
+                if tool_use.name in INNER_BRAIN_TOOL_NAMES or tool_use.name in COMPACTION_HELPER_TOOL_NAMES or not (tool_use.name in current_definition.tool_ids or is_tool_default_enabled_category(detail.category)):
                     raise PermissionError(f"Tool not authorized by current Agent definition: {tool_use.name}")
                 if conversation is not None:
                     if tool_use.name not in conversation.tool_ids:
@@ -3841,7 +3863,7 @@ class AgentExecutionEngine:
                     )
             elif direct_result is None and focus_service is not None and conversation is not None:
                 # problem_id 必须指向进行中的问题，否则按参数校验失败跳过执行。
-                direct_result = focus_service.validate_problem_reference(conversation, tool_use)
+                direct_result = focus_service.validate_turn_exclusivity(tool_uses) or focus_service.validate_problem_reference(conversation, tool_use)
             if direct_result is not None:
                 await self._event_publisher.publish(communication_context, 'tool.call.started', {
                     'tool_call_id': _tool_use_ref(tool_use), 'tool_name': tool_use.name,
@@ -4189,6 +4211,11 @@ class AgentExecutionEngine:
             )
             return
         if loop_decision == "complete":
+            conv_id_for_cleanup = communication_context.metadata.get("conversation_id")
+            if conv_id_for_cleanup:
+                clear_conversation_file_modify_cache(str(conv_id_for_cleanup))
+                if getattr(self, "_focus_service", None) is not None and getattr(self._focus_service, "scheduler", None) is not None:
+                    await self._focus_service.scheduler.cancel_conversation_jobs(str(conv_id_for_cleanup))
             task = self._runtime_gateway.get_task(task_id)
             if task.root_agent_instance_id != instance_id:
                 relation = task.child_relation_of(instance_id)

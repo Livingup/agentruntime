@@ -31,11 +31,11 @@ def message_header(message) -> str:
     if isinstance(message, LocalAgentMessage):
         return f"【@本地Agent {_label(message.sender_name)} {_label(message.sender_instance_id)} 发送给 目标{_label(message.target_instance_id)} message_id={_label(message.message_id)}】"
     if isinstance(message, SystemMessage):
-        return "【@系统】"
+        return f"【@系统 message_id={_label(message.message_id)}】"
     if type(message) is UserMessage:
         return f"【@用户 message_id={_label(message.message_id)}】"
     if isinstance(message, CompactionMessage):
-        return "【@上下文压缩】"
+        return f"【@上下文压缩 message_id={_label(message.message_id)}】"
     raise TypeError(type(message))
 
 
@@ -178,7 +178,7 @@ async def _assistant(message: AssistantMessage, target: str, resolver, options: 
             result = []
             for value in part.output:
                 result.append(value.text if isinstance(value, TextPart) else await media_reference(value, resolver))
-            text = f"[平台工具 {part.name} 输入：{json.dumps(thaw_json(part.input), ensure_ascii=False)} 结果：{' '.join(result)}]"
+            text = f"【平台工具 call_id={_label(part.call_id)} name={_label(part.name)}】输入：{json.dumps(thaw_json(part.input), ensure_ascii=False)} 结果：{' '.join(result)}"
             blocks.append(_text(target, text, assistant=True))
         else:
             blocks.extend(await render_media((part,), target, resolver, options, assistant=True))
@@ -205,7 +205,18 @@ async def _tool(message: ToolMessage, target: str, resolver, options: dict, inde
     for result in message.results:
         binding = index.results[(message.message_id, result.tool_use_id)]
         call_id = mapper.get(binding.owner, binding.call)
-        output = result.output
+        call_input = thaw_json(binding.call.input)
+        visible_call_id = (
+            str(call_input.get("call_id")).strip()
+            if isinstance(call_input, dict) and str(call_input.get("call_id") or "").strip()
+            else binding.call.tool_use_id
+        )
+        result_header = f"【工具结果 message_id={_label(message.message_id)} call_id={_label(visible_call_id)}】"
+        output = list(result.output)
+        if output and isinstance(output[0], TextPart):
+            output[0] = TextPart(result_header + "\n" + output[0].text)
+        else:
+            output.insert(0, TextPart(result_header))
         if target in CHAT:
             pieces = [p.text if isinstance(p, TextPart) else await media_reference(p, resolver) for p in output]
             text = ("[ERROR] " if result.is_error else "") + "\n".join(pieces)
@@ -259,7 +270,7 @@ async def project_messages(conversation, target: str, resolver, options: dict | 
             text = options["agent_definitions"][message.agent_definition_id]
             role = "developer" if supports_developer(target, options) else "user"
             if role == "user":
-                text = "【@Agent定义】\n" + text
+                text = f"【@Agent定义 message_id={_label(message.message_id)}】\n" + text
             items.append(_message(target, role, [_text(target, text)]))
         elif isinstance(message, CompactionMessage) and message.raw is not None and message.source_provider == target:
             if target not in RESPONSES:

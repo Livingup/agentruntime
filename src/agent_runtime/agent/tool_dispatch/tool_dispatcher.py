@@ -124,7 +124,7 @@ class AgentToolDispatcher:
         tools: list[LlmToolDefinition] = []
         for tool_name in self._visible_local_tool_names(agent_definition):
             detail = self._local_tool_gateway.get_tool(tool_name)
-            if getattr(detail, "group", None) == "focus_inner_brain":
+            if getattr(detail, "group", None) in {"focus_inner_brain", "context_compaction_internal"}:
                 continue
             schema = detail.schemas.get(api_format)
             if schema is None:
@@ -323,7 +323,7 @@ class AgentToolDispatcher:
     ) -> ToolDispatchResult:
         """执行本地工具调用。"""
         detail = self._local_tool_gateway.get_tool(tool_use.name)
-        if getattr(detail, "group", None) == "focus_inner_brain" or tool_use.name in {"focus", "resolve"}:
+        if getattr(detail, "group", None) in {"focus_inner_brain", "context_compaction_internal"} or tool_use.name in {"focus", "resolve"}:
             raise PermissionError("This tool requires its dedicated execution context")
         metadata = communication_context.metadata if communication_context is not None else {}
         instance_id = str(metadata.get("agent_instance_id") or "")

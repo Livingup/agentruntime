@@ -5,7 +5,12 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent_runtime.tool import tool
-from agent_runtime.tool.tool_execution_models import BaseToolResult, ProblemScopedToolRequest, ToolRuntimeContext
+from agent_runtime.tool.tool_execution_models import (
+    BaseToolResult,
+    ProblemScopedToolRequest,
+    ReadProblemScopedToolRequest,
+    ToolRuntimeContext,
+)
 from agent_runtime.subagent.subagent_runtime import get_subagent_runtime
 
 
@@ -40,7 +45,7 @@ class SendAgentMessageRequest(ProblemScopedToolRequest):
     attachments: list[SubagentMessageAttachmentRequest] = Field(default_factory=list, description="可选协作附件 URL 列表，支持图片或 PDF。")
 
 
-class GetAgentStatusRequest(ProblemScopedToolRequest):
+class GetAgentStatusRequest(ReadProblemScopedToolRequest):
     """查询同一任务内直接父/子 Agent 的公开状态。"""
 
     agent_instance_id: str = Field(min_length=1, description="要查询的 Agent 实例 ID；可为自身、直接父 Agent 或直接子 Agent。")
@@ -53,7 +58,7 @@ class EndSubagentRequest(ProblemScopedToolRequest):
     reason: str = Field(default="parent_agent_ended_subagent", description="释放原因摘要。")
 
 
-class ListSubagentsRequest(ProblemScopedToolRequest):
+class ListSubagentsRequest(ReadProblemScopedToolRequest):
     """列出直接子 Agent；只声明 problem_id。"""
 
 

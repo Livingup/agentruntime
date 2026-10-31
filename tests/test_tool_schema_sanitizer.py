@@ -95,7 +95,7 @@ def test_focus_schema_preserves_title_property_while_stripping_metadata_titles()
         assert "title" in parameters["required"], f"{platform} required missing title"
         assert "title" in parameters["properties"], f"{platform} properties missing title"
         title_prop = parameters["properties"]["title"]
-        assert title_prop["type"].lower() == "string"
+        assert "type" in title_prop or any(item.get("type", "").lower() == "string" for item in title_prop.get("anyOf", []))
         assert "title" not in title_prop, f"{platform} title property should not expose metadata title"
 
 

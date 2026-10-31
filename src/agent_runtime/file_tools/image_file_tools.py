@@ -37,7 +37,14 @@ from agent_runtime.file_tools.file_edit_tools import (
 )
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
 from agent_runtime.tool.tool_decorator import tool
-from agent_runtime.tool.tool_execution_models import BaseToolRequest, BaseToolResult, ProblemScopedToolRequest, ToolRuntimeContext
+from agent_runtime.tool.tool_execution_models import (
+    BaseToolRequest,
+    BaseToolResult,
+    ProblemScopedToolRequest,
+    ReadProblemScopedToolRequest,
+    ToolRuntimeContext,
+    WriteProblemScopedToolRequest,
+)
 
 
 MAX_IMAGE_BATCH_COUNT = 20
@@ -57,7 +64,7 @@ _EXTENSION_TO_IMAGE_MIME = {
 }
 
 
-class ImageReadRequest(ProblemScopedToolRequest):
+class ImageReadRequest(ReadProblemScopedToolRequest):
     """批量多模态图片读取请求。"""
 
     images: list[str] = Field(
@@ -84,7 +91,7 @@ class ImageSaveItem(BaseModel):
     create_parent_directories: bool = Field(default=True, description="目标父目录不存在时是否自动创建；默认自动创建。")
 
 
-class ImageSaveRequest(ProblemScopedToolRequest):
+class ImageSaveRequest(WriteProblemScopedToolRequest):
     """批量远程图片下载保存请求。"""
 
     project_root: str = Field(min_length=1, description="项目工作区根目录，所有目标保存路径必须位于该目录内。")

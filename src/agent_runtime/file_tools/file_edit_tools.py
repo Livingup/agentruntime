@@ -20,7 +20,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from agent_runtime.file_tools.file_tools import ALWAYS_EXCLUDED_NAMES, _encoding_candidates, _is_binary_file
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
 from agent_runtime.tool.tool_decorator import tool
-from agent_runtime.tool.tool_execution_models import BaseToolRequest, BaseToolResult, ProblemScopedToolRequest, ToolRuntimeContext
+from agent_runtime.tool.tool_execution_models import (
+    BaseToolRequest,
+    BaseToolResult,
+    ProblemScopedToolRequest,
+    ToolRuntimeContext,
+    WriteProblemScopedToolRequest,
+)
 
 
 LineEndingName = Literal["LF", "CRLF", "CR"]
@@ -40,7 +46,7 @@ class FileModifyEdit(BaseModel):
     replace_lines: list[str] = Field(default_factory=list, description="替换后的完整文本行；每个元素代表一行且不包含换行符。")
 
 
-class FileModifyRequest(ProblemScopedToolRequest):
+class FileModifyRequest(WriteProblemScopedToolRequest):
     """文本文件内容修改请求。
 
     file_modify 只负责文本内容修改，不负责创建、删除、移动文件。修改方式固定为
@@ -55,7 +61,7 @@ class FileModifyRequest(ProblemScopedToolRequest):
     dry_run: bool = Field(default=False, description="为 true 时只校验并计算是否可修改，不实际写入文件。")
 
 
-class FileCreateRequest(ProblemScopedToolRequest):
+class FileCreateRequest(WriteProblemScopedToolRequest):
     """文本文件创建请求。"""
 
     project_root: str = Field(min_length=1, description="项目工作区根目录，创建目标必须位于该目录内。")
@@ -70,7 +76,7 @@ class FileCreateRequest(ProblemScopedToolRequest):
     dry_run: bool = Field(default=False, description="为 true 时只校验并计算是否可创建或覆盖，不实际写入文件。")
 
 
-class FileDeleteRequest(ProblemScopedToolRequest):
+class FileDeleteRequest(WriteProblemScopedToolRequest):
     """单文件删除请求。"""
 
     project_root: str = Field(min_length=1, description="项目工作区根目录，删除目标必须位于该目录内。")
@@ -80,7 +86,7 @@ class FileDeleteRequest(ProblemScopedToolRequest):
     dry_run: bool = Field(default=False, description="为 true 时只返回将要删除的文件信息，不实际删除。")
 
 
-class FileMoveRequest(ProblemScopedToolRequest):
+class FileMoveRequest(WriteProblemScopedToolRequest):
     """单文件移动或重命名请求。
 
     重命名是同目录下的移动，因此统一由 file_move 承载，避免 file_move/file_rename
@@ -480,6 +486,19 @@ def file_modify(request: FileModifyRequest, ctx: ToolRuntimeContext) -> BaseTool
         modified = old_text != new_text
         if modified and not request.dry_run:
             _write_text_atomically(target.path, new_text, used_encoding)
+            from agent_runtime.focus_context.file_modify_cache import record_file_modify_diff
+            record_file_modify_diff(
+                conversation_id=ctx.conversation_id,
+                agent_instance_id=ctx.agent_instance_id,
+                problem_id=request.problem_id,
+                normalized_file_path=target.path.as_posix(),
+                before_content=old_text,
+                written_content=new_text,
+                tool_use_id=ctx.request_id,
+                call_id=request.call_id,
+                dry_run=request.dry_run,
+                actual_write=True,
+            )
 
         output = {
             **output_base,

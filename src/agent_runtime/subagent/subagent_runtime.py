@@ -122,6 +122,7 @@ class SubagentRuntime:
             parent_definition=parent_definition,
             child_definition=child_definition,
             child_llm_selection=selection,
+            initial_message=initial_message,
         )
         fork_message_id = getattr(seeded_conversation_id, "fork_message_id", None)
         try:
@@ -534,6 +535,7 @@ class SubagentRuntime:
         parent_definition: Any = None,
         child_definition: Any = None,
         child_llm_selection: dict[str, str | None] | None = None,
+        initial_message: str | None = None,
     ) -> str | None:
         if parent_conversation_id is None or conversation_history_copy_message_count is None:
             logger.info(
@@ -566,6 +568,21 @@ class SubagentRuntime:
             )
         child_conversation = create_conversation(parent_conversation.general_system_prompt_template_id, parent_conversation.tool_ids)
         copied_messages = parent_conversation.messages[:conversation_history_copy_message_count]
+        from agent_runtime.conversation_message.message.tool_pairing import ToolPairIndex
+        ToolPairIndex(copied_messages)
+        t0_compaction_msg = await self._maybe_extract_t0_parent_context(
+            parent=parent,
+            parent_conversation=parent_conversation,
+            copied_messages=copied_messages,
+            child_agent_definition_id=child_agent_definition_id,
+            child_definition=child_definition,
+            initial_message=initial_message,
+        )
+        if t0_compaction_msg is not None:
+            if copied_messages and isinstance(copied_messages[0], AgentDefinitionMessage):
+                child_conversation.append_message(deepcopy(copied_messages[0]))
+            child_conversation.append_message(t0_compaction_msg)
+            copied_messages = []
         for message in copied_messages:
             child_conversation.append_message(deepcopy(message))
         bound = child_conversation.get_bound_provider()
@@ -598,6 +615,11 @@ class SubagentRuntime:
         child_conversation.state.focus_state = {
             "problems": [], "applied_patches": [], "session_version": 0,
             "inherited_until_message_id": boundary_message.message_id,
+            "compaction_sources": (
+                {t0_compaction_msg.message_id: {"tier": "t0"}}
+                if t0_compaction_msg is not None
+                else {}
+            ),
         }
 
         await self._execution_engine.refresh_conversation_statistics(child_conversation)
@@ -622,6 +644,55 @@ class SubagentRuntime:
             1,
         )
         return SeededConversationId(child_conversation.id, boundary_message.message_id)
+
+    async def _maybe_extract_t0_parent_context(
+        self,
+        *,
+        parent: Any,
+        parent_conversation: Any,
+        copied_messages: list[Message],
+        child_agent_definition_id: str,
+        child_definition: Any,
+        initial_message: str | None,
+    ):
+        if not copied_messages or parent_conversation.get_bound_provider():
+            return None
+        from agent_runtime.conversation_message.message.context_token_estimator import estimate_message_tokens
+        from agent_runtime.focus_context.t0_extractor import (
+            T0_PARENT_CONTEXT_THRESHOLD_TOKENS,
+            run_t0_parent_context_extractor,
+        )
+        if sum(estimate_message_tokens(m) for m in copied_messages) < T0_PARENT_CONTEXT_THRESHOLD_TOKENS:
+            return None
+        llm_service = getattr(self._execution_engine, "_llm_request_service", None)
+        dispatcher = getattr(self._execution_engine, "_tool_dispatcher", None)
+        tool_gateway = getattr(dispatcher, "_local_tool_gateway", None) if dispatcher else None
+        if llm_service is None or tool_gateway is None or self._llm_registry_gateway is None:
+            return None
+        parent_policy_id = getattr(parent, "llm_policy_group_id", None)
+        if parent_policy_id:
+            policy = self._llm_registry_gateway.resolve_execution_policy(parent_policy_id)
+            if not policy.candidates:
+                return None
+            resolved_model = policy.candidates[0].resolved_model
+        else:
+            resolved_model = self._llm_registry_gateway.resolve_provider_model(
+                parent.llm_provider_id,
+                parent.llm_model_binding_id,
+            )
+        return await run_t0_parent_context_extractor(
+            parent_messages=copied_messages,
+            parent_tool_ids=parent_conversation.tool_ids,
+            resolved_model=resolved_model,
+            llm_request_service=llm_service,
+            local_tool_gateway=tool_gateway,
+            target_agent_id=child_agent_definition_id,
+            target_agent_name=getattr(child_definition, "name", None) or child_agent_definition_id,
+            target_agent_description=getattr(child_definition, "description", None) or "",
+            initial_prompt=initial_message or "",
+            task_id=getattr(parent, "task_id", None),
+            parent_agent_instance_id=getattr(parent, "instance_id", None),
+        )
 
     def _resolve_child_llm_selection(
         self,

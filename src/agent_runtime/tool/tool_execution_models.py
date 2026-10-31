@@ -32,6 +32,23 @@ class LoopControl(BaseModel):
     reason: str | None = Field(default=None, description="产生该循环决策的业务原因。")
 
 
+def _ensure_required_in_schema(schema: dict[str, Any], _model_cls: type[BaseModel]) -> None:
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        req = list(schema.get("required") or [])
+        ordered_prefix: list[str] = []
+        for key in ("call_id", "problem_id", "type"):
+            if key in props:
+                if isinstance(props[key], dict):
+                    props[key].pop("default", None)
+                ordered_prefix.append(key)
+        for key in req:
+            if key not in ordered_prefix:
+                ordered_prefix.append(key)
+        if ordered_prefix:
+            schema["required"] = ordered_prefix
+
+
 class BaseToolRequest(BaseModel):
     """所有工具请求模型的统一基类。
 
@@ -43,19 +60,44 @@ class BaseToolRequest(BaseModel):
     `ToolRuntimeContext` 显式声明在工具函数签名上，由框架自动注入。
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_ensure_required_in_schema)
 
 
 class ProblemScopedToolRequest(BaseToolRequest):
-    """问题驱动工具请求基类：声明必填的 problem_id。
+    """问题驱动工具请求基类：声明必填的 call_id 与 problem_id。
 
-    每次调用都要说明它在推进哪个问题（focus 返回的问题 ID）。工具 schema 由扫描本模型自动生成，
-    业务工具只需继承本类，不必处理该字段；运行时从会话 tool_use.input 读取它做问题归属。
+    每次调用都要说明它在推进哪个问题（focus 返回的问题 ID）以及本次调用的唯一标识 call_id。
+    工具 schema 由扫描本模型自动生成，业务工具只需继承本类（或 ReadProblemScopedToolRequest /
+    WriteProblemScopedToolRequest），运行时从会话 tool_use.input 读取它做问题归属与调用定位。
     """
 
+    call_id: str = Field(
+        default="c1",
+        min_length=1,
+        max_length=64,
+        description="本次工具调用的唯一标识（如 c1、c2），在当前会话内不可与历史 call_id 重复。",
+    )
     problem_id: str = Field(
         min_length=1,
-        description="本次调用所推进的问题 ID，原样填写 focus 返回的问题 ID。",
+        description="当前正在解决的问题 ID（必须等于 current_problem_id）。",
+    )
+
+
+class ReadProblemScopedToolRequest(ProblemScopedToolRequest):
+    """固定读语义（type='read'）的问题驱动业务工具请求基类。"""
+
+    type: Literal["read"] = Field(
+        default="read",
+        description="工具语义分类，固定填 read。",
+    )
+
+
+class WriteProblemScopedToolRequest(ProblemScopedToolRequest):
+    """固定写语义（type='write'）的问题驱动业务工具请求基类。"""
+
+    type: Literal["write"] = Field(
+        default="write",
+        description="工具语义分类，固定填 write。",
     )
 
 

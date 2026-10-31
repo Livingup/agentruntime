@@ -16,21 +16,31 @@ from agent_runtime.terminal.north_gateway.terminal_contracts import (
 from agent_runtime.terminal.terminal_errors import TerminalCapacityExceededError
 from agent_runtime.terminal.terminal_factory import TerminalFactory
 from agent_runtime.tool import tool
-from agent_runtime.tool.tool_execution_models import BaseToolResult, ProblemScopedToolRequest, ToolRuntimeContext
+from agent_runtime.tool.tool_execution_models import (
+    BaseToolResult,
+    ProblemScopedToolRequest,
+    ReadProblemScopedToolRequest,
+    ToolRuntimeContext,
+    WriteProblemScopedToolRequest,
+)
 
 
 
-class TerminalCreateToolRequest(ProblemScopedToolRequest):
+class TerminalCreateToolRequest(WriteProblemScopedToolRequest):
     cwd: str = Field(min_length=1, description="要启动终端的工作目录，必须显式提供。该目录只作为 shell 初始目录；如果你之后在终端内 cd，工具返回的 cwd 不会更新，你需要自己根据对话上下文记住当前目录。")
     shell: str | None = Field(default=None, description="可选 shell；当前平台仅支持唯一可钩子 shell：Windows 10/11=powershell.exe 5.1，macOS=zsh，Linux=bash。不传则使用该平台默认 shell；请求其他 shell 会失败，不会静默切换。")
 
 
 class TerminalExecuteCommandToolRequest(ProblemScopedToolRequest):
+    type: Literal["read", "write"] = Field(
+        default="read",
+        description="必填：根据该命令的实际意图填写：若为只读查看、运行测试/编译检查、git status/log/diff 等探索或验证命令填 read；若为修改文件、安装依赖、启停长驻服务、git commit/checkout 等改变环境或代码状态的命令填 write。",
+    )
     command_line: str = Field(min_length=1, description="要在指定终端中输入并回车执行的命令文本。工具只负责发送这段文本，不会替你判断命令是否结束或是否成功。")
     terminal_id: str = Field(min_length=1, description="目标终端 ID，必须来自 terminal_create 或 terminal_list。该字段必填；不要自己编造 terminal_id；如果还没有终端，先调用 terminal_create。")
 
 
-class TerminalReadOutputToolRequest(ProblemScopedToolRequest):
+class TerminalReadOutputToolRequest(ReadProblemScopedToolRequest):
     terminal_id: str = Field(min_length=1, description="要观察的终端 ID，必须来自 terminal_create 或 terminal_list。")
     command_id: str = Field(min_length=1, description="要观察的命令 ID，必须来自 terminal_execute_command 返回的 command_id；用于关联读取该命令产生的终端输出，不表示后端会判断 shell 命令是否完成。")
     mode: Literal["tail", "page", "since", "search"] = Field(default="tail", description="读取方式；可选值仅限 tail、page、since、search。tail 读取终端最新可见输出，page 分页读取输出，since 读取指定输出块之后的新内容，search 搜索输出文本。")
@@ -45,6 +55,10 @@ class TerminalReadOutputToolRequest(ProblemScopedToolRequest):
 
 
 class TerminalWriteInputToolRequest(ProblemScopedToolRequest):
+    type: Literal["read", "write"] = Field(
+        default="read",
+        description="必填：根据本次交互输入的意图填写：服务于只读查询/验证进程填 read；服务于产生持久化状态修改的进程填 write。",
+    )
     terminal_id: str = Field(min_length=1, description="要写入交互输入的终端 ID，必须来自 terminal_create 或 terminal_list。")
     text: str | None = Field(default=None, description="要输入到终端的普通文本；发送控制键时可以为空。")
     append_newline: bool = Field(default=False, description="是否在 text 末尾追加换行；true 表示追加换行，false 表示不追加。")
@@ -54,7 +68,7 @@ class TerminalWriteInputToolRequest(ProblemScopedToolRequest):
     )
 
 
-class TerminalListToolRequest(ProblemScopedToolRequest):
+class TerminalListToolRequest(ReadProblemScopedToolRequest):
     """列出终端；只声明 problem_id。"""
 
 

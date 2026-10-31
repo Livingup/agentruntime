@@ -99,10 +99,13 @@ class HostedToolPart:
     name: str
     input: Mapping[str, Any]
     output: tuple[MediaPart, ...]
+    call_id: str = field(default_factory=lambda: f"hosted_{uuid4().hex[:12]}")
     kind: ClassVar[str] = "hosted_tool"
 
     def __post_init__(self) -> None:
         require_text(self.name, "hosted tool name")
+        call_id_val = str(self.call_id or "").strip() or f"hosted_{uuid4().hex[:12]}"
+        object.__setattr__(self, "call_id", call_id_val)
         object.__setattr__(self, "input", FrozenJsonObject(self.input))
         object.__setattr__(self, "output", _parts(self.output, MEDIA_TYPES))
 

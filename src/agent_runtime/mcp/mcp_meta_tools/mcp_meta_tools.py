@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -18,6 +18,7 @@ from agent_runtime.tool.tool_execution_models import (
     BaseToolResult,
     LoopControl,
     ProblemScopedToolRequest,
+    ReadProblemScopedToolRequest,
     build_tool_error_result,
 )
 from agent_runtime.tool.tool_decorator import tool
@@ -59,25 +60,29 @@ def _tool_error(message: str, *, error_code: str = "McpMetaToolError") -> BaseTo
     )
 
 
-class McpGetServiceDetailRequest(ProblemScopedToolRequest):
+class McpGetServiceDetailRequest(ReadProblemScopedToolRequest):
     service_id: str = Field(min_length=1, description="MCP 服务唯一标识；必须与已配置或已注册的 MCP 服务 service_id 完全一致。")
 
 
-class McpListResourcesRequest(ProblemScopedToolRequest):
+class McpListResourcesRequest(ReadProblemScopedToolRequest):
     service_id: str = Field(min_length=1, description="MCP 服务唯一标识；必须与已配置或已注册的 MCP 服务 service_id 完全一致。")
 
 
-class McpReadResourceRequest(ProblemScopedToolRequest):
+class McpReadResourceRequest(ReadProblemScopedToolRequest):
     service_id: str = Field(min_length=1, description="MCP 服务唯一标识；必须与已配置或已注册的 MCP 服务 service_id 完全一致。")
     uri: str = Field(min_length=1, description="要读取的资源 URI；必须使用 mcp_list_resources 返回的资源 uri。")
 
 
-class McpGetToolDetailRequest(ProblemScopedToolRequest):
+class McpGetToolDetailRequest(ReadProblemScopedToolRequest):
     service_id: str = Field(min_length=1, description="MCP 服务唯一标识；必须与已配置或已注册的 MCP 服务 service_id 完全一致。")
     tool_names: str = Field(min_length=1, description="要查询详情的 MCP 工具名列表；多个工具名用英文逗号分隔，例如 create_task,list_tasks。")
 
 
 class McpCallToolRequest(ProblemScopedToolRequest):
+    type: Literal["read", "write", "lacp_send_message"] = Field(
+        default="read",
+        description="必填：根据所调用 MCP 工具的实际语义填写：查询/搜索/检索填 read；创建/修改/删除/发送外部副作用填 write；当且仅当 service_id=='lacp' 且 tool_name=='lacp_send_message' 时固定填 lacp_send_message。",
+    )
     service_id: str = Field(min_length=1, description="MCP 服务唯一标识；必须与已配置或已注册的 MCP 服务 service_id 完全一致。")
     tool_name: str = Field(min_length=1, description="要执行的 MCP 工具名称；必须是 mcp_get_tool_detail 返回过的工具名。")
     arguments: str = Field(min_length=1, description="MCP 工具参数，必须是合法 JSON 对象字符串；字段结构必须符合 mcp_get_tool_detail 返回的 input_schema。")
@@ -250,6 +255,13 @@ async def mcp_call_tool(request: McpCallToolRequest) -> str | BaseToolResult:
     Returns:
         JSON 格式的执行结果。
     """
+    if request.type == "lacp_send_message" and not (
+        request.service_id == "lacp" and request.tool_name == "lacp_send_message"
+    ):
+        return _tool_error(
+            "参数错误：type='lacp_send_message' 仅允许用于 service_id='lacp' 且 tool_name='lacp_send_message' 的调用，其他 MCP 工具请使用 'read' 或 'write'。",
+            error_code="InvalidMcpCallType",
+        )
     try:
         args_dict = json.loads(request.arguments)
     except json.JSONDecodeError as e:
