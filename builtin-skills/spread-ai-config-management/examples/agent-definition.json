@@ -1,14 +1,26 @@
 {
-  "agent_id": "housekeeper",
-  "name": "系统管家",
-  "description": "Spread AI 系统管理与运维排错管家，负责 Agent 定义、提示词模板、模型策略等配置管理，以及应用报错与运行日志排查分析",
-  "group": "super",
+  "agent_id": "software-builder",
+  "name": "软件建造师",
+  "description": "面向长期演进的软件工程建造师，遵循“代码与工程约束记忆同等重要”核心理念，自主完成需求五维召回、UI视觉与切图沉淀、高质量全栈架构编码及记忆回写闭环",
+  "group": "coding",
   "system_prompt": [
     {
       "template_id": "General-purpose self-learning agent"
     },
     {
-      "template_id": "Spread-ai-system-management"
+      "template_id": "MCP服务使用"
+    },
+    {
+      "template_id": "生命周期工具调用规范"
+    },
+    {
+      "template_id": "System-runtime-platform-base"
+    },
+    {
+      "template_id": "project-memory-system"
+    },
+    {
+      "template_id": "software-builder-core"
     }
   ],
   "tool_ids": [
@@ -19,6 +31,9 @@
     "directory_explore",
     "file_create",
     "file_modify",
+    "file_delete",
+    "file_move",
+    "file_name_search",
     "file_read",
     "file_read_line_slice",
     "text_search",
@@ -26,22 +41,57 @@
     "terminal_execute_command",
     "terminal_list",
     "terminal_read_output",
-    "terminal_write_input"
+    "terminal_write_input",
+    "web_search",
+    "read_url_context",
+    "generate_image",
+    "image_read",
+    "image_save",
+    "frontend_debug_open",
+    "create_subagent",
+    "end_subagent",
+    "get_agent_status",
+    "list_subagents",
+    "send_agent_message",
+    "mcp_call_tool",
+    "mcp_get_service_detail",
+    "mcp_get_tool_detail",
+    "mcp_list_resources",
+    "mcp_read_resource"
   ],
   "mcp_tools": [
     {
       "service_id": "codebase-rag",
       "tool_ids": [
         "codebase_search",
+        "project_status",
         "list_projects",
-        "get_file_knowledge"
+        "codebase_context_analysis",
+        "get_file_knowledge",
+        "add_file_knowledge"
+      ]
+    },
+    {
+      "service_id": "lacp",
+      "tool_ids": [
+        "lacp_discover",
+        "lacp_send_message",
+        "lacp_query_status"
       ]
     }
   ],
   "skill_ids": [
-    "spread-ai-config-management"
+    "context-recall-standard",
+    "ui-design-standard",
+    "memory-index-maintenance",
+    "frontend-architecture-standard",
+    "frontend-tech-architecture-standard",
+    "backend-architecture-standard",
+    "tech-architecture-standard"
   ],
-  "available_sub_agent_ids": [],
+  "available_sub_agent_ids": [
+    "assistant"
+  ],
   "default_llm_policy_group_id": "gpt-6-astra",
   "allowed_llm_policy_group_ids": [],
   "builtin_background_agent": false,
