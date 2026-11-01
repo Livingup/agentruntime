@@ -172,7 +172,7 @@ def test_problem_reference_must_point_to_open_problem():
     assert lifecycle(service,conv,'resolve',{'problem_id':pid,'outcome':'solved'}).success
     closed=service.validate_problem_reference(conv,_ref_call('message_user',{'problem_id':pid,'action':'notify','message':'x'}))
     assert closed is not None and closed.error_code=='ValidationError' and '已结束' in closed.error_message
-    assert '先用 focus' in closed.error_message
+    assert '请先单独调用 focus' in closed.error_message
     assert service.validate_problem_reference(conv,_ref_call('pause_task',{'reason':'wait'})) is None
     assert service.validate_problem_reference(conv,_ref_call('resolve',{'problem_id':pid,'outcome':'solved'})) is None
 
@@ -290,7 +290,6 @@ async def test_inner_brain_bounded_loop(tmp_path,mode):
         calls.append(request)
         n=len(calls)
         if mode=='commit' and n==1: parts=[ToolUsePart(name='submit_read_extraction',input={'action':'replace','read_summary':'found line 2','retained_resource_ids':[],'reason':'relevant'},tool_use_id='sub1')]
-        elif False: parts=[]
         else: parts=[TextPart(text='no tools')]
         from agent_runtime.llm_client.llm_request_models import LlmPromptResponse
         assistant=AssistantMessage(content=parts, source_provider='openai_responses')
@@ -299,7 +298,9 @@ async def test_inner_brain_bounded_loop(tmp_path,mode):
     runner=InnerBrainRunner(llm_request_service=SimpleNamespace(send_prompt=send),local_tool_gateway=LocalToolFactory.create(),llm_registry_gateway=None,runtime_gateway=None,settings_repository=None,repository=repo)
     try:
         if mode in {'plain','limit'}:
-            with pytest.raises(InnerBrainAborted): await runner.run(job,snapshot,model)
+            # 设计：读分支异常且源段有效时保留读记录、仅应用写压缩（30 轮未提交 → skip 兜底，不再中止任务）
+            result=await runner.run(job,snapshot,model)
+            assert result.read_action=='skip' and result.compaction_message_id is None
         else: assert (await runner.run(job,snapshot,model)).compaction_message_id is not None
         assert len(calls)==(1 if mode=='commit' else 30)
         assert len(conv.messages)==10  # original business conversation remains detached
@@ -378,7 +379,7 @@ def test_shelved_problem_lifecycle_and_turn_exclusivity():
             ToolUsePart(name='file_read', input={'call_id': 'c2', 'problem_id': 'p1', 'files': []}, tool_use_id='u2'),
         ]
     )
-    assert err is not None and not err.success and '独占' in err.error_message
+    assert err is not None and not err.success and '必须单独调用' in err.error_message
 
     p1 = _focused(lifecycle(service, conv, 'focus', {'call_id': 'c1', 'title': 'Problem A', 'problem_id': None}))
     add_round(conv, 'file_read', {'call_id': 'c2', 'problem_id': p1, 'files': []}, 'read A1')
@@ -726,6 +727,117 @@ async def test_t0_parent_context_extractor_threshold_and_parent_model_policy():
     assert llm_calls[0].resolved_model is parent_model
     assert isinstance(res_large, CompactionMessage)
     assert 'Extracted Background' in res_large.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_t2_high_water_uses_provider_usage_not_local_estimate():
+    """T2 水位以 LLM 请求返回的真实 usage 判定，而不是本地消息估算。"""
+    from agent_runtime.focus_context.focus_service import context_usage_tokens
+
+    conv = Conversation(id='t2-usage-conv', general_system_prompt_template_id='runtime.general')
+    conv.append_message(UserMessage(content=[TextPart(text='x' * 40)]))
+    # 本地估算仅几十 tokens（远低于 100k），但最近一次请求的真实 usage 已达 123998
+    conv.state.last_context_usage = {
+        'token_usage': {'input_tokens': 123922, 'output_tokens': 76, 'total_tokens': 123998},
+        'context_window_used_tokens': 123998,
+        'recorded_message_count': 1,
+    }
+    assert context_usage_tokens(conv) == 123998
+
+    runner = SimpleNamespace(run=AsyncMock(return_value=([], FocusState(), {})))
+    service = FocusContextService(
+        repository=None,
+        conversation_repository=SimpleNamespace(save=AsyncMock()),
+        event_publisher=NoopRuntimeEventPublisher(),
+        t2_runner=runner,
+    )
+    assert await service.maybe_run_t2_compaction(
+        conv, CTX, resolved_model=SimpleNamespace(), high_water_tokens=100_000,
+    ) is True
+    runner.run.assert_awaited_once()
+
+    # 真实 usage 低于阈值：不触发，且不启动 T2 runner
+    conv2 = Conversation(id='t2-usage-conv2', general_system_prompt_template_id='runtime.general')
+    conv2.append_message(UserMessage(content=[TextPart(text='y' * 40)]))
+    conv2.state.last_context_usage = {'context_window_used_tokens': 50_000, 'recorded_message_count': 1}
+    runner2 = SimpleNamespace(run=AsyncMock(return_value=([], FocusState(), {})))
+    service2 = FocusContextService(
+        repository=None,
+        conversation_repository=SimpleNamespace(save=AsyncMock()),
+        event_publisher=NoopRuntimeEventPublisher(),
+        t2_runner=runner2,
+    )
+    assert await service2.maybe_run_t2_compaction(
+        conv2, CTX, resolved_model=SimpleNamespace(), high_water_tokens=100_000,
+    ) is False
+    runner2.run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_t2_runner_writes_audit_edit_log(tmp_path):
+    """T2 审计链：启动标记、逐轮 edit 工具调用（含删改详情）、提交摘要全部落库。"""
+    from agent_runtime.focus_context.t2_compactor import T2CompactorRunner
+
+    repo = SqliteFocusContextRepository(tmp_path)
+    try:
+        service = FocusContextService(
+            repository=None,
+            conversation_repository=None,
+            event_publisher=NoopRuntimeEventPublisher(),
+        )
+        conv = Conversation(id='t2-audit-conv', general_system_prompt_template_id='runtime.general')
+        p1 = _focused(lifecycle(service, conv, 'focus', {'call_id': 'c1', 'title': 'P1 done', 'problem_id': None}))
+        add_round(conv, 'file_create', {'call_id': 'c2', 'problem_id': p1, 'file_path': 'a.py', 'content': '1'}, 'ok')
+        assert lifecycle(service, conv, 'resolve', {'call_id': 'c3', 'problem_id': p1, 'outcome': 'solved', 'conclusion': 'done'}).success
+
+        rounds = []
+
+        async def send(request):
+            rounds.append(request)
+            if len(rounds) == 1:
+                parts = [ToolUsePart(name='edit_work', input={'edits': [{'op': 'delete_problem_work', 'problem_ids': [p1]}]}, tool_use_id='e1')]
+            else:
+                parts = [ToolUsePart(name='finish_compaction', input={}, tool_use_id='f1')]
+            from agent_runtime.llm_client.llm_request_models import LlmPromptResponse
+            return LlmPromptResponse(assistant_message=AssistantMessage(content=parts, source_provider='openai_responses'), raw_response={})
+
+        runner = T2CompactorRunner(
+            llm_request_service=SimpleNamespace(send_prompt=send),
+            local_tool_gateway=LocalToolFactory.create(),
+            llm_registry_gateway=None,
+            runtime_gateway=None,
+            repository=repo,
+        )
+        new_messages, _new_state, summary = await runner.run(
+            conv,
+            resolved_model=SimpleNamespace(api_format='openai_responses'),
+            target_budget_tokens=100_000,
+            task_id='task',
+            agent_instance_id='agent',
+        )
+        assert summary['status'] == 'committed'
+        # T2 已实际删除问题工作
+        assert not any(
+            isinstance(m, AssistantMessage) and any(isinstance(p, ToolUsePart) and p.name == 'file_create' for p in m.content)
+            for m in new_messages
+        )
+
+        rows = repo.list_t2_edit_log(conversation_id='t2-audit-conv')
+        names = [r['tool_name'] for r in rows]
+        assert names[0] == '__t2_start__'
+        assert 'edit_work' in names and 'finish_compaction' in names
+        assert names[-1] == '__t2_commit__'
+        start_result = json.loads(rows[0]['result'])
+        assert start_result['initial_tokens'] > 0 and start_result['agent_instance_id'] == 'agent'
+        edit_row = next(r for r in rows if r['tool_name'] == 'edit_work')
+        assert 'delete_problem_work' in edit_row['arguments']
+        edit_result = json.loads(edit_row['result'])
+        assert edit_result['success'] is True
+        assert '"deleted_call_ids"' in json.dumps(edit_result['output'])
+        commit_result = json.loads(rows[-1]['result'])
+        assert commit_result['status'] == 'committed'
+    finally:
+        repo.close()
 
 
 def test_resolve_model_handles_policy_and_direct_provider_model_binding():

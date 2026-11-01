@@ -577,10 +577,11 @@ class SubagentRuntime:
             child_agent_definition_id=child_agent_definition_id,
             child_definition=child_definition,
             initial_message=initial_message,
+            parent_agent_name=parent_agent_name,
+            child_instance_id=child_instance_id,
         )
         if t0_compaction_msg is not None:
-            if copied_messages and isinstance(copied_messages[0], AgentDefinitionMessage):
-                child_conversation.append_message(deepcopy(copied_messages[0]))
+            # 设计：T0 摘要作为子 Agent 的第 1 条消息，整体替换父系历史（含父系 Agent 定义）
             child_conversation.append_message(t0_compaction_msg)
             copied_messages = []
         for message in copied_messages:
@@ -654,6 +655,8 @@ class SubagentRuntime:
         child_agent_definition_id: str,
         child_definition: Any,
         initial_message: str | None,
+        parent_agent_name: str = '',
+        child_instance_id: str = '',
     ):
         if not copied_messages or parent_conversation.get_bound_provider():
             return None
@@ -692,6 +695,8 @@ class SubagentRuntime:
             initial_prompt=initial_message or "",
             task_id=getattr(parent, "task_id", None),
             parent_agent_instance_id=getattr(parent, "instance_id", None),
+            parent_agent_name=parent_agent_name,
+            subagent_instance_id=child_instance_id,
         )
 
     def _resolve_child_llm_selection(

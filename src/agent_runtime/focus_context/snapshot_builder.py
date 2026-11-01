@@ -48,6 +48,7 @@ from agent_runtime.conversation_message.message.models import (
     ToolResultPart,
     ToolUsePart,
     VideoPart,
+    message_parts,
     replace_message,
 )
 
@@ -199,6 +200,8 @@ def build_snapshot(
         anchored_unit_ids=tuple(anchored),
         prompt_version=PROMPT_VERSION,
         segment_id=seg_id,
+        focus_call_id=target_seg.focus_call_id if target_seg is not None else '',
+        resolve_call_id=(target_seg.resolve_call_id or '') if target_seg is not None else '',
         conclusion=resolved_conclusion,
         file_net_diff_section=frozen_write.rendered_section if frozen_write.has_replaceable_writes else '',
         replaced_read_tool_use_ids=tuple(read_tool_use_ids),
@@ -255,13 +258,11 @@ def render_snapshot(snapshot: Snapshot) -> str:
     return '\n'.join(lines)
 
 
-def render_t1_extractor_prompt(snapshot: Snapshot) -> str:
-    """Render the instruction UserMessage for T1 context_read_extractor."""
-    p = snapshot.problem
+def build_t1_read_records_index(snapshot: Snapshot) -> str:
+    """候选读记录索引（含来源位置与结果媒体 resource_id），注入 T1 定义提示词。"""
     read_set = set(snapshot.replaced_read_tool_use_ids)
     hosted_set = set(snapshot.replaced_hosted_call_ids)
     read_items: list[str] = []
-    media_resource_ids: list[str] = []
 
     for unit in snapshot.units:
         if not unit.messages or not isinstance(unit.messages[0], AssistantMessage):
@@ -285,33 +286,85 @@ def render_t1_extractor_prompt(snapshot: Snapshot) -> str:
                     for item in res.output:
                         if isinstance(item, _MEDIA_PART_TYPES) and getattr(item, 'resource_id', None):
                             res_ids.append(item.resource_id)
-                            media_resource_ids.append(item.resource_id)
                 res_tag = f' (media resource_ids={res_ids})' if res_ids else ''
-                read_items.append(f'- call_id={cid} | tool={part.name}{res_tag}')
+                read_items.append(f'- {unit.unit_id} | call_id={cid} | tool={part.name}{res_tag}')
             elif isinstance(part, HostedToolPart) and get_part_call_id(part) in hosted_set:
                 cid = get_part_call_id(part)
-                read_items.append(f'- call_id={cid} | hosted_tool={part.tool_name}')
+                read_items.append(f'- {unit.unit_id} | call_id={cid} | hosted_tool={part.tool_name}')
+    return '\n'.join(read_items) if read_items else '- (无候选读调用)'
 
-    lines = [
-        '请对以下刚刚闭合的问题段执行 T1 读结果压缩提取（仅处理本段内的读工具记录与 HostedToolPart）：',
-        f'- problem_id: {p.problem_id}',
-        f'- segment_id: {snapshot.segment_id or p.problem_id}',
-        f'- 问题标题: {p.title}',
-        f'- resolve outcome: {p.outcome}',
-        f'- resolve conclusion: {snapshot.conclusion or p.conclusion or "(无)"}',
-        '',
-        '本段待处理的候选读调用列表：',
-        *(read_items or ['- (无候选读调用)']),
-    ]
-    if media_resource_ids:
-        lines.append(f'\n本段读结果中包含的多媒体 resource_id：{media_resource_ids}')
-    lines.append(
-        '\n请判断本段读结果是否需要压缩：'
-        '若原文已极精简无需压缩，调用 submit_read_extraction(action="skip")；'
-        '若存在冗余或仅部分相关，提炼对当前问题有价值的事实后调用 '
-        'submit_read_extraction(action="replace", extracted_content=..., retained_resource_ids=...)。'
+
+def _t1_available_media_entries(snapshot: Snapshot) -> list[tuple[str, str]]:
+    """候选读/写删除后会失去引用的媒体（resource_id, 来源）有序去重列表。"""
+    read_set = set(snapshot.replaced_read_tool_use_ids)
+    hosted_set = set(snapshot.replaced_hosted_call_ids)
+    write_set = set(snapshot.replaced_write_tool_use_ids)
+    entries: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(rid: str, source: str) -> None:
+        if rid and rid not in seen:
+            seen.add(rid)
+            entries.append((rid, source))
+
+    for unit in snapshot.units:
+        if not unit.messages or not isinstance(unit.messages[0], AssistantMessage):
+            continue
+        asst = unit.messages[0]
+        result_map = (
+            {
+                r.tool_use_id: r
+                for r in unit.messages[1].results
+                if isinstance(r, ToolResultPart)
+            }
+            if len(unit.messages) > 1 and isinstance(unit.messages[1], ToolMessage)
+            else {}
+        )
+        candidate_tuids = {
+            part.tool_use_id
+            for part in asst.content
+            if isinstance(part, ToolUsePart) and part.tool_use_id in (read_set | write_set)
+        }
+        has_candidate = bool(candidate_tuids) or any(
+            isinstance(part, HostedToolPart) and get_part_call_id(part) in hosted_set
+            for part in asst.content
+        )
+        if has_candidate:
+            # 整条助手消息删除时会失去引用的直接媒体块
+            for part in asst.content:
+                rid = getattr(part, 'resource_id', None)
+                if isinstance(part, _MEDIA_PART_TYPES) and rid:
+                    _add(rid, f'{unit.unit_id} 直接内容块')
+        for tuid, res in result_map.items():
+            if tuid in candidate_tuids:
+                for item in res.output:
+                    rid = getattr(item, 'resource_id', None)
+                    if isinstance(item, _MEDIA_PART_TYPES) and rid:
+                        _add(rid, f'{unit.unit_id} 工具结果')
+    return entries
+
+
+def collect_t1_available_resource_ids(snapshot: Snapshot) -> set[str]:
+    """T1 可保留媒体的 resource_id 全集（采集器用于校验 retained_resource_ids 不得幻觉）。"""
+    return {rid for rid, _source in _t1_available_media_entries(snapshot)}
+
+
+def build_t1_available_resources_table(snapshot: Snapshot) -> str:
+    """可保留的原始多模态资源清单，注入 T1 定义提示词。"""
+    entries = _t1_available_media_entries(snapshot)
+    if not entries:
+        return '- (无可用多模态资源)'
+    return '\n'.join(f'- resource_id={rid} | 来源: {source}' for rid, source in entries)
+
+
+def render_t1_extractor_instruction(snapshot: Snapshot) -> str:
+    """T1 旁路尾部指令 UserMessage 正文（含目标段结构化视图）。"""
+    return (
+        '请处理下方目标问题段的结构化视图（原始记录在上方历史中，候选读记录索引见你的运行上下文）。'
+        '按你的定义提示词要求，单独调用 submit_read_extraction 提交 skip 或 replace 决策；'
+        'replace 时 read_summary 必须覆盖全部候选读记录的核心信息。\n\n'
+        + render_snapshot(snapshot)
     )
-    return '\n'.join(lines)
 
 
 def _changed_unit_message(message, job_id: str, **changes):
@@ -351,7 +404,7 @@ def build_t1_patch_from_extraction(
         deleted_hosted_call_ids.update(snapshot.replaced_hosted_call_ids)
 
     retain_set = set(retained_resource_ids or ()) | set(snapshot.retained_write_resource_ids or ())
-    retained_media_parts = []
+    retained_media_parts: list = []
     seen_res_ids: set[str] = set()
     if retain_set:
         for unit in snapshot.units:
@@ -364,28 +417,6 @@ def build_t1_patch_from_extraction(
                                 retained_media_parts.append(deepcopy(item))
                                 seen_res_ids.add(res_id)
 
-    compaction_msg: CompactionMessage | None = None
-    compaction_msg_id: str | None = None
-    if has_read_replacement or has_write_replacement:
-        compaction_body = build_t1_compaction_text(
-            extracted_content if has_read_replacement else '',
-            snapshot.file_net_diff_section if has_write_replacement else '',
-        )
-        if compaction_body.strip() or retained_media_parts:
-            seg_label = snapshot.segment_id or snapshot.problem.problem_id
-            compaction_msg_id = 'msg_' + uuid.uuid5(
-                uuid.NAMESPACE_URL,
-                f'{job_id}:t1_compaction:{snapshot.problem.problem_id}:{seg_label}',
-            ).hex
-            content_parts = []
-            if compaction_body.strip():
-                content_parts.append(TextPart(text=compaction_body.strip()))
-            content_parts.extend(retained_media_parts)
-            compaction_msg = CompactionMessage(
-                message_id=compaction_msg_id,
-                content=tuple(content_parts),
-            )
-
     rebuilt: dict[str, tuple | None] = {}
     replaced_read_cids: list[str] = []
     replaced_write_cids: list[str] = []
@@ -396,11 +427,8 @@ def build_t1_patch_from_extraction(
     for idx, unit in enumerate(snapshot.units):
         messages = list(unit.messages)
         if idx == 0:
-            # Segment head (`focus` unit): insert CompactionMessage right after focus ToolMessage
-            if compaction_msg is not None:
-                rebuilt[unit.unit_id] = (*messages, compaction_msg)
-            else:
-                rebuilt[unit.unit_id] = tuple(messages)
+            # Segment head (`focus` unit)；压缩消息在重建完成后统一插入
+            rebuilt[unit.unit_id] = tuple(messages)
             continue
 
         if messages and isinstance(messages[0], AssistantMessage):
@@ -455,6 +483,63 @@ def build_t1_patch_from_extraction(
             rebuilt[unit.unit_id] = tuple(messages)
         else:
             rebuilt[unit.unit_id] = tuple(messages)
+
+    # 自动保留孤儿媒体：被删除结果中携带、重建后不再被任何保留消息引用的媒体块（去重后随统一消息挂载）
+    if has_read_replacement or has_write_replacement:
+        existing_res_ids: set[str] = set()
+        for value in rebuilt.values():
+            if not value:
+                continue
+            for m in value:
+                for part in message_parts(m):
+                    rid = getattr(part, 'resource_id', None)
+                    if isinstance(part, _MEDIA_PART_TYPES) and rid:
+                        existing_res_ids.add(rid)
+                    elif isinstance(part, ToolResultPart):
+                        for item in part.output:
+                            item_rid = getattr(item, 'resource_id', None)
+                            if isinstance(item, _MEDIA_PART_TYPES) and item_rid:
+                                existing_res_ids.add(item_rid)
+        for unit in snapshot.units:
+            if len(unit.messages) > 1 and isinstance(unit.messages[1], ToolMessage):
+                for res in unit.messages[1].results:
+                    if res.tool_use_id in deleted_tool_use_ids:
+                        for item in res.output:
+                            res_id = getattr(item, 'resource_id', None)
+                            if (
+                                isinstance(item, _MEDIA_PART_TYPES)
+                                and res_id
+                                and res_id not in existing_res_ids
+                                and res_id not in seen_res_ids
+                            ):
+                                retained_media_parts.append(deepcopy(item))
+                                seen_res_ids.add(res_id)
+
+    compaction_msg: CompactionMessage | None = None
+    compaction_msg_id: str | None = None
+    if has_read_replacement or has_write_replacement:
+        compaction_body = build_t1_compaction_text(
+            extracted_content if has_read_replacement else '',
+            snapshot.file_net_diff_section if has_write_replacement else '',
+        )
+        if compaction_body.strip() or retained_media_parts:
+            seg_label = snapshot.segment_id or snapshot.problem.problem_id
+            compaction_msg_id = 'msg_' + uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f'{job_id}:t1_compaction:{snapshot.problem.problem_id}:{seg_label}',
+            ).hex
+            content_parts = []
+            if compaction_body.strip():
+                content_parts.append(TextPart(text=compaction_body.strip()))
+            content_parts.extend(retained_media_parts)
+            compaction_msg = CompactionMessage(
+                message_id=compaction_msg_id,
+                content=tuple(content_parts),
+            )
+            # 插入位置固定：目标段 focus 调用及配对结果之后
+            first_unit_id = snapshot.units[0].unit_id if snapshot.units else None
+            if first_unit_id is not None and rebuilt.get(first_unit_id) is not None:
+                rebuilt[first_unit_id] = (*rebuilt[first_unit_id], compaction_msg)
 
     changes = {
         key: value

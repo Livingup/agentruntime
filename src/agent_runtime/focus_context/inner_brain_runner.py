@@ -4,12 +4,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 import uuid
 
-from .draft_editor import DraftEditor
-from .inner_brain_binding import (
-    current_editor,
-    current_read_extraction_collector,
-)
-from .inner_brain_prompt import CONTEXT_READ_EXTRACTOR_PROMPT
+from .inner_brain_binding import current_read_extraction_collector
+from .inner_brain_prompt import CONTEXT_READ_EXTRACTOR_PROMPT, render_prompt_template
 from .inner_brain_tools import (
     COMPACTION_HELPER_TOOL_NAMES,
     INNER_BRAIN_TOOL_NAMES,
@@ -17,15 +13,18 @@ from .inner_brain_tools import (
 )
 from .models import FocusJob, Patch, Snapshot
 from .snapshot_builder import (
+    build_t1_available_resources_table,
     build_t1_patch_from_extraction,
-    render_snapshot,
-    render_t1_extractor_prompt,
+    build_t1_read_records_index,
+    collect_t1_available_resource_ids,
+    render_t1_extractor_instruction,
 )
 from .unit_slicer import arguments
 from agent_runtime.conversation_message.message.json_value import thaw_json
 from agent_runtime.conversation_message.message.models import (
     AgentDefinitionMessage,
     Conversation,
+    SystemMessage,
     TextPart,
     ToolMessage,
     ToolResultPart,
@@ -55,7 +54,10 @@ class _ReadExtractionSubmission:
 
 
 class _ReadExtractionCollector:
-    def __init__(self) -> None:
+    """校验 submit_read_extraction 提交；幻觉 resource_id 与 skip 非空参数按错误反馈要求修正。"""
+
+    def __init__(self, available_resource_ids: set[str] | frozenset[str] = frozenset()) -> None:
+        self.available_resource_ids = frozenset(available_resource_ids)
         self.submission: _ReadExtractionSubmission | None = None
 
     def submit_read_extraction(
@@ -63,7 +65,6 @@ class _ReadExtractionCollector:
         *,
         action: str,
         read_summary: str = '',
-        extracted_content: str = '',
         retained_resource_ids: list[str] | None = None,
         reason: str = '',
     ) -> dict[str, object]:
@@ -71,10 +72,24 @@ class _ReadExtractionCollector:
         if self.submission is not None:
             raise ValueError('submit_read_extraction has already been called')
         normalized_action = 'skip' if action == 'skip' else 'replace'
-        body = (read_summary or extracted_content or '').strip()
-        if normalized_action == 'replace' and not body:
-            raise ValueError('read_summary is required when action="replace"')
+        body = (read_summary or '').strip()
         res_ids = tuple(str(r).strip() for r in (retained_resource_ids or ()) if str(r).strip())
+        if normalized_action == 'replace':
+            if not body:
+                raise ValueError('read_summary is required when action="replace"')
+        else:
+            # 设计约束：skip 时 read_summary 必须为空字符串、retained_resource_ids 必须为空数组
+            if body:
+                raise ValueError('read_summary must be empty when action="skip"')
+            if res_ids:
+                raise ValueError('retained_resource_ids must be empty when action="skip"')
+        unknown = [rid for rid in res_ids if rid not in self.available_resource_ids]
+        if unknown:
+            raise ValueError(
+                'retained_resource_ids 中存在系统可用清单之外的 resource_id（不得编造 ID）：'
+                + ', '.join(unknown)
+                + '。请仅从可用资源清单中选取。'
+            )
         self.submission = _ReadExtractionSubmission(
             action=normalized_action,
             extracted_content=body if normalized_action == 'replace' else '',
@@ -128,8 +143,45 @@ class InnerBrainRunner:
 
     def _all_tool_ids(self) -> tuple[str, ...]:
         if self.tools is not None and hasattr(self.tools, 'list_tools'):
-            return tuple(sorted(item.tool_name for item in self.tools.list_tools()))
+            # 旁路顶层 tools 与主会话全集保持一致（含 public=False 的压缩辅助工具）；
+            # 否则 submit_read_extraction 的 schema 不会发给模型，权限列表也会被过滤为空。
+            return tuple(
+                sorted(
+                    item.tool_name
+                    for item in self.tools.list_tools(public_only=False, group_by=False)
+                )
+            )
         return tuple(sorted(COMPACTION_HELPER_TOOL_NAMES | INNER_BRAIN_TOOL_NAMES))
+
+    def _target_agent_name(self, job: FocusJob) -> str:
+        if self.runtime is None:
+            return job.agent_instance_id
+        try:
+            instance = self.runtime.get_agent_instance(job.agent_instance_id)
+        except Exception:
+            instance = None
+        if instance is None:
+            return job.agent_instance_id
+        return getattr(instance, 'agent_definition_id', None) or job.agent_instance_id
+
+    def _render_system_prompt(self, job: FocusJob, snapshot: Snapshot) -> str:
+        p = snapshot.problem
+        return render_prompt_template(
+            CONTEXT_READ_EXTRACTOR_PROMPT,
+            {
+                'target_agent_name': self._target_agent_name(job),
+                'target_instance_id': job.agent_instance_id,
+                'problem_id': p.problem_id,
+                'problem_title': p.title or '(无)',
+                'segment_id': snapshot.segment_id or p.problem_id,
+                'focus_tool_use_id': snapshot.focus_call_id or '(未知)',
+                'resolve_tool_use_id': snapshot.resolve_call_id or '(未知)',
+                'outcome': p.outcome or '(无)',
+                'conclusion': snapshot.conclusion or p.conclusion or '(无)',
+                'read_records_index': build_t1_read_records_index(snapshot),
+                'available_resources_table': build_t1_available_resources_table(snapshot),
+            },
+        )
 
     async def run(self, job: FocusJob, snapshot: Snapshot, resolved_model=None) -> Patch:
         # Deterministic fast path: if segment has no candidate read calls or HostedToolParts,
@@ -146,38 +198,40 @@ class InnerBrainRunner:
         for message in deepcopy(snapshot.prefix):
             conversation.append_message(message)
 
+        # 设计 6.3.1：旁路原样前缀之后，尾部追加边界 SystemMessage 与 context_read_extractor 定义
         conversation.append_message(
-            AgentDefinitionMessage(agent_definition_id='context_read_extractor')
-        )
-        conversation.append_message(
-            UserMessage(
+            SystemMessage(
                 content=[
                     TextPart(
                         text=(
-                            render_t1_extractor_prompt(snapshot)
-                            + '\n\n'
-                            + render_snapshot(snapshot)
+                            '上方是目标业务 Agent 的历史，仅供理解当前问题；'
+                            '你只负责绑定段的读噪声过滤，不执行业务任务。'
                         )
                     )
                 ]
             )
         )
+        conversation.append_message(
+            AgentDefinitionMessage(agent_definition_id='context_read_extractor')
+        )
+        conversation.append_message(
+            UserMessage(
+                content=[TextPart(text=render_t1_extractor_instruction(snapshot))]
+            )
+        )
 
-        editor = DraftEditor(snapshot, job.job_id)
-        collector = _ReadExtractionCollector()
-        editor_token = current_editor.set(editor)
+        collector = _ReadExtractionCollector(collect_t1_available_resource_ids(snapshot))
         collector_token = current_read_extraction_collector.set(collector)
         allowed_tools = T1_HELPER_TOOL_NAMES | INNER_BRAIN_TOOL_NAMES
         try:
             for request_round in range(1, 31):
-                editor.rounds = request_round
                 render_opts: dict[str, object] = {
                     'helper_agent_definitions': {
                         'context_read_extractor': {
                             'id': 'context_read_extractor',
                             'name': 'context_read_extractor',
                             'description': 'T1 问题段读结果提炼助手',
-                            'system_prompt': CONTEXT_READ_EXTRACTOR_PROMPT,
+                            'system_prompt': self._render_system_prompt(job, snapshot),
                             'allowed_tools': ('submit_read_extraction',),
                         }
                     }
@@ -216,7 +270,7 @@ class InnerBrainRunner:
                             raise ValueError(invalid[call.tool_use_id])
                         if call.name not in allowed_tools:
                             raise PermissionError('Only context_read_extractor tools are allowed')
-                        if collector.submission is not None or editor.committed is not None:
+                        if collector.submission is not None:
                             raise ValueError('Extraction already submitted')
                         result = await self.tools.execute_tool(
                             ToolExecuteRequest(
@@ -257,12 +311,7 @@ class InnerBrainRunner:
                         extracted_content=sub.extracted_content,
                         retained_resource_ids=sub.retained_resource_ids,
                     )
-                if editor.committed is not None:
-                    return editor.committed
-            try:
-                return editor.commit()
-            except ValueError as exc:
-                raise InnerBrainAborted(f'30-request limit: {exc}') from exc
+            # 30 轮未提交：按设计“读分支异常且源段有效”处理——保留读记录，仅应用冻结写压缩。
+            return build_t1_patch_from_extraction(snapshot, job.job_id, action='skip')
         finally:
             current_read_extraction_collector.reset(collector_token)
-            current_editor.reset(editor_token)

@@ -12,7 +12,7 @@ import asyncio
 import json
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from agent_runtime.tool.tool_execution_models import (
     BaseToolResult,
@@ -86,6 +86,17 @@ class McpCallToolRequest(ProblemScopedToolRequest):
     service_id: str = Field(min_length=1, description="MCP 服务唯一标识；必须与已配置或已注册的 MCP 服务 service_id 完全一致。")
     tool_name: str = Field(min_length=1, description="要执行的 MCP 工具名称；必须是 mcp_get_tool_detail 返回过的工具名。")
     arguments: str = Field(min_length=1, description="MCP 工具参数，必须是合法 JSON 对象字符串；字段结构必须符合 mcp_get_tool_detail 返回的 input_schema。")
+
+    @model_validator(mode="after")
+    def _validate_lacp_type_usage(self) -> "McpCallToolRequest":
+        is_lacp_send = self.service_id == "lacp" and self.tool_name == "lacp_send_message"
+        if self.type == "lacp_send_message" and not is_lacp_send:
+            raise ValueError(
+                '拦截执行：type=lacp_send_message 是 LACP 实际发信的专用枚举，'
+                '仅允许 service_id="lacp" 且 tool_name="lacp_send_message" 时使用；'
+                '其他 MCP 工具请按实际语义改用 read/write，不允许借专用值冒充沟通调用。'
+            )
+        return self
 
 
 # ══════════════════════════════════════════

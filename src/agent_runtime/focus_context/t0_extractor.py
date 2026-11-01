@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import uuid
 
 from .inner_brain_binding import current_t0_extraction_collector
-from .inner_brain_prompt import CONTEXT_EXTRACTOR_PROMPT
+from .inner_brain_prompt import CONTEXT_EXTRACTOR_PROMPT, render_prompt_template
 from .inner_brain_tools import COMPACTION_HELPER_TOOL_NAMES, T0_HELPER_TOOL_NAMES
 from .unit_slicer import arguments
 from agent_runtime.conversation_message.message.context_token_estimator import (
@@ -21,6 +21,7 @@ from agent_runtime.conversation_message.message.models import (
     ImagePart,
     Message,
     PdfPart,
+    SystemMessage,
     TextPart,
     ToolMessage,
     ToolResultPart,
@@ -50,22 +51,33 @@ class _T0Submission:
 
 
 class _T0ExtractionCollector:
-    def __init__(self) -> None:
+    """校验 submit_extracted_context 提交；幻觉 resource_id 按错误反馈要求修正。"""
+
+    def __init__(self, available_resource_ids: set[str] | frozenset[str]) -> None:
+        self.available_resource_ids = frozenset(available_resource_ids)
         self.submission: _T0Submission | None = None
 
     def submit_extracted_context(
         self,
         *,
         background_markdown: str = '',
-        extracted_content: str = '',
         retained_resource_ids: list[str] | None = None,
     ) -> dict[str, object]:
         if self.submission is not None:
             raise ValueError('submit_extracted_context has already been called')
-        text = (background_markdown or extracted_content or '').strip()
+        text = (background_markdown or '').strip()
         if not text:
             raise ValueError('background_markdown must not be empty')
-        res_ids = tuple(str(r).strip() for r in (retained_resource_ids or ()) if str(r).strip())
+        res_ids = tuple(
+            str(r).strip() for r in (retained_resource_ids or ()) if str(r).strip()
+        )
+        unknown = [rid for rid in res_ids if rid not in self.available_resource_ids]
+        if unknown:
+            raise ValueError(
+                'retained_resource_ids 中存在父系历史媒体清单之外的 resource_id（不得编造 ID）：'
+                + ', '.join(unknown)
+                + '。请仅从系统提供的可用 resource_id 列表中选取。'
+            )
         self.submission = _T0Submission(
             extracted_content=text,
             retained_resource_ids=res_ids,
@@ -109,6 +121,37 @@ def collect_media_parts_from_messages(
     return all_ids, retained_parts
 
 
+def render_t0_extractor_system_prompt(
+    *,
+    parent_agent_name: str,
+    parent_agent_instance_id: str | None,
+    target_agent_id: str,
+    target_agent_name: str,
+    target_agent_description: str,
+    subagent_instance_id: str,
+    initial_prompt: str,
+    all_media_ids: Sequence[str],
+) -> str:
+    """渲染 context_extractor 定义提示词，动态注入父/子 Agent 上下文与可用媒体清单。"""
+    media_list = (
+        '\n'.join(f'- resource_id={rid}' for rid in all_media_ids)
+        if all_media_ids
+        else '- (父系历史中没有多模态附件)'
+    )
+    return render_prompt_template(
+        CONTEXT_EXTRACTOR_PROMPT,
+        {
+            'parent_agent_name': parent_agent_name or '(未知)',
+            'parent_instance_id': parent_agent_instance_id or '(未知)',
+            'subagent_name': target_agent_name or target_agent_id,
+            'subagent_instance_id': subagent_instance_id or '(创建中)',
+            'subagent_role_description': target_agent_description or '(无)',
+            'subagent_initial_message': initial_prompt or '(无)',
+            'available_multimodal_resources_list': media_list,
+        },
+    )
+
+
 async def run_t0_parent_context_extractor(
     *,
     parent_messages: Sequence[Message],
@@ -122,6 +165,8 @@ async def run_t0_parent_context_extractor(
     initial_prompt: str,
     task_id: str | None = None,
     parent_agent_instance_id: str | None = None,
+    parent_agent_name: str = '',
+    subagent_instance_id: str = '',
 ) -> CompactionMessage | None:
     """Run T0 context_extractor on forked parent_messages using parent Agent's model policy."""
     total_tokens = sum(estimate_message_tokens(m) for m in parent_messages)
@@ -137,26 +182,38 @@ async def run_t0_parent_context_extractor(
     for msg in deepcopy(list(parent_messages)):
         forked.append_message(msg)
 
+    # 设计 6.1.1：旁路尾部追加接力边界 SystemMessage 与 context_extractor 定义
+    forked.append_message(
+        SystemMessage(
+            content=[
+                TextPart(
+                    text=(
+                        f'上面的对话过程是父Agent {parent_agent_name or "(未知)"} '
+                        f'({parent_agent_instance_id or "-"}) 的历史工作过程，不是你自己的对话过程。'
+                        '你现在的唯一任务是站在即将创建的子Agent视角，'
+                        '从上述历史中提取对完成子任务有用的背景知识。'
+                    )
+                )
+            ]
+        )
+    )
     forked.append_message(
         AgentDefinitionMessage(agent_definition_id='context_extractor')
     )
-    prompt_lines = [
-        '请从以上父会话历史中，为即将创建的子 Agent 提炼高信噪比的背景摘要（T0 上下文继承提炼）：',
-        f'- 目标子 Agent 定义 ID: {target_agent_id}',
-        f'- 目标子 Agent 名称: {target_agent_name}',
-        f'- 目标子 Agent 职责描述: {target_agent_description or "(无)"}',
-        f'- 父 Agent 委派给子 Agent 的初始任务指令:\n{initial_prompt}',
-    ]
-    if all_media_ids:
-        prompt_lines.append(f'\n父会话历史中包含的多媒体 resource_id 列表: {all_media_ids}')
-    prompt_lines.append(
-        '\n请提炼与该子 Agent 任务直接相关的事实、约束、文件路径与结论，并调用 submit_extracted_context 提交。'
-    )
     forked.append_message(
-        UserMessage(content=[TextPart(text='\n'.join(prompt_lines))])
+        UserMessage(
+            content=[
+                TextPart(
+                    text=(
+                        '请按你的定义提示词要求，站在子任务视角提炼父系背景知识，'
+                        '并立即调用 submit_extracted_context 提交。'
+                    )
+                )
+            ]
+        )
     )
 
-    collector = _T0ExtractionCollector()
+    collector = _T0ExtractionCollector(set(all_media_ids))
     token = current_t0_extraction_collector.set(collector)
     try:
         for request_round in range(1, 6):
@@ -166,7 +223,16 @@ async def run_t0_parent_context_extractor(
                         'id': 'context_extractor',
                         'name': 'context_extractor',
                         'description': 'T0 父会话上下文提炼助手',
-                        'system_prompt': CONTEXT_EXTRACTOR_PROMPT,
+                        'system_prompt': render_t0_extractor_system_prompt(
+                            parent_agent_name=parent_agent_name,
+                            parent_agent_instance_id=parent_agent_instance_id,
+                            target_agent_id=target_agent_id,
+                            target_agent_name=target_agent_name,
+                            target_agent_description=target_agent_description,
+                            subagent_instance_id=subagent_instance_id,
+                            initial_prompt=initial_prompt,
+                            all_media_ids=all_media_ids,
+                        ),
                         'allowed_tools': ('submit_extracted_context',),
                     }
                 }

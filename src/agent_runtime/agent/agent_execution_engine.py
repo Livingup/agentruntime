@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import platform
 import logging
@@ -73,6 +74,7 @@ from agent_runtime.conversation_message.message.models import (
     TextPartMeta,
     ToolResultPart,
     ToolUsePart,
+    HostedToolPart,
     Message,
     Part,
     ROLE_USER,
@@ -1919,14 +1921,6 @@ class AgentExecutionEngine:
                         normalization_result=norm_res,
                     )
                 accept_prompt_response(conversation, llm_response)
-                if False:
-                    norm_asst = normalize_assistant_message_for_enqueue(
-                        conversation.messages[-1],
-                        conversation.messages[:-1],
-                    )
-                    if norm_asst != conversation.messages[-1]:
-                        conversation.messages[-1] = norm_asst
-                        llm_response = replace(llm_response, assistant_message=norm_asst)
                 await self.refresh_conversation_statistics(conversation)
                 assistant_message = llm_response.assistant_message
                 self._record_execution_loop_step(
@@ -2330,6 +2324,11 @@ class AgentExecutionEngine:
                         assistant_message=assistant_message,
                     )
                 if loop_decision != "continue":
+                    if loop_decision == "pause" and self._strip_pause_task_round_messages(conversation, assistant_message_index):
+                        # 设计：pause_task 是纯循环控制，调用与结果仅记 Trace，不入 Conversation.messages。
+                        # Trace 已完整记录本轮 assistant 与工具结果；此处原子移除后刷新统计并落库。
+                        await self.refresh_conversation_statistics(conversation)
+                        await self._conversation_repository.save(conversation)
                     await self._apply_loop_decision(
                         loop_decision=loop_decision,
                         task_id=task.task_id,
@@ -4175,6 +4174,30 @@ class AgentExecutionEngine:
             source="agent_execution_engine",
             correlation_id=tool_call_id,
         )
+
+    def _strip_pause_task_round_messages(self, conversation, assistant_message_index) -> bool:
+        """设计：pause_task 是纯循环控制，其调用与结果仅记 Trace，不入 Conversation.messages。
+
+        仅当本轮 assistant 消息只包含 pause_task 调用（独占调用规则保证成立）时，移除该
+        assistant 消息（连同其直接文本/思考块）及紧随的聚合 ToolMessage；其他消息一律不动。
+        message_user(request_response) 等真实沟通产生的 pause 不满足条件，不会被移除。
+        """
+        messages = conversation.messages
+        if not isinstance(assistant_message_index, int) or not 0 <= assistant_message_index < len(messages):
+            return False
+        assistant = messages[assistant_message_index]
+        if not isinstance(assistant, AssistantMessage):
+            return False
+        tool_parts = [p for p in assistant.content if isinstance(p, (ToolUsePart, HostedToolPart))]
+        if not tool_parts:
+            return False
+        if not all(isinstance(p, ToolUsePart) and p.name == "pause_task" for p in tool_parts):
+            return False
+        end = assistant_message_index + 1
+        if end < len(messages) and isinstance(messages[end], ToolMessage):
+            end += 1
+        del messages[assistant_message_index:end]
+        return True
 
     async def _apply_loop_decision(
         self,

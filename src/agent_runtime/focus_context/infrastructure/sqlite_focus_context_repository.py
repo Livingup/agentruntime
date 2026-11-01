@@ -30,6 +30,15 @@ CREATE TABLE IF NOT EXISTS focus_patches (
     patch_id TEXT PRIMARY KEY, job_id TEXT NOT NULL UNIQUE REFERENCES focus_jobs(job_id),
     status TEXT NOT NULL DEFAULT 'ready', payload TEXT NOT NULL, result_hashes TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS focus_t2_edit_log (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    t2_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    request_round INTEGER NOT NULL,
+    tool_name TEXT NOT NULL,
+    arguments TEXT NOT NULL,
+    result TEXT NOT NULL
+);
 '''
 
 
@@ -134,6 +143,8 @@ class SqliteFocusContextRepository:
             'unit_hashes': snapshot.unit_hashes,
             'anchored_unit_ids': snapshot.anchored_unit_ids,
             'segment_id': snapshot.segment_id,
+            'focus_call_id': snapshot.focus_call_id,
+            'resolve_call_id': snapshot.resolve_call_id,
             'conclusion': snapshot.conclusion,
             'file_net_diff_section': snapshot.file_net_diff_section,
             'replaced_read_tool_use_ids': list(snapshot.replaced_read_tool_use_ids),
@@ -171,6 +182,8 @@ class SqliteFocusContextRepository:
             tuple(data['anchored_unit_ids']),
             data['prompt_version'],
             segment_id=data.get('segment_id', ''),
+            focus_call_id=data.get('focus_call_id', ''),
+            resolve_call_id=data.get('resolve_call_id', ''),
             conclusion=data.get('conclusion'),
             file_net_diff_section=data.get('file_net_diff_section', ''),
             replaced_read_tool_use_ids=tuple(data.get('replaced_read_tool_use_ids', ())),
@@ -183,6 +196,41 @@ class SqliteFocusContextRepository:
         with self._lock, self._conn:
             self._conn.execute('INSERT INTO focus_edit_log(job_id,attempt,request_round,tool_name,arguments,result) VALUES(?,?,?,?,?,?)',
                 (job.job_id, job.attempt, request_round, tool_name, json.dumps(arguments, ensure_ascii=False, default=str), json.dumps(result, ensure_ascii=False, default=str)))
+
+    def append_t2_edit_log(
+        self,
+        *,
+        t2_id: str,
+        conversation_id: str,
+        request_round: int,
+        tool_name: str,
+        tool_arguments: Any,
+        result: Any,
+    ) -> None:
+        """T2 context_compactor 逐轮编辑审计（设计：编辑请求与来源映射留 Trace）。"""
+        with self._lock, self._conn:
+            self._conn.execute(
+                'INSERT INTO focus_t2_edit_log(t2_id,conversation_id,request_round,tool_name,arguments,result) VALUES(?,?,?,?,?,?)',
+                (t2_id, conversation_id, request_round, tool_name,
+                 json.dumps(tool_arguments, ensure_ascii=False, default=str),
+                 json.dumps(result, ensure_ascii=False, default=str)),
+            )
+
+    def list_t2_edit_log(self, t2_id: str | None = None, conversation_id: str | None = None) -> list[dict]:
+        with self._lock:
+            query = 'SELECT * FROM focus_t2_edit_log'
+            conditions: list[str] = []
+            params: list[Any] = []
+            if t2_id is not None:
+                conditions.append('t2_id=?')
+                params.append(t2_id)
+            if conversation_id is not None:
+                conditions.append('conversation_id=?')
+                params.append(conversation_id)
+            if conditions:
+                query += ' WHERE ' + ' AND '.join(conditions)
+            query += ' ORDER BY seq'
+            return [dict(row) for row in self._conn.execute(query, tuple(params))]
 
     def save_patch(self, patch: Patch) -> None:
         with self._lock, self._conn:

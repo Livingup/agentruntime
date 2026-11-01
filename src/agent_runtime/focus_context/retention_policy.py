@@ -113,13 +113,12 @@ def _parse_input_dict(value: Any) -> dict[str, Any]:
 
 
 def is_lacp_send_message_call(tool_name: str, inputs: Any) -> bool:
+    """LACP 实际发信的权威判定：仅按 service_id+tool_name（或原生 LACP 工具名），不按 type 字段猜测。"""
     if tool_name == 'mcp__lacp__lacp_send_message':
         return True
     if tool_name == 'mcp_call_tool':
         params = _parse_input_dict(inputs)
         if params.get('service_id') == 'lacp' and params.get('tool_name') == 'lacp_send_message':
-            return True
-        if params.get('type') == 'lacp_send_message':
             return True
     return False
 
@@ -143,7 +142,8 @@ def resolve_tool_call_type(tool_name: str, inputs: Any) -> str | None:
         declared = params.get('type')
         if declared in {'read', 'write'}:
             return str(declared)
-        return 'read'
+        # 非法/缺失默认按 read 归类；非 LACP 误填 lacp_send_message 属无效声明（执行层拒绝），不猜测其性质
+        return 'read' if declared != 'lacp_send_message' else None
     if tool_name in {'terminal_execute_command', 'terminal_write_input'}:
         declared = params.get('type')
         if declared in {'read', 'write'}:
@@ -220,8 +220,11 @@ def normalize_assistant_message_for_enqueue(
                     if params.get('type') != 'lacp_send_message':
                         params['type'] = 'lacp_send_message'
                         part_modified = True
+                elif params.get('type') == 'lacp_send_message':
+                    # 非 LACP 工具误用专用枚举：保留原值交由执行层拒绝并要求改为 read/write，不静默猜测性质
+                    pass
                 elif params.get('type') not in {'read', 'write'}:
-                    params['type'] = 'write' if params.get('type') == 'lacp_send_message' else 'read'
+                    params['type'] = 'read'
                     part_modified = True
             elif part.name in {'terminal_execute_command', 'terminal_write_input'}:
                 if params.get('type') not in {'read', 'write'}:

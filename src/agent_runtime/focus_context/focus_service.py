@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import asdict, replace
+import json
 import logging
 import re
 import uuid
@@ -62,6 +63,45 @@ def new_problem_id() -> str:
 
 def new_segment_id() -> str:
     return 'seg_' + uuid.uuid4().hex[:12]
+
+
+def _shelved_pool_summary(shelved_problems: dict) -> str:
+    """resolve 结果附带的挂起问题池摘要，作为模型的下一轮工作记忆。"""
+    items = [
+        {
+            'problem_id': str(pid),
+            'title': str((rec or {}).get('title') or ''),
+            'last_conclusion': str((rec or {}).get('last_conclusion') or ''),
+        }
+        for pid, rec in shelved_problems.items()
+    ]
+    return json.dumps(items, ensure_ascii=False)
+
+
+def context_usage_tokens(conversation) -> int | None:
+    """最近一次 LLM 请求返回的真实 usage（与前端上下文窗口显示一致）。
+
+    返回 `last_context_usage.context_window_used_tokens`，并叠加 usage 记录点
+    （recorded_message_count）之后新增消息的本地估算；无可用 usage 时返回 None。
+    真实 usage 含系统提示、工具 Schema 与协议渲染开销，本地估算器覆盖不到这些部分。
+    """
+    usage = getattr(getattr(conversation, 'state', None), 'last_context_usage', None)
+    if not isinstance(usage, dict):
+        return None
+    used = usage.get('context_window_used_tokens')
+    if not isinstance(used, int) or used <= 0:
+        token_usage = usage.get('token_usage') or {}
+        if isinstance(token_usage, dict):
+            input_tokens = token_usage.get('input_tokens')
+            if isinstance(input_tokens, int) and input_tokens > 0:
+                used = input_tokens + int(token_usage.get('output_tokens') or 0)
+    if not isinstance(used, int) or used <= 0:
+        return None
+    recorded = usage.get('recorded_message_count')
+    messages = getattr(conversation, 'messages', ())
+    if isinstance(recorded, int) and 0 <= recorded < len(messages):
+        used += sum(estimate_message_tokens(m) for m in messages[recorded:])
+    return used
 
 
 def reconcile_state(conversation) -> FocusState:
@@ -251,12 +291,17 @@ class FocusContextService:
                 open_problems = [p for p in state.problems if p.state == 'open']
                 if state.current_problem_id is not None or open_problems:
                     active_pid = state.current_problem_id or open_problems[0].problem_id
+                    active_prob = by_id.get(active_pid)
+                    active_title = active_prob.title if active_prob is not None else ''
                     return build_tool_error_result(
                         error_code='FOCUS_ALREADY_OPEN',
-                        error_message=f'当前焦点问题 {active_pid} 尚未结束，禁止重复调用 focus。请先调用 resolve 挂起或关闭当前问题。',
+                        error_message=(
+                            f"拦截执行：当前正在推进问题 '{active_pid}'（{active_title}）。"
+                            f"如需切换到其他问题或开启前置问题，请先单独调用 "
+                            f"resolve(problem_id='{active_pid}', outcome='shelved', conclusion=...) "
+                            f"将当前问题段闭合挂起后，再调用 focus。"
+                        ),
                     )
-                for _unused_parent in ():
-                    pass
                 if request.problem_id:
                     # Resume a shelved problem
                     p = by_id.get(request.problem_id)
@@ -431,7 +476,12 @@ class FocusContextService:
                     segments=updated_segments,
                     session_version=state.session_version + 1,
                 )
-                text = f'{p.problem_id} 已结束'
+                # 设计：resolve 返回轻量确认和 shelved_problems 作为工作记忆，不重复回显结论
+                shelved_json = _shelved_pool_summary(new_shelved) if new_shelved else '[]'
+                text = (
+                    f'{p.problem_id} 已结束（outcome={request.outcome}）。'
+                    f'当前挂起未完结问题池：{shelved_json}'
+                )
             conversation.state.focus_state = state.to_dict()
             return BaseToolResult(output=text)
         except Exception as exc:
@@ -450,7 +500,10 @@ class FocusContextService:
         solo_str = '、'.join(dict.fromkeys(solo_calls))
         return build_tool_error_result(
             error_code='ValidationError',
-            error_message=f"本地工具调用协议校验不通过：工具 '{solo_str}' 必须独占单次响应单独调用，禁止与其它工具并发调用。",
+            error_message=(
+                f"拦截执行：生命周期工具 '{solo_str}' 必须单独调用，"
+                f"严禁与其他工具在同一轮回复中并发调用。请单独调用该工具。"
+            ),
         )
 
     def validate_problem_reference(self, conversation, tool_use) -> BaseToolResult | None:
@@ -464,11 +517,14 @@ class FocusContextService:
         state = FocusState.from_dict(conversation.state.focus_state)
         by_id = {p.problem_id: p for p in state.problems}
         open_ids = [p.problem_id for p in state.problems if p.state == 'open']
-        hint = (
-            f"当前进行中的问题：{'、'.join(open_ids)}。"
-            if open_ids
-            else '当前没有进行中的问题，请先用 focus 声明或恢复问题。'
-        )
+        shelved_json = _shelved_pool_summary(state.shelved_problems) if state.shelved_problems else '[]'
+        if open_ids:
+            hint = f"当前进行中的问题：{'、'.join(open_ids)}。"
+        else:
+            hint = (
+                '当前没有进行中的问题。请先单独调用 focus(title=..., problem_id=null) 开启新问题，'
+                f'或调用 focus(title=null, problem_id=...) 恢复已挂起问题。当前挂起未完结问题池：{shelved_json}。'
+            )
         problem = by_id.get(problem_id) if isinstance(problem_id, str) else None
         if problem is None:
             reason = f'problem_id={problem_id!r} 不存在。'
@@ -477,12 +533,18 @@ class FocusContextService:
         elif problem.state != 'open':
             reason = f'problem_id={problem_id!r} 已结束，不能再用于工具调用。'
         elif state.current_problem_id and problem_id != state.current_problem_id and len(open_ids) == 1:
-            reason = f'problem_id={problem_id!r} 不是当前活动焦点问题 ({state.current_problem_id})。'
+            current_prob = by_id.get(state.current_problem_id)
+            current_title = current_prob.title if current_prob is not None else ''
+            reason = (
+                f"你传入的 problem_id={problem_id!r} 与当前正在聚焦的问题 "
+                f"'{state.current_problem_id}'（{current_title}）不一致。"
+                f"请传入当前聚焦的 '{state.current_problem_id}'。"
+            )
         else:
             return None
         return build_tool_error_result(
             error_code='ValidationError',
-            error_message=f"本地工具 '{tool_use.name}' 参数校验不通过，未执行：{reason}{hint}",
+            error_message=f"拦截执行：本地工具 '{tool_use.name}' 参数校验不通过，未执行：{reason}{hint}",
         )
 
     def check_and_append_active_segment_bloat_reminder(self, conversation) -> bool:
@@ -531,7 +593,9 @@ class FocusContextService:
                         if isinstance(res, ToolResultPart) and res.tool_use_id in read_tuids:
                             read_tokens += _estimate_part_tokens(res)
 
-        total_tokens = sum(estimate_message_tokens(m) for m in conversation.messages)
+        total_tokens = context_usage_tokens(conversation)
+        if total_tokens is None:
+            total_tokens = sum(estimate_message_tokens(m) for m in conversation.messages)
         should_remind = (
             read_tokens >= ACTIVE_SEGMENT_READ_BLOAT_TOKENS
             or (
@@ -689,10 +753,17 @@ class FocusContextService:
         high_water_tokens: int = DEFAULT_T2_HIGH_WATER_TOKENS,
         target_budget_tokens: int = DEFAULT_T2_TARGET_BUDGET_TOKENS,
     ) -> bool:
-        """Synchronize pending T1 jobs and run synchronous T2 context_compactor if still >= high_water_tokens."""
+        """T2 水位以最近一次 LLM 请求返回的真实 usage 判定（与前端上下文窗口显示一致）。
+
+        本地估算器只覆盖消息本体、不含系统提示/工具 Schema/协议渲染开销；真实 usage 缺失时
+        才退回本地估算，并用进入时的「真实-估算」差值校准 T1 落地后的复核，避免误触发。
+        """
         await self.apply_ready_patches(conversation, ctx, allow_last_assistant=True)
-        total_tokens = sum(estimate_message_tokens(m) for m in conversation.messages)
-        if total_tokens < high_water_tokens:
+        local_tokens = sum(estimate_message_tokens(m) for m in conversation.messages)
+        usage_tokens = context_usage_tokens(conversation)
+        overhead = max(0, usage_tokens - local_tokens) if usage_tokens is not None else 0
+        current_tokens = usage_tokens if usage_tokens is not None else local_tokens
+        if current_tokens < high_water_tokens:
             return False
 
         # Wait for all pending/running T1 jobs of this conversation to complete and apply them first
@@ -703,25 +774,59 @@ class FocusContextService:
                 await self.scheduler.wait_for_conversation_jobs(conversation.id)
         await self.apply_ready_patches(conversation, ctx, allow_last_assistant=True)
 
-        total_tokens = sum(estimate_message_tokens(m) for m in conversation.messages)
-        if total_tokens < high_water_tokens:
+        # T1 落地后复核：usage 已过期（反映压缩前上下文），用「本地消息估算 + 已校准开销」投影当前水位
+        projected_tokens = sum(estimate_message_tokens(m) for m in conversation.messages) + overhead
+        if projected_tokens < high_water_tokens:
             return True
 
         if self.t2_runner is None:
             return False
 
-        new_messages, new_state, _ = await self.t2_runner.run(
-            conversation,
-            resolved_model=resolved_model,
-            target_budget_tokens=target_budget_tokens,
-            task_id=ctx.metadata.get('task_id'),
-            agent_instance_id=ctx.metadata.get('agent_instance_id'),
+        current_state = FocusState.from_dict(conversation.state.focus_state)
+        await self.publish(
+            ctx,
+            conversation.id,
+            current_state.current_problem_id or 't2_global',
+            current_state.session_version,
+            'compaction_started',
         )
+        try:
+            new_messages, new_state, _ = await self.t2_runner.run(
+                conversation,
+                resolved_model=resolved_model,
+                target_budget_tokens=target_budget_tokens,
+                task_id=ctx.metadata.get('task_id'),
+                agent_instance_id=ctx.metadata.get('agent_instance_id'),
+                communication_context=ctx,
+            )
+        except Exception:
+            await self.publish(
+                ctx,
+                conversation.id,
+                current_state.current_problem_id or 't2_global',
+                current_state.session_version,
+                'compaction_failed',
+            )
+            raise
         if new_messages != list(conversation.messages) or new_state != FocusState.from_dict(conversation.state.focus_state):
             old_messages, old_conversation_state = conversation.messages, deepcopy(conversation.state)
             updated_state = replace(new_state, session_version=new_state.session_version + 1)
             conversation.messages = new_messages
             conversation.state.focus_state = updated_state.to_dict()
+            # T2 已替换消息列表，旧 usage 与新列表不再对应；不刷新会在业务请求失败重试时
+            # 把压缩差值误算成渲染开销，导致水位复核再次误触发 T2。
+            projected_used = sum(estimate_message_tokens(m) for m in new_messages) + overhead
+            previous_usage = old_conversation_state.last_context_usage or {}
+            conversation.state.last_context_usage = {
+                'token_usage': {'total_tokens': int(projected_used)},
+                'context_window_used_tokens': int(projected_used),
+                'context_window_max': previous_usage.get('context_window_max'),
+                'provider_id': previous_usage.get('provider_id'),
+                'binding_id': previous_usage.get('binding_id'),
+                'model_id': previous_usage.get('model_id'),
+                'model_alias': previous_usage.get('model_alias'),
+                'recorded_message_count': len(new_messages),
+            }
             try:
                 if self.statistics_refresher is not None:
                     await self.statistics_refresher(conversation)
@@ -780,6 +885,19 @@ class FocusContextService:
             item = asdict(p)
             for key in ('focus_message_id', 'resolve_message_id'):
                 item.pop(key, None)
+            resolved_segments = [
+                segment
+                for segment in state.segments
+                if segment.problem_id == p.problem_id and segment.resolve_message_id and segment.conclusion
+            ]
+            item['conclusion_history'] = [
+                {
+                    'segment_id': segment.segment_id,
+                    'outcome': segment.outcome,
+                    'conclusion': segment.conclusion,
+                }
+                for segment in reversed(resolved_segments[:-1])
+            ]
             job = jobs.get(p.problem_id)
             if job and p.compaction != 'applied':
                 item['compaction'] = {

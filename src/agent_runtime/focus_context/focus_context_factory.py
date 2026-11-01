@@ -23,6 +23,8 @@ def create_focus_context_service(
         local_tool_gateway=local_tool_gateway,
         llm_registry_gateway=llm_registry_gateway,
         runtime_gateway=runtime_gateway,
+        repository=repository,
+        event_publisher=event_publisher,
     )
     service = FocusContextService(
         repository=repository,

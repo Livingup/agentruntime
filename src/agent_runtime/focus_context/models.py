@@ -130,6 +130,8 @@ class Snapshot:
     anchored_unit_ids: tuple[str, ...] = ()
     prompt_version: str = ''
     segment_id: str = ''
+    focus_call_id: str = ''
+    resolve_call_id: str = ''
     conclusion: str | None = None
     file_net_diff_section: str = ''
     replaced_read_tool_use_ids: tuple[str, ...] = ()

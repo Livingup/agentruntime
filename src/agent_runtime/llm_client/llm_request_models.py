@@ -61,6 +61,9 @@ class LlmPromptRequest:
     # 可选运行时通信上下文。LLM 请求服务在关键节点通过该上下文发布实时事件。
     communication_context: RuntimeCommunicationContext | None = None
 
+    # 可选用途标识，随 llm.request.* / llm.response.* 事件下发，供前端区分压缩等特殊调用。
+    purpose: str | None = None
+
     llm_call_id: str | None = None
 
     candidate_index: int = 0

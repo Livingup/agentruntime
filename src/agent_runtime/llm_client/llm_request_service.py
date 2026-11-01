@@ -294,6 +294,7 @@ class LlmRequestService:
                     attempt_count=attempt_count,
                     tool_count=len(client_tools),
                     api_key_count=len(api_keys),
+                    purpose=request.purpose,
                 )
                 await self._event_publisher.publish(
                     request.communication_context,
@@ -345,6 +346,7 @@ class LlmRequestService:
                 attempt_count=attempt_count,
                 tool_count=len(client_tools),
                 api_key_count=len(api_keys),
+                purpose=request.purpose,
             )
             await self._event_publisher.publish(
                 request.communication_context,
@@ -378,6 +380,7 @@ class LlmRequestService:
                         attempt_count=attempt_count,
                         tool_count=len(client_tools),
                         api_key_count=len(api_keys),
+                        purpose=request.purpose,
                     )
                     await self._event_publisher.publish(
                         request.communication_context,
@@ -801,8 +804,9 @@ def _build_request_attempt_payload(
     attempt_count: int,
     tool_count: int,
     api_key_count: int,
+    purpose: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "llm_call_id": llm_call_id,
         "llm_request_id": llm_request_id,
         "candidate_index": candidate_index,
@@ -818,6 +822,9 @@ def _build_request_attempt_payload(
         "tool_count": tool_count,
         "api_key_count": api_key_count,
     }
+    if purpose:
+        payload["purpose"] = purpose
+    return payload
 
 
 def _build_retry_target_payload(
