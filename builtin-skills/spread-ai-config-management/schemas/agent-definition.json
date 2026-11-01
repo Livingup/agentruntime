@@ -1,0 +1,114 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AgentDefinitionPayload",
+  "description": "Agent 静态定义 Payload 结构规范",
+  "type": "object",
+  "required": [
+    "agent_id",
+    "name",
+    "description",
+    "system_prompt",
+    "default_llm_policy_group_id"
+  ],
+  "properties": {
+    "agent_id": {
+      "type": "string",
+      "description": "Agent 唯一标识符，建议仅包含英文字母、数字、下划线或连字符"
+    },
+    "name": {
+      "type": "string",
+      "description": "Agent 中文或展示名称"
+    },
+    "description": {
+      "type": "string",
+      "description": "Agent 职责与触发时机描述，供任务派发或子 Agent 调度理解"
+    },
+    "group": {
+      "type": "string",
+      "default": "default",
+      "description": "Agent 分组（例如 super, coding, assistant, computer-use, default）"
+    },
+    "system_prompt": {
+      "type": "array",
+      "description": "系统提示词模板引用有序列表。严格使用模板引用对象，禁止在定义中硬编码提示词文本快照",
+      "items": {
+        "type": "object",
+        "required": ["template_id"],
+        "properties": {
+          "template_id": {
+            "type": "string",
+            "description": "被引用的 Prompt snippet / 模板 ID"
+          }
+        }
+      }
+    },
+    "tool_ids": {
+      "type": "array",
+      "description": "绑定的系统内置工具 ID 列表。必须通过 manage-config.mjs tool list 验证工具是否存在",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "mcp_tools": {
+      "type": "array",
+      "description": "挂载的 MCP 服务工具绑定列表",
+      "items": {
+        "type": "object",
+        "required": ["service_id", "tool_ids"],
+        "properties": {
+          "service_id": {
+            "type": "string",
+            "description": "MCP 服务唯一 ID，可通过 manage-config.mjs mcp list 检索"
+          },
+          "tool_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "该服务下启用的工具名称列表"
+          }
+        }
+      },
+      "default": []
+    },
+    "skill_ids": {
+      "type": "array",
+      "description": "挂载的 Skill ID 列表。可通过 manage-config.mjs skill list 检索系统已识别的技能",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "available_sub_agent_ids": {
+      "type": "array",
+      "description": "允许创建或调度的子 Agent ID 列表，留空表示不限制或无专用子 Agent",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "default_llm_policy_group_id": {
+      "type": "string",
+      "description": "默认使用的 LLM 执行策略组 ID。必须通过 manage-config.mjs llm-policy list 验证"
+    },
+    "allowed_llm_policy_group_ids": {
+      "type": "array",
+      "description": "可选的模型策略组白名单，留空表示允许使用所有已启用的策略组",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "builtin_background_agent": {
+      "type": "boolean",
+      "default": false,
+      "description": "是否为后台系统内置 Agent（通常为 false）"
+    },
+    "disabled": {
+      "type": "boolean",
+      "default": false,
+      "description": "是否停用该 Agent"
+    }
+  }
+}

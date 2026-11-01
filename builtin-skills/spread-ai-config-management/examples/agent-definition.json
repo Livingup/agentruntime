@@ -1,0 +1,49 @@
+{
+  "agent_id": "housekeeper",
+  "name": "系统管家",
+  "description": "Spread AI 系统管理与运维排错管家，负责 Agent 定义、提示词模板、模型策略等配置管理，以及应用报错与运行日志排查分析",
+  "group": "super",
+  "system_prompt": [
+    {
+      "template_id": "General-purpose self-learning agent"
+    },
+    {
+      "template_id": "Spread-ai-system-management"
+    }
+  ],
+  "tool_ids": [
+    "message_user",
+    "end_task",
+    "fail_task",
+    "pause_task",
+    "directory_explore",
+    "file_create",
+    "file_modify",
+    "file_read",
+    "file_read_line_slice",
+    "text_search",
+    "terminal_create",
+    "terminal_execute_command",
+    "terminal_list",
+    "terminal_read_output",
+    "terminal_write_input"
+  ],
+  "mcp_tools": [
+    {
+      "service_id": "codebase-rag",
+      "tool_ids": [
+        "codebase_search",
+        "list_projects",
+        "get_file_knowledge"
+      ]
+    }
+  ],
+  "skill_ids": [
+    "spread-ai-config-management"
+  ],
+  "available_sub_agent_ids": [],
+  "default_llm_policy_group_id": "gpt-6-astra",
+  "allowed_llm_policy_group_ids": [],
+  "builtin_background_agent": false,
+  "disabled": false
+}
