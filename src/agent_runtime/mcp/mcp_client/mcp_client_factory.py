@@ -50,17 +50,13 @@ class McpClientFactory:
         if ConfigRegistry.instance().cloud_user_config_database.is_postgresql_enabled:
             from agent_runtime.cloud_user_config.postgres_store import PostgresUserConfigStore
             from agent_runtime.mcp.mcp_client.infrastructure.postgres_mcp_service_repository import (
-                PostgresStreamableHttpMcpServiceRepository,
-                TransportRoutingMcpServiceRepository,
+                PostgresMcpServiceRepository,
             )
 
             store = PostgresUserConfigStore(
                 lambda: ConfigRegistry.instance().cloud_user_config_database,
             )
-            repository = TransportRoutingMcpServiceRepository(
-                local_repository=local_repository,
-                shared_repository=PostgresStreamableHttpMcpServiceRepository(lambda: store),
-            )
+            repository = PostgresMcpServiceRepository(lambda: store)
         else:
             repository = local_repository
 

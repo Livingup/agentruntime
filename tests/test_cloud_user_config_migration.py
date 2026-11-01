@@ -51,6 +51,7 @@ from agent_runtime.llm_model_registry.llm_provider_definition import (
     LlmProviderModelBinding,
 )
 from agent_runtime.mcp.mcp_client.infrastructure.postgres_mcp_service_repository import (
+    PostgresMcpServiceRepository,
     PostgresStreamableHttpMcpServiceRepository,
     TransportRoutingMcpServiceRepository,
 )
@@ -174,11 +175,12 @@ def test_migrate_local_user_global_config_to_postgresql_copies_approved_domains(
         ConfigRegistry.reset()
 
     assert summary.failed_total == 0
-    assert summary.imported_total == 14
+    assert summary.failed_total == 0
+    assert summary.imported_total == 15
     assert summary.skipped_total == 0
     assert second_summary.failed_total == 0
     assert second_summary.imported_total == 0
-    assert second_summary.skipped_total == 14
+    assert second_summary.skipped_total == 15
 
     store = _FakePostgresUserConfigStore.last_instance
     assert store is not None
@@ -221,10 +223,12 @@ def test_migrate_local_user_global_config_to_postgresql_copies_approved_domains(
         "transcript_snapshot:RequirementConstraintWorker",
     ) not in items
 
-    mcp_payload = items[("mcp.streamable_http_service_definition", "remote-search")]
+    mcp_payload = items[("mcp.service_definition", "remote-search")]
     assert mcp_payload["transport"]["type"] == "streamable-http"
     assert mcp_payload["transport"]["url"] == "https://mcp.example.test/search"
-    assert ("mcp.streamable_http_service_definition", "local-files") not in items
+    local_mcp_payload = items[("mcp.service_definition", "local-files")]
+    assert local_mcp_payload["transport"]["type"] == "stdio"
+    assert local_mcp_payload["transport"]["command"] == "local-mcp" 
 
     lacp_payload = items[("lacp.registry_service_settings", "default")]
     assert lacp_payload["enabled"] is True
@@ -445,17 +449,12 @@ def test_cloud_enabled_shared_domain_repositories_use_postgresql_authority(
             data_root / "context-compression" / "context_compression_worker_prompts.db"
         ).exists()
 
-        local_mcp_repository = YamlMcpServiceRepository(lambda: str(data_root / "mcp-servers"))
         shared_store = _FakePostgresUserConfigStore(
             lambda: ConfigRegistry.instance().cloud_user_config_database,
         )
-        shared_mcp_repository = PostgresStreamableHttpMcpServiceRepository(lambda: shared_store)
-        routing_repository = TransportRoutingMcpServiceRepository(
-            local_repository=local_mcp_repository,
-            shared_repository=shared_mcp_repository,
-        )
+        shared_mcp_repository = PostgresMcpServiceRepository(lambda: shared_store)
 
-        routing_repository.save(
+        shared_mcp_repository.save(
             McpServiceDefinition(
                 service_id="local-files",
                 name="Local Files",
@@ -463,7 +462,7 @@ def test_cloud_enabled_shared_domain_repositories_use_postgresql_authority(
                 transport=StdioTransportConfig(command="local-mcp", args=["serve"]),
             )
         )
-        routing_repository.save(
+        shared_mcp_repository.save(
             McpServiceDefinition(
                 service_id="remote-search",
                 name="Remote Search",
@@ -475,16 +474,20 @@ def test_cloud_enabled_shared_domain_repositories_use_postgresql_authority(
             )
         )
 
-        assert (data_root / "mcp-servers" / "local-files.yaml").exists()
+        assert not (data_root / "mcp-servers" / "local-files.yaml").exists()
         assert not (data_root / "mcp-servers" / "remote-search.yaml").exists()
-        assert routing_repository.find_by_id("local-files").transport_type == "stdio"
-        assert routing_repository.find_by_id("remote-search").transport_type == "streamable-http"
+        assert shared_mcp_repository.find_by_id("local-files").transport_type == "stdio"
+        assert shared_mcp_repository.find_by_id("remote-search").transport_type == "streamable-http"
         assert _FakePostgresUserConfigStore.items[(
-            "mcp.streamable_http_service_definition",
+            "mcp.service_definition",
             "remote-search",
         )]["transport"]["url"] == "https://mcp.example.test/search"
-        assert routing_repository.delete("remote-search") is True
-        assert ("mcp.streamable_http_service_definition", "remote-search") not in _FakePostgresUserConfigStore.items
+        assert _FakePostgresUserConfigStore.items[(
+            "mcp.service_definition",
+            "local-files",
+        )]["transport"]["command"] == "local-mcp"
+        assert shared_mcp_repository.delete("remote-search") is True
+        assert ("mcp.service_definition", "remote-search") not in _FakePostgresUserConfigStore.items
     finally:
         ConfigRegistry.reset()
 

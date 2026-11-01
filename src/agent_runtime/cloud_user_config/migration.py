@@ -41,6 +41,7 @@ from agent_runtime.llm_model_registry.llm_execution_policy import LlmExecutionPo
 from agent_runtime.llm_model_registry.llm_model_metadata import LlmModelMetadata
 from agent_runtime.llm_model_registry.llm_provider_definition import LlmProviderDefinition
 from agent_runtime.mcp.mcp_client.infrastructure.postgres_mcp_service_repository import (
+    PostgresMcpServiceRepository,
     PostgresStreamableHttpMcpServiceRepository,
 )
 from agent_runtime.mcp.mcp_client.infrastructure.yaml_mcp_service_repository import (
@@ -459,16 +460,12 @@ def _migrate_mcp_streamable_http_services(
     source = YamlMcpServiceRepository(
         lambda: ConfigRegistry.instance().mcp_client.config_dir,
     )
-    target = PostgresStreamableHttpMcpServiceRepository(lambda: store)
+    target = PostgresMcpServiceRepository(lambda: store)
     _migrate_collection(
-        domain="mcp.streamable_http_services",
+        domain="mcp.services",
         stats=summary.mcp_streamable_http_services,
         errors=summary.errors,
-        items=lambda: [
-            item
-            for item in source.find_all()
-            if item.transport_type == "streamable-http"
-        ],
+        items=lambda: source.find_all(),
         item_id=lambda item: item.service_id,
         exists=target.contains,
         save=target.save,
