@@ -64,7 +64,9 @@ class MessageUserRequest(ProblemScopedToolRequest):
             "发送给用户的 HTML fragment 正文。"
             "notify 时交代要同步的进度/发现/状态；"
             "request_response 时清晰说明你需要用户做什么（提问、请求审核、请求确认、求助等）。"
-            "内容必须符合 text_format=html 的 HTML fragment 技术规范，必须传入未转义的原生 HTML 片段（直接使用原生的 <tag> 标签，严禁转义为 &lt;tag&gt; 实体），不要写 Markdown。"
+            "内容必须符合 text_format=html 的 HTML fragment 技术规范，排版结构必须传入未转义的原生 HTML 标签（直接使用原生的 <tag> 标签，严禁转义为 &lt;tag&gt; 实体，否则前端只会显示 HTML 源码文本），不要写 Markdown。"
+            "动态转义作用域：仅在正文中嵌入外部不可信动态文本（用户原话、命令输出、报错信息、接口数据）时对该动态文本做字符实体转义，严禁将自身的结构标签转义为实体。"
+            "正例：<h2>标题</h2><p>原始输出: &lt;err&gt;</p>；反例：&lt;h2&gt;标题&lt;/h2&gt;（错误！会导致前端将标签直接作为纯文本源码显示）。"
             "结构化内容优先使用表格表达对比、范围、状态、计划或结果；"
             "段落列表建议按“无符号标题/段落 → 圆点主项 → 短横线细节”表达，最多不超过三级，不必强行凑满三级。"
         ),
@@ -80,7 +82,7 @@ class MessageUserRequest(ProblemScopedToolRequest):
             "静态 SVG/MathML 仅用于展示：禁止 SVG script、foreignObject、animate、set 等脚本、动画或交互标签，禁止外部资源引用或可执行内容；SVG 可使用 viewBox、width、height、fill、stroke 等几何和展示属性。"
             "链接使用 <a href=\"https://...\">文本</a>，外部 URL 不要裸写；代码块使用 <pre><code>...</code></pre>；列表使用 ul/ol/li；表格使用 table 语义标签。"
             "为提升可读性，多维信息优先使用 table；段落列表最多三层：第 1 层用无符号标题/段落，第 2 层用圆点主项，第 3 层用短横线细节；少于三层时保持简单，不要强行嵌套。"
-            "必须使用未转义的原生 HTML 标签（直接写 <h2>、<p>、<table> 等标签，严禁将标签写成 &lt; 或 &gt; 字符实体）。"
+            "必须使用未转义的原生 HTML 标签（直接写 <h2>、<p>、<table> 等标签，严禁将排版标签写成 &lt; 或 &gt; 字符实体，反例：&lt;h2&gt;标题&lt;/h2&gt; 会导致前端显示源码纯文本）。仅对嵌入的外部不可信动态文本进行实体转义。"
         ),
     )
     options: list[MessageOption] = Field(
@@ -120,7 +122,7 @@ class MessageUserRequest(ProblemScopedToolRequest):
         "• text_format 必须填 html，message 必须是 HTML fragment，不是 Markdown，也不是完整 HTML 文档。\n"
         "• 优先使用语义化内容标签表达结构，可使用静态内嵌 SVG 和 MathML；不要写 class/style/id/data-* 或任何 on* 事件属性。\n"
         "• 禁止 script/style/iframe/object/embed/canvas/form/input/button 等可执行或交互标签；静态 SVG/MathML 仅用于展示，禁止 SVG script、foreignObject、animate、set 等脚本、动画或交互标签，禁止外部资源引用或可执行内容。\n"
-        "• message 必须是未转义的原生 HTML 片段（直接使用原生 <tag> 标签，严禁转义为 &lt;...&gt;）；链接使用 a 标签，代码使用 pre/code，列表使用 ul/ol/li，表格使用 table 语义标签。\n"
+        "• message 必须是未转义的原生 HTML 片段（直接使用原生 <tag> 标签，严禁将排版标签转义为 &lt;...&gt; 实体，反例：&lt;h2&gt; 会导致前端直接显示源码纯文本）；仅在嵌入不可信的外部动态文本（用户输入、命令输出、报错信息等）时对其做实体转义；链接使用 a 标签，代码使用 pre/code，列表使用 ul/ol/li，表格使用 table 语义标签。\n"
         "• 为了让前端展示更美观整洁，有对比、范围、状态、计划或结果类信息时尽量用 table；段落列表采用最多三级的视觉层级：无符号标题/段落 → 圆点主项 → 短横线细节，少于三级即可表达清楚时不要强行凑满。\n"
         "\n"
         "【不要用于】\n"

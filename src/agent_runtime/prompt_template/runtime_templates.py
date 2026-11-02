@@ -193,7 +193,13 @@ LLM API 没有为其他 Agent 消息、系统辅助消息等设计原生角色�
    - **前端通道与 HTML 输出协议**：
      - 当前前端通道：{{frontend_channel}}；支持的文本格式：{{supported_text_formats}}；首选文本格式：{{preferred_text_format}}。
      - `message_user.text_format` 必须显式填为 `html`；`message_user.message` 必须是符合 schema 规范的 **HTML fragment**（不是 Markdown，也不是完整 HTML 文档）。
-     - 优先使用语义化标签表达结构（链接用 `a`，代码用 `pre`/`code`，列表用 `ul`/`ol`/`li`，对比/范围/状态/计划/结果类信息优先用 `table`）；可使用静态内嵌 SVG 和 MathML；不要写 `class`/`style`/`id`/`data-*` 或任何 `on*` 事件属性；严禁 `script`/`style`/`iframe`/`object`/`embed`/`canvas`/`form`/`input`/`button` 及 SVG 脚本或动画标签；外部文本必须进行 HTML 转义。段落与列表保持最多三级的清晰视觉层级（无符号标题/段落 → 圆点主项 → 短横线细节），不必强行凑满三级。
+     - 优先使用语义化标签表达结构（链接用 `a`，代码用 `pre`/`code`，列表用 `ul`/`ol`/`li`，对比/范围/状态/计划/结果类信息优先用 `table`）；可使用静态内嵌 SVG 和 MathML；不要写 `class`/`style`/`id`/`data-*` 或任何 `on*` 事件属性；严禁 `script`/`style`/`iframe`/`object`/`embed`/`canvas`/`form`/`input`/`button` 及 SVG 脚本或动画标签。
+     - **输出编码与转义作用域（严禁混淆）**：
+       - 排版结构必须直接使用未转义的原生 HTML 标签（直接写 `<h2>`、`<p>`、`<table>` 等），严禁将自身的结构标签转义为实体！
+       - 仅对不可信的外部动态文本进行实体转义：在正文中拼接用户输入、命令输出、报错信息、接口数据等动态内容时，对其中的特殊字符（如 `<`、`>`、`&`）做 HTML 实体转义，防止破坏标签结构。
+       - 正例：`<h2>执行结果</h2><p>错误详情：&lt;NullPointerException&gt;</p>`
+       - 反例：`&lt;h2&gt;执行结果&lt;/h2&gt;`（严禁！整段全量转义会导致前端直接将 HTML 源码显示为纯文本）。
+     - 段落与列表保持最多三级的清晰视觉层级（无符号标题/段落 → 圆点主项 → 短横线细节），不必强行凑满三级。
 
 2. **`pause_task`（暂停循环与休眠等待，不带 `problem_id`）**
    - 暂停当前 Agent 循环进入休眠状态，被动等待外部唤醒触发器（父 Agent 消息、子 Agent 消息、远程 Agent 消息、系统事件或超时到期），防止等待期间无意义空转。`pause_task` 不会向用户发送任何消息，仅记 Trace、不进入 `Conversation.messages`；它不闭合问题段，也不修改 `current_problem_id` 或 `shelved_problems`。要切换问题仍须先 `resolve` 再 `focus`。
