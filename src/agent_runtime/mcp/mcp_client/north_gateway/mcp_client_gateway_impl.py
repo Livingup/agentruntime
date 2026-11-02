@@ -12,6 +12,7 @@ from typing import Any
 from agent_runtime.mcp.mcp_client.mcp_client_service import McpClientService
 from agent_runtime.mcp.mcp_client.mcp_service_definition import McpServiceDefinition
 from agent_runtime.mcp.mcp_client.mcp_transport_config import (
+    MCP_SECRET_MASK,
     StdioTransportConfig,
     StreamableHttpTransportConfig,
     TransportConfig,
@@ -39,6 +40,49 @@ from agent_runtime.mcp.mcp_client.north_gateway.mcp_client_contracts import (
     McpToolResultDTO,
     McpToolSummaryDTO,
 )
+
+
+def _merge_masked_transport_secrets(
+    incoming: dict,
+    current: TransportConfig,
+) -> dict:
+    """将提交的 transport 中等于掩码字面量的敏感值还原为已存储的真实值。
+
+    GET 接口默认脱敏返回掩码值，前端编辑回填后原样 PATCH 时，这里按 key
+    用已存储定义中的真实值替换掩码，避免掩码落盘破坏密钥。
+    掩码值对应的 key 在已存储定义中不存在时拒绝提交（无法还原）。
+    """
+    merged = dict(incoming)
+    current_dict = current.to_dict()
+    for section in ("env", "headers"):
+        incoming_section = merged.get(section)
+        if not isinstance(incoming_section, dict):
+            continue
+        current_section = current_dict.get(section)
+        resolved: dict[str, Any] = {}
+        for key, value in incoming_section.items():
+            if value == MCP_SECRET_MASK:
+                if isinstance(current_section, dict) and key in current_section:
+                    resolved[key] = current_section[key]
+                else:
+                    raise ValueError(
+                        f"transport.{section}.{key} 提交了掩码值且无已存储值可还原，请填写真实值后重试"
+                    )
+            else:
+                resolved[key] = value
+        merged[section] = resolved
+    return merged
+
+
+def _reject_masked_transport_secrets(transport_dict: dict) -> None:
+    """拒绝在新增服务时提交掩码值（新增无已存储值可还原，掩码必然是无效密钥）。"""
+    for section in ("env", "headers"):
+        value = transport_dict.get(section) if isinstance(transport_dict, dict) else None
+        if not isinstance(value, dict):
+            continue
+        for key, item in value.items():
+            if item == MCP_SECRET_MASK:
+                raise ValueError(f"transport.{section}.{key} 不能提交掩码值，请填写真实值")
 
 
 class McpClientGatewayImpl:
@@ -110,6 +154,7 @@ class McpClientGatewayImpl:
 
     def add_service(self, config: McpServiceAddRequest) -> None:
         """添加 MCP 服务配置。"""
+        _reject_masked_transport_secrets(config.transport)
         transport = self._build_transport_config(config.transport)
         definition = McpServiceDefinition(
             service_id=config.service_id,
@@ -123,14 +168,21 @@ class McpClientGatewayImpl:
         self._service.add_service(definition)
 
     def update_service(self, service_id: str, update: McpServiceUpdateRequest) -> None:
-        """更新 MCP 服务配置（部分更新）。"""
+        """更新 MCP 服务配置（部分更新）。
+
+        提交的 transport 中等于掩码字面量的敏感值会被还原为已存储的真实值，
+        防止「GET 默认脱敏 → 编辑回填 → PATCH 落盘」链路把掩码写回配置。
+        """
         kwargs: dict[str, Any] = {}
         if update.name is not None:
             kwargs["name"] = update.name
         if update.description is not None:
             kwargs["description"] = update.description
         if update.transport is not None:
-            kwargs["transport"] = self._build_transport_config(update.transport)
+            current_definition = self._service.get_service(service_id)
+            kwargs["transport"] = self._build_transport_config(
+                _merge_masked_transport_secrets(update.transport, current_definition.transport)
+            )
         if update.group is not None:
             kwargs["group"] = update.group
         if update.usage_guide is not None:

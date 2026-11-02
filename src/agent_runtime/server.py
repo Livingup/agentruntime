@@ -290,11 +290,12 @@ def create_app(
     )
     file_resource_service = _SwitchableRuntimeComponent(get_file_resource_service())
     codex_oauth_service = CodexOAuthFactory.create_service(llm_model_registry_gateway)
+    image_generation_settings_repository = create_image_generation_settings_repository(
+        lambda: ConfigRegistry.instance().llm_model_registry.registry_dir,
+    )
     image_generation_service = _SwitchableRuntimeComponent(
         ImageGenerationService(
-            settings_repository=create_image_generation_settings_repository(
-                lambda: ConfigRegistry.instance().llm_model_registry.registry_dir,
-            ),
+            settings_repository=image_generation_settings_repository,
             llm_registry_gateway=image_generation_registry_gateway,
             file_resource_service=file_resource_service,
             llm_request_service=LlmClientFactory.create(),
@@ -1198,8 +1199,33 @@ def create_app(
         prefix="/api/lacp",
         tags=["LACP"],
     )
+    def _probe_llm_execution_policy_references(policy_group_id: str) -> list[str]:
+        """删除主 LLM 注册表执行策略组前，探测跨模块持久化引用。"""
+        references: list[str] = []
+        for definition in agent_definition_gateway.list_agent_definitions():
+            if definition.default_llm_policy_group_id == policy_group_id:
+                references.append(f"Agent 定义默认策略组: {definition.agent_id}")
+            if policy_group_id in (definition.allowed_llm_policy_group_ids or ()):
+                references.append(f"Agent 定义允许策略组: {definition.agent_id}")
+        compression_settings = context_compression_settings_repository.get_settings()
+        if compression_settings.llm_policy_group_id == policy_group_id:
+            references.append("上下文压缩设置: 内脑压缩策略组")
+        if compression_settings.openai_responses_compaction_policy_group_id == policy_group_id:
+            references.append("上下文压缩设置: 云端压缩策略组")
+        return references
+
+    def _probe_image_generation_policy_references(policy_group_id: str) -> list[str]:
+        """删除生图注册表执行策略组前，探测生图设置的持久化引用。"""
+        references: list[str] = []
+        if image_generation_settings_repository.get_settings().llm_policy_group_id == policy_group_id:
+            references.append("图片生成设置: 生图策略组")
+        return references
+
     app.include_router(
-        create_llm_model_registry_router(llm_model_registry_gateway),
+        create_llm_model_registry_router(
+            llm_model_registry_gateway,
+            execution_policy_reference_checker=_probe_llm_execution_policy_references,
+        ),
         prefix="/api/llm-registry",
         tags=["LLM 服务商与模型注册"],
     )
@@ -1216,6 +1242,7 @@ def create_app(
                 UNSUPPORTED_INPUT_MODALITY_STRATEGY_SKIP_CANDIDATE,
             ),
             readonly_models=False,
+            execution_policy_reference_checker=_probe_image_generation_policy_references,
         ),
         prefix="/api/image-generation/llm-registry",
         tags=["图片生成 LLM 服务商与模型注册"],

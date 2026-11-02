@@ -1053,8 +1053,30 @@ def _ensure_complete_assistant_message(assistant_message: Any) -> None:
 
 
 def _should_retry(exc: Exception, retryable_status_codes: tuple[int, ...]) -> bool:
-    """判断异常是否应该按重试策略重试。"""
-    return _is_llm_service_call_failure(exc)
+    """判断异常是否应该按重试策略重试。
+
+    带 HTTP 状态码的失败（LlmHttpRequestError 等）按 retryable_status_codes 判定，
+    状态码不在列表内时不重试（如 400/401/403 直接换候选）；
+    无状态码的连接/超时/响应异常仍按异常类型判定为可重试。
+    """
+    if not _is_llm_service_call_failure(exc):
+        return False
+    status_code = _extract_http_status_code(exc)
+    if status_code is None:
+        return True
+    return status_code in tuple(retryable_status_codes or ())
+
+
+def _extract_http_status_code(exc: Exception) -> int | None:
+    """提取异常携带的 HTTP 状态码（LlmHttpRequestError / httpx 状态异常等），无则返回 None。"""
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code
+    response = getattr(exc, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code
+    return None
 
 
 def _is_llm_service_call_failure(exc: Exception) -> bool:

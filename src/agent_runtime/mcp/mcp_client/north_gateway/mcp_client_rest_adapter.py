@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from agent_runtime.mcp.mcp_client.mcp_transport_config import MCP_SECRET_MASK
 from agent_runtime.mcp.mcp_client.north_gateway.mcp_client_contracts import (
     McpClientGateway,
     McpServiceAddRequest,
@@ -329,7 +330,7 @@ def _mask_secret_mapping(values: dict[str, Any]) -> dict[str, Any]:
     masked: dict[str, Any] = {}
     for key, value in values.items():
         name = str(key)
-        masked[name] = "********" if any(marker in name.lower() for marker in sensitive_markers) else value
+        masked[name] = MCP_SECRET_MASK if any(marker in name.lower() for marker in sensitive_markers) else value
     return masked
 
 

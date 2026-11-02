@@ -9,6 +9,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+# GET 接口默认脱敏 env/headers 敏感值时使用的掩码字面量。
+# 更新提交时携带该值的字段会被还原为已存储的真实值（无已存储值则拒绝），防止掩码落盘。
+MCP_SECRET_MASK = "********"
+
 
 @dataclass
 class StdioTransportConfig:

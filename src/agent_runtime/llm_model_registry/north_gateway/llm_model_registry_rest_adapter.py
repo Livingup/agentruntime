@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -285,11 +285,14 @@ def create_llm_model_registry_router(
     api_formats: tuple[LlmApiFormat, ...] | None = None,
     unsupported_input_modality_strategies: tuple[str, ...] | None = None,
     readonly_models: bool = False,
+    execution_policy_reference_checker: Callable[[str], list[str]] | None = None,
 ) -> APIRouter:
     """根据网关实例创建 LLM 注册 REST API 路由。
 
     Args:
         gateway: LLM 注册模块北向网关实例。
+        execution_policy_reference_checker: 删除执行策略组前的跨模块引用探测回调，
+            返回非空引用描述列表时删除被拒绝（409）。
 
     Returns:
         FastAPI APIRouter，挂载时建议使用 prefix="/api/llm-registry"。
@@ -547,6 +550,13 @@ def create_llm_model_registry_router(
 
     @router.delete("/execution-policies/{policy_group_id}", status_code=204)
     def delete_execution_policy(policy_group_id: str) -> None:
+        if execution_policy_reference_checker is not None:
+            references = execution_policy_reference_checker(policy_group_id)
+            if references:
+                raise HTTPException(
+                    status_code=409,
+                    detail="LLM 执行策略组正被以下配置引用，不能删除: " + "; ".join(references),
+                )
         gateway.delete_execution_policy(policy_group_id)
 
     @router.get(
