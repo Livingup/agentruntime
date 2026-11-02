@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -33,8 +32,6 @@ from agent_runtime.config import ConfigRegistry
 from agent_runtime.frontend_static import mount_frontend_static
 
 logger = logging.getLogger("agent_runtime.serve")
-_DEFAULT_RUNTIME_LOG_LEVEL = "DEBUG"
-_RUNTIME_LOG_LEVEL_ENV = "AGENT_RUNTIME_LOG_LEVEL"
 _RUNTIME_AUTH_FAILURE_DETAIL = "未登录或登录已过期，请重新登录。"
 
 
@@ -1421,25 +1418,6 @@ def _runtime_auth_query_token_allowed(request) -> bool:
     if method == "POST" and path.startswith("/api/agent-runtime/scenes/") and path.endswith("/detach"):
         return True
     return False
-
-
-def _runtime_log_level() -> int:
-    """Return the backend stderr logging threshold.
-
-    Runtime diagnostics are emitted through normal Python logging handlers. If the root
-    logger stays at INFO, DEBUG diagnostic records never reach backend-stderr.log.
-    """
-    configured_level = os.getenv(_RUNTIME_LOG_LEVEL_ENV, _DEFAULT_RUNTIME_LOG_LEVEL).strip().upper()
-    level = logging.getLevelName(configured_level)
-    if isinstance(level, int):
-        return level
-    logging.getLogger(__name__).warning(
-        "Invalid %s=%r; falling back to %s",
-        _RUNTIME_LOG_LEVEL_ENV,
-        configured_level,
-        _DEFAULT_RUNTIME_LOG_LEVEL,
-    )
-    return logging.DEBUG
 
 
 def run_server(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -63,6 +64,13 @@ CATEGORY_CHAT_BUBBLES = "chat_bubbles"
 CATEGORY_LLM_HTTP_TRACE = "llm_http_trace"
 CATEGORY_CONTEXT_COMPRESSION_ARCHIVE = "context_compression_archive"
 CATEGORY_TERMINAL_HISTORY = "terminal_history"
+CATEGORY_AGENT_TRACE_MARKDOWN = "agent_trace_markdown"
+CATEGORY_AGENT_EXECUTION_LOOP_LOG = "agent_execution_loop_log"
+
+EXECUTION_LOOP_LOG_SUBDIR = "agent-execution-loop"
+# agent_instances 行会随实例释放被删除，磁盘上的 <instance_id>.log 因此可能成为孤儿，
+# 无法经 task 生命周期匹配。只清扫修改时间早于该宽限窗的孤儿，避免误删刚创建但 DB 行尚未提交的实例。
+ORPHAN_LOOP_LOG_GRACE_SECONDS = 24 * 60 * 60
 
 SUPPORTED_LIFECYCLE_FILTERS: frozenset[str] = frozenset({
     LIFECYCLE_ENDED_TASKS,
@@ -75,6 +83,8 @@ CATEGORY_LABELS: dict[str, str] = {
     CATEGORY_LLM_HTTP_TRACE: "LLM HTTP Trace",
     CATEGORY_CONTEXT_COMPRESSION_ARCHIVE: "Context Compression archive",
     CATEGORY_TERMINAL_HISTORY: "Terminal history",
+    CATEGORY_AGENT_TRACE_MARKDOWN: "Agent Trace Markdown",
+    CATEGORY_AGENT_EXECUTION_LOOP_LOG: "Agent execution-loop log",
 }
 
 MAINTENANCE_CATEGORY_ORDER: tuple[str, ...] = (
@@ -83,7 +93,15 @@ MAINTENANCE_CATEGORY_ORDER: tuple[str, ...] = (
     CATEGORY_LLM_HTTP_TRACE,
     CATEGORY_CONTEXT_COMPRESSION_ARCHIVE,
     CATEGORY_TERMINAL_HISTORY,
+    CATEGORY_AGENT_TRACE_MARKDOWN,
+    CATEGORY_AGENT_EXECUTION_LOOP_LOG,
  )
+
+# 纯文件类别没有 SQLite 库，不参与 checkpoint / VACUUM 空间释放。
+FILE_ONLY_CATEGORIES: frozenset[str] = frozenset({
+    CATEGORY_AGENT_TRACE_MARKDOWN,
+    CATEGORY_AGENT_EXECUTION_LOOP_LOG,
+})
 
 _UNSET = object()
 
@@ -98,6 +116,7 @@ class LogsStorePaths:
     context_compression_dir: Path
     context_compression_db: Path
     terminal_db: Path
+    agent_traces_dir: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,6 +377,8 @@ class LogsManagementService:
                 db_path=paths.terminal_db,
                 table_name="terminals",
             ),
+            self._agent_trace_markdown_overview(paths.agent_traces_dir),
+            self._agent_execution_loop_overview(paths.agent_traces_dir),
         ]
         return {
             "items": items,
@@ -483,6 +504,8 @@ class LogsManagementService:
             if category not in selected_categories:
                 continue
             db_path = _category_db_path(paths, category)
+            if db_path is None:
+                continue
             measurement = measure_sqlite_store(db_path)
             stores.append({
                 "store_id": category,
@@ -550,6 +573,8 @@ class LogsManagementService:
             if category not in selected_categories:
                 continue
             db_path = _category_db_path(paths, category)
+            if db_path is None:
+                continue
             pending_before = pending_sqlite_compaction_summaries((db_path,))
             if progress_callback is not None:
                 progress_callback(
@@ -624,6 +649,18 @@ class LogsManagementService:
         elif category == CATEGORY_TERMINAL_HISTORY:
             matched = self._count_terminal_history(paths.terminal_db, scope)
             deleted = self._delete_terminal_history(paths.terminal_db, scope) if execute else 0
+        elif category == CATEGORY_AGENT_TRACE_MARKDOWN:
+            matched_dirs = self._match_agent_trace_dirs(paths.agent_traces_dir, scope)
+            matched = sum(_count_files(item) for item in matched_dirs)
+            deleted = self._delete_agent_trace_dirs(matched_dirs) if execute else 0
+        elif category == CATEGORY_AGENT_EXECUTION_LOOP_LOG:
+            matched_files = self._match_execution_loop_logs(
+                paths.agent_traces_dir,
+                paths.agent_runtime_db,
+                scope,
+            )
+            matched = len(matched_files)
+            deleted = self._delete_execution_loop_logs(matched_files) if execute else 0
         else:  # pragma: no cover - guarded by _normalize_categories
             raise ValueError(f"不支持的日志清理类别: {category}")
         return {
@@ -651,6 +688,28 @@ class LogsManagementService:
             "record_count": record_count,
             "path": str(db_path),
             "available": db_path.exists(),
+        }
+
+    def _agent_trace_markdown_overview(self, traces_dir: Path) -> dict[str, Any]:
+        task_dirs = _agent_trace_task_dirs(traces_dir)
+        return {
+            "store_id": CATEGORY_AGENT_TRACE_MARKDOWN,
+            "title": CATEGORY_LABELS[CATEGORY_AGENT_TRACE_MARKDOWN],
+            "size_bytes": sum(_directory_size(item) for item in task_dirs),
+            "record_count": sum(_count_files(item) for item in task_dirs),
+            "path": str(traces_dir),
+            "available": traces_dir.exists(),
+        }
+
+    def _agent_execution_loop_overview(self, traces_dir: Path) -> dict[str, Any]:
+        loop_dir = traces_dir / EXECUTION_LOOP_LOG_SUBDIR
+        return {
+            "store_id": CATEGORY_AGENT_EXECUTION_LOOP_LOG,
+            "title": CATEGORY_LABELS[CATEGORY_AGENT_EXECUTION_LOOP_LOG],
+            "size_bytes": _directory_size(loop_dir),
+            "record_count": _count_files(loop_dir),
+            "path": str(loop_dir),
+            "available": loop_dir.exists(),
         }
 
     def _context_compression_overview(self, archive_dir: Path, db_path: Path) -> dict[str, Any]:
@@ -808,8 +867,59 @@ class LogsManagementService:
                         archive_files_deleted_count += int(_unlink_archive_file(archive_dir, value))
             return deleted_count, archive_files_deleted_count
 
+    def _match_agent_trace_dirs(self, traces_dir: Path, scope: CleanupScope) -> list[Path]:
+        if not scope.task_ids:
+            return []
+        return [item for item in _agent_trace_task_dirs(traces_dir) if item.name in scope.task_ids]
 
-def _category_db_path(paths: LogsStorePaths, category: str) -> Path:
+    def _delete_agent_trace_dirs(self, matched: Iterable[Path]) -> int:
+        deleted_files = 0
+        for directory in matched:
+            before = _count_files(directory)
+            shutil.rmtree(directory, ignore_errors=True)
+            deleted_files += before - _count_files(directory)
+        return deleted_files
+
+    def _match_execution_loop_logs(
+        self,
+        traces_dir: Path,
+        agent_runtime_db: Path,
+        scope: CleanupScope,
+    ) -> list[Path]:
+        files = _loop_log_files(traces_dir / EXECUTION_LOOP_LOG_SUBDIR)
+        if not files:
+            return []
+        in_scope_instance_ids = _instance_ids_for_tasks(agent_runtime_db, scope.task_ids)
+        known_instance_ids = _all_instance_ids(agent_runtime_db)
+        now = time.time()
+        matched: list[Path] = []
+        for item in files:
+            instance_id = item.name[: -len(".log")]
+            if instance_id in in_scope_instance_ids:
+                matched.append(item)
+                continue
+            # known_instance_ids 为 None 表示 agent_instances 不可读：此时禁止孤儿清扫，宁可漏删不可误删。
+            if known_instance_ids is None or instance_id in known_instance_ids:
+                continue
+            if now - _file_mtime(item) >= ORPHAN_LOOP_LOG_GRACE_SECONDS:
+                matched.append(item)
+        return matched
+
+    def _delete_execution_loop_logs(self, matched: Iterable[Path]) -> int:
+        deleted = 0
+        for item in matched:
+            try:
+                item.unlink()
+            except OSError:
+                continue
+            deleted += 1
+        return deleted
+
+
+def _category_db_path(paths: LogsStorePaths, category: str) -> Path | None:
+    """纯文件类别返回 None：它们没有 SQLite 库，不参与 checkpoint / VACUUM 空间释放。"""
+    if category in FILE_ONLY_CATEGORIES:
+        return None
     mapping = {
         CATEGORY_COMMUNICATION_MESSAGES: paths.communication_db,
         CATEGORY_CHAT_BUBBLES: paths.chat_bubbles_db,
@@ -908,6 +1018,7 @@ def _paths_from_config() -> LogsStorePaths:
         context_compression_dir=context_compression_dir,
         context_compression_db=context_compression_dir / "context_compression.db",
         terminal_db=terminal_dir / "terminal.db",
+        agent_traces_dir=Path(config.agent_runtime.trace_dir).expanduser(),
     )
 
 
@@ -1210,6 +1321,112 @@ def _directory_size(path: Path) -> int:
         for filename in files:
             total += _file_size(Path(root) / filename)
     return total
+
+
+def _count_files(path: Path) -> int:
+    if not path.exists() or not path.is_dir():
+        return 0
+    return sum(len(files) for _root, _dirs, files in os.walk(path))
+
+
+def _agent_trace_task_dirs(traces_dir: Path) -> list[Path]:
+    """trace 根目录下除 agent-execution-loop 之外的一级子目录，目录名即 task_id。
+
+    经 resolve() + relative_to() 校验，符号链接指向根目录之外的一律排除。
+    """
+    if not traces_dir.exists() or not traces_dir.is_dir():
+        return []
+    try:
+        root = traces_dir.resolve()
+    except OSError:
+        return []
+    result: list[Path] = []
+    for entry in sorted(traces_dir.iterdir()):
+        if entry.name == EXECUTION_LOOP_LOG_SUBDIR:
+            continue
+        try:
+            if not entry.is_dir():
+                continue
+            entry.resolve().relative_to(root)
+        except (OSError, ValueError):
+            continue
+        result.append(entry)
+    return result
+
+
+def _loop_log_files(loop_dir: Path) -> list[Path]:
+    if not loop_dir.exists() or not loop_dir.is_dir():
+        return []
+    try:
+        root = loop_dir.resolve()
+    except OSError:
+        return []
+    result: list[Path] = []
+    for entry in sorted(loop_dir.glob("*.log")):
+        try:
+            if not entry.is_file():
+                continue
+            entry.resolve().relative_to(root)
+        except (OSError, ValueError):
+            continue
+        result.append(entry)
+    return result
+
+
+def _file_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        # 读不到修改时间时返回 inf，使宽限窗判定恒不成立，宁可漏删不可误删。
+        return float("inf")
+
+
+def _all_instance_ids(agent_runtime_db: Path) -> set[str] | None:
+    """返回全部 instance_id；库或表不可读时返回 None，供调用方禁用孤儿清扫。"""
+
+    def operation() -> set[str] | None:
+        conn = _connect_existing(agent_runtime_db)
+        if conn is None:
+            return None
+        try:
+            if not _table_exists(conn, "agent_instances"):
+                return None
+            rows = conn.execute("SELECT instance_id FROM agent_instances").fetchall()
+            return {str(row[0]) for row in rows if row[0]}
+        finally:
+            conn.close()
+
+    try:
+        return _with_sqlite_retry(operation)
+    except sqlite3.Error:
+        return None
+
+
+def _instance_ids_for_tasks(agent_runtime_db: Path, task_ids: Iterable[str]) -> set[str]:
+    task_values = sorted({task_id for task_id in task_ids if task_id})
+    if not task_values:
+        return set()
+
+    def operation() -> set[str]:
+        conn = _connect_existing(agent_runtime_db)
+        if conn is None:
+            return set()
+        try:
+            if not _table_exists(conn, "agent_instances"):
+                return set()
+            placeholders = _placeholders(task_values)
+            rows = conn.execute(
+                f"SELECT instance_id FROM agent_instances WHERE task_id IN ({placeholders})",
+                tuple(task_values),
+            ).fetchall()
+            return {str(row[0]) for row in rows if row[0]}
+        finally:
+            conn.close()
+
+    try:
+        return _with_sqlite_retry(operation)
+    except sqlite3.Error:
+        return set()
 
 
 def _unlink_archive_file(archive_dir: Path, raw_path: Any) -> bool:

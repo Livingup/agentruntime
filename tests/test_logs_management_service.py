@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -7,6 +8,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import pytest
 
 from agent_runtime.llm_http_trace.config import LlmHttpTraceConfig
 from agent_runtime.llm_http_trace.infrastructure.sqlite_llm_http_trace_repository import SqliteLlmHttpTraceRepository
@@ -15,6 +17,8 @@ from agent_runtime.llm_http_trace.north_gateway.llm_http_trace_rest_adapter impo
 from agent_runtime.llm_http_trace.service import LlmHttpTraceService
 from agent_runtime.logs_management.north_gateway.logs_management_rest_adapter import create_logs_management_router
 from agent_runtime.logs_management.service import (
+    CATEGORY_AGENT_EXECUTION_LOOP_LOG,
+    CATEGORY_AGENT_TRACE_MARKDOWN,
     CATEGORY_CHAT_BUBBLES,
     CATEGORY_COMMUNICATION_MESSAGES,
     CATEGORY_CONTEXT_COMPRESSION_ARCHIVE,
@@ -24,6 +28,7 @@ from agent_runtime.logs_management.service import (
     LIFECYCLE_ENDED_TASKS,
     LogsManagementService,
     LogsStorePaths,
+    ORPHAN_LOOP_LOG_GRACE_SECONDS,
  )
 
 
@@ -42,6 +47,7 @@ def _paths(tmp_path: Path) -> LogsStorePaths:
         context_compression_dir=tmp_path / "context-compression",
         context_compression_db=tmp_path / "context-compression" / "context_compression.db",
         terminal_db=tmp_path / "terminal" / "terminal.db",
+        agent_traces_dir=tmp_path / "agent-traces",
     )
 
 
@@ -361,7 +367,15 @@ def test_logs_workspace_rest_contracts_preserve_trace_lookup_and_cleanup_flow(tm
 
     overview = client.get("/api/logs/overview")
     assert overview.status_code == 200
-    assert len(overview.json()["items"]) == 5
+    assert {item["store_id"] for item in overview.json()["items"]} == {
+        CATEGORY_COMMUNICATION_MESSAGES,
+        CATEGORY_CHAT_BUBBLES,
+        CATEGORY_LLM_HTTP_TRACE,
+        CATEGORY_CONTEXT_COMPRESSION_ARCHIVE,
+        CATEGORY_TERMINAL_HISTORY,
+        CATEGORY_AGENT_TRACE_MARKDOWN,
+        CATEGORY_AGENT_EXECUTION_LOOP_LOG,
+    }
     assert overview.json()["total_size_bytes"] > 0
     trace = client.get("/api/llm-http-traces/trace-contract")
     assert trace.status_code == 200
@@ -396,3 +410,167 @@ def test_logs_workspace_rest_contracts_preserve_trace_lookup_and_cleanup_flow(tm
     with _connect(paths.llm_http_trace_db) as conn:
         remaining = {row[0] for row in conn.execute("SELECT llm_request_id FROM llm_http_traces").fetchall()}
         assert "trace-contract" in remaining
+
+
+def _seed_agent_traces(paths: LogsStorePaths) -> None:
+    traces = paths.agent_traces_dir
+    for task_id in ("task-completed", "task-cancelled", "task-active", "task-archived-scene"):
+        task_dir = traces / task_id
+        task_dir.mkdir(parents=True, exist_ok=True)
+        (task_dir / "trace.md").write_text(f"trace for {task_id}", encoding="utf-8")
+    loop_dir = traces / "agent-execution-loop"
+    loop_dir.mkdir(parents=True, exist_ok=True)
+    (loop_dir / "instance-ended.log").write_text("ended", encoding="utf-8")
+    (loop_dir / "instance-active.log").write_text("active", encoding="utf-8")
+    (loop_dir / "instance-archived-scene.log").write_text("archived", encoding="utf-8")
+    (loop_dir / "orphan-new.log").write_text("new orphan", encoding="utf-8")
+    with _connect(paths.agent_runtime_db) as conn:
+        conn.execute("CREATE TABLE agent_instances (instance_id TEXT PRIMARY KEY, task_id TEXT)")
+        conn.executemany(
+            "INSERT INTO agent_instances (instance_id, task_id) VALUES (?, ?)",
+            [
+                ("instance-ended", "task-completed"),
+                ("instance-active", "task-active"),
+                ("instance-archived-scene", "task-archived-scene"),
+            ],
+        )
+
+
+def _seed_aged_orphan_loop_log(paths: LogsStorePaths) -> Path:
+    orphan = paths.agent_traces_dir / "agent-execution-loop" / "orphan-old.log"
+    orphan.write_text("aged orphan", encoding="utf-8")
+    aged = time.time() - ORPHAN_LOOP_LOG_GRACE_SECONDS - 3600
+    os.utime(orphan, (aged, aged))
+    return orphan
+
+
+def test_new_file_categories_preview_matches_without_deleting(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _seed_lifecycle(paths)
+    _seed_agent_traces(paths)
+    orphan_old = _seed_aged_orphan_loop_log(paths)
+    service = _service(paths)
+
+    preview = service.preview_cleanup(
+        lifecycle_filters=[LIFECYCLE_ENDED_TASKS],
+        categories=[CATEGORY_AGENT_TRACE_MARKDOWN, CATEGORY_AGENT_EXECUTION_LOOP_LOG],
+    )
+
+    assert {item["category"]: item["matched_count"] for item in preview["category_results"]} == {
+        CATEGORY_AGENT_TRACE_MARKDOWN: 2,
+        CATEGORY_AGENT_EXECUTION_LOOP_LOG: 2,
+    }
+    assert preview["total_deleted_count"] == 0
+    assert (paths.agent_traces_dir / "task-completed" / "trace.md").exists()
+    assert (paths.agent_traces_dir / "task-active" / "trace.md").exists()
+    assert (paths.agent_traces_dir / "agent-execution-loop" / "instance-ended.log").exists()
+    assert orphan_old.exists()
+
+
+def test_agent_trace_markdown_execute_deletes_only_ended_task_dirs(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _seed_lifecycle(paths)
+    _seed_agent_traces(paths)
+    service = _service(paths)
+
+    result = service.execute_cleanup(
+        lifecycle_filters=[LIFECYCLE_ENDED_TASKS],
+        categories=[CATEGORY_AGENT_TRACE_MARKDOWN],
+    )
+
+    assert result["total_deleted_count"] == 2
+    assert not (paths.agent_traces_dir / "task-completed").exists()
+    assert not (paths.agent_traces_dir / "task-cancelled").exists()
+    assert (paths.agent_traces_dir / "task-active" / "trace.md").exists()
+    assert (paths.agent_traces_dir / "task-archived-scene" / "trace.md").exists()
+    loop_dir = paths.agent_traces_dir / "agent-execution-loop"
+    assert (loop_dir / "instance-ended.log").exists()
+    assert (loop_dir / "instance-active.log").exists()
+
+
+def test_execution_loop_log_execute_deletes_scope_and_aged_orphans_only(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _seed_lifecycle(paths)
+    _seed_agent_traces(paths)
+    orphan_old = _seed_aged_orphan_loop_log(paths)
+    service = _service(paths)
+
+    result = service.execute_cleanup(
+        lifecycle_filters=[LIFECYCLE_ENDED_TASKS],
+        categories=[CATEGORY_AGENT_EXECUTION_LOOP_LOG],
+    )
+
+    assert result["total_deleted_count"] == 2
+    loop_dir = paths.agent_traces_dir / "agent-execution-loop"
+    assert not (loop_dir / "instance-ended.log").exists()
+    assert not orphan_old.exists()
+    # instance 行仍存在但 task 不在清理范围：文件必须保留。
+    assert (loop_dir / "instance-archived-scene.log").exists()
+    # 活跃任务实例与宽限窗内的孤儿：文件必须保留。
+    assert (loop_dir / "instance-active.log").exists()
+    assert (loop_dir / "orphan-new.log").exists()
+    # loop 类别不得触碰 task 目录。
+    assert (paths.agent_traces_dir / "task-completed" / "trace.md").exists()
+    assert (paths.agent_traces_dir / "task-active" / "trace.md").exists()
+
+
+def test_execution_loop_log_orphan_sweep_disabled_without_instances_table(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _seed_lifecycle(paths)
+    _seed_agent_traces(paths)
+    orphan_old = _seed_aged_orphan_loop_log(paths)
+    with _connect(paths.agent_runtime_db) as conn:
+        conn.execute("DROP TABLE agent_instances")
+    service = _service(paths)
+
+    result = service.execute_cleanup(
+        lifecycle_filters=[LIFECYCLE_ENDED_TASKS],
+        categories=[CATEGORY_AGENT_EXECUTION_LOOP_LOG],
+    )
+
+    assert result["total_deleted_count"] == 0
+    loop_dir = paths.agent_traces_dir / "agent-execution-loop"
+    assert (loop_dir / "instance-ended.log").exists()
+    assert orphan_old.exists()
+
+
+def test_agent_trace_markdown_symlink_escape_rejected(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _seed_lifecycle(paths)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    outside_file = outside_dir / "secret.md"
+    outside_file.write_text("outside", encoding="utf-8")
+    traces = paths.agent_traces_dir
+    traces.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(outside_dir, traces / "task-completed", target_is_directory=True)
+    except OSError:
+        pytest.skip("当前环境无法创建符号链接，跳过越界用例")
+    service = _service(paths)
+
+    result = service.execute_cleanup(
+        lifecycle_filters=[LIFECYCLE_ENDED_TASKS],
+        categories=[CATEGORY_AGENT_TRACE_MARKDOWN],
+    )
+
+    assert result["total_deleted_count"] == 0
+    assert outside_file.exists()
+
+
+def test_file_only_categories_do_not_participate_in_space_release(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _seed_lifecycle(paths)
+    _seed_agent_traces(paths)
+    service = _service(paths)
+
+    result = service.execute_cleanup(
+        lifecycle_filters=[LIFECYCLE_ENDED_TASKS],
+        categories=[CATEGORY_AGENT_TRACE_MARKDOWN, CATEGORY_AGENT_EXECUTION_LOOP_LOG],
+        space_release_mode="safe_physical_release",
+    )
+
+    assert result["total_deleted_count"] == 3
+    assert result["space_release"]["stores"] == []
+    assert result["space_release"]["eligible_store_count"] == 0
+    assert result["space_release"]["status"] == "skipped_no_changes"

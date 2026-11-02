@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 _DEFAULT_RETAINED_FRAME_COUNT = 3
 _DEFAULT_QUEUE_MAX_SIZE = 4096
 _DEFAULT_RETAINED_INSTANCE_EVENT_COUNT = 128
+# 与 RuntimeTaskRegistry 的已完成任务保留数对齐；LRU 只会淘汰长期无活动的实例内存态，磁盘快照不受影响。
+_DEFAULT_RETAINED_INSTANCE_COUNT = 256
 _PREVIEW_MAX_STRING_LENGTH = 1200
 _PREVIEW_MAX_LIST_ITEMS = 24
 _PREVIEW_MAX_DICT_ITEMS = 48
@@ -116,11 +118,13 @@ class AgentExecutionLoopLogger:
         *,
         retained_frame_count: int = _DEFAULT_RETAINED_FRAME_COUNT,
         queue_max_size: int = _DEFAULT_QUEUE_MAX_SIZE,
+        retained_instance_count: int = _DEFAULT_RETAINED_INSTANCE_COUNT,
     ) -> None:
         self._trace_dir_accessor = trace_dir_accessor
         self._retained_frame_count = max(int(retained_frame_count), 1)
         self._queue_max_size = max(int(queue_max_size), 1)
-        self._states: dict[str, _ExecutionLogInstanceState] = {}
+        self._retained_instance_count = max(int(retained_instance_count), 1)
+        self._states: OrderedDict[str, _ExecutionLogInstanceState] = OrderedDict()
         self._lock = RLock()
         self._sequence = 0
         self._flush_queue: asyncio.Queue[str] | None = None
@@ -455,7 +459,14 @@ class AgentExecutionLoopLogger:
         if state is None:
             state = _ExecutionLogInstanceState(instance_id=instance_id)
             self._states[instance_id] = state
+        else:
+            self._states.move_to_end(instance_id)
+        self._evict_states_locked()
         return state
+
+    def _evict_states_locked(self) -> None:
+        while len(self._states) > self._retained_instance_count:
+            self._states.popitem(last=False)
 
     def _frame_for_locked(
         self,
@@ -544,6 +555,8 @@ class AgentExecutionLoopLogger:
             "instance_id": state.instance_id,
             "retained_frame_count": self._retained_frame_count,
             "actual_frame_count": len(state.frames),
+            "retained_instance_count": self._retained_instance_count,
+            "actual_instance_count": len(self._states),
             "active_frame_id": state.active_frame_id,
             "log_file_path": str(self.log_file_path_for_instance(state.instance_id)),
             "writer": {

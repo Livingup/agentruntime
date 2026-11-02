@@ -194,7 +194,46 @@ def _reset_agent_runtime_bindings(data_dir: Path) -> list[str]:
     return changes
 
 
-def process_directory(target_dir: Path, mode: str) -> None:
+def _prune_old_backups(target_dir: Path, keep_backups: int, current_backup_dir: Path) -> None:
+    """除本次新建的备份外，只额外保留最近 keep_backups 份历史备份。
+
+    目录名带 %Y%m%d_%H%M%S 时间戳，字典序即时间序。本次新建的那份按解析后路径排除，永不被删。
+    """
+    if keep_backups < 0:
+        return
+    try:
+        current_resolved = current_backup_dir.resolve()
+    except OSError:
+        current_resolved = current_backup_dir
+
+    candidates: list[Path] = []
+    for entry in target_dir.glob("_backup_pre_upgrade_*"):
+        if not entry.is_dir():
+            continue
+        try:
+            if entry.resolve() == current_resolved:
+                continue
+        except OSError:
+            continue
+        candidates.append(entry)
+
+    candidates.sort(key=lambda item: item.name, reverse=True)
+    for stale in candidates[keep_backups:]:
+        size_bytes = 0
+        for file_path in stale.rglob("*"):
+            try:
+                if file_path.is_file():
+                    size_bytes += file_path.stat().st_size
+            except OSError:
+                continue
+        shutil.rmtree(stale, ignore_errors=True)
+        if stale.exists():
+            print(f"[WARN] 历史备份删除失败，需手动处理: {stale}")
+        else:
+            print(f"[OK] 已清理历史备份 {stale.name}（释放 {size_bytes / 1024 / 1024:.1f} MB）")
+
+
+def process_directory(target_dir: Path, mode: str, keep_backups: int = 1) -> None:
     print(f"\n==================================================")
     print(f"正在处理数据根目录: {target_dir}")
     print(f"处理模式: {mode.upper()}")
@@ -264,6 +303,8 @@ def process_directory(target_dir: Path, mode: str) -> None:
 
         print("[WARN] 警告: alter 模式仅修改数据库列定义。现有 JSONL 历史消息由于是旧 UniMessage 结构，新引擎尝试读取时仍会触发反序列化错误。建议使用 clean 模式。")
 
+    _prune_old_backups(target_dir, keep_backups, backup_dir)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="统一消息模型数据库升级与历史会话清理工具")
@@ -278,6 +319,15 @@ def main() -> None:
         type=str,
         default=None,
         help="指定数据根目录（如 ~/.spread-ai-dev 或 ~/.spread-ai）。不指定时自动扫描常见目录。",
+    )
+    parser.add_argument(
+        "--keep-backups",
+        type=int,
+        default=1,
+        help=(
+            "除本次新建的备份外，额外保留最近 N 份历史 _backup_pre_upgrade_* 目录（默认 1）。"
+            "本次新建的备份永不被删；传负数表示完全不清理历史备份。"
+        ),
     )
     args = parser.parse_args()
 
@@ -296,7 +346,7 @@ def main() -> None:
         sys.exit(1)
 
     for d in target_dirs:
-        process_directory(d, args.mode)
+        process_directory(d, args.mode, args.keep_backups)
 
     print("\n所有操作已完成！")
 

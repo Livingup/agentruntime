@@ -11,17 +11,19 @@ import click
 from agent_runtime.server import run_server
 
 
-_BACKEND_STDERR_LOG_MAX_BYTES = 5 * 1024 * 1024
-_BACKEND_STDERR_LOG_BACKUP_COUNT = 5
+_BACKEND_STREAM_LOG_MAX_BYTES = 5 * 1024 * 1024
+_BACKEND_STREAM_LOG_BACKUP_COUNT = 5
+_STDOUT_FILENO = 1
 _STDERR_FILENO = 2
 
 
 class _RotatingTextStream:
-    """Small file-like stderr stream backed by RotatingFileHandler.
+    """Small file-like standard stream backed by RotatingFileHandler.
 
-    Electron packaged mode starts the backend sidecar with stderr already attached to
-    backend-stderr.log. Replacing sys.stderr with this stream keeps Python logging on
-    the same file path while enforcing bounded 5MB rotation inside the backend process.
+    Electron packaged mode starts the backend sidecar with stdout/stderr already attached to
+    backend-stdout.log / backend-stderr.log through file descriptors held by the parent process.
+    Replacing sys.stdout / sys.stderr with this stream keeps Python output on the same file paths
+    while enforcing bounded 5MB rotation inside the backend process.
     """
 
     encoding = "utf-8"
@@ -31,8 +33,8 @@ class _RotatingTextStream:
         self,
         log_path: str | Path,
         *,
-        max_bytes: int = _BACKEND_STDERR_LOG_MAX_BYTES,
-        backup_count: int = _BACKEND_STDERR_LOG_BACKUP_COUNT,
+        max_bytes: int = _BACKEND_STREAM_LOG_MAX_BYTES,
+        backup_count: int = _BACKEND_STREAM_LOG_BACKUP_COUNT,
     ) -> None:
         self.name = str(Path(log_path))
         Path(self.name).parent.mkdir(parents=True, exist_ok=True)
@@ -53,7 +55,7 @@ class _RotatingTextStream:
 
     def write(self, message: str) -> int:
         if self._closed:
-            raise ValueError("I/O operation on closed stderr log stream.")
+            raise ValueError("I/O operation on closed standard stream log.")
         if not message:
             return 0
         text = str(message)
@@ -133,56 +135,70 @@ def _flush_stream_safely(stream) -> None:
         pass
 
 
-def _detach_inherited_standard_error_handle() -> None:
+def _detach_inherited_standard_handle(fileno: int) -> None:
+    """把继承自 Electron 的标准流 fd 重定向到 devnull。
+
+    父进程仍持有该日志文件的 append fd；不断开的话，OS 级裸写会绕过 Python 侧轮转直接追加到
+    同一个文件，使其无上限增长。
+    """
     try:
         devnull_fd = os.open(os.devnull, os.O_WRONLY)
         try:
-            os.dup2(devnull_fd, _STDERR_FILENO)
+            os.dup2(devnull_fd, fileno)
         finally:
             os.close(devnull_fd)
     except OSError:
         pass
 
 
-def _install_rotating_standard_error(
+def _install_rotating_standard_stream(
+    stream_name: str,
     log_path: str | Path,
     *,
-    max_bytes: int = _BACKEND_STDERR_LOG_MAX_BYTES,
-    backup_count: int = _BACKEND_STDERR_LOG_BACKUP_COUNT,
+    fileno: int,
+    max_bytes: int = _BACKEND_STREAM_LOG_MAX_BYTES,
+    backup_count: int = _BACKEND_STREAM_LOG_BACKUP_COUNT,
     detach_inherited_fd: bool = True,
 ) -> _RotatingTextStream:
     resolved_path = Path(log_path).resolve()
-    current_stderr = sys.stderr
-    if isinstance(current_stderr, _RotatingTextStream) and Path(current_stderr.name).resolve() == resolved_path:
-        return current_stderr
+    dunder_name = f"__{stream_name}__"
+    current_stream = getattr(sys, stream_name)
+    if isinstance(current_stream, _RotatingTextStream) and Path(current_stream.name).resolve() == resolved_path:
+        return current_stream
 
     rotating_stream = _RotatingTextStream(resolved_path, max_bytes=max_bytes, backup_count=backup_count)
-    previous_streams = {id(stream): stream for stream in (sys.stderr, getattr(sys, "__stderr__", None))}
+    previous_streams = {
+        id(stream): stream
+        for stream in (current_stream, getattr(sys, dunder_name, None))
+    }
     for stream in previous_streams.values():
         _flush_stream_safely(stream)
-    sys.stderr = rotating_stream
-    sys.__stderr__ = rotating_stream
+    setattr(sys, stream_name, rotating_stream)
+    setattr(sys, dunder_name, rotating_stream)
     if detach_inherited_fd:
-        _detach_inherited_standard_error_handle()
+        _detach_inherited_standard_handle(fileno)
     return rotating_stream
 
 
-def _ensure_standard_streams() -> None:
-    if sys.stdout is None:
-        sys.stdout = _open_fallback_stream("SPREAD_AI_DESKTOP_BACKEND_STDOUT_LOG")
-
-    stderr_log_path = os.environ.get("SPREAD_AI_DESKTOP_BACKEND_STDERR_LOG")
-    if stderr_log_path:
+def _ensure_rotating_standard_stream(stream_name: str, env_name: str, fileno: int) -> None:
+    """stdout 与 stderr 必须同等对待：两者都会被 Electron 以无轮转的 append fd 持有。"""
+    log_path = os.environ.get(env_name)
+    if log_path:
         try:
-            _install_rotating_standard_error(stderr_log_path)
+            _install_rotating_standard_stream(stream_name, log_path, fileno=fileno)
             return
         except OSError:
             pass
 
-    if sys.stderr is None:
-        fallback_stream = _open_fallback_stream("SPREAD_AI_DESKTOP_BACKEND_STDERR_LOG")
-        sys.stderr = fallback_stream
-        sys.__stderr__ = fallback_stream
+    if getattr(sys, stream_name) is None:
+        fallback_stream = _open_fallback_stream(env_name)
+        setattr(sys, stream_name, fallback_stream)
+        setattr(sys, f"__{stream_name}__", fallback_stream)
+
+
+def _ensure_standard_streams() -> None:
+    _ensure_rotating_standard_stream("stdout", "SPREAD_AI_DESKTOP_BACKEND_STDOUT_LOG", _STDOUT_FILENO)
+    _ensure_rotating_standard_stream("stderr", "SPREAD_AI_DESKTOP_BACKEND_STDERR_LOG", _STDERR_FILENO)
 
 
 _ensure_standard_streams()

@@ -105,7 +105,7 @@ Desktop.ini
 !/tests/test_lacp_registration_registry.py
 !/tests/test_file_input_policy.py
 !/tests/test_release_windows_subprocess_visibility.py
-!/tests/test_desktop_server_stderr_rotation.py
+!/tests/test_desktop_server_stream_rotation.py
 !/tests/test_workspace_tree_lazy_loading.py
 !/tests/test_workspace_memory_rest_adapter.py
 !/tests/test_pause_task_timeout.py
