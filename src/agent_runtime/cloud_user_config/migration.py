@@ -494,12 +494,14 @@ def _migrate_lacp_registry_settings(
             or item.enabled
             or bool(item.registry_url.strip())
             or bool((item.api_key or "").strip())
+            or bool(item.auto_register_definition_ids)
         ),
         exists=target.contains_settings,
         save=lambda item: target.save_settings(
             enabled=item.enabled,
             registry_url=item.registry_url,
             api_key=item.api_key,
+            auto_register_definition_ids=item.auto_register_definition_ids,
         ),
         overwrite=overwrite,
     )

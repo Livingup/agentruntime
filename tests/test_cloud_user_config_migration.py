@@ -409,10 +409,12 @@ def test_cloud_enabled_shared_domain_repositories_use_postgresql_authority(
             enabled=True,
             registry_url="https://lacp.example.test/registry",
             api_key="lacp-secret",
+            auto_register_definition_ids=["coder"],
         )
         assert str(lacp_repository.db_path()).startswith("postgresql:")
         assert lacp_repository.get_settings().registry_url == "https://lacp.example.test/registry"
         assert lacp_settings.api_key == "lacp-secret"
+        assert lacp_settings.auto_register_definition_ids == ("coder",)
         assert not (data_root / "lacp" / "lacp_settings.db").exists()
 
         context_settings_repository = create_context_compression_settings_repository(
@@ -710,4 +712,5 @@ def _write_lacp_settings(data_root: Path) -> None:
         enabled=True,
         registry_url="https://lacp.example.test/registry",
         api_key="lacp-shared-secret",
+        auto_register_definition_ids=["coder"],
     )

@@ -69,12 +69,21 @@ async def test_lacp_registration_registry_async_debounced_flush(tmp_path) -> Non
     for i in range(10):
         assert disk_data[f"inst-{i}"]["status"] == "registered"
 
-    # Mark disconnected
-    registry.mark_disconnected()
-    for i in range(10):
-        assert registry.get_registration(f"inst-{i}").status == "registering"
+    # Mark two instances as unregistering (disconnect-time unregister bookkeeping)
+    registry.mark_unregistering("inst-0")
+    registry.mark_unregistering("inst-1")
+    for i in range(2):
+        assert registry.get_registration(f"inst-{i}").status == "unregistering"
+        assert registry.get_registration(f"inst-{i}").enabled is False
+    # Remaining 8 registered instances are not pending in either direction
+    pending_registers, pending_unregisters = registry.list_pending()
+    assert [item.instance_id for item in pending_unregisters] == ["inst-0", "inst-1"]
+    assert pending_registers == []
 
     await registry.flush()
     disk_data2 = json.loads(file_path.read_text(encoding="utf-8"))
-    for i in range(10):
-        assert disk_data2[f"inst-{i}"]["status"] == "registering"
+    for i in range(2):
+        assert disk_data2[f"inst-{i}"]["status"] == "unregistering"
+        assert disk_data2[f"inst-{i}"]["enabled"] is False
+    for i in range(2, 10):
+        assert disk_data2[f"inst-{i}"]["status"] == "registered"

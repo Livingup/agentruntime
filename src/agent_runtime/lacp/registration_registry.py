@@ -65,20 +65,21 @@ class LacpRegistrationRegistry:
     def mark_unregistered(self, instance_id: str) -> None:
         self._update_state(instance_id, enabled=False, status="disabled")
 
-    def mark_disconnected(self) -> None:
-        with self._lock:
-            items = self._ensure_loaded()
-            changed = False
-            for instance_id, item in list(items.items()):
-                if item.enabled and item.status == "registered":
-                    items[instance_id] = item.with_state(status="registering")
-                    changed = True
-            if changed:
-                self._save(items)
+    def mark_unregistering(self, instance_id: str) -> None:
+        """记录本地注销意图但尚未获注册中心确认；连接建立后需补发 unregister。"""
+        self._update_state(instance_id, enabled=False, status="unregistering")
 
-    def desired_enabled(self) -> list[LacpInstanceRegistration]:
+    def list_pending(self) -> tuple[list[LacpInstanceRegistration], list[LacpInstanceRegistration]]:
+        """返回待补发的注册清单与待补发的注销清单。
+
+        - 待补发注册：enabled=True 且 status=registering（创建/开启时未发出或未确认）。
+        - 待补发注销：enabled=False 且 status=unregistering（注销未送达注册中心）。
+        """
         with self._lock:
-            return [item for item in self._ensure_loaded().values() if item.enabled]
+            items = list(self._ensure_loaded().values())
+        pending_registers = [item for item in items if item.enabled and item.status == "registering"]
+        pending_unregisters = [item for item in items if not item.enabled and item.status == "unregistering"]
+        return pending_registers, pending_unregisters
 
     def _update_state(self, instance_id: str, **kwargs) -> None:
         with self._lock:

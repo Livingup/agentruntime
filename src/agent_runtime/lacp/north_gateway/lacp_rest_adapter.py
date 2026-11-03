@@ -35,6 +35,7 @@ class LacpSettingsResponse(BaseModel):
     registry_url: str
     api_key: str | None = None
     api_key_configured: bool
+    auto_register_definition_ids: list[str] = Field(default_factory=list)
     db_path: str
     updated_at: str | None = None
 
@@ -43,6 +44,8 @@ class LacpSettingsUpdateBody(BaseModel):
     enabled: bool
     registry_url: str = ""
     api_key: str | None = None
+    # None 表示保持现有清单不变；显式传列表则整体覆盖。
+    auto_register_definition_ids: list[str] | None = None
 
 
 class LacpClientStatusResponse(BaseModel):
@@ -99,6 +102,11 @@ def create_lacp_router(
                 enabled=body.enabled,
                 registry_url=registry_url,
                 api_key=next_api_key,
+                auto_register_definition_ids=(
+                    body.auto_register_definition_ids
+                    if body.auto_register_definition_ids is not None
+                    else current.auto_register_definition_ids
+                ),
             )
             await bridge.reload_client_from_config()
         except HTTPException:
@@ -172,6 +180,7 @@ def _settings_response(settings_repository: LacpSettingsRepository) -> LacpSetti
         registry_url=settings.registry_url,
         api_key=settings.api_key,
         api_key_configured=bool((settings.api_key or "").strip()),
+        auto_register_definition_ids=list(settings.auto_register_definition_ids),
         db_path=str(settings_repository.db_path()),
         updated_at=settings.updated_at,
     )

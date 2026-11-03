@@ -80,7 +80,13 @@ class LacpFactory:
         agent_definition_gateway: 'AgentDefinitionNorthGateway',
         execution_engine: 'AgentExecutionEngine' | None = None,
     ) -> 'AgentRuntimeLacpBridge':
-        from agent_runtime.lacp.bridge import AgentRuntimeLacpBridge
+        from agent_runtime.agent.north_gateway.agent_runtime_gateway_impl import (
+            AgentRuntimeGatewayImpl,
+        )
+        from agent_runtime.lacp.bridge import (
+            AgentRuntimeLacpBridge,
+            LacpAgentInstanceLifecycleObserver,
+        )
 
         with cls._lock:
             if cls._bridge is None:
@@ -91,6 +97,14 @@ class LacpFactory:
                     agent_definition_gateway=agent_definition_gateway,
                     execution_engine=execution_engine,
                 )
+                lifecycle_observer = LacpAgentInstanceLifecycleObserver(
+                    lacp_client=cls.create_client(),
+                    runtime_gateway=runtime_gateway,
+                    agent_definition_gateway=agent_definition_gateway,
+                    settings_repository=cls.create_settings_repository(),
+                )
+                if isinstance(runtime_gateway, AgentRuntimeGatewayImpl):
+                    runtime_gateway.set_agent_instance_lifecycle_observer(lifecycle_observer)
             elif execution_engine is not None:
                 cls._bridge.set_execution_engine(execution_engine)
             return cls._bridge

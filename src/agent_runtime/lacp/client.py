@@ -140,14 +140,19 @@ class LacpClient:
 
     async def unregister_instance(self, instance_id: str) -> None:
         current = self._registration_registry.get_registration(instance_id)
-        if current is None:
+        if current is None or not current.enabled:
             return
-        self._registration_registry.mark_registering(instance_id)
+        if self._ws is None:
+            # 连接不可用：先记录本地注销意图（unregistering），连接建立后由 pending drain 补发。
+            self._registration_registry.mark_unregistering(instance_id)
+            return
         try:
-            if self._ws is not None:
-                await self._send_request({"type": "unregister", "instance_id": instance_id}, expected_type="unregister_ack")
-        finally:
-            self._registration_registry.mark_unregistered(instance_id)
+            await self._send_request({"type": "unregister", "instance_id": instance_id}, expected_type="unregister_ack")
+        except Exception:
+            # 发送未获确认：保持 unregistering 记账，连接恢复后补发，避免注册中心残留。
+            self._registration_registry.mark_unregistering(instance_id)
+            raise
+        self._registration_registry.mark_unregistered(instance_id)
 
     async def report_execution_observation(self, observation: LacpExecutionObservation) -> bool:
         if not self._registration_registry.is_registered(observation.instance_id):
@@ -277,7 +282,7 @@ class LacpClient:
                         },
                     )
                     try:
-                        await self._register_desired_instances()
+                        await self._process_pending_registrations()
                         await reader_task
                         connection_exit_reason = "reader_completed"
                     finally:
@@ -326,7 +331,6 @@ class LacpClient:
             finally:
                 self._ws = None
                 self._last_disconnected_at = utc_now_iso()
-                self._registration_registry.mark_disconnected()
                 pending_reason = "client_stopped" if not self._running else "websocket_disconnected"
                 self._fail_pending(RuntimeError("LACP client stopped." if pending_reason == "client_stopped" else "LACP WebSocket disconnected."), reason=pending_reason)
                 registry.mark_progress(
@@ -462,12 +466,33 @@ class LacpClient:
         if message.message_id:
             await self._send_json({"type": "ack", "message_id": message.message_id, "received": received})
 
-    async def _register_desired_instances(self) -> None:
-        for registration in self._registration_registry.desired_enabled():
+    async def _process_pending_registrations(self) -> None:
+        """连接建立后补发未完成的注册/注销操作。
+
+        只处理 pending drain，不做全量重放：已 registered 的实例注册由注册中心持久保存，
+        断线重连不重发 register；这里只补发两类未遂操作：
+        - registering：创建钩子或手动开启时未发出/未确认的注册；
+        - unregistering：断线期间记录的注销意图。
+        """
+        pending_registers, pending_unregisters = self._registration_registry.list_pending()
+        for item in pending_unregisters:
             try:
-                await self._register_one(registration)
+                await self._send_request(
+                    {"type": "unregister", "instance_id": item.instance_id},
+                    expected_type="unregister_ack",
+                )
+                self._registration_registry.mark_unregistered(item.instance_id)
             except Exception:
-                logger.exception("LACP instance registration failed: instance_id=%s", registration.instance_id)
+                logger.exception(
+                    "LACP pending unregister replay failed: instance_id=%s", item.instance_id
+                )
+        for item in pending_registers:
+            try:
+                await self._register_one(item)
+            except Exception:
+                logger.exception(
+                    "LACP pending register replay failed: instance_id=%s", item.instance_id
+                )
 
     async def _register_one(self, registration: LacpInstanceRegistration) -> None:
         self._registration_registry.mark_registering(registration.instance_id)

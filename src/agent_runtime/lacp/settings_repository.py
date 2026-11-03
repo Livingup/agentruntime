@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,9 +15,19 @@ CREATE TABLE IF NOT EXISTS lacp_settings (
     enabled INTEGER NOT NULL,
     registry_url TEXT NOT NULL,
     api_key TEXT,
+    auto_register_definition_ids TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL
 );
 """
+
+_AUTO_REGISTER_COLUMN = "auto_register_definition_ids"
+
+
+def _normalize_definition_ids(values: Sequence[str] | None) -> tuple[str, ...]:
+    """去重保序地规范自动注册定义清单；None 视为空清单。"""
+    if values is None:
+        return ()
+    return tuple(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +36,7 @@ class LacpRuntimeSettings:
     registry_url: str
     api_key: str | None
     updated_at: str | None
+    auto_register_definition_ids: tuple[str, ...] = ()
 
 
 class LacpSettingsRepository:
@@ -37,7 +49,8 @@ class LacpSettingsRepository:
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT enabled, registry_url, api_key, updated_at FROM lacp_settings WHERE id = 1"
+                "SELECT enabled, registry_url, api_key, auto_register_definition_ids, updated_at "
+                "FROM lacp_settings WHERE id = 1"
             ).fetchone()
         finally:
             conn.close()
@@ -53,7 +66,8 @@ class LacpSettingsRepository:
             enabled=bool(row[0]),
             registry_url=str(row[1] or ""),
             api_key=api_key if api_key else None,
-            updated_at=str(row[3]),
+            updated_at=str(row[4]),
+            auto_register_definition_ids=_normalize_definition_ids(json.loads(row[3] or "[]")),
         )
 
     def save_settings(
@@ -62,23 +76,33 @@ class LacpSettingsRepository:
         enabled: bool,
         registry_url: str,
         api_key: str | None,
+        auto_register_definition_ids: Sequence[str],
     ) -> LacpRuntimeSettings:
         normalized_url = registry_url.strip()
         normalized_api_key = api_key.strip() if isinstance(api_key, str) else None
         if normalized_api_key == "":
             normalized_api_key = None
+        normalized_definition_ids = _normalize_definition_ids(auto_register_definition_ids)
         now = _utc_now_text()
         conn = self._connect()
         try:
             conn.execute(
-                "INSERT INTO lacp_settings (id, enabled, registry_url, api_key, updated_at) "
-                "VALUES (1, ?, ?, ?, ?) "
+                "INSERT INTO lacp_settings "
+                " (id, enabled, registry_url, api_key, auto_register_definition_ids, updated_at) "
+                "VALUES (1, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET "
                 " enabled = excluded.enabled, "
                 " registry_url = excluded.registry_url, "
                 " api_key = excluded.api_key, "
+                " auto_register_definition_ids = excluded.auto_register_definition_ids, "
                 " updated_at = excluded.updated_at",
-                (1 if enabled else 0, normalized_url, normalized_api_key, now),
+                (
+                    1 if enabled else 0,
+                    normalized_url,
+                    normalized_api_key,
+                    json.dumps(list(normalized_definition_ids), ensure_ascii=False),
+                    now,
+                ),
             )
             conn.commit()
         finally:
@@ -93,8 +117,19 @@ class LacpSettingsRepository:
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(path))
         conn.execute(_SCHEMA)
+        self._ensure_auto_register_column(conn)
         conn.commit()
         return conn
+
+    @staticmethod
+    def _ensure_auto_register_column(conn: sqlite3.Connection) -> None:
+        """旧库迁移：为缺列的既有 lacp_settings 表补充自动注册清单列。"""
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(lacp_settings)").fetchall()}
+        if _AUTO_REGISTER_COLUMN not in columns:
+            conn.execute(
+                f"ALTER TABLE lacp_settings ADD COLUMN {_AUTO_REGISTER_COLUMN} "
+                "TEXT NOT NULL DEFAULT '[]'"
+            )
 
 
 class PostgresLacpSettingsRepository:
@@ -124,6 +159,9 @@ class PostgresLacpSettingsRepository:
             registry_url=str(payload.get("registry_url") or ""),
             api_key=_nullable_text(payload.get("api_key")),
             updated_at=str(payload["updated_at"]) if payload.get("updated_at") is not None else None,
+            auto_register_definition_ids=_normalize_definition_ids(
+                payload.get("auto_register_definition_ids") or ()
+            ),
         )
 
     def save_settings(
@@ -132,12 +170,14 @@ class PostgresLacpSettingsRepository:
         enabled: bool,
         registry_url: str,
         api_key: str | None,
+        auto_register_definition_ids: Sequence[str],
     ) -> LacpRuntimeSettings:
         settings = LacpRuntimeSettings(
             enabled=enabled,
             registry_url=registry_url.strip(),
             api_key=_nullable_text(api_key),
             updated_at=_utc_now_text(),
+            auto_register_definition_ids=_normalize_definition_ids(auto_register_definition_ids),
         )
         self._store_accessor().save_payload(
             self._NAMESPACE,
@@ -146,6 +186,7 @@ class PostgresLacpSettingsRepository:
                 "enabled": settings.enabled,
                 "registry_url": settings.registry_url,
                 "api_key": settings.api_key,
+                "auto_register_definition_ids": list(settings.auto_register_definition_ids),
                 "updated_at": settings.updated_at,
             },
         )

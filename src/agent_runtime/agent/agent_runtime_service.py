@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from threading import RLock
-from typing import Any, Callable
+from typing import Any, Callable, Protocol, runtime_checkable
 from uuid import uuid4
 
 from agent_runtime.agent.agent_instance import (
@@ -42,6 +43,23 @@ def _require_non_blank(value: str, field_name: str) -> None:
         raise ValueError(f"{field_name} 不能包含首尾空白字符。")
 
 
+@runtime_checkable
+class AgentInstanceLifecycleObserver(Protocol):
+    """Agent 实例出生/死亡事件的同步观察者协议。
+
+    协议方法会在 AgentRuntimeService 操作锁内被调用，实现必须非阻塞：
+    只能记录意图或投递异步任务，不允许网络 IO 或长计算。
+    """
+
+    def on_agent_instance_created(self, instance_id: str, agent_definition_id: str) -> None:
+        """Agent 实例首次落库后触发；agent_definition_id 用于外部按定义决定后续动作。"""
+        ...
+
+    def on_agent_instance_released(self, instance_ids: Sequence[str]) -> None:
+        """Agent 实例被释放并从仓储删除后触发。"""
+        ...
+
+
 class AgentRuntimeService:
     """Agent 任务与实例运行态领域服务。
 
@@ -52,12 +70,45 @@ class AgentRuntimeService:
     切换到最新 task 上执行，从而隔离 task/conversation 数据但复用 Agent 身份与策略。
     """
 
-    def __init__(self, repository: AgentRuntimeRepository) -> None:
+    def __init__(
+        self,
+        repository: AgentRuntimeRepository,
+        lifecycle_observer: AgentInstanceLifecycleObserver | None = None,
+    ) -> None:
         # Agent 运行态仓储。该仓储保存任务、实例和任务内父子关系树的当前事实。
         self._repository = repository
 
         # 服务级操作锁。创建 task+root、创建 child+关系、状态流转都需要跨多个对象保持原子性。
         self._lock = RLock()
+
+        # Agent 实例生命周期观察者。仅以非阻塞方式在实例落库/删除后被调用，默认无观察者。
+        self._lifecycle_observer: AgentInstanceLifecycleObserver | None = lifecycle_observer
+
+    def set_lifecycle_observer(self, observer: AgentInstanceLifecycleObserver | None) -> None:
+        """设置或替换 Agent 实例生命周期观察者（组合根在装配外部联动时调用）。"""
+        self._lifecycle_observer = observer
+
+    def _notify_instance_created(self, instance_id: str, agent_definition_id: str) -> None:
+        observer = self._lifecycle_observer
+        if observer is None:
+            return
+        try:
+            observer.on_agent_instance_created(instance_id, agent_definition_id)
+        except Exception:
+            logger.exception(
+                "Agent 实例创建观察者处理失败: instance_id=%s agent_definition_id=%s",
+                instance_id,
+                agent_definition_id,
+            )
+
+    def _notify_instances_released(self, instance_ids: Sequence[str]) -> None:
+        observer = self._lifecycle_observer
+        if observer is None or not instance_ids:
+            return
+        try:
+            observer.on_agent_instance_released(instance_ids)
+        except Exception:
+            logger.exception("Agent 实例释放观察者处理失败: instance_ids=%s", list(instance_ids))
 
     def create_task_with_root_agent_instance(
         self,
@@ -113,6 +164,7 @@ class AgentRuntimeService:
                 actual_task_id,
                 actual_root_instance_id,
             )
+            self._notify_instance_created(root_instance.instance_id, agent_definition_id)
             return task, root_instance
 
     def create_child_agent_instance(
@@ -179,6 +231,7 @@ class AgentRuntimeService:
                 parent_instance_id,
                 actual_child_instance_id,
             )
+            self._notify_instance_created(child_instance.instance_id, agent_definition_id)
             return updated_task, child_instance, relation
 
     def list_tasks(self) -> list[AgentTask]:
@@ -768,6 +821,7 @@ class AgentRuntimeService:
                 continue
             self._repository.delete_agent_instance(instance_id)
             released_instances.append(instance)
+        self._notify_instances_released([instance.instance_id for instance in released_instances])
         return released_instances
 
     def _ensure_scene_root_instance(self, task: AgentTask, instance: AgentInstance) -> None:

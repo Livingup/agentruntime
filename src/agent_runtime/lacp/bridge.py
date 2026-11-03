@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from datetime import datetime, timezone
 import logging
 from typing import TYPE_CHECKING, Any
@@ -10,6 +11,7 @@ from agent_runtime.agent.file_input_policy import default_file_input_limits
 from agent_runtime.file_resource.north_gateway.resource_create_contracts import RemoteUrlCreateRequest
 from agent_runtime.file_resource.shared_service import get_file_resource_service
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 from agent_runtime.input_modality import INPUT_MODALITY_IMAGE, INPUT_MODALITY_PDF
 from agent_runtime.lacp.client import LacpClient
 from agent_runtime.lacp.models import (
@@ -19,6 +21,10 @@ from agent_runtime.lacp.models import (
     LacpMessageAttachment,
 )
 from agent_runtime.lacp.registration_registry import LacpRegistrationRegistry
+from agent_runtime.lacp.settings_repository import (
+    LacpSettingsRepository,
+    PostgresLacpSettingsRepository,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +229,94 @@ class AgentRuntimeLacpBridge:
                 "timestamp": message.timestamp,
             },
         }
+
+
+class LacpAgentInstanceLifecycleObserver:
+    """Agent 实例生命周期到 LACP 注册/注销的联动观察者。
+
+    实现 AgentInstanceLifecycleObserver 协议，由组合根注入 AgentRuntimeService：
+    - 实例创建且其 agent 定义在自动注册清单内、全局门禁通过时，投递注册；
+    - 实例释放（从仓储物理删除）时投递注销，断线场景由客户端 pending 记账补发。
+
+    协议方法在 AgentRuntimeService 操作锁内被调用，因此这里只做事件循环任务投递，
+    全部判定与网络动作都在投递出的异步任务内执行，不在锁内 await。
+    """
+
+    def __init__(
+        self,
+        *,
+        lacp_client: LacpClient,
+        runtime_gateway: "AgentRuntimeGateway",
+        agent_definition_gateway: "AgentDefinitionNorthGateway",
+        settings_repository: LacpSettingsRepository | PostgresLacpSettingsRepository,
+    ) -> None:
+        self._lacp_client = lacp_client
+        self._runtime_gateway = runtime_gateway
+        self._agent_definition_gateway = agent_definition_gateway
+        self._settings_repository = settings_repository
+
+    def on_agent_instance_created(self, instance_id: str, agent_definition_id: str) -> None:
+        self._spawn(
+            self._register_created_instance(instance_id, agent_definition_id),
+            task_class="auto_registration",
+        )
+
+    def on_agent_instance_released(self, instance_ids: Sequence[str]) -> None:
+        ids = tuple(instance_ids)
+        if not ids:
+            return
+        self._spawn(self._unregister_released_instances(ids), task_class="auto_unregistration")
+
+    async def _register_created_instance(self, instance_id: str, agent_definition_id: str) -> None:
+        try:
+            settings = self._settings_repository.get_settings()
+            if not settings.enabled:
+                return
+            if agent_definition_id not in settings.auto_register_definition_ids:
+                return
+            instance = self._runtime_gateway.get_agent_instance(instance_id)
+            definition = self._agent_definition_gateway.get_agent_definition(
+                instance.agent_definition_id
+            )
+            registration = LacpInstanceRegistration(
+                instance_id=instance.instance_id,
+                role_name=definition.name or definition.agent_id,
+                description=definition.description
+                or f"AgentRuntime agent definition {definition.agent_id}",
+                workspace=instance.current_working_directory,
+                enabled=True,
+                status="registering",
+            )
+            await self._lacp_client.register_instance(registration)
+        except Exception:
+            logger.exception(
+                "LACP 自动注册失败: instance_id=%s agent_definition_id=%s",
+                instance_id,
+                agent_definition_id,
+            )
+
+    async def _unregister_released_instances(self, instance_ids: tuple[str, ...]) -> None:
+        for instance_id in instance_ids:
+            try:
+                await self._lacp_client.unregister_instance(instance_id)
+            except Exception:
+                logger.exception("LACP 释放注销失败: instance_id=%s", instance_id)
+
+    def _spawn(self, coro, *, task_class: str) -> None:
+        try:
+            get_runtime_task_registry().create_task(
+                coro,
+                task_name=f"lacp-lifecycle-{task_class}",
+                owner_type="lacp_client",
+                owner_id="lifecycle_observer",
+                task_class=task_class,
+                diagnostic_context={"phase": "observer.spawned"},
+            )
+        except RuntimeError:
+            # 无运行中的事件循环：实例创建/释放的调用链都应在事件循环内，
+            # 该路径仅做防御，丢弃协程避免阻塞领域服务。
+            coro.close()
+            logger.warning("LACP 生命周期观察者投递失败（无事件循环）: task_class=%s", task_class)
 
 
 def _attachments_metadata(

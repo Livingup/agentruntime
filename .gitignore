@@ -103,6 +103,7 @@ Desktop.ini
 !/tests/test_asyncio_diagnostics.py
 !/tests/test_lacp_inbound_attachments.py
 !/tests/test_lacp_registration_registry.py
+!/tests/test_lacp_lifecycle_hooks.py
 !/tests/test_file_input_policy.py
 !/tests/test_release_windows_subprocess_visibility.py
 !/tests/test_desktop_server_stream_rotation.py

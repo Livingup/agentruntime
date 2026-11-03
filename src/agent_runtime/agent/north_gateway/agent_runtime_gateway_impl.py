@@ -17,7 +17,10 @@ def _safe_runtime_task_label(value: str | None, *, max_length: int = 80) -> str:
 
 
 from agent_runtime.agent.agent_instance import AgentInstance
-from agent_runtime.agent.agent_runtime_service import AgentRuntimeService
+from agent_runtime.agent.agent_runtime_service import (
+    AgentInstanceLifecycleObserver,
+    AgentRuntimeService,
+)
 from agent_runtime.agent.agent_task import AgentParentChildRelation, AgentTask
 from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
     AgentRuntimeGateway,
@@ -58,6 +61,13 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         # project.workspace_path，并校验 scene 与 workspace 归属；conversation_id 按 task 维度管理。
         self._scene_gateway = scene_gateway
         self._communication_gateway = communication_gateway
+
+    def set_agent_instance_lifecycle_observer(
+        self,
+        observer: AgentInstanceLifecycleObserver | None,
+    ) -> None:
+        """透传 Agent 实例生命周期观察者到领域服务（组合根装配外部联动时调用）。"""
+        self._service.set_lifecycle_observer(observer)
 
     def create_task_with_root_agent_instance(
         self,

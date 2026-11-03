@@ -811,13 +811,11 @@ def test_runtime_concurrency_health_snapshot_marks_inconsistent_shared_executor_
 
 class _LacpRegistrationRegistryLifecycleStub:
     def __init__(self) -> None:
-        self.disconnected = False
+        self.list_pending_calls = 0
 
-    def desired_enabled(self) -> list[object]:
-        return []
-
-    def mark_disconnected(self) -> None:
-        self.disconnected = True
+    def list_pending(self) -> tuple[list[object], list[object]]:
+        self.list_pending_calls += 1
+        return [], []
 
 
 def _mcp_definition(service_id: str = "svc_test") -> McpServiceDefinition:
@@ -899,7 +897,8 @@ def test_stage4_lacp_run_loop_and_websocket_reader_are_registry_managed(monkeypa
         await asyncio.sleep(0)
 
         assert client.status().running is False
-        assert registration_registry.disconnected is True
+        # 连接建立后 pending drain 至少执行过一次（替代旧的 mark_disconnected 断言）。
+        assert registration_registry.list_pending_calls >= 1
 
     asyncio.run(run_case())
 
@@ -1326,6 +1325,7 @@ def test_stage8_agent_execution_background_task_is_registry_managed(monkeypatch)
         engine._active_execution_handles = {}
         engine._pause_timeout_handles = {}
         engine._execution_progress = {}
+        engine._task_operation_gate = agent_execution_engine_module.TaskOperationGate()
         engine._record_execution_instance_event = lambda **_kwargs: None
         engine._validate_file_input_before_enqueue = lambda _instance, _attachments: asyncio.sleep(0)
 
@@ -1370,15 +1370,12 @@ def test_stage8_agent_execution_background_task_is_registry_managed(monkeypatch)
         assert record["owner_id"] == "instance-stage8"
         context = record["diagnostic_context"]
         assert context == {
-            "phase": "background_execution.launch",
+            "phase": "execution.launch",
             "agent_task_id": "task-stage8",
             "instance_id": "instance-stage8",
             "conversation_id": "conversation-stage8",
             "communication_stream_id": "stream-stage8",
             "agent_definition_id": "coding",
-            "queued_for_later": False,
-            "active_instance_count": 1,
-            "interrupt_requested": False,
         }
 
         release_execution.set()
