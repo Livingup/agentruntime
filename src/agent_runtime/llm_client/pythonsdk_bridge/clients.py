@@ -24,6 +24,7 @@ from pythonsdk import (
     OpenAIResponsesRequest,
     RequestOptions,
     RetryPolicy,
+    TransportTimeouts,
 )
 from pythonsdk.base_client import to_serializable_dict
 
@@ -45,6 +46,7 @@ from agent_runtime.llm_client.llm_protocol_clients import (
     LlmRequestCancelled,
     StreamEventHandler,
 )
+from agent_runtime.llm_client.settings_repository import resolve_llm_response_header_timeout_seconds
 from agent_runtime.llm_http_trace.models import LlmHttpTraceContext
 from agent_runtime.llm_http_trace.service import LlmHttpTraceService
 from agent_runtime.llm_model_registry.llm_model_registry_service import ResolvedLlmProviderModel
@@ -54,6 +56,17 @@ from .error_mapper import map_sdk_error_to_runtime_error
 from .trace_inspector import RuntimeHttpTraceInspector
 
 logger = logging.getLogger(__name__)
+
+
+def _build_transport_timeouts() -> TransportTimeouts:
+    """按当前运行态设置与环境变量构造细粒度网络传输超时。"""
+    timeout_seconds = resolve_llm_response_header_timeout_seconds()
+    timeout_ms = int(max(1.0, timeout_seconds) * 1000)
+    return TransportTimeouts(
+        connect_timeout_ms=15000,
+        response_header_timeout_ms=timeout_ms,
+        stream_idle_timeout_ms=120000,
+    )
 
 
 async def _emit_stream_event(
@@ -266,6 +279,7 @@ class PythonSdkOpenAIChatCompletionsClient:
             api_key=api_key or "",
             base_url=base_url or None,
             custom_headers=resolved_model.custom_headers,
+            timeouts=_build_transport_timeouts(),
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
         client = OpenAIChatCompletionsClient(config)
@@ -348,6 +362,7 @@ class PythonSdkZhipuChatCompletionsClient:
             api_key=api_key or "",
             base_url=base_url or None,
             custom_headers=resolved_model.custom_headers,
+            timeouts=_build_transport_timeouts(),
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
         client = OpenAIChatCompletionsClient(config)
@@ -437,6 +452,7 @@ class PythonSdkClaudeMessagesClient:
             api_key=api_key or "",
             base_url=base_url or None,
             custom_headers=custom_headers,
+            timeouts=_build_transport_timeouts(),
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
         client = ClaudeMessagesClient(config)
@@ -556,6 +572,7 @@ class PythonSdkGeminiStreamClient:
             api_key=api_key or "",
             base_url=base_url or None,
             custom_headers=resolved_model.custom_headers,
+            timeouts=_build_transport_timeouts(),
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
         client = GeminiStreamClient(config)
@@ -678,6 +695,7 @@ class PythonSdkOpenAIResponsesClient:
             api_key=api_key or "",
             base_url=base_url or None,
             custom_headers=resolved_model.custom_headers,
+            timeouts=_build_transport_timeouts(),
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
         client = OpenAIResponsesClient(config)

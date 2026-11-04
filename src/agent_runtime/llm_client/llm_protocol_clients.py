@@ -41,6 +41,14 @@ _DEFAULT_LLM_HTTP_TIMEOUT_SECONDS = 300.0
 _DEFAULT_LLM_HTTP_CONNECT_TIMEOUT_SECONDS = 30.0
 
 
+def _resolve_llm_http_read_timeout_seconds() -> float:
+    try:
+        from agent_runtime.llm_client.settings_repository import resolve_llm_response_header_timeout_seconds
+        return resolve_llm_response_header_timeout_seconds()
+    except Exception:
+        return _DEFAULT_LLM_HTTP_TIMEOUT_SECONDS
+
+
 class LlmRequestCancelled(Exception):
     pass
 
@@ -482,7 +490,7 @@ async def _post_json(
     try:
         _raise_if_cancelled(cancellation_checker)
         timeout = httpx.Timeout(
-            _DEFAULT_LLM_HTTP_TIMEOUT_SECONDS,
+            _resolve_llm_http_read_timeout_seconds(),
             connect=_DEFAULT_LLM_HTTP_CONNECT_TIMEOUT_SECONDS,
         )
         async with httpx.AsyncClient(timeout=timeout) as client:

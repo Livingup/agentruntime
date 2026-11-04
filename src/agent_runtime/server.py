@@ -143,6 +143,10 @@ def create_app(
         create_llm_http_trace_router,
     )
     from agent_runtime.llm_client import LlmClientFactory
+    from agent_runtime.llm_client.settings_repository import create_llm_client_settings_repository
+    from agent_runtime.llm_client.north_gateway.llm_client_settings_rest_adapter import (
+        create_llm_client_settings_router,
+    )
     from agent_runtime.llm_client.llm_runtime_event_publish_queue import (
         llm_runtime_event_publish_admission_snapshot,
     )
@@ -310,6 +314,11 @@ def create_app(
             llm_request_service=LlmClientFactory.create(),
         )
     )
+    llm_client_settings_repository = _SwitchableRuntimeComponent(
+        create_llm_client_settings_repository(
+            lambda: ConfigRegistry.instance().llm_model_registry.registry_dir,
+        )
+    )
     if not cloud_user_config_database_active_at_start:
         logger.info("Runtime 处于 bootstrap 限制模式，跳过内置 Codex Provider 写入以避免本地 LLM Registry 成为共享配置权威。")
     runtime_auth_service = RuntimeAuthFactory.create_service()
@@ -440,6 +449,11 @@ def create_app(
             )
         )
         lacp_settings_repository.set_target(LacpFactory.create_settings_repository())
+        llm_client_settings_repository.set_target(
+            create_llm_client_settings_repository(
+                lambda: ConfigRegistry.instance().llm_model_registry.registry_dir,
+            )
+        )
         mcp_metadata_management_started = False
         codex_provider_ready = False
 
@@ -1266,6 +1280,11 @@ def create_app(
         create_llm_http_trace_router(llm_http_trace_service),
         prefix="/api/llm-http-traces",
         tags=["LLM HTTP 请求日志"],
+    )
+    app.include_router(
+        create_llm_client_settings_router(lambda: llm_client_settings_repository.get()),
+        prefix="/api/llm-client",
+        tags=["LLM 客户端运行设置"],
     )
     app.include_router(
         create_logs_management_router(logs_management_service),

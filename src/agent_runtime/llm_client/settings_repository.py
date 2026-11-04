@@ -1,0 +1,233 @@
+# -*- coding: utf-8 -*-
+"""LLM 客户端运行时通用设置仓储实现。
+
+负责管理 LLM 客户端通用的运行态配置（如 HTTP 响应头首包等待超时时间等），
+支持本地 SQLite 兜底存储与 PostgreSQL 云端用户配置（cloud_user_config_items）。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_RESPONSE_HEADER_TIMEOUT_MINUTES = 20
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS llm_client_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    response_header_timeout_minutes INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+def _utc_now_text() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass(frozen=True, slots=True)
+class LlmClientRuntimeSettings:
+    """LLM 客户端运行态通用配置实体。"""
+
+    response_header_timeout_minutes: int = DEFAULT_RESPONSE_HEADER_TIMEOUT_MINUTES
+    updated_at: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "response_header_timeout_minutes": self.response_header_timeout_minutes,
+            "updated_at": self.updated_at,
+        }
+
+
+class LlmClientSettingsRepository:
+    """LLM 客户端运行时设置的本地 SQLite 仓储。"""
+
+    def __init__(self, data_dir_accessor: Callable[[], str]) -> None:
+        self._data_dir_accessor = data_dir_accessor
+
+    def get_settings(self) -> LlmClientRuntimeSettings:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT response_header_timeout_minutes, updated_at FROM llm_client_settings WHERE id = 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return LlmClientRuntimeSettings()
+        timeout_val = int(row[0]) if row[0] is not None and row[0] > 0 else DEFAULT_RESPONSE_HEADER_TIMEOUT_MINUTES
+        return LlmClientRuntimeSettings(
+            response_header_timeout_minutes=timeout_val,
+            updated_at=str(row[1]) if row[1] is not None else None,
+        )
+
+    def save_settings(
+        self,
+        *,
+        response_header_timeout_minutes: int,
+    ) -> LlmClientRuntimeSettings:
+        if response_header_timeout_minutes <= 0:
+            raise ValueError("response_header_timeout_minutes 必须为正整数。")
+        now = _utc_now_text()
+        conn = self._connect()
+        try:
+            conn.execute(
+                "INSERT INTO llm_client_settings (id, response_header_timeout_minutes, updated_at) "
+                "VALUES (1, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "response_header_timeout_minutes = excluded.response_header_timeout_minutes, "
+                "updated_at = excluded.updated_at",
+                (int(response_header_timeout_minutes), now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return self.get_settings()
+
+    def db_path(self) -> Path:
+        return Path(self._data_dir_accessor()).expanduser() / "llm_client_settings.db"
+
+    def _connect(self) -> sqlite3.Connection:
+        path = self.db_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(path))
+        conn.execute(_SCHEMA)
+        conn.commit()
+        return conn
+
+
+class PostgresLlmClientSettingsRepository:
+    """LLM 客户端用户共享设置的云端 PostgreSQL 仓储。
+
+    启用云端用户配置时，设置持久化至 cloud_user_config_items，
+    多端设备共享同一份超时设置，本地 SQLite 不再接收写操作。
+    """
+
+    _NAMESPACE = "llm_client.runtime_settings"
+    _ITEM_ID = "default"
+
+    def __init__(self, store_accessor: Callable[[], Any]) -> None:
+        self._store_accessor = store_accessor
+
+    def get_settings(self) -> LlmClientRuntimeSettings:
+        try:
+            store = self._store_accessor()
+            payload = store.get_payload(self._NAMESPACE, self._ITEM_ID)
+        except Exception as exc:
+            logger.warning("从云端用户配置读取 LLM 客户端设置失败，回退默认值: %s", exc)
+            return LlmClientRuntimeSettings()
+
+        if not payload or not isinstance(payload, dict):
+            return LlmClientRuntimeSettings()
+
+        raw_timeout = payload.get("response_header_timeout_minutes")
+        try:
+            timeout_val = int(raw_timeout) if raw_timeout is not None and int(raw_timeout) > 0 else DEFAULT_RESPONSE_HEADER_TIMEOUT_MINUTES
+        except (ValueError, TypeError):
+            timeout_val = DEFAULT_RESPONSE_HEADER_TIMEOUT_MINUTES
+
+        return LlmClientRuntimeSettings(
+            response_header_timeout_minutes=timeout_val,
+            updated_at=payload.get("updated_at"),
+        )
+
+    def save_settings(
+        self,
+        *,
+        response_header_timeout_minutes: int,
+    ) -> LlmClientRuntimeSettings:
+        if response_header_timeout_minutes <= 0:
+            raise ValueError("response_header_timeout_minutes 必须为正整数。")
+
+        now = _utc_now_text()
+        payload = {
+            "response_header_timeout_minutes": int(response_header_timeout_minutes),
+            "updated_at": now,
+        }
+        self._store_accessor().save_payload(self._NAMESPACE, self._ITEM_ID, payload)
+        return self.get_settings()
+
+    @property
+    def storage_location(self) -> str:
+        return f"postgresql:cloud_user_config_items/{self._NAMESPACE}/{self._ITEM_ID}"
+
+
+# 全局单例持有引用，用于在无法方便传递 repository 的底层模块（如 pythonsdk_bridge）快速解析当前设置
+_CURRENT_SETTINGS_REPOSITORY: Any | None = None
+
+
+def set_current_llm_client_settings_repository(repo: Any) -> None:
+    global _CURRENT_SETTINGS_REPOSITORY
+    _CURRENT_SETTINGS_REPOSITORY = repo
+
+
+def get_current_llm_client_settings_repository() -> Any | None:
+    return _CURRENT_SETTINGS_REPOSITORY
+
+
+def resolve_llm_response_header_timeout_seconds() -> float:
+    """获取当前生效的 LLM 响应首包/响应头等待超时时间（秒）。
+
+    优先级：
+    1. 环境变量 SPREAD_AI_LLM_RESPONSE_HEADER_TIMEOUT_SECONDS（秒级直接覆盖）
+    2. 环境变量 SPREAD_AI_LLM_RESPONSE_HEADER_TIMEOUT_MINUTES（分钟级覆盖）
+    3. 运行态设置仓储（Postgres 共享配置 / 本地 SQLite 设置）
+    4. 缺省默认值 20 分钟 (1200 秒)
+    """
+    raw_sec = os.environ.get("SPREAD_AI_LLM_RESPONSE_HEADER_TIMEOUT_SECONDS")
+    if raw_sec is not None and raw_sec.strip():
+        try:
+            val_sec = float(raw_sec.strip())
+            if val_sec > 0:
+                return val_sec
+        except ValueError:
+            pass
+
+    raw_min = os.environ.get("SPREAD_AI_LLM_RESPONSE_HEADER_TIMEOUT_MINUTES")
+    if raw_min is not None and raw_min.strip():
+        try:
+            val_min = float(raw_min.strip())
+            if val_min > 0:
+                return val_min * 60.0
+        except ValueError:
+            pass
+
+    repo = _CURRENT_SETTINGS_REPOSITORY
+    if repo is not None:
+        try:
+            settings = repo.get_settings()
+            if settings.response_header_timeout_minutes > 0:
+                return float(settings.response_header_timeout_minutes * 60)
+        except Exception as exc:
+            logger.debug("获取 LLM 运行时设置异常，回退默认值: %s", exc)
+
+    return float(DEFAULT_RESPONSE_HEADER_TIMEOUT_MINUTES * 60)
+
+
+def create_llm_client_settings_repository(data_dir_accessor: Callable[[], str]):
+    """按当前运行模式创建 LLM Client 设置仓储。"""
+    from agent_runtime.cloud_user_config.postgres_store import PostgresUserConfigStore
+    from agent_runtime.config import ConfigRegistry
+
+    try:
+        if ConfigRegistry.instance().cloud_user_config_database.is_postgresql_enabled:
+            store = PostgresUserConfigStore(
+                lambda: ConfigRegistry.instance().cloud_user_config_database,
+            )
+            repo = PostgresLlmClientSettingsRepository(lambda: store)
+            set_current_llm_client_settings_repository(repo)
+            return repo
+    except Exception:
+        pass
+
+    repo = LlmClientSettingsRepository(data_dir_accessor)
+    set_current_llm_client_settings_repository(repo)
+    return repo

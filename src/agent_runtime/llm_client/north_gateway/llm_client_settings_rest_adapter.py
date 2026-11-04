@@ -1,0 +1,62 @@
+# -*- coding: utf-8 -*-
+"""LLM 客户端运行时设置 North Gateway REST 适配器。"""
+from __future__ import annotations
+
+from collections.abc import Callable
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from agent_runtime.llm_client.settings_repository import (
+    DEFAULT_RESPONSE_HEADER_TIMEOUT_MINUTES,
+    LlmClientSettingsRepository,
+)
+
+
+class LlmClientSettingsResponse(BaseModel):
+    """LLM 客户端设置响应模型。"""
+
+    response_header_timeout_minutes: int
+    updated_at: str | None = None
+
+
+class LlmClientSettingsUpdateBody(BaseModel):
+    """LLM 客户端设置更新请求体。"""
+
+    response_header_timeout_minutes: int = Field(
+        ...,
+        gt=0,
+        le=1440,
+        description="LLM 响应首包/响应头等待超时时间（分钟），范围 1~1440 分钟",
+    )
+
+
+def create_llm_client_settings_router(
+    repository_accessor: Callable[[], LlmClientSettingsRepository],
+) -> APIRouter:
+    """创建 LLM 客户端设置 REST API 路由。"""
+    router = APIRouter()
+
+    @router.get("/settings", response_model=LlmClientSettingsResponse)
+    def get_settings() -> LlmClientSettingsResponse:
+        repo = repository_accessor()
+        settings = repo.get_settings()
+        return LlmClientSettingsResponse(
+            response_header_timeout_minutes=settings.response_header_timeout_minutes,
+            updated_at=settings.updated_at,
+        )
+
+    @router.put("/settings", response_model=LlmClientSettingsResponse)
+    def update_settings(body: LlmClientSettingsUpdateBody) -> LlmClientSettingsResponse:
+        repo = repository_accessor()
+        try:
+            settings = repo.save_settings(
+                response_header_timeout_minutes=body.response_header_timeout_minutes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return LlmClientSettingsResponse(
+            response_header_timeout_minutes=settings.response_header_timeout_minutes,
+            updated_at=settings.updated_at,
+        )
+
+    return router
