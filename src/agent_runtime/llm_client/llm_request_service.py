@@ -1048,8 +1048,11 @@ def _ensure_complete_assistant_message(assistant_message: Any) -> None:
     if not isinstance(assistant_message, AssistantMessage):
         raise LlmProviderResponseError("LLM 响应未生成 assistant 消息。")
     content = getattr(assistant_message, "content", None)
-    if not isinstance(content, tuple) or not content:
+    if not isinstance(content, (tuple, list)) or not content:
         raise LlmProviderResponseError("LLM 响应未生成有效 assistant 内容。")
+    from agent_runtime.conversation_message.message.models import is_empty_assistant_message
+    if is_empty_assistant_message(assistant_message):
+        raise LlmProviderResponseError("LLM 响应内容为空（无有效文本且无工具调用），判定为无效响应。")
 
 
 def _should_retry(exc: Exception, retryable_status_codes: tuple[int, ...]) -> bool:

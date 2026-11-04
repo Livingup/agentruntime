@@ -404,3 +404,24 @@ class ProviderAdapter(Protocol):
     def update_state(self, conv: Conversation, raw_response: Any, options: dict[str, Any] | None = None) -> None: ...
 
     def preflight(self, conv: Conversation) -> None: ...
+
+
+def is_empty_assistant_message(message: Any) -> bool:
+    """判定 assistant 消息是否为完全空的无效响应（无有效文本、无工具调用、无思考或媒体内容）。"""
+    if not isinstance(message, AssistantMessage):
+        return True
+    if not message.content:
+        return True
+    for part in message.content:
+        if isinstance(part, ToolUsePart):
+            return False
+        if isinstance(part, TextPart) and bool(part.text and part.text.strip()):
+            return False
+        if isinstance(part, ThinkingPart) and bool(part.text and part.text.strip()):
+            return False
+        if isinstance(part, HostedToolPart) and bool(part.output):
+            return False
+        if isinstance(part, (ImagePart, PdfPart, AudioPart, VideoPart)):
+            return False
+    return True
+

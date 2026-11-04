@@ -64,6 +64,7 @@ from agent_runtime.prompt_template.prompt_variables import (
 from agent_runtime.conversation_message.conversation_repository import ConversationRepository
 from agent_runtime.conversation_message.message.models import (
     Conversation,
+    is_empty_assistant_message,
     AgentDefinitionMessage, AssistantMessage, ToolMessage, SystemMessage, UserMessage, LocalAgentMessage, RemoteAgentMessage,
     PartMeta,
     ImagePart,
@@ -124,6 +125,46 @@ from agent_runtime.tool.tool_execution_models import BaseToolResult, LoopDecisio
 
 
 _PLAIN_TEXT_FALLBACK_PAUSE_THRESHOLD = 5
+_NORMAL_COMPLETION_FINISH_REASONS = frozenset({
+    "stop",
+    "end_turn",
+    "completed",
+    "stop_sequence",
+})
+
+
+def _extract_llm_finish_reason(raw_response: Any) -> str | None:
+    """提取大模型响应的停止原因 (finish_reason / stop_reason / status)，统一转为小写。"""
+    if not isinstance(raw_response, dict):
+        return None
+    choices = raw_response.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            reason = first.get("finish_reason")
+            if reason is not None:
+                return str(reason).lower()
+    stop_reason = raw_response.get("stop_reason")
+    if stop_reason is not None:
+        return str(stop_reason).lower()
+    candidates = raw_response.get("candidates")
+    if isinstance(candidates, list) and candidates:
+        first = candidates[0]
+        if isinstance(first, dict):
+            reason = first.get("finishReason") or first.get("finish_reason")
+            if reason is not None:
+                return str(reason).lower()
+    top_status = raw_response.get("status")
+    if top_status is not None:
+        return str(top_status).lower()
+    output = raw_response.get("output")
+    if isinstance(output, list) and output:
+        statuses = [item.get("status") for item in output if isinstance(item, dict) and item.get("status")]
+        if statuses and all(s == "completed" for s in statuses):
+            return "completed"
+        if any(s == "incomplete" for s in statuses):
+            return "incomplete"
+    return None
 _AGENT_STAGE_PROGRESS_LOG_INTERVAL_SECONDS = 30.0
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -1920,6 +1961,40 @@ class AgentExecutionEngine:
                         assistant_message=norm_asst,
                         normalization_result=norm_res,
                     )
+                if is_empty_assistant_message(llm_response.assistant_message):
+                    logger.warning(
+                        "LLM 响应为空消息（无有效文本且无工具调用），直接舍去并不予落库: task_id=%s, instance_id=%s, loop_index=%s",
+                        task.task_id,
+                        instance.instance_id,
+                        loop_index,
+                    )
+                    self._trace_recorder.record_event(
+                        trace_path,
+                        "empty_assistant_message_discarded",
+                        "LLM 返回空内容且无工具调用，直接舍弃并不予落库。",
+                    )
+                    self._record_execution_loop_step(
+                        instance_id=instance.instance_id,
+                        frame_id=current_frame_id,
+                        stage="llm.response.discarded",
+                        status="retrying",
+                        summary="LLM 返回空消息（无文本且无工具），直接舍去并不落库，重试请求。",
+                        details={
+                            "task_id": task.task_id,
+                            "conversation_id": conversation.id,
+                            "loop_index": loop_index,
+                        },
+                        expected_next="send_llm_prompt",
+                    )
+                    self._end_execution_loop_frame(
+                        instance_id=instance.instance_id,
+                        frame_id=current_frame_id,
+                        outcome="retry",
+                        summary="LLM 返回空消息，已舍弃，准备重新请求下一轮 LLM。",
+                        details={"task_id": task.task_id, "conversation_id": conversation.id},
+                        expected_next="send_llm_prompt",
+                    )
+                    continue
                 accept_prompt_response(conversation, llm_response)
                 await self.refresh_conversation_statistics(conversation)
                 assistant_message = llm_response.assistant_message
@@ -2039,6 +2114,65 @@ class AgentExecutionEngine:
                         assistant_message=assistant_message,
                     )
                 if not tool_uses:
+                    finish_reason = _extract_llm_finish_reason(llm_response.raw_response)
+                    is_normal_completion = (
+                        finish_reason in _NORMAL_COMPLETION_FINISH_REASONS
+                        or finish_reason is None
+                    )
+                    if is_normal_completion:
+                        self._runtime_gateway.pause_agent_instance(instance.instance_id)
+                        self._runtime_gateway.pause_task(task.task_id)
+                        self._trace_recorder.record_event(
+                            trace_path,
+                            "instance_paused",
+                            "LLM 返回普通文本且完成生成，无需工具调用，Runtime 主动暂停任务等待用户指令。",
+                        )
+                        await self._event_publisher.publish(
+                            communication_context,
+                            "agent.task.paused",
+                            {
+                                "task_id": task.task_id,
+                                "agent_instance_id": instance.instance_id,
+                                "reason": "plain_text_completed",
+                                "finish_reason": finish_reason,
+                            },
+                            source="agent_execution_engine",
+                        )
+                        self._end_execution_loop_frame(
+                            instance_id=instance.instance_id,
+                            frame_id=current_frame_id,
+                            outcome="paused",
+                            summary="LLM 输出纯文本且正常完成生成，Runtime 已暂停 task/instance 等待用户指令。",
+                            details={
+                                "task_id": task.task_id,
+                                "conversation_id": conversation.id,
+                                "loop_index": loop_index,
+                                "finish_reason": finish_reason,
+                            },
+                            expected_next="resume_from_pending_user_messages",
+                        )
+                        result = AgentExecutionResult(
+                            task_id=task.task_id,
+                            instance_id=instance.instance_id,
+                            conversation_id=conversation.id,
+                            trace_file_path=str(trace_path),
+                            assistant_message=assistant_message,
+                            communication_stream_id=communication_context.stream_id,
+                        )
+                        next_execution = await self._resume_from_pending_user_messages(
+                            task=task,
+                            instance=instance,
+                            request=request,
+                            conversation=conversation,
+                            communication_context=communication_context,
+                            trace_path=trace_path,
+                        )
+                        if next_execution is None:
+                            return result
+                        task, instance, request, conversation, communication_context, trace_path = next_execution
+                        plain_text_fallback_count = 0
+                        continue
+
                     plain_text_fallback_count += 1
                     self._trace_recorder.record_event(
                         trace_path,

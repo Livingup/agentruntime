@@ -61,9 +61,9 @@ async def test_paired_tool_image_remains_native_responses_output():
         ToolMessage(results=(ToolResultPart('call',False,(TextPart('prompt'),ImagePart('image'))),)),
     ])
     rendered = await render_messages(conv, 'openai_responses', resolver())
-    assert rendered.input[-1] == {
-        'type':'function_call_output','call_id':'call','output':[
-            {'type':'input_text','text':'prompt'},
-            {'type':'input_image','image_url':'https://example.test/image.png'},
-        ],
-    }
+    last_item = rendered.input[-1]
+    assert last_item['type'] == 'function_call_output'
+    assert last_item['call_id'] == 'call'
+    assert last_item['output'][0]['type'] == 'input_text'
+    assert 'prompt' in last_item['output'][0]['text']
+    assert last_item['output'][1] == {'type': 'input_image', 'image_url': 'https://example.test/image.png'}

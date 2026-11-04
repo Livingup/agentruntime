@@ -160,6 +160,7 @@ Desktop.ini
 !/tests/test_local_tool_gateway_multimodal_output.py
 !/tests/test_openai_responses_output_filter.py
 !/tests/test_switch_agent_instance_llm_policy.py
+!/tests/test_empty_assistant_response_and_completion_pause.py
 
 /web-frontend/
 

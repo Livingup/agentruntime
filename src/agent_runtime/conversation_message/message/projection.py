@@ -84,6 +84,8 @@ async def render_media(parts, target: str, resolver, options: dict, *, assistant
     modalities = set(options.get("supported_input_modalities", ("text", "image", "pdf")))
     for part in parts:
         if isinstance(part, TextPart):
+            if assistant and target in RESPONSES and not (part.text and part.text.strip()):
+                continue
             blocks.append(_text(target, part.text, assistant=assistant))
             continue
         if part.kind not in modalities or (assistant and target != "gemini_generate_content"):
@@ -141,7 +143,21 @@ async def _assistant(message: AssistantMessage, target: str, resolver, options: 
         if target in RESPONSES:
             if not isinstance(raw, list):
                 raise TypeError("Responses raw must be an output array")
-            return raw
+            filtered_raw = []
+            for item in raw:
+                if isinstance(item, dict) and item.get("type") == "message" and item.get("role") == "assistant":
+                    content = item.get("content")
+                    if isinstance(content, list):
+                        valid_parts = [
+                            c for c in content
+                            if isinstance(c, dict) and not (c.get("type") == "output_text" and not bool(str(c.get("text", "")).strip()))
+                        ]
+                        if not valid_parts:
+                            continue
+                        item = dict(item)
+                        item["content"] = valid_parts
+                filtered_raw.append(item)
+            return filtered_raw
         if target == "anthropic_messages":
             return [{"role": "assistant", "content": raw}] if raw else []
         if target == "gemini_generate_content":
