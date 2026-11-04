@@ -262,3 +262,46 @@ async def test_repository_append_rejects_duplicate_message(tmp_path):
         assert len((await repo.get(conv.id)).messages) == 5
     finally:
         repo.close()
+
+
+@pytest.mark.asyncio
+async def test_repository_save_skips_file_rewrites_when_messages_unchanged(tmp_path):
+    """回归：消息未变更的 save() 必须跳过 messages.jsonl 全量重写（tmp+fsync+replace）
+    与 messages_log 追加写；仅新增消息时 messages_log 只追加增量行。"""
+    repo = SqliteConversationRepository(tmp_path)
+    conv = conversation()
+    await repo.create(conv, task_id='task', thread_id='thread', agent_id='child', agent_instance_id='instance')
+    try:
+        msg_path = tmp_path / 'messages' / 'task' / f'{conv.id}.jsonl'
+        log_path = tmp_path / 'messages_log' / 'task' / f'{conv.id}.jsonl'
+        assert msg_path.exists() and log_path.exists()
+        before_stat = msg_path.stat()
+        before_log = log_path.read_text(encoding='utf-8')
+        assert len(before_log.strip().splitlines()) == len(conv.messages)
+
+        # 1) 消息完全未变的 save：两个消息文件都必须零 I/O
+        await repo.save(conv)
+        unchanged = msg_path.stat()
+        assert (unchanged.st_ino, unchanged.st_mtime_ns) == (before_stat.st_ino, before_stat.st_mtime_ns), \
+            '消息未变更时 messages.jsonl 不得重写'
+        assert log_path.read_text(encoding='utf-8') == before_log, \
+            '消息未变更时 messages_log 不得追加任何行'
+
+        # 2) 仅改 state 的 save：消息文件同样零 I/O
+        conv.state.image_count += 1
+        await repo.save(conv)
+        state_only = msg_path.stat()
+        assert (state_only.st_ino, state_only.st_mtime_ns) == (before_stat.st_ino, before_stat.st_mtime_ns), \
+            '仅状态变更时 messages.jsonl 不得重写'
+        assert log_path.read_text(encoding='utf-8') == before_log
+
+        # 3) 追加新消息：messages_log 只追加一行旧内容原样保留，messages.jsonl 全量刷新
+        conv.messages.append(UserMessage(content=(TextPart('more'),)))
+        await repo.save(conv)
+        after_log = log_path.read_text(encoding='utf-8')
+        assert after_log.startswith(before_log), 'messages_log 必须保持追加语义'
+        assert len(after_log.strip().splitlines()) == len(before_log.strip().splitlines()) + 1
+        refreshed = msg_path.read_text(encoding='utf-8')
+        assert len(refreshed.strip().splitlines()) == len(conv.messages)
+    finally:
+        repo.close()

@@ -3,9 +3,13 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+import subprocess
 import sys
+import threading
+import time
 
 from agent_runtime.logging_setup import (
+    _AsyncBufferedStreamHandler,
     install_unhandled_exception_hooks,
     resolve_error_log_path,
     setup_runtime_logging,
@@ -99,3 +103,159 @@ def test_setup_runtime_logging_avoids_duplicate_handlers(tmp_path: Path) -> None
     finally:
         root_logger.removeHandler(handler2)
         handler2.close()
+
+
+class _FakeStream:
+    """记录全部写入与刷新调用的假底层流。"""
+
+    def __init__(self) -> None:
+        self.written: list[str] = []
+        self.flush_count = 0
+
+    def write(self, text: str) -> int:
+        self.written.append(text)
+        return len(text)
+
+    def write_batch(self, messages: list[str]) -> None:
+        self.written.extend(messages)
+
+    def flush(self) -> None:
+        self.flush_count += 1
+
+
+def _make_record(message: str) -> logging.LogRecord:
+    return logging.LogRecord(
+        name="agent_runtime.regression",
+        level=logging.DEBUG,
+        pathname=__file__,
+        lineno=1,
+        msg=message,
+        args=(),
+        exc_info=None,
+    )
+
+
+def test_async_handler_registers_atexit_close(monkeypatch) -> None:
+    """异步 Handler 必须注册 atexit 关闭钩子，保证进入解释器关闭阶段前排空写线程。"""
+    import atexit
+    from unittest.mock import patch
+
+    registered: list[object] = []
+    with patch.object(atexit, "register", side_effect=registered.append):
+        handler = _AsyncBufferedStreamHandler(_FakeStream(), queue_max_size=256)
+    try:
+        assert any(callable(fn) and getattr(fn, "__name__", "") == "_close_on_atexit" for fn in registered)
+    finally:
+        handler.close()
+
+
+def test_async_handler_drops_records_when_interpreter_finalizing(monkeypatch) -> None:
+    """解释器关闭期 handle() 必须直接丢弃记录，不得入队。"""
+    handler = _AsyncBufferedStreamHandler(_FakeStream(), queue_max_size=256)
+    try:
+        monkeypatch.setattr(handler, "_is_finalizing", lambda: True)
+        assert handler.handle(_make_record("finalizing record")) is False
+        assert handler._queue.empty()
+    finally:
+        monkeypatch.setattr(handler, "_is_finalizing", lambda: False)
+        handler.close()
+
+
+def test_async_handler_writer_exits_and_flushes_when_interpreter_finalizing(monkeypatch) -> None:
+    """解释器关闭期：写线程立即退出，且待写批次不再触碰底层流。"""
+    stream = _FakeStream()
+    handler = _AsyncBufferedStreamHandler(stream, queue_max_size=256)
+    try:
+        # 1) 关闭期批次直接丢弃
+        monkeypatch.setattr(handler, "_is_finalizing", lambda: True)
+        handler._flush_record_batch([_make_record("must-not-write")])
+        assert stream.written == []
+        assert stream.flush_count == 0
+
+        # 2) 写线程在关闭期自动退出
+        assert handler._writer_thread.is_alive()
+        deadline = time.monotonic() + 5.0
+        while handler._writer_thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not handler._writer_thread.is_alive()
+    finally:
+        monkeypatch.setattr(handler, "_is_finalizing", lambda: False)
+        handler.close()
+
+
+def test_async_handler_flush_barrier_completes_without_handler_lock() -> None:
+    """logging.shutdown 的「持锁 flush」路径不得互锁：写线程屏障处理无需 Handler 锁。"""
+    stream = _FakeStream()
+    handler = _AsyncBufferedStreamHandler(stream, queue_max_size=256)
+    try:
+        handler.handle(_make_record("barrier record"))
+        # 模拟 logging.shutdown：持有 Handler 锁调用 flush()
+        handler.acquire()
+        try:
+            started = time.monotonic()
+            handler.flush()
+            elapsed = time.monotonic() - started
+        finally:
+            handler.release()
+        assert elapsed < 2.0, "持锁 flush 不得退化为互锁超时等待"
+        assert any("barrier record" in chunk for chunk in stream.written)
+    finally:
+        handler.close()
+
+
+def test_async_handler_survives_interpreter_shutdown_with_active_log_storm(tmp_path: Path) -> None:
+    """端到端回归：退出时刻仍存在活跃日志流时，进程必须干净退出且不触发
+    ``Fatal Python error: _enter_buffered_busy`` 守护线程崩溃。"""
+    script = tmp_path / "shutdown_storm_probe.py"
+    script.write_text(
+        "\n".join(
+            [
+                "import logging",
+                "import sys",
+                "import threading",
+                "import time",
+                "",
+                "from agent_runtime.logging_setup import _AsyncBufferedStreamHandler",
+                "",
+                "",
+                "def log_forever() -> None:",
+                "    probe = logging.getLogger('agent_runtime.probe')",
+                "    i = 0",
+                "    while True:",
+                "        probe.debug('shutdown storm probe %d', i)",
+                "        i += 1",
+                "",
+                "",
+                "def main() -> None:",
+                "    handler = _AsyncBufferedStreamHandler(sys.stderr)",
+                "    root = logging.getLogger()",
+                "    root.setLevel(logging.DEBUG)",
+                "    root.addHandler(handler)",
+                "    storm = threading.Thread(target=log_forever, daemon=True, name='log-storm')",
+                "    storm.start()",
+                "    time.sleep(0.2)",
+                "    # 不显式 close：依赖 atexit 钩子与 finalizing 防护",
+                "    sys.exit(0)",
+                "",
+                "",
+                "if __name__ == '__main__':",
+                "    main()",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    repo_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8", str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=str(repo_root),
+        env=env,
+    )
+    combined = (result.stdout or "") + (result.stderr or "")
+    assert result.returncode == 0, f"probe stderr:\n{result.stderr}"
+    assert "Fatal Python error" not in combined
+    assert "_enter_buffered_busy" not in combined

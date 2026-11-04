@@ -1,6 +1,7 @@
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from agent_runtime.agent.execution_loop_logger import AgentExecutionLoopLogger
 from agent_runtime.agent.tool_dispatch.tool_dispatcher import AgentToolDispatcher
@@ -292,6 +293,11 @@ def test_shared_execution_loop_logger_records_dispatcher_gateway_and_service_too
             dispatcher = AgentToolDispatcher(
                 local_tool_gateway=gateway,
                 execution_loop_logger=logger,
+                agent_definition_gateway=SimpleNamespace(
+                    get_agent_definition=lambda _aid: AgentDefinition(
+                        agent_id="agent-diagnostic", group="default"
+                    )
+                ),
             )
             result = await dispatcher.dispatch_tool_call(
                 agent_definition=AgentDefinition(agent_id="agent-diagnostic", group="default"),

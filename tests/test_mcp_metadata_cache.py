@@ -240,3 +240,80 @@ def test_refresh_timeout_keeps_stale_cache_and_records_failure(tmp_path):
         await manager.stop()
 
     asyncio.run(scenario())
+
+
+class _BackingOffService(_RefreshService):
+    """处于重连退避冷却期的服务：任何实时元数据调用都视为回归。"""
+
+    defer_calls: list[str]
+
+    def get_metadata_refresh_defer_reason(self, service_id: str) -> str | None:
+        self.defer_calls.append(service_id)
+        return "MCP 服务 'cache-rag' 处于重连退避冷却期（剩余 8.0s）"
+
+    async def get_service_detail(self, service_id: str):
+        raise AssertionError("退避冷却期不应发起实时元数据调用")
+
+    async def list_tools(self, service_id: str):
+        raise AssertionError("退避冷却期不应发起实时元数据调用")
+
+    async def get_tool_detail(self, service_id: str, tool_names: list[str]):
+        raise AssertionError("退避冷却期不应发起实时元数据调用")
+
+    async def list_resources(self, service_id: str):
+        raise AssertionError("退避冷却期不应发起实时元数据调用")
+
+
+def test_refresh_skips_live_calls_when_service_in_backoff_cooldown(tmp_path):
+    """回归：重连退避冷却期内的周期性刷新必须跳过，不得穿透退避强行连接。"""
+    async def scenario() -> None:
+        repository = JsonMcpMetadataSnapshotRepository(lambda: str(tmp_path))
+        registry = McpMetadataRegistry()
+        service = _BackingOffService()
+        service.defer_calls = []
+        manager = McpMetadataRefreshManager(
+            service=service,
+            registry=registry,
+            snapshot_repository=repository,
+        )
+
+        # 场景 1：无既有缓存 → 写入 failed 快照保留诊断痕迹
+        await manager.refresh_service("cache-rag")
+        assert service.defer_calls == ["cache-rag"]
+        snapshot = registry.get_snapshot("cache-rag")
+        assert snapshot is not None
+        assert snapshot.last_refresh_succeeded is False
+        assert "退避冷却期" in (snapshot.last_refresh_error or "")
+
+        # 场景 2：已有缓存 → 保留旧快照不动，本轮静默跳过
+        registry2 = McpMetadataRegistry()
+        old_snapshot = _snapshot()
+        registry2.hydrate([old_snapshot])
+        service2 = _BackingOffService()
+        service2.defer_calls = []
+        manager2 = McpMetadataRefreshManager(
+            service=service2,
+            registry=registry2,
+            snapshot_repository=repository,
+        )
+        await manager2.refresh_service("cache-rag")
+        retained = registry2.get_snapshot("cache-rag")
+        assert retained is not None
+        assert retained.server_version == old_snapshot.server_version
+        assert retained.last_refresh_succeeded is True
+        await manager.stop()
+        await manager2.stop()
+
+    asyncio.run(scenario())
+
+
+def test_default_operation_timeout_exceeds_connect_timeout() -> None:
+    """回归：外层操作超时必须严格大于内层 MCP 连接超时，避免提前 cancel 握手。"""
+    from agent_runtime.mcp.mcp_client.mcp_metadata_refresh_manager import (
+        _DEFAULT_METADATA_OPERATION_TIMEOUT_SECONDS,
+    )
+    from agent_runtime.mcp.mcp_client.infrastructure.mcp_session_manager import (
+        _MCP_CONNECT_TIMEOUT_SECONDS,
+    )
+
+    assert _DEFAULT_METADATA_OPERATION_TIMEOUT_SECONDS > _MCP_CONNECT_TIMEOUT_SECONDS
