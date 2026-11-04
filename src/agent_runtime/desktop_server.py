@@ -48,10 +48,58 @@ class _RotatingTextStream:
         )
         self._lock = threading.RLock()
         self._closed = False
+        self._current_bytes = 0
+        with self._lock:
+            self._sync_current_bytes_locked()
 
     @property
     def closed(self) -> bool:
         return self._closed
+
+    def _ensure_open_stream_locked(self):
+        stream = self._handler.stream
+        if stream is None or getattr(stream, "closed", False):
+            stream = self._handler._open()
+            self._handler.stream = stream
+            self._sync_current_bytes_locked()
+        return stream
+
+    def _sync_current_bytes_locked(self) -> int:
+        stream = self._handler.stream
+        if stream is None or getattr(stream, "closed", False):
+            self._current_bytes = 0
+            return 0
+        try:
+            stream.seek(0, os.SEEK_END)
+            self._current_bytes = max(int(stream.tell()), 0)
+        except (OSError, ValueError):
+            try:
+                self._current_bytes = max(int(Path(self.name).stat().st_size), 0)
+            except OSError:
+                self._current_bytes = 0
+        return self._current_bytes
+
+    def _write_chunk_locked(self, text: str) -> None:
+        if not text:
+            return
+        stream = self._ensure_open_stream_locked()
+        encoded_size = len(text.encode(self.encoding, errors="replace"))
+        if self._handler.maxBytes > 0 and self._current_bytes + encoded_size >= self._handler.maxBytes:
+            try:
+                self._handler.doRollover()
+                stream = self._ensure_open_stream_locked()
+                self._current_bytes = 0
+            except OSError:
+                # Keep stderr usable even if the platform temporarily refuses rollover.
+                stream = self._ensure_open_stream_locked()
+        try:
+            stream.write(text)
+        except (ValueError, OSError):
+            stream = self._handler._open()
+            self._handler.stream = stream
+            self._sync_current_bytes_locked()
+            stream.write(text)
+        self._current_bytes += encoded_size
 
     def write(self, message: str) -> int:
         if self._closed:
@@ -60,34 +108,35 @@ class _RotatingTextStream:
             return 0
         text = str(message)
         with self._lock:
+            self._write_chunk_locked(text)
             stream = self._handler.stream
-            if stream is None or getattr(stream, "closed", False):
-                stream = self._handler._open()
-                self._handler.stream = stream
-            try:
-                stream.seek(0, os.SEEK_END)
-                encoded_size = len(text.encode(self.encoding, errors="replace"))
-                if self._handler.maxBytes > 0 and stream.tell() + encoded_size >= self._handler.maxBytes:
-                    self._handler.doRollover()
-                    stream = self._handler.stream
-                    if stream is None or getattr(stream, "closed", False):
-                        stream = self._handler._open()
-                        self._handler.stream = stream
-            except OSError:
-                # Keep stderr usable even if the platform temporarily refuses rollover.
-                pass
-            if stream is None or getattr(stream, "closed", False):
-                stream = self._handler._open()
-                self._handler.stream = stream
-            try:
-                stream.write(text)
-                stream.flush()
-            except (ValueError, OSError):
-                stream = self._handler._open()
-                self._handler.stream = stream
-                stream.write(text)
-                stream.flush()
+            if stream is not None and not getattr(stream, "closed", False):
+                try:
+                    stream.flush()
+                except (ValueError, OSError):
+                    pass
         return len(text)
+
+    def write_batch(self, messages: list[str] | tuple[str, ...]) -> int:
+        if self._closed:
+            raise ValueError("I/O operation on closed standard stream log.")
+        if not messages:
+            return 0
+        total_chars = 0
+        with self._lock:
+            for item in messages:
+                if not item:
+                    continue
+                text = str(item)
+                total_chars += len(text)
+                self._write_chunk_locked(text)
+            stream = self._handler.stream
+            if stream is not None and not getattr(stream, "closed", False):
+                try:
+                    stream.flush()
+                except (ValueError, OSError):
+                    pass
+        return total_chars
 
     def flush(self) -> None:
         if not self._closed:

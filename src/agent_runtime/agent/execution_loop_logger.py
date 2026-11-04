@@ -27,6 +27,7 @@ _PREVIEW_MAX_STRING_LENGTH = 1200
 _PREVIEW_MAX_LIST_ITEMS = 24
 _PREVIEW_MAX_DICT_ITEMS = 48
 _PREVIEW_MAX_DEPTH = 4
+_FLUSH_COALESCE_WINDOW_SECONDS = 0.025
 
 
 @dataclass(slots=True)
@@ -495,6 +496,8 @@ class AgentExecutionLoopLogger:
                 )
                 pending.add(instance_id)
                 queue.task_done()
+                if _FLUSH_COALESCE_WINDOW_SECONDS > 0:
+                    await asyncio.sleep(_FLUSH_COALESCE_WINDOW_SECONDS)
                 while True:
                     try:
                         instance_id = queue.get_nowait()
@@ -510,6 +513,13 @@ class AgentExecutionLoopLogger:
                 )
                 pending.clear()
         except asyncio.CancelledError:
+            while True:
+                try:
+                    instance_id = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                pending.add(instance_id)
+                queue.task_done()
             for target_instance_id in tuple(pending):
                 await self._write_instance_snapshot(target_instance_id)
             get_runtime_task_registry().mark_progress(

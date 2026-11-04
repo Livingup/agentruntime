@@ -241,6 +241,18 @@ class McpClientService:
         self.get_service(service_id)
         return self._session_manager.get_connection_status(service_id)
 
+    def get_metadata_refresh_defer_reason(self, service_id: str) -> str | None:
+        """若目标服务未连接且处于重连退避冷却期或正在连接中，返回跳过周期性主动刷新的原因。"""
+        if self._session_manager.is_connected(service_id):
+            return None
+        definition = self.get_service(service_id)
+        if not definition.enabled:
+            return None
+        reason = self._session_manager.get_reconnect_backoff_reason(service_id)
+        if reason is not None:
+            self._session_manager.schedule_reconnect(definition)
+        return reason
+
     async def test_connection(self, service_id: str) -> McpServiceCapabilities:
         """测试连接：临时建立 → initialize → 获取能力 → 断开。
 

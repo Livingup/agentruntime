@@ -262,6 +262,21 @@ class McpSessionManager:
             },
         )
 
+    def get_reconnect_backoff_reason(self, service_id: str) -> str | None:
+        """若服务当前未连接且正处于建立连接中或指数退避冷却期，返回延后主动刷新的原因。"""
+        if self.is_connected(service_id):
+            return None
+        state = self._runtime_states.get(service_id)
+        if state is None:
+            return None
+        if state.lock.locked():
+            return state.last_error or f"MCP 服务 '{service_id}' 正在建立连接中"
+        now = time.time()
+        if state.retry_attempt > 0 and state.next_retry_at is not None and now < state.next_retry_at:
+            remaining = max(state.next_retry_at - now, 0.0)
+            return state.last_error or f"MCP 服务 '{service_id}' 处于重连退避冷却期（剩余 {remaining:.1f}s）"
+        return None
+
     async def reconnect_now(self, definition: McpServiceDefinition) -> McpServiceCapabilities:
         """立即执行一次手动重连。"""
         await self.disconnect(definition.service_id)

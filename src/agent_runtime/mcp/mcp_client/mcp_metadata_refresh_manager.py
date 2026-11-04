@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _DEFAULT_METADATA_POLL_INTERVAL_SECONDS = 30.0
-_DEFAULT_METADATA_OPERATION_TIMEOUT_SECONDS = 10.0
+_DEFAULT_METADATA_OPERATION_TIMEOUT_SECONDS = 15.0
 _METADATA_DIAGNOSTIC_SLOW_PHASE_SECONDS = 1.0
 
 
@@ -182,6 +182,30 @@ class McpMetadataRefreshManager:
 
     async def refresh_service(self, service_id: str) -> None:
         """刷新单个 MCP 服务的元数据。"""
+        defer_checker = getattr(self._service, "get_metadata_refresh_defer_reason", None)
+        if callable(defer_checker):
+            try:
+                defer_reason = defer_checker(service_id)
+            except Exception:
+                defer_reason = None
+            if defer_reason:
+                logger.debug(
+                    "MCP 服务处于重连退避或连接中，跳过本轮主动元数据刷新: service_id=%s, reason=%s",
+                    service_id,
+                    defer_reason,
+                )
+                previous = self._registry.get_snapshot(service_id)
+                if previous is None:
+                    snapshot = McpServiceMetadataSnapshot.failed(
+                        service_id=service_id,
+                        error=defer_reason,
+                        failed_at=time.time(),
+                        previous=None,
+                    )
+                    if self._registry.upsert(snapshot):
+                        self._schedule_save(snapshot)
+                return
+
         try:
             snapshot = await self._build_success_snapshot(service_id)
         except Exception as exc:  # noqa: BLE001 - 刷新异常只影响该服务本轮新鲜度

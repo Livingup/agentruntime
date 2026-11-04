@@ -373,15 +373,43 @@ _GIT_SCAN_EXCLUDED_NAMES = {
 _GitRepositoryDiscoveryCacheEntry = tuple[float, tuple[str, ...], bool]
 _git_repository_discovery_cache: dict[str, _GitRepositoryDiscoveryCacheEntry] = {}
 _git_repository_discovery_cache_lock = threading.Lock()
+_GIT_STATUS_RESPONSE_CACHE_TTL_SECONDS = 3.0
+_GIT_STATUS_MAX_CONCURRENT_REPOSITORIES = 4
+_GitStatusResponseCacheEntry = tuple[float, WorkspaceGitStatusResponse]
+_git_status_response_cache: dict[str, _GitStatusResponseCacheEntry] = {}
+_git_status_response_cache_lock = threading.Lock()
 
 
 def _read_workspace_git_status(root: Path) -> WorkspaceGitStatusResponse:
     """扫描工作区下的 Git 仓库，并返回按层级顺序排列的仓库状态汇总。"""
+    cache_key = _normalise_path_for_compare(root)
+    now = time.monotonic()
+    with _git_status_response_cache_lock:
+        cached_response = _git_status_response_cache.get(cache_key)
+        if cached_response is not None:
+            cached_at, response = cached_response
+            if now - cached_at <= _GIT_STATUS_RESPONSE_CACHE_TTL_SECONDS:
+                return response
+            _git_status_response_cache.pop(cache_key, None)
+
     repository_paths, scan_truncated = _get_cached_git_repositories(root)
-    repositories = [
-        _read_git_repository_status(root, repository_path)
-        for repository_path in _sort_repository_paths(root, repository_paths)
-    ]
+    sorted_repository_paths = _sort_repository_paths(root, repository_paths)
+    if len(sorted_repository_paths) <= 1:
+        repositories = [
+            _read_git_repository_status(root, repository_path)
+            for repository_path in sorted_repository_paths
+        ]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        max_workers = min(_GIT_STATUS_MAX_CONCURRENT_REPOSITORIES, len(sorted_repository_paths))
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="git-status") as executor:
+            repositories = list(
+                executor.map(
+                    lambda repo_path: _read_git_repository_status(root, repo_path),
+                    sorted_repository_paths,
+                )
+            )
     root_repository = next((repository for repository in repositories if repository.relative_path == "."), None)
 
     if scan_truncated:
@@ -393,7 +421,7 @@ def _read_workspace_git_status(root: Path) -> WorkspaceGitStatusResponse:
     else:
         reason = "no_git_repositories"
 
-    return WorkspaceGitStatusResponse(
+    result = WorkspaceGitStatusResponse(
         workspace_path=str(root),
         repositories=repositories,
         is_git_repository_root=root_repository is not None,
@@ -403,6 +431,12 @@ def _read_workspace_git_status(root: Path) -> WorkspaceGitStatusResponse:
         reason=reason,
         scan_truncated=scan_truncated,
     )
+    with _git_status_response_cache_lock:
+        if len(_git_status_response_cache) >= _GIT_REPOSITORY_DISCOVERY_CACHE_MAX_ENTRIES:
+            oldest_key = min(_git_status_response_cache, key=lambda key: _git_status_response_cache[key][0])
+            _git_status_response_cache.pop(oldest_key, None)
+        _git_status_response_cache[cache_key] = (time.monotonic(), result)
+    return result
 
 
 def _get_cached_git_repositories(root: Path) -> tuple[list[Path], bool]:

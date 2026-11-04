@@ -436,8 +436,9 @@ def _executor_debug_snapshot(executor: ThreadPoolExecutor | None) -> dict[str, A
         }
     threads = getattr(executor, "_threads", ())
     try:
-        thread_count = len(threads)
-        alive_thread_count = sum(1 for thread in threads if thread.is_alive())
+        threads_snapshot = tuple(threads)
+        thread_count = len(threads_snapshot)
+        alive_thread_count = sum(1 for thread in threads_snapshot if thread.is_alive())
     except Exception:
         thread_count = None
         alive_thread_count = None
