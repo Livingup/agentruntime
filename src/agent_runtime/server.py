@@ -170,6 +170,10 @@ def create_app(
     from agent_runtime.system_settings.north_gateway.system_settings_rest_adapter import (
         create_system_settings_router,
     )
+    from agent_runtime.machine_network.machine_network_factory import MachineNetworkFactory
+    from agent_runtime.machine_network.north_gateway.lan_access_rest_adapter import (
+        create_lan_access_router,
+    )
     from agent_runtime.file_tools.workspace_rest_adapter import create_workspace_router
     from agent_runtime.communication.communication_factory import CommunicationFactory
     from agent_runtime.chat_bubble.chat_bubble_factory import ChatBubbleFactory
@@ -838,6 +842,10 @@ def create_app(
 
     effective_runtime_bind_host = runtime_bind_host or ConfigRegistry.instance().agent_runtime_service.service_host
     runtime_bootstrap_access_policy = RuntimeBootstrapAccessPolicy(effective_runtime_bind_host)
+    lan_access_service = MachineNetworkFactory.create_lan_access_service(
+        active_bind_host=effective_runtime_bind_host,
+        fallback_service_port=ConfigRegistry.instance().agent_runtime_service.service_port,
+    )
 
     app = FastAPI(title="spread-ai", description="通用 Agent 运行时环境服务", lifespan=lifespan)
 
@@ -1282,7 +1290,7 @@ def create_app(
         tags=["LLM HTTP 请求日志"],
     )
     app.include_router(
-        create_llm_client_settings_router(lambda: llm_client_settings_repository.get()),
+        create_llm_client_settings_router(llm_client_settings_repository),
         prefix="/api/llm-client",
         tags=["LLM 客户端运行设置"],
     )
@@ -1295,6 +1303,11 @@ def create_app(
         create_system_settings_router(system_settings_gateway),
         prefix="/api/system-settings",
         tags=["系统设置"],
+    )
+    app.include_router(
+        create_lan_access_router(lan_access_service),
+        prefix="/api/machine-network",
+        tags=["本机网络设置"],
     )
     app.include_router(
         create_workspace_router(),

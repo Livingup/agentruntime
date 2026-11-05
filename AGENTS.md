@@ -83,7 +83,7 @@ python scripts/build_desktop_runtime.py --output ..\agent-frontend\build-resourc
 统一历史对话消息管理，建立支持多平台（OpenAI / Claude / Gemini / 智谱）的统一历史消息列表模型。包括统一消息模型、协议适配器、会话状态管理。不关心 LLM 调用本身，只关注消息的统一表示和协议转换。会话聚合根的持久化支持 InMemory 内存实现和 SQLite + JSONL 混合持久化实现，仓储接口定义在领域层（conversation_repository.py），实现类位于基础设施层（infrastructure/）。会话组织层级：task_id → thread_id → agent_id → agent_instance_id → conversation_id。
 
 #### 统一消息与协议投影边界
-架构约束见 `.arch-memory/business/domains/conversation_message.md`，实现导航见 `.arch-memory/tech/structure.md`。
+架构约束与实现导航统一以工作区根 `AGENTS.md` 和 `.agent/01~04` 为准。
 1. `Conversation.messages` 保存 8 类不可变消息事实：`UserMessage`、`SystemMessage`、`AgentDefinitionMessage`、`LocalAgentMessage`、`RemoteAgentMessage`、`AssistantMessage`、`ToolMessage`、`CompactionMessage`。协议专属的 developer/user 投影和来源信封在请求渲染时生成，不作为原始消息正文写回。
 2. 会话只持有通用模板 ID、工具 ID 与 Agent 定义引用；不保存提示词正文或 Tool Schema 的冻结快照，也不存在 `Conversation.timeline`、`instructions_snapshot` 或配置事件重放。
 3. `RequestDefinitionResolver` 在请求及每次重试时读取当前模板、Agent 定义与目标协议工具声明；不能用旧配置快照兜底，也不能通过请求覆盖参数绕过定义解析。

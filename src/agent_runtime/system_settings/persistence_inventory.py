@@ -102,13 +102,13 @@ def build_persistence_inventory(
             storage_location=config_path,
             config_sections=["agent_runtime_service", "file_resource_service", "agent_runtime", "scene"],
             persisted_data=[
-                "服务实例名、环境标识、监听地址和端口等启动元数据",
+                "服务实例名、环境标识、监听地址和端口等启动元数据（含设置页「局域网访问」开关：开 0.0.0.0 / 关 127.0.0.1）",
                 "各运行模块的数据目录、缓存目录、Trace 目录和默认运行参数",
                 "云端共享配置库的默认连接元数据（不含可用启动密码）",
             ],
             server_sync_candidate=False,
             sync_recommendation="local_only",
-            rationale="主配置只应承载程序启动和部署元数据；dev/release 是运行环境，不是用户数据隔离边界，不能把整份 YAML 当作跨机器用户设置同步。",
+            rationale="主配置只应承载程序启动和部署元数据；dev/release 是运行环境，不是用户数据隔离边界，不能把整份 YAML 当作跨机器用户设置同步。局域网访问开关属本机网络拓扑，只在本机生效，不参与跨机同步。",
             migration_notes="云端 PostgreSQL password 等 bootstrap 凭据另存在机器本地用户数据；OSS、LLM、Prompt、Agent 等共享业务设置应进入云端 PostgreSQL 权威库。",
         ),
         PersistenceInventoryItem(

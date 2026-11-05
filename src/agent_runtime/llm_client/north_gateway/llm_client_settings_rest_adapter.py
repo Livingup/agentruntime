@@ -2,7 +2,7 @@
 """LLM 客户端运行时设置 North Gateway REST 适配器。"""
 from __future__ import annotations
 
-from collections.abc import Callable
+from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
@@ -31,14 +31,19 @@ class LlmClientSettingsUpdateBody(BaseModel):
 
 
 def create_llm_client_settings_router(
-    repository_accessor: Callable[[], LlmClientSettingsRepository],
+    repository_or_accessor: Any,
 ) -> APIRouter:
     """创建 LLM 客户端设置 REST API 路由。"""
     router = APIRouter()
 
+    def _resolve_repo() -> Any:
+        if callable(repository_or_accessor):
+            return repository_or_accessor()
+        return repository_or_accessor
+
     @router.get("/settings", response_model=LlmClientSettingsResponse)
     def get_settings() -> LlmClientSettingsResponse:
-        repo = repository_accessor()
+        repo = _resolve_repo()
         settings = repo.get_settings()
         return LlmClientSettingsResponse(
             response_header_timeout_minutes=settings.response_header_timeout_minutes,
@@ -47,7 +52,7 @@ def create_llm_client_settings_router(
 
     @router.put("/settings", response_model=LlmClientSettingsResponse)
     def update_settings(body: LlmClientSettingsUpdateBody) -> LlmClientSettingsResponse:
-        repo = repository_accessor()
+        repo = _resolve_repo()
         try:
             settings = repo.save_settings(
                 response_header_timeout_minutes=body.response_header_timeout_minutes,
