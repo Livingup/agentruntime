@@ -12,7 +12,7 @@ import uuid
 from typing import Any
 
 from .inner_brain_binding import current_t2_compactor_editor
-from .inner_brain_prompt import CONTEXT_COMPACTOR_PROMPT, render_prompt_template
+from .inner_brain_prompt import render_prompt_template, select_context_compactor_prompt
 from .inner_brain_tools import COMPACTION_HELPER_TOOL_NAMES, T2_HELPER_TOOL_NAMES
 from .models import FocusState, Problem, ProblemSegment
 from .protocol_check import check_messages
@@ -26,6 +26,7 @@ from .unit_slicer import arguments, output_text, unit_hash
 from agent_runtime.conversation_message.message.context_token_estimator import (
     estimate_message_tokens,
 )
+from agent_runtime.conversation_message.message.projection import supports_developer
 from agent_runtime.conversation_message.message.models import (
     AgentDefinitionMessage,
     AssistantMessage,
@@ -157,6 +158,9 @@ class T2StagingEditor:
         self.job_id = job_id or ('t2_' + uuid.uuid4().hex)
         self.target_budget_tokens = max(1, int(target_budget_tokens))
         self.staging_messages: list[Message] = deepcopy(list(conversation.messages))
+        self._protected_agent_definitions = tuple(
+            m for m in self.staging_messages if isinstance(m, AgentDefinitionMessage)
+        )
         self.state: FocusState = FocusState.from_dict(deepcopy(conversation.state.focus_state))
         self.initial_tokens: int = self._estimate_tokens(self.staging_messages)
         self.finished: bool = False
@@ -169,6 +173,15 @@ class T2StagingEditor:
 
     def current_tokens(self) -> int:
         return self._estimate_tokens(self.staging_messages)
+
+    def _staging_errors(self) -> list[str]:
+        errors = list(check_messages(self.staging_messages))
+        current_definitions = tuple(
+            m for m in self.staging_messages if isinstance(m, AgentDefinitionMessage)
+        )
+        if current_definitions != self._protected_agent_definitions:
+            errors.append('agent definition messages are immutable')
+        return errors
 
     def _boundary_index(self) -> int:
         boundary_id = self.state.inherited_until_message_id
@@ -192,6 +205,17 @@ class T2StagingEditor:
                         if item_rid:
                             ids.add(item_rid)
         return ids
+
+    def _remove_compaction_sources(self, message_ids) -> None:
+        removed = set(message_ids)
+        if not removed:
+            return
+        sources = {
+            key: value for key, value in self.state.compaction_sources.items()
+            if key not in removed
+        }
+        if len(sources) != len(self.state.compaction_sources):
+            self.state = replace(self.state, compaction_sources=sources)
 
     def _build_index(self) -> tuple[
         dict[str, _CallLocation],
@@ -635,7 +659,7 @@ class T2StagingEditor:
                         }
                     )
                 else:
-                    errors = check_messages(self.staging_messages)
+                    errors = self._staging_errors()
                     if errors:
                         self.staging_messages, self.state = snapshot_msgs, snapshot_state
                         rejected.append(
@@ -699,13 +723,15 @@ class T2StagingEditor:
                         calls_to_delete.add(cid)
 
             delta = self._delete_call_ids_from_messages(calls_to_delete, call_locations)
-            # Also delete T1/T2 work CompactionMessages, non-boundary SystemMessages, and pure-text AssistantMessages for pid
-            _, msg_ownership_after, _, _ = self._build_index()
+            # focus/resolve 删除后段归属会消失，必须使用删除前索引清理同段工作消息。
             filtered_msgs: list[Message] = []
             removed_ids: list[str] = []
             for m in self.staging_messages:
-                own = msg_ownership_after.get(m.message_id)
+                own = msg_ownership.get(m.message_id)
                 if own and own.problem_id in pid_set and not own.in_inherited_prefix and not own.in_active_segment:
+                    if isinstance(m, CompactionMessage) and m.raw is not None:
+                        filtered_msgs.append(m)
+                        continue
                     if isinstance(m, CompactionMessage):
                         text = output_text(m.content) or ''
                         if not text.startswith('[通信记录摘要'):
@@ -720,6 +746,7 @@ class T2StagingEditor:
                             continue
                 filtered_msgs.append(m)
             self.staging_messages = filtered_msgs
+            self._remove_compaction_sources(removed_ids)
             self._cleanup_released_subagents_with_no_communications()
             delta['deleted_message_ids'] = list(delta['deleted_message_ids']) + removed_ids
             delta.setdefault('expanded_call_ids', [])
@@ -745,6 +772,10 @@ class T2StagingEditor:
                     return 'protected_target'
                 if loc.in_active_segment:
                     return 'active_problem_protected'
+                if not loc.problem_id or (
+                    not loc.segment_id and not self._is_problem_terminal(loc.problem_id, problems_by_id)
+                ):
+                    return 'closed_segment_required'
                 if is_communication_or_topology_call(loc.tool_name, loc.params):
                     return 'protected_target'
                 if loc.tool_name in {'focus', 'resolve'}:
@@ -786,6 +817,10 @@ class T2StagingEditor:
                     return 'protected_target'
                 if loc.in_active_segment:
                     return 'active_problem_protected'
+                if not loc.problem_id or (
+                    not loc.segment_id and not self._is_problem_terminal(loc.problem_id, problems_by_id)
+                ):
+                    return 'closed_segment_required'
                 if loc.tool_name in {'focus', 'resolve'} or is_communication_or_topology_call(loc.tool_name, loc.params):
                     return 'protected_target'
                 locs.append(loc)
@@ -794,6 +829,25 @@ class T2StagingEditor:
             seg_keys = {(l.problem_id, l.segment_id) for l in locs}
             if len(seg_keys) > 1:
                 return 'cross_segment_not_allowed'
+
+            selected_cids = set(cids)
+            first_assistant = min(l.assistant_index for l in locs)
+            last_assistant = max(l.assistant_index for l in locs)
+            for cid, other in call_locations.items():
+                if (
+                    cid not in selected_cids
+                    and first_assistant <= other.assistant_index <= last_assistant
+                ):
+                    return 'non_contiguous_calls_not_allowed'
+            for index in range(first_assistant, last_assistant + 1):
+                message = self.staging_messages[index]
+                if not isinstance(message, (AssistantMessage, ToolMessage)):
+                    return 'non_contiguous_calls_not_allowed'
+                if isinstance(message, AssistantMessage) and not any(
+                    isinstance(part, (ToolUsePart, HostedToolPart))
+                    for part in message.content
+                ):
+                    return 'non_contiguous_calls_not_allowed'
 
             # 被替换片段末端：最后一个目标调用所在轮次之后的合法轮次边界
             last_loc = max(
@@ -837,6 +891,18 @@ class T2StagingEditor:
                 message_id='msg_' + uuid.uuid4().hex,
                 content=(TextPart(text=replacement_content), *orphan_media),
             )
+            self.state = replace(
+                self.state,
+                compaction_sources={
+                    **self.state.compaction_sources,
+                    comp_msg.message_id: {
+                        'tier': 't2',
+                        'problem_id': locs[0].problem_id,
+                        'segment_id': locs[0].segment_id,
+                        'source_call_ids': list(cids),
+                    },
+                },
+            )
             if next_anchor_id is not None:
                 anchor_pos = next(
                     (i for i, m in enumerate(self.staging_messages) if m.message_id == next_anchor_id),
@@ -867,6 +933,10 @@ class T2StagingEditor:
                 return 'protected_target'
             if own.in_active_segment:
                 return 'active_problem_protected'
+            if not own.problem_id or (
+                not own.segment_id and not self._is_problem_terminal(own.problem_id, problems_by_id)
+            ):
+                return 'closed_segment_required'
             target_msg = self.staging_messages[own.index]
             if not isinstance(target_msg, (CompactionMessage, SystemMessage)):
                 return 'protected_target'
@@ -875,6 +945,7 @@ class T2StagingEditor:
                 return 'protected_target'
             if op_type == 'delete_message':
                 self.staging_messages.pop(own.index)
+                self._remove_compaction_sources([mid])
                 return {
                     'deleted_call_ids': [],
                     'deleted_message_ids': [mid],
@@ -894,6 +965,14 @@ class T2StagingEditor:
                 content=(TextPart(text=replacement_content), *retained_media),
             )
             self.staging_messages[own.index] = new_msg
+            if isinstance(target_msg, CompactionMessage):
+                sources = dict(self.state.compaction_sources)
+                sources[new_msg.message_id] = sources.pop(mid, {
+                    'tier': 't2',
+                    'problem_id': own.problem_id,
+                    'segment_id': own.segment_id,
+                })
+                self.state = replace(self.state, compaction_sources=sources)
             return {
                 'deleted_call_ids': [],
                 'deleted_message_ids': [],
@@ -917,12 +996,18 @@ class T2StagingEditor:
             if boundary_idx < 0:
                 return 'no_inherited_background'
             interval = self.staging_messages[:boundary_idx]
+            preserved_definitions = [
+                m for m in interval if isinstance(m, AgentDefinitionMessage)
+            ]
+            removed_interval = [
+                m for m in interval if not isinstance(m, AgentDefinitionMessage)
+            ]
             # 保留区间内失去引用的原多模态并去重挂载
             retained_media = _extract_media_parts(
-                [p for m in interval for p in message_parts(m)]
+                [p for m in removed_interval for p in message_parts(m)]
                 + [
                     item
-                    for m in interval
+                    for m in removed_interval
                     if isinstance(m, ToolMessage)
                     for r in m.results
                     if isinstance(r, ToolResultPart)
@@ -933,11 +1018,14 @@ class T2StagingEditor:
                 message_id='msg_' + uuid.uuid4().hex,
                 content=(TextPart(text=replacement_content), *retained_media),
             )
-            # 边界 SystemMessage 及其后的当前 Agent 定义与消息全部保留
-            self.staging_messages = [comp_msg, *self.staging_messages[boundary_idx:]]
+            # 所有 Agent 定义原样保留；接力边界及其后内容也全部保留。
+            self.staging_messages = [
+                *preserved_definitions, comp_msg, *self.staging_messages[boundary_idx:]
+            ]
+            self._remove_compaction_sources(m.message_id for m in removed_interval)
             return {
                 'deleted_call_ids': [],
-                'deleted_message_ids': [m.message_id for m in interval],
+                'deleted_message_ids': [m.message_id for m in removed_interval],
                 'expanded_call_ids': [],
                 'message_id_map': {},
                 'created_messages': [
@@ -954,8 +1042,19 @@ class T2StagingEditor:
             boundary_idx = self._boundary_index()
             if boundary_idx < 0:
                 return 'no_inherited_background'
-            removed_ids = [m.message_id for m in self.staging_messages[: boundary_idx + 1]]
-            self.staging_messages = self.staging_messages[boundary_idx + 1 :]
+            inherited_with_boundary = self.staging_messages[: boundary_idx + 1]
+            preserved_definitions = [
+                m for m in inherited_with_boundary if isinstance(m, AgentDefinitionMessage)
+            ]
+            removed_ids = [
+                m.message_id
+                for m in inherited_with_boundary
+                if not isinstance(m, AgentDefinitionMessage)
+            ]
+            self.staging_messages = [
+                *preserved_definitions, *self.staging_messages[boundary_idx + 1 :]
+            ]
+            self._remove_compaction_sources(removed_ids)
             self.state = replace(self.state, inherited_until_message_id=None)
             return {
                 'deleted_call_ids': [],
@@ -991,7 +1090,7 @@ class T2StagingEditor:
                         }
                     )
                 else:
-                    errors = check_messages(self.staging_messages)
+                    errors = self._staging_errors()
                     if errors:
                         self.staging_messages, self.state = snapshot_msgs, snapshot_state
                         rejected.append(
@@ -1069,7 +1168,9 @@ class T2StagingEditor:
             if own.in_active_segment:
                 return 'active_problem_protected'
             target_msg = self.staging_messages[own.index]
-            if not isinstance(target_msg, (UserMessage, LocalAgentMessage, RemoteAgentMessage)):
+            is_plain_user = type(target_msg) is UserMessage
+            is_agent_incoming = isinstance(target_msg, (LocalAgentMessage, RemoteAgentMessage))
+            if not (is_plain_user or is_agent_incoming):
                 return 'protected_target'
 
             if op_type == 'delete':
@@ -1184,7 +1285,7 @@ class T2StagingEditor:
         }
 
     def finish_compaction(self) -> dict[str, Any]:
-        errors = check_messages(self.staging_messages)
+        errors = self._staging_errors()
         if errors:
             raise ValueError('; '.join(errors))
         self.finished = True
@@ -1199,8 +1300,10 @@ class T2StagingEditor:
         }
 
 
-def render_t2_compactor_index(editor: T2StagingEditor) -> str:
-    """Render the structured T2 compaction index and instructions for context_compactor."""
+def render_t2_compactor_index(
+    editor: T2StagingEditor, *, developer_supported: bool = True,
+) -> str:
+    """Render the structured T2 compaction index using only LLM-visible concepts."""
     call_locations, msg_ownership, problems_by_id, seg_pairs = editor._build_index()
     boundary_idx = editor._boundary_index()
 
@@ -1268,13 +1371,13 @@ def render_t2_compactor_index(editor: T2StagingEditor) -> str:
             work_items_shown = True
             tokens = estimate_message_tokens(m)
             lines.append(
-                f'- [CompactionMessage] message_id={m.message_id} | problem_id={own.problem_id} | tokens≈{tokens}'
+                f'- [user｜@上下文压缩] message_id={m.message_id} | problem_id={own.problem_id} | tokens≈{tokens}'
             )
         elif isinstance(m, SystemMessage):
             work_items_shown = True
             tokens = estimate_message_tokens(m)
             lines.append(
-                f'- [SystemMessage] message_id={m.message_id} | problem_id={own.problem_id} | tokens≈{tokens}'
+                f'- [user｜@系统] message_id={m.message_id} | problem_id={own.problem_id} | tokens≈{tokens}'
             )
     for cid, loc in call_locations.items():
         if loc.in_inherited_prefix or loc.in_active_segment:
@@ -1283,7 +1386,7 @@ def render_t2_compactor_index(editor: T2StagingEditor) -> str:
             continue
         work_items_shown = True
         lines.append(
-            f'- [ToolCall] call_id={cid} | tool={loc.tool_name} | problem_id={loc.problem_id}'
+            f'- [assistant 工作工具调用 + 配对 tool 结果] call_id={cid} | tool={loc.tool_name} | problem_id={loc.problem_id}'
         )
     if not work_items_shown:
         lines.append('- (无已闭合问题段工作项)')
@@ -1295,39 +1398,46 @@ def render_t2_compactor_index(editor: T2StagingEditor) -> str:
         own = msg_ownership.get(m.message_id)
         if own is None or own.in_inherited_prefix or own.in_active_segment:
             continue
-        if isinstance(m, (UserMessage, LocalAgentMessage, RemoteAgentMessage)):
-            comm_shown = True
-            tokens = estimate_message_tokens(m)
-            lines.append(
-                f'- [{m.TYPE}] message_id={m.message_id} | problem_id={own.problem_id} | tokens≈{tokens}'
-            )
+        if type(m) is UserMessage:
+            incoming_kind = '@用户'
+        elif isinstance(m, RemoteAgentMessage):
+            incoming_kind = '@外部Agent'
+        elif isinstance(m, LocalAgentMessage):
+            incoming_kind = '@本地Agent'
+        else:
+            continue
+        comm_shown = True
+        tokens = estimate_message_tokens(m)
+        lines.append(
+            f'- [user｜{incoming_kind}] message_id={m.message_id} | problem_id={own.problem_id} | tokens≈{tokens}'
+        )
     for cid, loc in call_locations.items():
         if loc.in_inherited_prefix or loc.in_active_segment:
             continue
         if loc.tool_name in {'message_user', 'send_agent_message'} or is_lacp_send_message_call(loc.tool_name, loc.params):
             comm_shown = True
             lines.append(
-                f'- [CommToolCall] call_id={cid} | tool={loc.tool_name} | problem_id={loc.problem_id}'
+                f'- [assistant 发信工具调用 + 配对 tool 结果] call_id={cid} | tool={loc.tool_name} | problem_id={loc.problem_id}'
             )
     if not comm_shown:
         lines.append('- (无历史可编辑通信记录)')
     lines.append('')
 
-    current_definition_id = next(
-        (
-            m.message_id
-            for m in reversed(editor.staging_messages)
-            if isinstance(m, AgentDefinitionMessage)
-        ),
-        None,
-    )
+    definition_ids = [
+        m.message_id for m in editor.staging_messages if isinstance(m, AgentDefinitionMessage)
+    ]
     lines.append('## 6. 保护记录 (禁止编辑)')
-    lines.append(
-        f'- 当前 Agent 定义消息: message_id={current_definition_id or "(未知)"}（不可编辑）'
-    )
+    if developer_supported:
+        lines.append(
+            '- 所有 Agent 定义（developer 消息，无可用编辑目标）：不可删除、替换或通过整体操作连带移除'
+        )
+    else:
+        lines.append(
+            f'- 所有 Agent 定义（【@Agent定义】user 消息，message_ids={definition_ids}）：不可删除、替换或通过整体操作连带移除'
+        )
     if boundary_idx >= 0:
         lines.append(
-            f'- 接力边界 SystemMessage: message_id={editor.state.inherited_until_message_id}（继承背景整体操作的锚点，不可单条编辑）'
+            f'- 接力边界【@系统】user 消息: message_id={editor.state.inherited_until_message_id}（继承背景整体操作的锚点，不可单条编辑）'
         )
     if editor.state.current_problem_id:
         active_focus = next(
@@ -1341,7 +1451,7 @@ def render_t2_compactor_index(editor: T2StagingEditor) -> str:
         lines.append(
             f'- 活跃问题 problem_id={editor.state.current_problem_id}（focus call_id={active_focus or "(未知)"}）的全部记录：不可编辑'
         )
-    lines.append('- 平台密文压缩消息（CompactionMessage 带来源协议的密文层）：不可编辑')
+    lines.append('- 平台原生密文压缩项：不可按明文工作消息单条编辑；整题删除时保留')
     lines.append('- 挂起(shelved)问题的 focus/resolve：不可删；未释放子 Agent 的 create_subagent：硬保护')
 
     lines.append(
@@ -1419,6 +1529,7 @@ class T2CompactorRunner:
         editor: T2StagingEditor,
         *,
         agent_instance_id: str | None,
+        developer_supported: bool,
     ) -> str:
         """渲染 context_compactor 定义提示词，动态注入运行上下文、问题表与保护项。"""
         problems_table = '\n'.join(
@@ -1447,20 +1558,24 @@ class T2CompactorRunner:
             filter(
                 None,
                 [
-                    f'- 当前 Agent 定义消息 message_id={current_definition_id or "(未知)"}：不可编辑',
-                    f'- 接力边界 SystemMessage message_id={editor.state.inherited_until_message_id}：不可单条编辑（仅继承背景整体操作）'
+                    (
+                        f'- 所有 Agent 定义（【@Agent定义】user 消息；最新 message_id={current_definition_id or "(未知)"}）：不可编辑或由整体操作连带移除'
+                        if not developer_supported
+                        else '- 所有 Agent 定义（developer 消息，无可用编辑目标）：不可编辑或由整体操作连带移除'
+                    ),
+                    f'- 接力边界【@系统】user 消息 message_id={editor.state.inherited_until_message_id}：不可单条编辑（仅继承背景整体操作）'
                     if boundary_idx >= 0
                     else None,
                     f'- 活跃问题 problem_id={editor.state.current_problem_id}：全部记录不可编辑'
                     if editor.state.current_problem_id
                     else None,
-                    '- 平台密文压缩消息：不可编辑',
+                    '- 平台原生密文压缩项：不可按明文工作消息单条编辑；整题删除时保留',
                     '- 挂起问题的 focus/resolve 与未释放子 Agent 的 create_subagent：不可删',
                 ],
             )
         )
         return render_prompt_template(
-            CONTEXT_COMPACTOR_PROMPT,
+            select_context_compactor_prompt(developer_supported=developer_supported),
             {
                 'target_agent_name': self._target_agent_name(agent_instance_id),
                 'target_instance_id': agent_instance_id or '(未知)',
@@ -1488,6 +1603,9 @@ class T2CompactorRunner:
             conversation,
             target_budget_tokens=target_budget_tokens,
         )
+        developer_supported = supports_developer(
+            str(getattr(resolved_model, 'api_format', '')), {},
+        )
         if self.repository is not None:
             # 审计链：T2 启动标记（含初始水位与预算，便于事后追溯触发条件）
             self.repository.append_t2_edit_log(
@@ -1507,7 +1625,10 @@ class T2CompactorRunner:
         forked = Conversation(
             id='conv_t2_' + uuid.uuid4().hex,
             general_system_prompt_template_id=DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID,
-            tool_ids=conversation.tool_ids or self._all_tool_ids(),
+            tool_ids=(
+                tuple(dict.fromkeys((*conversation.tool_ids, *T2_HELPER_TOOL_NAMES)))
+                if conversation.tool_ids else self._all_tool_ids()
+            ),
         )
         for message in deepcopy(conversation.messages):
             forked.append_message(message)
@@ -1517,7 +1638,9 @@ class T2CompactorRunner:
         )
         forked.append_message(
             UserMessage(
-                content=[TextPart(text=render_t2_compactor_index(editor))]
+                content=[TextPart(text=render_t2_compactor_index(
+                    editor, developer_supported=developer_supported,
+                ))]
             )
         )
 
@@ -1534,6 +1657,7 @@ class T2CompactorRunner:
                             'system_prompt': self._render_system_prompt(
                                 editor,
                                 agent_instance_id=agent_instance_id,
+                                developer_supported=developer_supported,
                             ),
                             'allowed_tools': ('edit_work', 'edit_communication', 'finish_compaction'),
                         }

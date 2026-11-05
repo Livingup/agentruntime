@@ -220,7 +220,8 @@ def submit_read_extraction(request: SubmitReadExtractionRequest) -> Any:
     name="edit_work",
     description=(
         "已终结问题整问题删除，已终结问题与挂起问题已闭合段的精确删执行、多对一工作归并、"
-        "单条工作消息删除／替换，以及继承背景整体改写／删除；强制跳过沟通及拓扑。仅限 context_compactor 串行调用。"
+        "单条工作消息删除／替换，以及继承背景整体改写／删除；强制跳过沟通、拓扑及所有 Agent 定义。"
+        "同一批中的每个 op 独立校验与回滚。仅限 context_compactor 串行调用。"
     ),
     group="context_compaction_internal",
     category="system",
@@ -238,8 +239,9 @@ def edit_work(request: EditWorkRequest) -> Any:
 @tool(
     name="edit_communication",
     description=(
-        "独立处理一条来信或一次发信／拓扑。每项 op=delete/replace，恰选 message_id 或 call_id；"
-        "replace 另给该条完整 new_content。拓扑调用只允许受约束的删除。仅限 context_compactor 串行调用。"
+        "独立处理一条用户／本地 Agent／外部 Agent 来信或一次 message_user／send_agent_message／LACP 发信。"
+        "每项 op=delete/replace，恰选 message_id 或 call_id；replace 另给该条完整 new_content。"
+        "create_subagent／end_subagent 不可直接编辑，仅在全部相关沟通删除后由 Runtime 自动清理。仅限 context_compactor 串行调用。"
     ),
     group="context_compaction_internal",
     category="system",
@@ -257,7 +259,8 @@ def edit_communication(request: EditCommunicationRequest) -> Any:
 @tool(
     name="finish_compaction",
     description=(
-        "无参数。核查编辑副本后用编辑副本原子替换主会话 messages 并解除主会话阻塞。仅限 context_compactor 串行调用。"
+        "无参数。校验暂存编辑副本、标记 T2 编辑结束并返回提交摘要；T2 runner 随即退出并返回暂存 messages/state，"
+        "由外层 Runtime 校验、保存并原子替换原始会话，保存失败恢复原始状态。本工具不直接写原始会话。仅限 context_compactor 串行调用。"
     ),
     group="context_compaction_internal",
     category="system",

@@ -61,9 +61,9 @@ class RequestDefinitionResolver:
         defaults = [item.tool_name for item in self.tool_gateway.list_tools(public_only=False, group_by=False)
                     if is_tool_default_enabled_category(item.category) and item.tool_name not in INNER_BRAIN_TOOL_NAMES]
         from agent_runtime.focus_context.inner_brain_prompt import (
-            CONTEXT_COMPACTOR_PROMPT,
             CONTEXT_EXTRACTOR_PROMPT,
             CONTEXT_READ_EXTRACTOR_PROMPT,
+            select_context_compactor_prompt,
         )
         builtin_helpers: dict[str, dict[str, Any]] = {
             "context_extractor": {
@@ -75,7 +75,9 @@ class RequestDefinitionResolver:
                 "allowed_tools": ("submit_read_extraction",),
             },
             "context_compactor": {
-                "system_prompt": CONTEXT_COMPACTOR_PROMPT,
+                "system_prompt": select_context_compactor_prompt(
+                    developer_supported=supports_developer(target, options),
+                ),
                 "allowed_tools": ("edit_work", "edit_communication", "finish_compaction"),
             },
         }
