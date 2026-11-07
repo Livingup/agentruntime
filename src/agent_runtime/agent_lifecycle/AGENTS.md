@@ -91,7 +91,7 @@ Runtime 以 `BaseToolResult.loop_control.decision` 控制循环，不根据工�
 
 ## Runtime 协作规则
 
-`AgentExecutionEngine` 会在系统提示词中注入 Runtime lifecycle tool policy，要求 LLM：
+`GENERAL_TEMPLATE` 不设置生命周期工具规范、独立 Runtime lifecycle tool policy 或其中的通用并发规则段落。以下约束由专属执行规则、可见工具自身 Schema 以及按本轮工具生成的注意事项分别承载：
 
 1. 面向用户的沟通必须调用 `message_user`，不要依赖普通 assistant 文本。
 2. `message_user(action=notify)` 做非阻塞同步（进度报告、重要发现告知）；`message_user(action=request_response)` 做问题、确认、审核、选择、求助等需要用户回复的交互。不要用 notify 提问或表达“等用户回复”。

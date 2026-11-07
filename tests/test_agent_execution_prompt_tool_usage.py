@@ -292,7 +292,7 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
         self.assertNotIn("# 你的专属 Skill 文件内容", prompt_text)
         self.assertNotIn("# 你的专属项目记忆文件内容", prompt_text)
 
-    def test_system_prompt_includes_pause_task_checkpoint_and_dormant_wait_guidance(self) -> None:
+    def test_general_template_omits_lifecycle_policy_and_pause_schema_keeps_wait_guidance(self) -> None:
         engine = self._engine_with_local_tools(
             _local_tool("message_user", category="lifecycle"),
             _local_tool("pause_task", category="lifecycle"),
@@ -310,7 +310,10 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
         from agent_runtime.prompt_template.runtime_templates import GENERAL_TEMPLATE
         from agent_runtime.tool.local_tool_factory import LocalToolFactory
         schema = LocalToolFactory.create().get_tool('pause_task').schemas['openai_responses']
-        self.assertIn('pause_task', GENERAL_TEMPLATE)
+        self.assertNotIn('## 3. 生命周期工具规范与工具并发调用策略', GENERAL_TEMPLATE)
+        self.assertNotIn('### 3.1 工具单独调用与并发调用规则', GENERAL_TEMPLATE)
+        self.assertNotIn('### 3.2 生命周期工具详细策略', GENERAL_TEMPLATE)
+        self.assertNotIn('Runtime Lifecycle Tool Policy', GENERAL_TEMPLATE)
         self.assertNotIn('end_task', GENERAL_TEMPLATE)
         self.assertNotIn('fail_task', GENERAL_TEMPLATE)
         timeout = schema['parameters']['properties']['timeout_seconds']
