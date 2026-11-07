@@ -39,7 +39,8 @@ class RequestDefinitionResolver:
             if template_id not in templates:
                 templates[template_id] = self.prompt_gateway.get_snippet(template_id).text
             return templates[template_id]
-        template = template_text(conversation.general_system_prompt_template_id)
+        general_template_id = conversation.general_system_prompt_template_id
+        template = template_text(general_template_id)
         variables = {
             "frontend_channel": options.get("channel", options.get("frontend_channel", "unknown")),
             "preferred_text_format": options.get("preferred_text_format", "html"),
@@ -101,9 +102,11 @@ class RequestDefinitionResolver:
             allowed = tuple(name for name in dict.fromkeys((*definition.tool_ids, *defaults))
                             if name in conversation.tool_ids) if not definition.disabled else ()
             from agent_runtime.agent_definition.agent_definition import SystemPromptSegment
+            # 通用模板已由顶层 instructions 提供；同一模板引用不在 Agent 定义中重复渲染。
             rendered_definition = replace(definition, system_prompt=tuple(
                 SystemPromptSegment(text=segment.text if segment.text is not None else template_text(segment.template_id))
                 for segment in definition.system_prompt
+                if segment.template_id != general_template_id
             ))
             if self.agent_renderer is None:
                 body = "\n\n".join(segment.text for segment in rendered_definition.system_prompt)

@@ -122,6 +122,28 @@ async def test_single_request_template_read_shared_with_general_and_custom_rende
 
 
 @pytest.mark.asyncio
+async def test_general_template_reference_is_not_repeated_in_agent_definition():
+    sources = Definitions()
+    sources.agents['child'] = replace(
+        sources.agents['child'],
+        system_prompt=(
+            SystemPromptSegment(template_id='general'),
+            SystemPromptSegment(template_id='business'),
+            SystemPromptSegment(text='CUSTOM_TEXT'),
+            SystemPromptSegment(template_id='general'),
+        ),
+    )
+    resolved = await sources.resolver().resolve(LlmPromptRequest(conversation(), model()), model())
+
+    assert resolved.instructions.startswith('GENERAL')
+    child_prompt = resolved.agent_definitions['child']
+    assert 'GENERAL' not in child_prompt
+    assert 'BUSINESS_V1' in child_prompt
+    assert 'CUSTOM_TEXT' in child_prompt
+    assert sources.reads[('template', 'general')] == 1
+
+
+@pytest.mark.asyncio
 async def test_missing_reference_fails_normally_and_schema_copy_is_detached():
     sources=Definitions(); conv=conversation(); resolver=sources.resolver()
     definitions=await resolver.resolve(LlmPromptRequest(conv,model()),model())
