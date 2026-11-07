@@ -577,7 +577,7 @@ def _read_git_repository_status(workspace_root: Path, repository_root: Path) -> 
             display_ref = "HEAD"
             reason = "branch_unavailable"
 
-    dirty_ok, dirty_output = _run_git(repository_root, "status", "--porcelain")
+    dirty_ok, dirty_output = _run_git(repository_root, "--no-optional-locks", "status", "--porcelain")
     dirty = bool(dirty_output) if dirty_ok else False
     if not dirty_ok and reason is None:
         reason = "dirty_status_unavailable"

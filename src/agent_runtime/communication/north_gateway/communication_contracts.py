@@ -106,6 +106,15 @@ class CommunicationGateway(Protocol):
         """读取通信流只读诊断快照。"""
         ...
 
+    def broadcast_ephemeral(
+        self,
+        *,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+    ) -> int:
+        """向所有活跃订阅者广播不占业务 seq 的瞬态通知帧。"""
+        ...
+
     async def subscribe_messages(
         self,
         stream_id: str,

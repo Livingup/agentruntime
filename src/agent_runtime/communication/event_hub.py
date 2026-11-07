@@ -8,7 +8,7 @@ import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 from uuid import uuid4
 
 from agent_runtime.communication.communication_errors import CommunicationGapUnrecoverableError
@@ -152,6 +152,38 @@ class InMemoryCommunicationEventHub:
                 saved.seq,
             )
         return saved
+
+    def broadcast_ephemeral(
+        self,
+        *,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+    ) -> int:
+        """向所有当前有订阅者的通信流广播不占业务 seq、不入 ring 缓冲的瞬态通知帧。"""
+        normalized_type = event_type.strip() if isinstance(event_type, str) else ""
+        if not normalized_type:
+            return 0
+        with self._states_lock:
+            stream_items = list(self._states.items())
+        delivered = 0
+        body = dict(payload or {})
+        for stream_id, state in stream_items:
+            with state.lock:
+                if not state.subscribers:
+                    continue
+                ephemeral = CommunicationMessage(
+                    message_id=f"ephemeral-{uuid4().hex}",
+                    stream_id=stream_id,
+                    seq=0,
+                    type=normalized_type,
+                    topic="ephemeral",
+                    payload=body,
+                )
+                for queue in tuple(state.subscribers):
+                    with suppress(asyncio.QueueFull):
+                        queue.put_nowait(ephemeral)
+                        delivered += 1
+        return delivered
 
     def list_messages(
         self,

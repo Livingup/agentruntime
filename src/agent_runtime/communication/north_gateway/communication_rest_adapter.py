@@ -250,6 +250,14 @@ def create_communication_router(
                             return
                     if done:
                         message = next_message.result()
+                        if message.seq <= 0:
+                            yield _format_sse_ephemeral(
+                                event_type=message.type,
+                                stream_id=stream_id,
+                                payload=message.payload,
+                            )
+                            next_message = asyncio.create_task(anext(subscription))
+                            continue
                         sent_count += 1
                         if not first_event_recorded:
                             first_event_recorded = True
@@ -350,6 +358,22 @@ def _format_sse_message(message: CommunicationMessage) -> str:
     """把通信消息格式化为 SSE 帧。"""
     payload = json.dumps(message.to_dict(), ensure_ascii=False, separators=(",", ":"))
     return f"id: {message.seq}\nevent: {COMMUNICATION_SSE_EVENT_TYPE}\ndata: {payload}\n\n"
+
+
+def _format_sse_ephemeral(
+    *,
+    event_type: str,
+    stream_id: str,
+    payload: dict[str, Any] | None = None,
+) -> str:
+    """格式化不占业务 seq、不带 id 的瞬态通知 SSE 帧。"""
+    body: dict[str, Any] = {
+        "stream_id": stream_id,
+        "server_time": datetime.now(timezone.utc).isoformat(),
+        **(payload or {}),
+    }
+    data = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+    return f"event: {event_type}\ndata: {data}\n\n"
 
 
 def _format_sse_ping(

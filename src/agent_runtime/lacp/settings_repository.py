@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 
@@ -44,31 +45,58 @@ class LacpSettingsRepository:
 
     def __init__(self, data_dir_accessor: Callable[[], str]) -> None:
         self._data_dir_accessor = data_dir_accessor
+        self._lock = RLock()
+        self._cached_entry: tuple[tuple[str, int | None, int | None], LacpRuntimeSettings] | None = None
+        self._initialized_db_paths: set[str] = set()
+
+    def _file_signature(self, path: Path) -> tuple[str, int | None, int | None]:
+        try:
+            stat = path.stat()
+            return (str(path), stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return (str(path), None, None)
 
     def get_settings(self) -> LacpRuntimeSettings:
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT enabled, registry_url, api_key, auto_register_definition_ids, updated_at "
-                "FROM lacp_settings WHERE id = 1"
-            ).fetchone()
-        finally:
-            conn.close()
-        if row is None:
-            return LacpRuntimeSettings(
-                enabled=False,
-                registry_url="",
-                api_key=None,
-                updated_at=None,
-            )
-        api_key = str(row[2]) if row[2] is not None else None
-        return LacpRuntimeSettings(
-            enabled=bool(row[0]),
-            registry_url=str(row[1] or ""),
-            api_key=api_key if api_key else None,
-            updated_at=str(row[4]),
-            auto_register_definition_ids=_normalize_definition_ids(json.loads(row[3] or "[]")),
-        )
+        path = self.db_path()
+        with self._lock:
+            signature = self._file_signature(path)
+            if self._cached_entry is not None and self._cached_entry[0] == signature:
+                return self._cached_entry[1]
+            if signature[1] is None:
+                default_settings = LacpRuntimeSettings(
+                    enabled=False,
+                    registry_url="",
+                    api_key=None,
+                    updated_at=None,
+                )
+                self._cached_entry = (signature, default_settings)
+                return default_settings
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT enabled, registry_url, api_key, auto_register_definition_ids, updated_at "
+                    "FROM lacp_settings WHERE id = 1"
+                ).fetchone()
+            finally:
+                conn.close()
+            if row is None:
+                settings = LacpRuntimeSettings(
+                    enabled=False,
+                    registry_url="",
+                    api_key=None,
+                    updated_at=None,
+                )
+            else:
+                api_key = str(row[2]) if row[2] is not None else None
+                settings = LacpRuntimeSettings(
+                    enabled=bool(row[0]),
+                    registry_url=str(row[1] or ""),
+                    api_key=api_key if api_key else None,
+                    updated_at=str(row[4]),
+                    auto_register_definition_ids=_normalize_definition_ids(json.loads(row[3] or "[]")),
+                )
+            self._cached_entry = (self._file_signature(path), settings)
+            return settings
 
     def save_settings(
         self,
@@ -84,41 +112,54 @@ class LacpSettingsRepository:
             normalized_api_key = None
         normalized_definition_ids = _normalize_definition_ids(auto_register_definition_ids)
         now = _utc_now_text()
-        conn = self._connect()
-        try:
-            conn.execute(
-                "INSERT INTO lacp_settings "
-                " (id, enabled, registry_url, api_key, auto_register_definition_ids, updated_at) "
-                "VALUES (1, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET "
-                " enabled = excluded.enabled, "
-                " registry_url = excluded.registry_url, "
-                " api_key = excluded.api_key, "
-                " auto_register_definition_ids = excluded.auto_register_definition_ids, "
-                " updated_at = excluded.updated_at",
-                (
-                    1 if enabled else 0,
-                    normalized_url,
-                    normalized_api_key,
-                    json.dumps(list(normalized_definition_ids), ensure_ascii=False),
-                    now,
-                ),
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO lacp_settings "
+                    " (id, enabled, registry_url, api_key, auto_register_definition_ids, updated_at) "
+                    "VALUES (1, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    " enabled = excluded.enabled, "
+                    " registry_url = excluded.registry_url, "
+                    " api_key = excluded.api_key, "
+                    " auto_register_definition_ids = excluded.auto_register_definition_ids, "
+                    " updated_at = excluded.updated_at",
+                    (
+                        1 if enabled else 0,
+                        normalized_url,
+                        normalized_api_key,
+                        json.dumps(list(normalized_definition_ids), ensure_ascii=False),
+                        now,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            settings = LacpRuntimeSettings(
+                enabled=bool(enabled),
+                registry_url=normalized_url,
+                api_key=normalized_api_key,
+                updated_at=now,
+                auto_register_definition_ids=normalized_definition_ids,
             )
-            conn.commit()
-        finally:
-            conn.close()
-        return self.get_settings()
+            self._cached_entry = (self._file_signature(self.db_path()), settings)
+            return settings
 
     def db_path(self) -> Path:
         return Path(self._data_dir_accessor()).expanduser() / "lacp_settings.db"
 
     def _connect(self) -> sqlite3.Connection:
         path = self.db_path()
+        path_key = str(path)
+        file_existed = path.exists()
         path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(path))
-        conn.execute(_SCHEMA)
-        self._ensure_auto_register_column(conn)
-        conn.commit()
+        conn = sqlite3.connect(path_key)
+        if not file_existed or path_key not in self._initialized_db_paths:
+            conn.execute(_SCHEMA)
+            self._ensure_auto_register_column(conn)
+            conn.commit()
+            self._initialized_db_paths.add(path_key)
         return conn
 
     @staticmethod

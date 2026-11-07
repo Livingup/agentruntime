@@ -409,3 +409,30 @@ def test_settings_repository_migrates_legacy_schema(tmp_path) -> None:
         auto_register_definition_ids=["coder"],
     )
     assert repository.get_settings().auto_register_definition_ids == ("coder",)
+
+
+def test_settings_repository_caches_repeated_reads_without_reconnecting_sqlite(tmp_path, monkeypatch) -> None:
+    repository = LacpSettingsRepository(lambda: str(tmp_path / "lacp_settings"))
+    connect_calls = 0
+    original_connect = sqlite3.connect
+
+    def counting_connect(*args, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        return original_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", counting_connect)
+    assert repository.get_settings().enabled is False
+    assert repository.get_settings().enabled is False
+    assert connect_calls == 0
+
+    repository.save_settings(
+        enabled=True,
+        registry_url="https://cached.test",
+        api_key="cached-key",
+        auto_register_definition_ids=["builder"],
+    )
+    assert connect_calls == 1
+    assert repository.get_settings().registry_url == "https://cached.test"
+    assert repository.get_settings().registry_url == "https://cached.test"
+    assert connect_calls == 1

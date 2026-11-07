@@ -96,3 +96,12 @@ class CommunicationGatewayImpl(CommunicationGateway):
         """订阅某条通信流的新消息。"""
         async for message in self._service.subscribe_messages(stream_id, after_seq=after_seq):
             yield message
+
+    def broadcast_ephemeral(
+        self,
+        *,
+        event_type: str,
+        payload: dict[str, object] | None = None,
+    ) -> int:
+        """向所有活跃订阅者广播不占业务 seq 的瞬态通知帧。"""
+        return self._service.broadcast_ephemeral(event_type=event_type, payload=payload)

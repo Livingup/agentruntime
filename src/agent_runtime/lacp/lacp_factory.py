@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from contextlib import suppress
 from threading import RLock
 from typing import TYPE_CHECKING
 
 from agent_runtime.config import ConfigRegistry
 from agent_runtime.lacp.client import LacpClient
 from agent_runtime.lacp.config import LacpConfig
+from agent_runtime.lacp.models import LacpInstanceRegistration
 from agent_runtime.lacp.registration_registry import LacpRegistrationRegistry
 from agent_runtime.lacp.settings_repository import LacpSettingsRepository, create_lacp_settings_repository
 
@@ -45,6 +47,7 @@ class LacpFactory:
         with cls._lock:
             if cls._registry is None:
                 cls._registry = LacpRegistrationRegistry(lambda: ConfigRegistry.instance().lacp.data_dir)
+                cls._registry.set_change_listener(cls._emit_lacp_updated)
             return cls._registry
 
     @classmethod
@@ -70,7 +73,42 @@ class LacpFactory:
                     config_accessor=cls.current_config,
                     registration_registry=cls.create_registry(),
                 )
+                cls._client.set_status_listener(lambda: cls._emit_lacp_updated(None))
             return cls._client
+
+    @classmethod
+    def _emit_lacp_updated(cls, registration: LacpInstanceRegistration | None = None) -> None:
+        with suppress(Exception):
+            from agent_runtime.communication.communication_factory import CommunicationFactory
+
+            client = cls._client
+            registry = cls._registry
+            payload: dict[str, object] = {}
+            if client is not None and registry is not None:
+                registrations = registry.list_registrations()
+                status = client.status()
+                payload["status"] = {
+                    "enabled": status.enabled,
+                    "running": status.running,
+                    "connected": status.connected,
+                    "registry_url": status.registry_url,
+                    "ws_endpoint": status.ws_endpoint,
+                    "last_error": status.last_error,
+                    "last_connected_at": status.last_connected_at,
+                    "last_disconnected_at": status.last_disconnected_at,
+                    "reconnect_attempt": status.reconnect_attempt,
+                    "registration_count": len(registrations),
+                    "registered_count": sum(
+                        1 for item in registrations if item.enabled and item.status == "registered"
+                    ),
+                }
+            if registration is not None:
+                payload["registration"] = registration.to_dict()
+            if payload:
+                CommunicationFactory.create().broadcast_ephemeral(
+                    event_type="communication.lacp_updated",
+                    payload=payload,
+                )
 
     @classmethod
     def create_bridge(

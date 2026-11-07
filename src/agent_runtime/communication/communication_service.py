@@ -827,5 +827,16 @@ class CommunicationService:
         )
         return self._repository.append_message(message)
 
+    def broadcast_ephemeral(
+        self,
+        *,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+    ) -> int:
+        """广播不占业务 seq、不落库的瞬态 SSE 控制帧。"""
+        _require_non_blank(event_type, "event_type")
+        return self._event_hub.broadcast_ephemeral(event_type=event_type, payload=payload)
+
+
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Callable
 import json
 import logging
 import os
@@ -25,6 +26,16 @@ class LacpRegistrationRegistry:
         self._dirty = False
         self._flush_task: asyncio.Task[None] | None = None
         self._flush_lock = asyncio.Lock()
+        self._change_listener: Callable[[LacpInstanceRegistration], None] | None = None
+
+    def set_change_listener(self, listener: Callable[[LacpInstanceRegistration], None] | None) -> None:
+        self._change_listener = listener
+
+    def _notify_change(self, item: LacpInstanceRegistration) -> None:
+        listener = self._change_listener
+        if listener is not None:
+            with contextlib.suppress(Exception):
+                listener(item)
 
     def list_registrations(self) -> list[LacpInstanceRegistration]:
         with self._lock:
@@ -51,7 +62,8 @@ class LacpRegistrationRegistry:
             )
             items[updated.instance_id] = updated
             self._save(items)
-            return updated
+        self._notify_change(updated)
+        return updated
 
     def mark_registering(self, instance_id: str) -> None:
         self._update_state(instance_id, status="registering")
@@ -87,8 +99,10 @@ class LacpRegistrationRegistry:
             item = items.get(instance_id)
             if item is None:
                 return
-            items[instance_id] = item.with_state(**kwargs)
+            updated = item.with_state(**kwargs)
+            items[instance_id] = updated
             self._save(items)
+        self._notify_change(updated)
 
     def _ensure_loaded(self) -> dict[str, LacpInstanceRegistration]:
         if self._items is not None:

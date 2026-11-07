@@ -66,6 +66,16 @@ class LacpClient:
         self._last_connected_at: str | None = None
         self._last_disconnected_at: str | None = None
         self._reconnect_attempt = 0
+        self._status_listener: Callable[[], None] | None = None
+
+    def set_status_listener(self, listener: Callable[[], None] | None) -> None:
+        self._status_listener = listener
+
+    def _notify_status_changed(self) -> None:
+        listener = self._status_listener
+        if listener is not None:
+            with contextlib_suppress(Exception):
+                listener()
 
     def set_message_handler(self, handler: InboundMessageHandler) -> None:
         self._message_handler = handler
@@ -106,6 +116,7 @@ class LacpClient:
     async def reload_from_config(self) -> None:
         await self.shutdown()
         await self.start()
+        self._notify_status_changed()
 
     async def shutdown(self) -> None:
         self._running = False
@@ -127,11 +138,13 @@ class LacpClient:
                 await task
         with contextlib_suppress(Exception):
             await self._registration_registry.flush()
+        self._notify_status_changed()
 
     async def register_instance(self, registration: LacpInstanceRegistration) -> LacpInstanceRegistration:
         self._validate_registration_config()
         updated = self._registration_registry.upsert_enabled(registration)
         await self.start()
+        self._notify_status_changed()
         if self._ws is not None:
             await self._register_one(updated)
             current = self._registration_registry.get_registration(updated.instance_id)
@@ -245,6 +258,7 @@ class LacpClient:
                     self._last_connected_at = utc_now_iso()
                     retry_count = 0
                     self._reconnect_attempt = 0
+                    self._notify_status_changed()
                     registry.mark_progress(
                         run_task_or_id,
                         diagnostic_context={
@@ -331,6 +345,7 @@ class LacpClient:
             finally:
                 self._ws = None
                 self._last_disconnected_at = utc_now_iso()
+                self._notify_status_changed()
                 pending_reason = "client_stopped" if not self._running else "websocket_disconnected"
                 self._fail_pending(RuntimeError("LACP client stopped." if pending_reason == "client_stopped" else "LACP WebSocket disconnected."), reason=pending_reason)
                 registry.mark_progress(
@@ -349,6 +364,7 @@ class LacpClient:
             )
             retry_count += 1
             self._reconnect_attempt = retry_count
+            self._notify_status_changed()
             registry.mark_progress(
                 run_task_or_id,
                 diagnostic_context={
