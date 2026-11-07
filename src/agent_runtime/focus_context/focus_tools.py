@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, field_validator
 
 from agent_runtime.tool import tool
 from agent_runtime.tool.tool_execution_models import BaseToolRequest, BaseToolResult
@@ -47,6 +47,16 @@ class FocusRequest(BaseToolRequest):
         min_length=1,
         description="恢复已挂起的未完结问题时必填（title 必须为 null）：填写 shelved_problems 中已存在的 problem_id。开启新问题时填 null。",
     )
+
+    @field_validator("title", "problem_id", mode="before")
+    @classmethod
+    def _normalize_null_strings(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            stripped = v.strip()
+            if stripped.lower() in ("null", "none", "undefined", ""):
+                return None
+            return stripped
+        return v
 
 
 class ResolveRequest(BaseToolRequest):

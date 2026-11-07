@@ -427,6 +427,50 @@ def test_shelved_problem_lifecycle_and_turn_exclusivity():
     assert len([s for s in reconciled.segments if s.problem_id == p1]) == 2
 
 
+def test_focus_string_null_literal_tolerance():
+    from agent_runtime.focus_context.focus_tools import FocusRequest
+
+    req1 = FocusRequest.model_validate({'call_id': 'c1', 'title': 'Test title', 'problem_id': 'null'})
+    assert req1.problem_id is None
+    assert req1.title == 'Test title'
+
+    req2 = FocusRequest.model_validate({'call_id': 'c2', 'title': 'null', 'problem_id': 'prob-123'})
+    assert req2.title is None
+    assert req2.problem_id == 'prob-123'
+
+    req3 = FocusRequest.model_validate({'call_id': 'c3', 'title': 'None', 'problem_id': 'prob-123'})
+    assert req3.title is None
+
+    req4 = FocusRequest.model_validate({'call_id': 'c4', 'title': '   ', 'problem_id': 'prob-123'})
+    assert req4.title is None
+
+    service = FocusContextService(
+        repository=None,
+        conversation_repository=None,
+        event_publisher=NoopRuntimeEventPublisher(),
+    )
+    conv = Conversation(id='null-str-conv', general_system_prompt_template_id='runtime.general')
+
+    # Focus with string 'null' as problem_id should succeed
+    res = lifecycle(service, conv, 'focus', {'call_id': 'c5', 'title': 'New problem', 'problem_id': 'null'})
+    assert res.success
+    p1 = _focused(res)
+    assert p1 is not None
+
+    # Shelve it
+    assert lifecycle(
+        service,
+        conv,
+        'resolve',
+        {'call_id': 'c6', 'problem_id': p1, 'outcome': 'shelved', 'conclusion': 'Shelved for test'},
+    ).success
+
+    # Resume with string 'null' as title should succeed
+    res_resume = lifecycle(service, conv, 'focus', {'call_id': 'c7', 'title': 'null', 'problem_id': p1})
+    assert res_resume.success
+    assert _focused(res_resume) == p1
+
+
 def test_enqueue_normalization_preserves_raw_when_valid_and_clears_when_rewritten():
     from agent_runtime.focus_context.retention_policy import normalize_assistant_message_for_enqueue
 

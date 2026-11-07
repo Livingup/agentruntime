@@ -142,7 +142,10 @@ def reconcile_state(conversation) -> FocusState:
                 continue
             pid = match.group(1)
             existing = problems.get(pid) or old.get(pid)
-            title = str(params.get('title') or (existing.title if existing else ''))
+            raw_title = params.get('title')
+            if isinstance(raw_title, str) and raw_title.strip().lower() in ('null', 'none', 'undefined', ''):
+                raw_title = None
+            title = str(raw_title or (existing.title if existing else ''))
             parent_id = params.get('parent_id') if 'parent_id' in params else (existing.parent_id if existing else None)
             old_seg = old_seg_by_focus.get(message.message_id)
             seg_id = old_seg.segment_id if old_seg is not None else f'seg_{message.message_id}'
