@@ -318,8 +318,7 @@ class EndTaskRequest(BaseToolRequest):
         "不要在用户没确认的情况下，自己判断“做完了”就直接 end_task。"
     ),
     group="agent_lifecycle",
-    category="lifecycle",
-    always_enabled=True,
+    category="business",
     allowed_loop_decisions=("complete",),
 )
 def end_task(request: EndTaskRequest) -> BaseToolResult:
@@ -375,8 +374,7 @@ class FailTaskRequest(BaseToolRequest):
         "reason 必须说清楚根本原因和已尝试方案，会被记录到任务 trace 供事后追查。"
     ),
     group="agent_lifecycle",
-    category="lifecycle",
-    always_enabled=True,
+    category="business",
     allowed_loop_decisions=("fail",),
 )
 def fail_task(request: FailTaskRequest) -> BaseToolResult:

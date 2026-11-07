@@ -107,7 +107,7 @@ python scripts/build_desktop_runtime.py --output ..\agent-frontend\build-resourc
 
 ### Agent 生命周期控制模块（agent_lifecycle）
 
-提供 always-enabled 的 4 个生命周期内置工具 `message_user` / `pause_task` / `end_task` / `fail_task`，统一通过 `BaseToolResult.loop_control.decision` 驱动 Runtime 生命周期，而不是让 Runtime 根据工具名硬编码行为。`message_user` 负责唯一的面向用户沟通通道，`notify` 映射 `continue`、`request_response` 映射 `pause`，并要求 `frontend_message.text_format=html` 与结构化 `options`；`pause_task` 只表达暂停意图，`timeout_seconds=-1` 表示无限期等待外部事件，`timeout_seconds>0` 表示外部事件或时间截止任一先到都可恢复下一轮 LLM 循环，结构化策略通过 `pause_timeout_seconds` / `pause_wake_mode` metadata 传递给 Runtime；`end_task` 映射 `complete`，`fail_task` 映射 `fail`。
+提供 4 个生命周期内置工具 `message_user` / `pause_task` / `end_task` / `fail_task`，统一通过 `BaseToolResult.loop_control.decision` 驱动 Runtime 生命周期，而不是让 Runtime 根据工具名硬编码行为。`message_user` 负责唯一的面向用户沟通通道，`notify` 映射 `continue`、`request_response` 映射 `pause`，并要求 `frontend_message.text_format=html` 与结构化 `options`；`pause_task` 只表达暂停意图，`timeout_seconds=-1` 表示无限期等待外部事件，`timeout_seconds>0` 表示外部事件或时间截止任一先到都可恢复下一轮 LLM 循环，结构化策略通过 `pause_timeout_seconds` / `pause_wake_mode` metadata 传递给 Runtime；`end_task` 映射 `complete`，`fail_task` 映射 `fail`。`message_user` / `pause_task` 默认启用；`end_task` / `fail_task` 为 `business` 类别，仅由 `AgentDefinition.tool_ids` 显式授权，不再默认注入所有业务 Agent。
 
 ### MCP 模块（mcp）
 

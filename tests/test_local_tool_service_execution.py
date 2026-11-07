@@ -244,7 +244,12 @@ def test_actual_file_tools_are_registered_as_explicit_blocking_tools() -> None:
         assert tool_def.category == "system"
         assert tool_def.always_enabled is True
 
-    for tool_name in ("message_user", "pause_task", "end_task", "fail_task"):
+    for tool_name in ("message_user", "pause_task"):
         tool_def = gateway._service._repo.get_by_name(tool_name)  # noqa: SLF001
         assert tool_def.category == "lifecycle"
         assert tool_def.always_enabled is True
+
+    for tool_name in ("end_task", "fail_task"):
+        tool_def = gateway._service._repo.get_by_name(tool_name)  # noqa: SLF001
+        assert tool_def.category == "business"
+        assert tool_def.always_enabled is False

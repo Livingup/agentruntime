@@ -59,7 +59,7 @@
 |---|---|---|
 | `summary` | str | 任务最终总结，简要说明完成情况和关键交付物 |
 
-注册元数据：`name="end_task"`、`category="lifecycle"`、`always_enabled=True`、`allowed_loop_decisions=("complete",)`。
+注册元数据：`name="end_task"`、`category="business"`、`always_enabled=False`、`allowed_loop_decisions=("complete",)`；仅在 `AgentDefinition.tool_ids` 显式包含时可用。
 
 ### 4. `fail_task` — 报告不可恢复失败并终止任务
 
@@ -71,7 +71,7 @@
 |---|---|---|
 | `reason` | str | 任务失败的根本原因和已尝试过的方案，会被记录到 trace |
 
-注册元数据：`name="fail_task"`、`category="lifecycle"`、`always_enabled=True`、`allowed_loop_decisions=("fail",)`。
+注册元数据：`name="fail_task"`、`category="business"`、`always_enabled=False`、`allowed_loop_decisions=("fail",)`；仅在 `AgentDefinition.tool_ids` 显式包含时可用。
 
 ## 返回模型
 
@@ -87,7 +87,7 @@ Runtime 以 `BaseToolResult.loop_control.decision` 控制循环，不根据工�
 
 ## 工具注册规则
 
-四个工具都通过 `@tool` 装饰器注册为本地工具，共用 `group="agent_lifecycle"` 便于分组展示，且必须保持 `category="lifecycle"`。`LocalToolFactory.create()` 会 import `agent_runtime.agent_lifecycle.agent_lifecycle_tool` 触发注册，确保 Agent 执行器创建本地工具网关时这四个工具进入本地工具库。`AgentToolDispatcher` 会把 `category in {"lifecycle", "system"}` 的本地工具加入每个 Agent 的 LLM 工具列表，不要求每个 `AgentDefinition.tool_ids` 显式声明；`always_enabled` 只是由 category 派生的兼容展示字段。
+四个工具都通过 `@tool` 装饰器注册为本地工具，共用 `group="agent_lifecycle"` 便于分组展示。`message_user` / `pause_task` 保持 `category="lifecycle"` 并默认启用；`end_task` / `fail_task` 保持 `category="business"`，不是业务 Agent 的必有工具。`LocalToolFactory.create()` 会 import `agent_runtime.agent_lifecycle.agent_lifecycle_tool` 触发注册，确保这四个工具进入本地工具库，但注册不等于默认授权。`AgentToolDispatcher` 会把 `category in {"lifecycle", "system"}` 的本地工具加入每个 Agent 的 LLM 工具列表，`business` 工具则必须由当前 `AgentDefinition.tool_ids` 显式声明；`always_enabled` 只是由 category 派生的兼容展示字段。
 
 ## Runtime 协作规则
 
@@ -96,12 +96,12 @@ Runtime 以 `BaseToolResult.loop_control.decision` 控制循环，不根据工�
 1. 面向用户的沟通必须调用 `message_user`，不要依赖普通 assistant 文本。
 2. `message_user(action=notify)` 做非阻塞同步（进度报告、重要发现告知）；`message_user(action=request_response)` 做问题、确认、审核、选择、求助等需要用户回复的交互。不要用 notify 提问或表达“等用户回复”。
 3. `pause_task` 不发消息。等待已知的本地子 Agent、远程 Agent 或明确异步作业结果时，必须使用正数检查点超时（常见约 5–50 分钟）；检查点到期未收到结果时检查状态，若 paused 或静默则主动询问是否完成，并请求进度、阻塞点和预计完成时间。只有当本 Agent 工作已全部完成、最终结果已向父 Agent/远程上游汇报且没有已知待返回结果时，才使用 `timeout_seconds=-1` 无限期休眠等待未来指令；不要用正数超时制造无意义周期唤醒。真实用户回复仍必须用 `message_user(action=request_response)`，不要用 pause_task。
-4. 任务成功完成后用 `message_user(action=request_response)` 汇报成果并等待用户验收，得到明确肯定后再 `end_task`。未经用户确认不要直接 `end_task`。
-5. 不可恢复失败用 `fail_task` 报告（不是 `end_task`）。推荐先 `message_user(action=notify)` 告知失败原因和已尝试的方案，再 `fail_task`。常规工具异常框架会自动包装，不需要主动 `fail_task`。
-6. 不要在同一 assistant turn 中混用生命周期工具和业务工具，除非用户明确要求。
-7. 必须显式设置 `text_format=html`，`message` 必须是 HTML fragment，不要返回 Markdown 或普通 assistant 文本。
-8. HTML 输出应遵循 `message_user` 工具 schema：排版结构直接使用原生未转义标签（严禁转义自身标签以防前端显示源码纯文本），仅对正文中拼接的外部不可信动态文本进行实体转义；对比、范围、状态、计划或结果类信息优先用表格；段落列表最多三级，采用“无符号标题/段落 → 圆点主项 → 短横线细节”的视觉层级，少于三级即可表达清楚时不要强行凑满。
-9. `request_response.options` 必须是包含 `id`、`label`、可选 `description` 的对象数组。
+4. `focus`、`resolve`、`message_user`、`pause_task` 必须单独调用；其他无依赖工具尽量并发执行。通用提示词不再包含 `end_task` / `fail_task` 的使用策略。
+5. 必须显式设置 `text_format=html`，`message` 必须是 HTML fragment，不要返回 Markdown 或普通 assistant 文本。
+6. HTML 输出应遵循 `message_user` 工具 schema：排版结构直接使用原生未转义标签（严禁转义自身标签以防前端显示源码纯文本），仅对正文中拼接的外部不可信动态文本进行实体转义；对比、范围、状态、计划或结果类信息优先用表格；段落列表最多三级，采用“无符号标题/段落 → 圆点主项 → 短横线细节”的视觉层级，少于三级即可表达清楚时不要强行凑满。
+7. `request_response.options` 必须是包含 `id`、`label`、可选 `description` 的对象数组。
+
+`end_task` / `fail_task` 被显式授权后，各自工具 Schema 仍携带完整使用约束：任务成功完成后先汇报并等待用户验收，再调用 `end_task`；不可恢复失败使用 `fail_task`，常规工具异常不主动调用。
 
 如果 LLM 连续返回普通文本而没有工具调用，Runtime 会把它视为 plain text fallback；连续达到 `_PLAIN_TEXT_FALLBACK_PAUSE_THRESHOLD` 后暂停实例和任务，避免无限循环。
 

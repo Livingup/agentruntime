@@ -311,6 +311,8 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
         from agent_runtime.tool.local_tool_factory import LocalToolFactory
         schema = LocalToolFactory.create().get_tool('pause_task').schemas['openai_responses']
         self.assertIn('pause_task', GENERAL_TEMPLATE)
+        self.assertNotIn('end_task', GENERAL_TEMPLATE)
+        self.assertNotIn('fail_task', GENERAL_TEMPLATE)
         timeout = schema['parameters']['properties']['timeout_seconds']
         self.assertEqual(timeout['default'], -1)
         self.assertTrue(timeout['description'])
@@ -621,6 +623,38 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
         self.assertIn("图片生成请使用generate_image工具", notice)
         self.assertIn("网络搜索请使用web_search，read_url_context工具", notice)
         self.assertIn("禁止并发调用“message_user，pause_task”这些工具", notice)
+
+    def test_end_and_fail_task_require_explicit_agent_authorization(self) -> None:
+        from agent_runtime.tool.local_tool_factory import LocalToolFactory
+
+        gateway = LocalToolFactory.create()
+        dispatcher = AgentToolDispatcher(local_tool_gateway=gateway)
+
+        async def run_case() -> None:
+            without_authorization = await dispatcher.build_llm_tools(
+                agent_definition=AgentDefinition(agent_id="agent-without-terminal-tools"),
+                api_format=API_FORMAT_OPENAI_RESPONSES,
+            )
+            without_names = {tool.name for tool in without_authorization}
+            self.assertNotIn("end_task", without_names)
+            self.assertNotIn("fail_task", without_names)
+
+            with_authorization = await dispatcher.build_llm_tools(
+                agent_definition=AgentDefinition(
+                    agent_id="agent-with-terminal-tools",
+                    tool_ids=("end_task", "fail_task"),
+                ),
+                api_format=API_FORMAT_OPENAI_RESPONSES,
+            )
+            with_names = {tool.name for tool in with_authorization}
+            self.assertIn("end_task", with_names)
+            self.assertIn("fail_task", with_names)
+
+        asyncio.run(run_case())
+        for tool_name in ("end_task", "fail_task"):
+            detail = gateway.get_tool(tool_name)
+            self.assertEqual(detail.category, "business")
+            self.assertFalse(detail.always_enabled)
 
     def test_tool_usage_notice_only_mentions_tools_visible_to_current_llm_request(self) -> None:
         engine = self._engine_with_local_tools(
