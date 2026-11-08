@@ -27,6 +27,7 @@ from agent_runtime.llm_model_registry.llm_provider_definition import (
     LlmRetryPolicy,
 )
 from agent_runtime.llm_model_registry.llm_registry_validation import validate_registry_id
+from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
 
 logger = logging.getLogger(__name__)
 
@@ -455,7 +456,7 @@ class SqliteLlmModelRegistryRepository:
                 self._close_locked()
             db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False)
-            conn.execute("PRAGMA journal_mode=WAL")
+            configure_sqlite_connection(conn)
             conn.execute("PRAGMA foreign_keys=ON")
             conn.executescript(_SCHEMA)
             _migrate_schema(conn)

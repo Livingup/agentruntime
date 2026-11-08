@@ -103,13 +103,20 @@ def test_default_registry_isolates_selected_blocking_pools_with_bounded_pending_
             BlockingPool.TERMINAL,
             BlockingPool.TERMINAL_CONTROL,
             BlockingPool.TERMINAL_RENDER,
-            BlockingPool.DB_BLOCKING,
+            BlockingPool.DB_CORE,
             BlockingPool.NETWORK,
         ):
             pool_snapshot = executors[pool.value]
             assert pool_snapshot["isolated"] is True
             assert pool_snapshot["executor_pool"] == pool.value
             assert pool_snapshot["max_pending"] == pool_snapshot["max_workers"] * 4
+
+        # 高频留痕池物理隔离，配额独立于核心池。
+        trace_log_snapshot = executors[BlockingPool.DB_TRACE_LOG.value]
+        assert trace_log_snapshot["isolated"] is True
+        assert trace_log_snapshot["executor_pool"] == BlockingPool.DB_TRACE_LOG.value
+        assert trace_log_snapshot["max_pending"] == trace_log_snapshot["max_workers"] * 8
+        assert trace_log_snapshot["executor_pool"] != executors[BlockingPool.DB_CORE.value]["executor_pool"]
 
         terminal_read_snapshot = executors[BlockingPool.TERMINAL_READ.value]
         assert terminal_read_snapshot["isolated"] is True
@@ -121,6 +128,24 @@ def test_default_registry_isolates_selected_blocking_pools_with_bounded_pending_
         assert cpu_render_snapshot["isolated"] is False
         assert cpu_render_snapshot["executor_pool"] == BlockingPool.DEFAULT.value
         assert cpu_render_snapshot["max_pending"] is None
+    finally:
+        scheduler.shutdown(wait=True, cancel_futures=True)
+
+
+def test_db_blocking_alias_routes_to_db_core_pool() -> None:
+    from agent_runtime.infrastructure.asyncio_diagnostics import _normalize_pool_name
+
+    # 兼容别名：存量 DB_BLOCKING 引用与旧字符串池名都路由到核心池。
+    assert BlockingPool.DB_BLOCKING is BlockingPool.DB_CORE
+    assert BlockingPool.DB_BLOCKING.value == "db_core"
+    assert _normalize_pool_name(BlockingPool.DB_BLOCKING) == "db_core"
+    assert _normalize_pool_name("db_blocking") == "db_core"
+
+    scheduler = BlockingScheduler()
+    try:
+        executors = scheduler.health_snapshot()["executors"]
+        assert executors[BlockingPool.DB_CORE.value]["executor_pool"] == "db_core"
+        assert "db_blocking" not in executors
     finally:
         scheduler.shutdown(wait=True, cancel_futures=True)
 

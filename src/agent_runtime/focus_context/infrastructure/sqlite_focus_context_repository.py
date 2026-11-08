@@ -9,6 +9,7 @@ from dataclasses import asdict
 from typing import Any
 from ..models import FocusJob, Patch, Snapshot
 from agent_runtime.conversation_message.message.message_codec import message_to_dict
+from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS focus_jobs (
@@ -49,7 +50,7 @@ class SqliteFocusContextRepository:
         self._lock = RLock()
         self._conn = sqlite3.connect(str(directory / 'focus_context.db'), timeout=30, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute('PRAGMA journal_mode=WAL')
+        configure_sqlite_connection(self._conn)
         self._conn.execute('PRAGMA foreign_keys=ON')
         self._conn.executescript(SCHEMA)
         self._ensure_segment_id_column()

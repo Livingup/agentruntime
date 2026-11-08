@@ -120,11 +120,13 @@ class AgentExecutionLoopLogger:
         retained_frame_count: int = _DEFAULT_RETAINED_FRAME_COUNT,
         queue_max_size: int = _DEFAULT_QUEUE_MAX_SIZE,
         retained_instance_count: int = _DEFAULT_RETAINED_INSTANCE_COUNT,
+        persist_to_disk: bool = False,
     ) -> None:
         self._trace_dir_accessor = trace_dir_accessor
         self._retained_frame_count = max(int(retained_frame_count), 1)
         self._queue_max_size = max(int(queue_max_size), 1)
         self._retained_instance_count = max(int(retained_instance_count), 1)
+        self._persist_to_disk = bool(persist_to_disk)
         self._states: OrderedDict[str, _ExecutionLogInstanceState] = OrderedDict()
         self._lock = RLock()
         self._sequence = 0
@@ -134,11 +136,14 @@ class AgentExecutionLoopLogger:
         self._dropped_flush_signal_count = 0
 
     def start(self) -> None:
-        """在当前事件循环启动后台 flush worker。重复调用安全。"""
-        if self._started and self._worker_task is not None and not self._worker_task.done():
+        """启动执行循环诊断记录器。默认纯内存模式不启动后台磁盘覆写协程。"""
+        if self._started:
+            return
+        if not self._persist_to_disk:
+            self._started = True
             return
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
             logger.warning("Agent 执行循环诊断日志无法启动：当前没有运行中的 asyncio event loop。")
             return
@@ -154,7 +159,7 @@ class AgentExecutionLoopLogger:
         self._started = True
 
     async def stop(self) -> None:
-        """停止后台 flush worker。关闭时尽力写出内存中的最新状态。"""
+        """停止后台 flush worker。"""
         task = self._worker_task
         self._worker_task = None
         self._started = False
@@ -170,14 +175,33 @@ class AgentExecutionLoopLogger:
                 pass
             except Exception:
                 logger.exception("Agent 执行循环诊断日志后台任务停止失败。")
-        await self.flush_all()
+        if self._persist_to_disk:
+            await self.flush_all()
 
     async def flush_all(self) -> None:
-        """尽力把所有实例的最新滚动日志写入文件。用于服务关闭，不参与热路径。"""
+        """当显式启用磁盘快照时，把所有实例的最新滚动日志写入文件。"""
+        if not self._persist_to_disk:
+            return
         with self._lock:
             instance_ids = tuple(self._states)
         for instance_id in instance_ids:
             await self._write_instance_snapshot(instance_id)
+
+    def get_instance_snapshot(self, instance_id: str) -> dict[str, Any] | None:
+        """从内存直接获取指定 AgentInstance 的执行循环诊断快照（0 磁盘 IO）。"""
+        with self._lock:
+            state = self._states.get(instance_id)
+            if state is None:
+                return None
+            return self._snapshot_locked(state)
+
+    def list_instance_snapshots(self, *, limit: int = 50, active_only: bool = False) -> list[dict[str, Any]]:
+        """从内存批量返回最近活跃的 AgentInstance 执行循环快照列表，供实时监控中心内省。"""
+        with self._lock:
+            states = list(reversed(self._states.values()))
+            if active_only:
+                states = [item for item in states if item.active_frame_id is not None]
+            return [self._snapshot_locked(item) for item in states[: max(int(limit), 1)]]
 
     def begin_frame(
         self,
@@ -624,6 +648,12 @@ class NoopAgentExecutionLoopLogger:
 
     def log_file_path_for_instance(self, instance_id: str) -> Path:
         return Path(f"{_safe_filename(instance_id)}.log")
+
+    def get_instance_snapshot(self, _instance_id: str) -> dict[str, Any] | None:
+        return None
+
+    def list_instance_snapshots(self, *, limit: int = 50, active_only: bool = False) -> list[dict[str, Any]]:
+        return []
 
 
 def _initial_frame_metadata(*, conversation_id: str | None) -> dict[str, Any]:

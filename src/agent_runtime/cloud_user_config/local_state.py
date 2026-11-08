@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
+
 
 _STATE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS cloud_user_config_bootstrap_state (
@@ -255,6 +257,7 @@ class CloudUserConfigLocalStateRepository:
         path = self.db_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(path))
+        configure_sqlite_connection(conn, is_long_lived=False)
         conn.execute(_STATE_SCHEMA)
         conn.execute(_SNAPSHOT_SCHEMA)
         conn.commit()

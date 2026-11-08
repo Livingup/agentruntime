@@ -106,6 +106,10 @@ class CommunicationGateway(Protocol):
         """读取通信流只读诊断快照。"""
         ...
 
+    def event_hub_snapshot(self) -> dict[str, Any]:
+        """读取全局 SSE 事件推送背压快照（订阅队列水位、拥塞流、投递延迟）。"""
+        ...
+
     def broadcast_ephemeral(
         self,
         *,

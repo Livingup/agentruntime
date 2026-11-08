@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 from agent_runtime.communication.communication_message import CommunicationMessage
 from agent_runtime.communication.communication_stream import CommunicationStream
-from agent_runtime.infrastructure.sqlite_maintenance import coordinated_sqlite_repository
+from agent_runtime.infrastructure.sqlite_maintenance import coordinated_sqlite_repository, configure_sqlite_connection
 
 logger = logging.getLogger(__name__)
 _SQLITE_COMMUNICATION_SLOW_PHASE_SECONDS = 1.0
@@ -399,7 +399,7 @@ class SqliteCommunicationRepository:
         if self._conn is not None:
             self._conn.close()
         self._conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        configure_sqlite_connection(self._conn)
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
         self._migrate_schema()

@@ -22,6 +22,7 @@ from agent_runtime.logs_management.service import (
     CATEGORY_CHAT_BUBBLES,
     CATEGORY_COMMUNICATION_MESSAGES,
     CATEGORY_CONTEXT_COMPRESSION_ARCHIVE,
+    CATEGORY_FOCUS_CONTEXT,
     CATEGORY_LLM_HTTP_TRACE,
     CATEGORY_TERMINAL_HISTORY,
     LIFECYCLE_ARCHIVED_SCENES,
@@ -46,6 +47,7 @@ def _paths(tmp_path: Path) -> LogsStorePaths:
         llm_http_trace_db=tmp_path / "llm-http-traces" / "llm_http_traces.db",
         context_compression_dir=tmp_path / "context-compression",
         context_compression_db=tmp_path / "context-compression" / "context_compression.db",
+        focus_context_db=tmp_path / "conversations" / "focus_context.db",
         terminal_db=tmp_path / "terminal" / "terminal.db",
         agent_traces_dir=tmp_path / "agent-traces",
     )
@@ -372,6 +374,7 @@ def test_logs_workspace_rest_contracts_preserve_trace_lookup_and_cleanup_flow(tm
         CATEGORY_CHAT_BUBBLES,
         CATEGORY_LLM_HTTP_TRACE,
         CATEGORY_CONTEXT_COMPRESSION_ARCHIVE,
+        CATEGORY_FOCUS_CONTEXT,
         CATEGORY_TERMINAL_HISTORY,
         CATEGORY_AGENT_TRACE_MARKDOWN,
         CATEGORY_AGENT_EXECUTION_LOOP_LOG,
@@ -574,3 +577,108 @@ def test_file_only_categories_do_not_participate_in_space_release(tmp_path: Path
     assert result["space_release"]["stores"] == []
     assert result["space_release"]["eligible_store_count"] == 0
     assert result["space_release"]["status"] == "skipped_no_changes"
+
+
+def _seed_focus_context(paths: LogsStorePaths) -> None:
+    with _connect(paths.focus_context_db) as conn:
+        conn.execute(
+            """
+            CREATE TABLE focus_jobs (
+                created_order INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL UNIQUE,
+                conversation_id TEXT NOT NULL, problem_id TEXT NOT NULL, segment_id TEXT NOT NULL DEFAULT '',
+                task_id TEXT NOT NULL, agent_instance_id TEXT NOT NULL, scene_id TEXT,
+                status TEXT NOT NULL DEFAULT 'queued', attempt INTEGER NOT NULL DEFAULT 0, error TEXT
+            )
+            """
+        )
+        conn.execute("CREATE TABLE focus_snapshots (job_id TEXT PRIMARY KEY REFERENCES focus_jobs(job_id), payload TEXT NOT NULL)")
+        conn.execute("CREATE TABLE focus_edit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL REFERENCES focus_jobs(job_id), attempt INTEGER NOT NULL, request_round INTEGER NOT NULL, tool_name TEXT NOT NULL, arguments TEXT NOT NULL, result TEXT NOT NULL)")
+        conn.execute("CREATE TABLE focus_patches (patch_id TEXT PRIMARY KEY, job_id TEXT NOT NULL UNIQUE REFERENCES focus_jobs(job_id), status TEXT NOT NULL DEFAULT 'ready', payload TEXT NOT NULL, result_hashes TEXT NOT NULL)")
+        conn.execute("CREATE TABLE focus_t2_edit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, t2_id TEXT NOT NULL, conversation_id TEXT NOT NULL, request_round INTEGER NOT NULL, tool_name TEXT NOT NULL, arguments TEXT NOT NULL, result TEXT NOT NULL)")
+        rows = [
+            # task-completed（终态任务）下的三个终态 job：应被清理。
+            ("job-applied-done", "conv-1", "p-1", "", "task-completed", "inst-1", None, "applied"),
+            ("job-failed-done", "conv-1", "p-2", "", "task-completed", "inst-1", None, "failed"),
+            ("job-aborted-done", "conv-1", "p-3", "", "task-completed", "inst-1", None, "aborted"),
+            # task-completed 下的活跃 job：必须保护。
+            ("job-running-done", "conv-1", "p-4", "", "task-completed", "inst-1", None, "running"),
+            ("job-queued-done", "conv-1", "p-5", "", "task-completed", "inst-1", None, "queued"),
+            ("job-ready-done", "conv-1", "p-6", "", "task-completed", "inst-1", None, "ready"),
+            # 终态 job 但 task-active 任务未结束：必须保护（task 终态门禁）。
+            ("job-applied-active-task", "conv-2", "p-1", "", "task-active", "inst-2", None, "applied"),
+        ]
+        conn.executemany(
+            "INSERT INTO focus_jobs (job_id, conversation_id, problem_id, segment_id, task_id, agent_instance_id, scene_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.execute("INSERT INTO focus_snapshots VALUES ('job-applied-done', 'payload-1')")
+        conn.execute("INSERT INTO focus_edit_log (job_id, attempt, request_round, tool_name, arguments, result) VALUES ('job-applied-done', 0, 1, 'focus', '{}', '{}')")
+        conn.execute("INSERT INTO focus_patches (patch_id, job_id, status, payload, result_hashes) VALUES ('patch-1', 'job-applied-done', 'applied', '{}', '{}')")
+        conn.execute("INSERT INTO focus_t2_edit_log (t2_id, conversation_id, request_round, tool_name, arguments, result) VALUES ('t2-1', 'conv-1', 1, 'edit', '{}', '{}')")
+
+
+def test_focus_context_preview_does_not_delete(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _seed_lifecycle(paths)
+    _seed_focus_context(paths)
+    service = _service(paths)
+
+    result = service.preview_cleanup(
+        lifecycle_filters=[LIFECYCLE_ENDED_TASKS],
+        categories=[CATEGORY_FOCUS_CONTEXT],
+    )
+
+    assert result["total_matched_count"] == 3
+    assert result["total_deleted_count"] == 0
+    with _connect(paths.focus_context_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM focus_jobs").fetchone()[0] == 7
+        assert conn.execute("SELECT COUNT(*) FROM focus_snapshots").fetchone()[0] == 1
+
+
+def test_focus_context_execute_deletes_terminal_jobs_and_cascades(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _seed_lifecycle(paths)
+    _seed_focus_context(paths)
+    service = _service(paths)
+
+    result = service.execute_cleanup(
+        lifecycle_filters=[LIFECYCLE_ENDED_TASKS],
+        categories=[CATEGORY_FOCUS_CONTEXT],
+    )
+
+    assert result["total_deleted_count"] == 3
+    with _connect(paths.focus_context_db) as conn:
+        remaining_jobs = {row[0] for row in conn.execute("SELECT job_id FROM focus_jobs").fetchall()}
+        assert remaining_jobs == {
+            "job-running-done",
+            "job-queued-done",
+            "job-ready-done",
+            "job-applied-active-task",
+        }
+        # 级联删除：终态 job 的快照/编辑日志/补丁链全部消失。
+        assert conn.execute("SELECT COUNT(*) FROM focus_snapshots").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM focus_edit_log").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM focus_patches").fetchone()[0] == 0
+
+
+def test_focus_context_in_overview_and_space_release(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _seed_lifecycle(paths)
+    _seed_focus_context(paths)
+    service = _service(paths)
+
+    overview = service.get_overview()
+    focus_item = next(item for item in overview["items"] if item["store_id"] == CATEGORY_FOCUS_CONTEXT)
+    assert focus_item["record_count"] == 7
+    assert focus_item["available"] is True
+
+    preview_release = service.preview_cleanup(
+        lifecycle_filters=[LIFECYCLE_ENDED_TASKS],
+        categories=[CATEGORY_FOCUS_CONTEXT],
+        space_release_mode="safe_physical_release",
+    )
+    focus_store = next(
+        item for item in preview_release["space_release"]["stores"] if item["store_id"] == CATEGORY_FOCUS_CONTEXT
+    )
+    assert focus_store["status"] == "preview_only"

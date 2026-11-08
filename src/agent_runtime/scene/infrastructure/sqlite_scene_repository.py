@@ -17,6 +17,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, Callable
 
+from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
 from agent_runtime.scene.scene import Scene
 
 logger = logging.getLogger(__name__)
@@ -224,7 +225,7 @@ class SqliteSceneRepository:
             db_path = Path(self._db_path_accessor()).expanduser()
             db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False)
-            conn.execute("PRAGMA journal_mode=WAL")
+            configure_sqlite_connection(conn)
             conn.execute("PRAGMA foreign_keys=ON")
             _migrate_scenes_table(conn)
             conn.executescript(_SCHEMA)

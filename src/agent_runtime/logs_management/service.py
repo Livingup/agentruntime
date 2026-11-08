@@ -63,6 +63,7 @@ CATEGORY_COMMUNICATION_MESSAGES = "communication_messages"
 CATEGORY_CHAT_BUBBLES = "chat_bubbles"
 CATEGORY_LLM_HTTP_TRACE = "llm_http_trace"
 CATEGORY_CONTEXT_COMPRESSION_ARCHIVE = "context_compression_archive"
+CATEGORY_FOCUS_CONTEXT = "focus_context"
 CATEGORY_TERMINAL_HISTORY = "terminal_history"
 CATEGORY_AGENT_TRACE_MARKDOWN = "agent_trace_markdown"
 CATEGORY_AGENT_EXECUTION_LOOP_LOG = "agent_execution_loop_log"
@@ -82,6 +83,7 @@ CATEGORY_LABELS: dict[str, str] = {
     CATEGORY_CHAT_BUBBLES: "Chat Bubbles",
     CATEGORY_LLM_HTTP_TRACE: "LLM HTTP Trace",
     CATEGORY_CONTEXT_COMPRESSION_ARCHIVE: "Context Compression archive",
+    CATEGORY_FOCUS_CONTEXT: "Focus context (T1/T2 snapshots & edit audit)",
     CATEGORY_TERMINAL_HISTORY: "Terminal history",
     CATEGORY_AGENT_TRACE_MARKDOWN: "Agent Trace Markdown",
     CATEGORY_AGENT_EXECUTION_LOOP_LOG: "Agent execution-loop log",
@@ -92,6 +94,7 @@ MAINTENANCE_CATEGORY_ORDER: tuple[str, ...] = (
     CATEGORY_CHAT_BUBBLES,
     CATEGORY_LLM_HTTP_TRACE,
     CATEGORY_CONTEXT_COMPRESSION_ARCHIVE,
+    CATEGORY_FOCUS_CONTEXT,
     CATEGORY_TERMINAL_HISTORY,
     CATEGORY_AGENT_TRACE_MARKDOWN,
     CATEGORY_AGENT_EXECUTION_LOOP_LOG,
@@ -115,6 +118,7 @@ class LogsStorePaths:
     llm_http_trace_db: Path
     context_compression_dir: Path
     context_compression_db: Path
+    focus_context_db: Path
     terminal_db: Path
     agent_traces_dir: Path
 
@@ -371,6 +375,12 @@ class LogsManagementService:
                 table_name="llm_http_traces",
             ),
             self._context_compression_overview(paths.context_compression_dir, paths.context_compression_db),
+            self._sqlite_store_overview(
+                store_id=CATEGORY_FOCUS_CONTEXT,
+                title=CATEGORY_LABELS[CATEGORY_FOCUS_CONTEXT],
+                db_path=paths.focus_context_db,
+                table_name="focus_jobs",
+            ),
             self._sqlite_store_overview(
                 store_id=CATEGORY_TERMINAL_HISTORY,
                 title=CATEGORY_LABELS[CATEGORY_TERMINAL_HISTORY],
@@ -646,6 +656,9 @@ class LogsManagementService:
                 )
             else:
                 deleted = 0
+        elif category == CATEGORY_FOCUS_CONTEXT:
+            matched = self._count_focus_context(paths.focus_context_db, scope)
+            deleted = self._delete_focus_context(paths.focus_context_db, scope) if execute else 0
         elif category == CATEGORY_TERMINAL_HISTORY:
             matched = self._count_terminal_history(paths.terminal_db, scope)
             deleted = self._delete_terminal_history(paths.terminal_db, scope) if execute else 0
@@ -801,6 +814,85 @@ class LogsManagementService:
         where_sql, params = self._terminal_history_where(scope)
         return _delete_where(db_path, "terminals", where_sql, params, foreign_keys=True)
 
+    def _count_focus_context(self, db_path: Path, scope: CleanupScope) -> int:
+        """预览口径：job 状态 ∈ (applied, failed, aborted) 且 task 处于终态的 focus_jobs 行数。"""
+        if not db_path.exists() or not scope.task_ids:
+            return 0
+        task_values = sorted(scope.task_ids)
+        placeholders = _placeholders(task_values)
+        with sqlite_operation_lease(db_path):
+            conn = _connect_existing(db_path)
+            if conn is None:
+                return 0
+            try:
+                row = conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM focus_jobs
+                    WHERE status IN ('applied', 'failed', 'aborted')
+                      AND task_id IN ({placeholders})
+                    """,
+                    tuple(task_values),
+                ).fetchone()
+                return int(row[0]) if row is not None else 0
+            finally:
+                conn.close()
+
+    def _delete_focus_context(self, db_path: Path, scope: CleanupScope) -> int:
+        """执行口径：与预览同门禁；执行前重读状态做保守跳过，级联删除快照/补丁/审计链。"""
+        if not db_path.exists() or not scope.task_ids:
+            return 0
+        task_values = sorted(scope.task_ids)
+        placeholders = _placeholders(task_values)
+
+        def delete_rows() -> int:
+            with sqlite_operation_lease(db_path):
+                conn = _connect_existing(db_path)
+                if conn is None:
+                    return 0
+                try:
+                    conn.execute("PRAGMA foreign_keys=ON")
+                    # 子表未声明 ON DELETE CASCADE：必须先删快照/编辑日志/补丁，再删 focus_jobs 行。
+                    # 预览与执行之间状态可能变化：子表删除以「当前仍处终态的 job」为锚，
+                    # queued/running/ready 的活跃压缩任务及其审计链全部保护。
+                    delete_sql = (
+                        "DELETE FROM focus_snapshots WHERE job_id IN ("
+                        "    SELECT job_id FROM focus_jobs"
+                        "    WHERE status IN ('applied', 'failed', 'aborted') AND task_id IN (" + placeholders + "))"
+                    )
+                    conn.execute(delete_sql, tuple(task_values))
+                    delete_sql = (
+                        "DELETE FROM focus_edit_log WHERE job_id IN ("
+                        "    SELECT job_id FROM focus_jobs"
+                        "    WHERE status IN ('applied', 'failed', 'aborted') AND task_id IN (" + placeholders + "))"
+                    )
+                    conn.execute(delete_sql, tuple(task_values))
+                    delete_sql = (
+                        "DELETE FROM focus_patches WHERE job_id IN ("
+                        "    SELECT job_id FROM focus_jobs"
+                        "    WHERE status IN ('applied', 'failed', 'aborted') AND task_id IN (" + placeholders + "))"
+                    )
+                    conn.execute(delete_sql, tuple(task_values))
+                    # focus_t2_edit_log 无 job 外键（按 t2_id/conversation_id 组织）：
+                    # 仅删被清理任务下终态 job 涉及的 conversation 的 T2 审计行。
+                    delete_sql = (
+                        "DELETE FROM focus_t2_edit_log WHERE conversation_id IN ("
+                        "    SELECT DISTINCT conversation_id FROM focus_jobs"
+                        "    WHERE status IN ('applied', 'failed', 'aborted') AND task_id IN (" + placeholders + "))"
+                    )
+                    conn.execute(delete_sql, tuple(task_values))
+                    delete_jobs_sql = (
+                        "DELETE FROM focus_jobs"
+                        " WHERE status IN ('applied', 'failed', 'aborted') AND task_id IN (" + placeholders + ")"
+                    )
+                    result = conn.execute(delete_jobs_sql, tuple(task_values))
+                    conn.commit()
+                    return int(result.rowcount or 0)
+                finally:
+                    conn.close()
+
+        return _with_sqlite_retry(delete_rows)
+
+
     def _delete_context_compression_archive(self, archive_dir: Path, db_path: Path, scope: CleanupScope) -> tuple[int, int]:
         if not db_path.exists() or not scope.task_ids:
             return 0, 0
@@ -925,6 +1017,7 @@ def _category_db_path(paths: LogsStorePaths, category: str) -> Path | None:
         CATEGORY_CHAT_BUBBLES: paths.chat_bubbles_db,
         CATEGORY_LLM_HTTP_TRACE: paths.llm_http_trace_db,
         CATEGORY_CONTEXT_COMPRESSION_ARCHIVE: paths.context_compression_db,
+        CATEGORY_FOCUS_CONTEXT: paths.focus_context_db,
         CATEGORY_TERMINAL_HISTORY: paths.terminal_db,
     }
     try:
@@ -1009,6 +1102,7 @@ def _paths_from_config() -> LogsStorePaths:
     llm_http_trace_dir = Path(config.llm_http_trace.data_dir).expanduser()
     context_compression_dir = Path(config.legacy_context_archive_dir).expanduser()
     terminal_dir = Path(config.terminal.data_dir).expanduser()
+    conversation_dir = Path(config.conversation_repository.data_dir).expanduser()
     return LogsStorePaths(
         agent_runtime_db=agent_runtime_dir / "agent_runtime.db",
         scene_db=Path(config.scene.scenes_db_path).expanduser(),
@@ -1017,6 +1111,7 @@ def _paths_from_config() -> LogsStorePaths:
         llm_http_trace_db=llm_http_trace_dir / "llm_http_traces.db",
         context_compression_dir=context_compression_dir,
         context_compression_db=context_compression_dir / "context_compression.db",
+        focus_context_db=conversation_dir / "focus_context.db",
         terminal_db=terminal_dir / "terminal.db",
         agent_traces_dir=Path(config.agent_runtime.trace_dir).expanduser(),
     )
@@ -1024,13 +1119,14 @@ def _paths_from_config() -> LogsStorePaths:
 
 
 def controlled_log_database_paths(paths: LogsStorePaths | None = None) -> tuple[Path, ...]:
-    """Return only the five databases permitted for log maintenance."""
+    """Return only the six databases permitted for log maintenance."""
     paths = paths or _paths_from_config()
     return (
         paths.communication_db,
         paths.chat_bubbles_db,
         paths.llm_http_trace_db,
         paths.context_compression_db,
+        paths.focus_context_db,
         paths.terminal_db,
     )
 

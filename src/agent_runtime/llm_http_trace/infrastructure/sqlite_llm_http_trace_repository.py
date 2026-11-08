@@ -1,19 +1,29 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import atexit
 import json
+import logging
 import sqlite3
+import threading
+import weakref
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
 from typing import Any, Callable
 
-from agent_runtime.infrastructure.sqlite_maintenance import coordinated_sqlite_repository
+from agent_runtime.infrastructure.sqlite_maintenance import (
+    coordinated_sqlite_repository,
+    configure_sqlite_connection,
+    sqlite_operation_lease,
+)
 from agent_runtime.llm_http_trace.models import (
     LlmHttpTraceLifecycleEvent,
     LlmHttpTraceRecord,
     LlmHttpTraceUpstreamAttempt,
 )
+
+logger = logging.getLogger(__name__)
 
 _SCHEMA = """\
 CREATE TABLE IF NOT EXISTS llm_http_traces (
@@ -64,34 +74,167 @@ CREATE INDEX IF NOT EXISTS idx_llm_http_traces_status ON llm_http_traces(status)
 """
 
 
+_UPSERT_SQL = """
+INSERT INTO llm_http_traces (
+    llm_request_id, llm_call_id, conversation_id, task_id, instance_id,
+    trace_id, provider_id, binding_id, model_id, model_alias, api_format,
+    candidate_index, api_key_index, retry_index, attempt_count, status,
+    method, url, request_headers, request_body_text, request_body_bytes,
+    request_body_truncated, status_code, response_headers, response_body_text,
+    response_body_bytes, response_body_truncated, response_content_type,
+    is_stream, sse_event_count, error_type, error_message, started_at,
+    completed_at, duration_ms, raw_request_text, raw_response_text,
+    request_body_redacted, response_body_redacted, upstream_attempts
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(llm_request_id) DO UPDATE SET
+    llm_call_id = excluded.llm_call_id,
+    conversation_id = excluded.conversation_id,
+    task_id = excluded.task_id,
+    instance_id = excluded.instance_id,
+    trace_id = excluded.trace_id,
+    provider_id = excluded.provider_id,
+    binding_id = excluded.binding_id,
+    model_id = excluded.model_id,
+    model_alias = excluded.model_alias,
+    api_format = excluded.api_format,
+    candidate_index = excluded.candidate_index,
+    api_key_index = excluded.api_key_index,
+    retry_index = excluded.retry_index,
+    attempt_count = excluded.attempt_count,
+    status = excluded.status,
+    method = excluded.method,
+    url = excluded.url,
+    request_headers = excluded.request_headers,
+    request_body_text = excluded.request_body_text,
+    request_body_bytes = excluded.request_body_bytes,
+    request_body_truncated = excluded.request_body_truncated,
+    status_code = excluded.status_code,
+    response_headers = excluded.response_headers,
+    response_body_text = excluded.response_body_text,
+    response_body_bytes = excluded.response_body_bytes,
+    response_body_truncated = excluded.response_body_truncated,
+    response_content_type = excluded.response_content_type,
+    is_stream = excluded.is_stream,
+    sse_event_count = excluded.sse_event_count,
+    error_type = excluded.error_type,
+    error_message = excluded.error_message,
+    started_at = excluded.started_at,
+    completed_at = excluded.completed_at,
+    duration_ms = excluded.duration_ms,
+    raw_request_text = excluded.raw_request_text,
+    raw_response_text = excluded.raw_response_text,
+    request_body_redacted = excluded.request_body_redacted,
+    response_body_redacted = excluded.response_body_redacted,
+    upstream_attempts = excluded.upstream_attempts
+"""
+
+# 微批落库参数：后台写线程按时间窗口或条数阈值合并为单事务 executemany + 1 次 commit。
+_FLUSH_INTERVAL_SECONDS = 0.2
+_FLUSH_BATCH_SIZE = 32
+# 待写字典上限：超过后入队线程同步溢写，防止写线程卡死时内存无界增长。
+_PENDING_MAX_RECORDS = 4096
+# 写线程连续失败上限：超过后丢弃当前批次，避免坏批次无限重试占用内存。
+_WRITER_MAX_CONSECUTIVE_FAILURES = 3
+_WRITER_JOIN_TIMEOUT_SECONDS = 5.0
+
+
+def _close_repository_at_exit(
+    repository_ref: "weakref.ReferenceType[SqliteLlmHttpTraceRepository]",
+) -> None:
+    repository = repository_ref()
+    if repository is None:
+        return
+    try:
+        repository.close()
+    except Exception:  # noqa: BLE001 - atexit 兜底不得抛出
+        pass
+
+
 @coordinated_sqlite_repository(
     lambda repository: Path(repository._data_dir_accessor()).expanduser() / "llm_http_traces.db",
+    # save_* 仅操作内存结构（磁盘写由后台写线程自持 operation lease），无需外层租约。
+    exclude=frozenset({"close", "save_started", "save_completed", "save_failed"}),
 )
 class SqliteLlmHttpTraceRepository:
+    """LLM HTTP 留痕仓储：in-flight 内存驻留 + 微批事务合并写（Group Commit）。
+
+    - ``save_started`` 仅写入内存 ``_in_flight``（0 磁盘 IO），请求运行态实时可见；
+    - ``save_completed`` / ``save_failed`` 将终态记录放入待写字典，由后台单写线程
+      按 ``_FLUSH_INTERVAL_SECONDS`` 窗口或 ``_FLUSH_BATCH_SIZE`` 条合并为单个
+      SQLite 事务 ``executemany`` 落库，每笔 LLM 请求只在完成时写 1 次数据库；
+    - ``get`` 合并内存 in-flight / 待写态与 SQLite 查询，保证调用方读己之写；
+    - ``close`` 排空待写批次并 flush 全部 in-flight 记录后关闭连接；
+      进程退出时经 atexit 兜底 flush，最多丢失 ``_FLUSH_INTERVAL_SECONDS`` 窗口内的留痕。
+    """
+
     def __init__(self, data_dir_accessor: Callable[[], str]) -> None:
         self._data_dir_accessor = data_dir_accessor
         self._conn: sqlite3.Connection | None = None
         self._db_path: Path | None = None
+        # _lock 保护内存结构（in_flight/pending/seq/写线程状态）；_db_lock 保护连接与 SQL 执行。
         self._lock = RLock()
+        self._db_lock = RLock()
+        self._in_flight: dict[str, LlmHttpTraceRecord] = {}
+        self._pending: dict[str, LlmHttpTraceRecord] = {}
+        self._pending_seq: dict[str, int] = {}
+        self._next_seq = 0
+        self._writer_thread: threading.Thread | None = None
+        self._writer_wake = threading.Event()
+        self._writer_failures = 0
+        self._closed = False
+        # atexit 持弱引用：仓储可被正常回收，进程退出时仍兜底 flush。
+        atexit.register(_close_repository_at_exit, weakref.ref(self))
 
     def close(self) -> None:
         with self._lock:
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
-                self._db_path = None
+            if self._closed:
+                return
+            self._closed = True
+            writer = self._writer_thread
+            self._writer_wake.set()
+        if writer is not None and writer is not threading.current_thread():
+            writer.join(timeout=_WRITER_JOIN_TIMEOUT_SECONDS)
+        try:
+            # 兜底：写线程可能因 join 超时仍有残留批次；in-flight 属仍在运行的请求，一并落库。
+            self._drain_pending_batches()
+            self._flush_in_flight()
+        finally:
+            with self._db_lock:
+                if self._conn is not None:
+                    self._conn.close()
+                    self._conn = None
+                    self._db_path = None
+
+    def _drain_pending_batches(self) -> None:
+        while True:
+            with self._lock:
+                if not self._pending:
+                    return
+                failed = self._writer_failures > 0
+            if failed:
+                # 写入持续失败（如磁盘故障）时放弃剩余批次，避免 close 无限重试。
+                return
+            self._flush_pending_once()
 
     def save_started(self, record: LlmHttpTraceRecord) -> None:
-        self._upsert(record)
+        with self._lock:
+            self._in_flight[record.llm_request_id] = record
 
     def save_completed(self, record: LlmHttpTraceRecord) -> None:
-        self._upsert(record)
+        self._enqueue_final(record)
 
     def save_failed(self, record: LlmHttpTraceRecord) -> None:
-        self._upsert(record)
+        self._enqueue_final(record)
 
     def get(self, llm_request_id: str) -> LlmHttpTraceRecord | None:
         with self._lock:
+            record = self._in_flight.get(llm_request_id)
+            if record is not None:
+                return record
+            record = self._pending.get(llm_request_id)
+            if record is not None:
+                return record
+        with self._db_lock:
             row = self._connection().execute(
                 """
                 SELECT llm_request_id, llm_call_id, conversation_id, task_id, instance_id,
@@ -110,68 +253,120 @@ class SqliteLlmHttpTraceRepository:
             ).fetchone()
             return _row_to_record(row) if row else None
 
-    def _upsert(self, record: LlmHttpTraceRecord) -> None:
+    def flush(self) -> None:
+        """同步排空当前待写批次（供测试与关停路径显式调用）。"""
+        self._flush_pending_once()
+
+    def _enqueue_final(self, record: LlmHttpTraceRecord) -> None:
         with self._lock:
-            conn = self._connection()
-            conn.execute(
-                """
-                INSERT INTO llm_http_traces (
-                    llm_request_id, llm_call_id, conversation_id, task_id, instance_id,
-                    trace_id, provider_id, binding_id, model_id, model_alias, api_format,
-                    candidate_index, api_key_index, retry_index, attempt_count, status,
-                    method, url, request_headers, request_body_text, request_body_bytes,
-                    request_body_truncated, status_code, response_headers, response_body_text,
-                    response_body_bytes, response_body_truncated, response_content_type,
-                    is_stream, sse_event_count, error_type, error_message, started_at,
-                    completed_at, duration_ms, raw_request_text, raw_response_text,
-                    request_body_redacted, response_body_redacted, upstream_attempts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(llm_request_id) DO UPDATE SET
-                    llm_call_id = excluded.llm_call_id,
-                    conversation_id = excluded.conversation_id,
-                    task_id = excluded.task_id,
-                    instance_id = excluded.instance_id,
-                    trace_id = excluded.trace_id,
-                    provider_id = excluded.provider_id,
-                    binding_id = excluded.binding_id,
-                    model_id = excluded.model_id,
-                    model_alias = excluded.model_alias,
-                    api_format = excluded.api_format,
-                    candidate_index = excluded.candidate_index,
-                    api_key_index = excluded.api_key_index,
-                    retry_index = excluded.retry_index,
-                    attempt_count = excluded.attempt_count,
-                    status = excluded.status,
-                    method = excluded.method,
-                    url = excluded.url,
-                    request_headers = excluded.request_headers,
-                    request_body_text = excluded.request_body_text,
-                    request_body_bytes = excluded.request_body_bytes,
-                    request_body_truncated = excluded.request_body_truncated,
-                    status_code = excluded.status_code,
-                    response_headers = excluded.response_headers,
-                    response_body_text = excluded.response_body_text,
-                    response_body_bytes = excluded.response_body_bytes,
-                    response_body_truncated = excluded.response_body_truncated,
-                    response_content_type = excluded.response_content_type,
-                    is_stream = excluded.is_stream,
-                    sse_event_count = excluded.sse_event_count,
-                    error_type = excluded.error_type,
-                    error_message = excluded.error_message,
-                    started_at = excluded.started_at,
-                    completed_at = excluded.completed_at,
-                    duration_ms = excluded.duration_ms,
-                    raw_request_text = excluded.raw_request_text,
-                    raw_response_text = excluded.raw_response_text,
-                    request_body_redacted = excluded.request_body_redacted,
-                    response_body_redacted = excluded.response_body_redacted,
-                    upstream_attempts = excluded.upstream_attempts
-                """,
-                _record_to_row(record),
+            self._in_flight.pop(record.llm_request_id, None)
+            if self._closed:
+                closed = True
+            else:
+                closed = False
+                self._next_seq += 1
+                self._pending[record.llm_request_id] = record
+                self._pending_seq[record.llm_request_id] = self._next_seq
+                self._ensure_writer_locked()
+                overflow = len(self._pending) > _PENDING_MAX_RECORDS
+        if closed:
+            # 已关闭（通常为 atexit 后的新调用）：直接同步落库。
+            self._write_records_sync((record,), None)
+            return
+        self._writer_wake.set()
+        if overflow:
+            # 写线程卡死时的安全阀：入队线程同步溢写最旧批次，防止内存无界增长。
+            self._flush_pending_once()
+
+    def _ensure_writer_locked(self) -> None:
+        if self._writer_thread is not None and self._writer_thread.is_alive():
+            return
+        self._writer_thread = threading.Thread(
+            target=self._writer_loop,
+            name="llm-http-trace-db-writer",
+            daemon=True,
+        )
+        self._writer_thread.start()
+
+    def _writer_loop(self) -> None:
+        while True:
+            self._writer_wake.wait(timeout=_FLUSH_INTERVAL_SECONDS)
+            self._writer_wake.clear()
+            wrote = self._flush_pending_once()
+            with self._lock:
+                closed = self._closed
+                has_pending = bool(self._pending)
+            if closed and not has_pending:
+                return
+            if wrote and has_pending:
+                # 积压超过单批容量时立即继续排空，不等待下一个时间窗口。
+                continue
+
+    def _flush_pending_once(self) -> int:
+        with self._lock:
+            if not self._pending:
+                return 0
+            ordered = sorted(self._pending_seq.items(), key=lambda item: item[1])
+            batch = ordered[:_FLUSH_BATCH_SIZE]
+            batch_seq = dict(batch)
+            records = [self._pending[llm_request_id] for llm_request_id, _ in batch]
+        if not records:
+            return 0
+        self._write_records_sync(records, batch_seq)
+        return len(records)
+
+    def _flush_in_flight(self) -> None:
+        with self._lock:
+            records = list(self._in_flight.values())
+            self._in_flight.clear()
+        if records:
+            self._write_records_sync(records, None)
+
+    def _write_records_sync(
+        self,
+        records: tuple[LlmHttpTraceRecord, ...] | list[LlmHttpTraceRecord],
+        batch_seq: dict[str, int] | None,
+    ) -> None:
+        rows = [_record_to_row(record) for record in records]
+        db_path = self._resolve_db_path()
+        try:
+            with sqlite_operation_lease(db_path):
+                with self._db_lock:
+                    conn = self._connection()
+                    conn.executemany(_UPSERT_SQL, rows)
+                    conn.commit()
+        except Exception:
+            with self._lock:
+                self._writer_failures += 1
+                failures = self._writer_failures
+            logger.exception(
+                "LLM HTTP trace 微批落库失败: records=%d consecutive_failures=%d",
+                len(rows),
+                failures,
             )
-            conn.commit()
+            if batch_seq is not None and failures >= _WRITER_MAX_CONSECUTIVE_FAILURES:
+                # 持续失败（如磁盘故障）时丢弃该批，避免坏批次无限重试占用内存。
+                self._discard_pending(batch_seq)
+                with self._lock:
+                    self._writer_failures = 0
+            return
+        with self._lock:
+            self._writer_failures = 0
+        if batch_seq is not None:
+            self._discard_pending(batch_seq)
+
+    def _discard_pending(self, batch_seq: dict[str, int]) -> None:
+        with self._lock:
+            for llm_request_id, seq in batch_seq.items():
+                if self._pending_seq.get(llm_request_id) == seq:
+                    self._pending.pop(llm_request_id, None)
+                    self._pending_seq.pop(llm_request_id, None)
+
+    def _resolve_db_path(self) -> Path:
+        return Path(self._data_dir_accessor()).expanduser() / "llm_http_traces.db"
 
     def _connection(self) -> sqlite3.Connection:
+        """返回（必要时创建）数据库连接。调用方必须持有 ``_db_lock``。"""
         data_dir = Path(self._data_dir_accessor()).expanduser()
         data_dir.mkdir(parents=True, exist_ok=True)
         db_path = data_dir / "llm_http_traces.db"
@@ -180,7 +375,7 @@ class SqliteLlmHttpTraceRepository:
         if self._conn is not None:
             self._conn.close()
         self._conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        configure_sqlite_connection(self._conn)
         self._conn.executescript(_SCHEMA)
         _ensure_schema_columns(self._conn)
         self._conn.commit()
@@ -398,6 +593,13 @@ def _optional_text(value: Any) -> str | None:
 
 
 def _record_to_row(record: LlmHttpTraceRecord) -> tuple[Any, ...]:
+    # 大文本去重：raw 与正文完全相同时只存正文一份，读回时回填，消除双倍大字段写盘。
+    raw_request_text = record.raw_request_text
+    if raw_request_text is not None and raw_request_text == record.request_body_text:
+        raw_request_text = None
+    raw_response_text = record.raw_response_text
+    if raw_response_text is not None and raw_response_text == record.response_body_text:
+        raw_response_text = None
     return (
         record.llm_request_id,
         record.llm_call_id,
@@ -434,8 +636,8 @@ def _record_to_row(record: LlmHttpTraceRecord) -> tuple[Any, ...]:
         _datetime_to_text(record.started_at),
         _datetime_to_text(record.completed_at) if record.completed_at is not None else None,
         record.duration_ms,
-        record.raw_request_text,
-        record.raw_response_text,
+        raw_request_text,
+        raw_response_text,
         1 if record.request_body_redacted else 0,
         1 if record.response_body_redacted else 0,
         _attempts_to_json(record.upstream_attempts),
@@ -479,8 +681,9 @@ def _row_to_record(row: tuple[Any, ...]) -> LlmHttpTraceRecord:
         started_at=_text_to_datetime(row[32]),
         completed_at=_text_to_datetime(row[33]) if row[33] is not None else None,
         duration_ms=row[34],
-        raw_request_text=row[35],
-        raw_response_text=row[36],
+        # 读回填：raw 列为 NULL 时表示与正文完全相同（写入侧去重），回填正文保持语义不变。
+        raw_request_text=row[35] if row[35] is not None else row[19],
+        raw_response_text=row[36] if row[36] is not None else row[24],
         request_body_redacted=bool(row[37]),
         response_body_redacted=bool(row[38]),
         upstream_attempts=_attempts_from_json(row[39]),

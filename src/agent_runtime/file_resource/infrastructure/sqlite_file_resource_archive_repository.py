@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
 from agent_runtime.file_resource.models import (
     FileResourceArchive,
     FileResourceMetadata,
@@ -42,7 +43,7 @@ class SqliteFileResourceArchiveRepository:
             timeout=30,
             check_same_thread=False,
         )
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        configure_sqlite_connection(self._conn)
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
         self._lock = RLock()

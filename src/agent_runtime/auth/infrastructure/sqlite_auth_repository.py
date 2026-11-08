@@ -8,6 +8,7 @@ from threading import RLock
 from typing import Callable
 
 from agent_runtime.auth.models import RuntimeAccount, RuntimeDeviceSession
+from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
 
 
 class SqliteRuntimeAuthRepository:
@@ -116,7 +117,7 @@ class SqliteRuntimeAuthRepository:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(db_path), timeout=30)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        configure_sqlite_connection(conn, is_long_lived=False)
         conn.execute("PRAGMA foreign_keys=ON")
         self._ensure_schema(conn)
         return conn

@@ -1291,6 +1291,11 @@ class AgentExecutionEngine:
             task.task_id,
             pending_message.message_id,
         )
+        self._runtime_gateway.start_task(task.task_id)
+        if instance.execution_substate == EXECUTION_SUBSTATE_NOTE_UPDATE:
+            self._runtime_gateway.update_agent_instance_execution_substate(instance.instance_id, None)
+            instance = instance.exit_note_update()
+        instance = self._runtime_gateway.start_agent_instance(instance.instance_id)
         interrupt_state = _AgentExecutionInterruptState()
         task_handle = self._launch_tracked_execution(
             task=task,

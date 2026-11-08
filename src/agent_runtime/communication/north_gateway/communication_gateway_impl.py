@@ -87,6 +87,10 @@ class CommunicationGatewayImpl(CommunicationGateway):
         """读取通信流只读诊断快照。"""
         return self._service.get_stream_diagnostics(stream_id)
 
+    def event_hub_snapshot(self) -> dict[str, object]:
+        """读取全局 SSE 事件推送背压快照。"""
+        return self._service.event_hub_snapshot()
+
     async def subscribe_messages(
         self,
         stream_id: str,

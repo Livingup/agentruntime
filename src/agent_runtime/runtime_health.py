@@ -261,6 +261,19 @@ def _blocking_scheduler_concurrency_summary(
     unavailable_physical_executors = [
         item for item in physical_executor_items if bool(item.get("shutdown")) or bool(item.get("broken"))
     ][:top_limit]
+    active_calls_count = _int_value(snapshot.get("active_calls_count"))
+    stuck_in_flight = snapshot.get("stuck_or_slow_in_flight")
+    stuck_items = (
+        [item for item in stuck_in_flight if isinstance(item, dict)][:top_limit]
+        if isinstance(stuck_in_flight, list)
+        else []
+    )
+    recent_slow = snapshot.get("recent_slow_blocking_calls")
+    recent_slow_items = (
+        [item for item in recent_slow if isinstance(item, dict)][:top_limit]
+        if isinstance(recent_slow, list)
+        else []
+    )
     summary: dict[str, Any] = {
         "pool_count": len(pool_items),
         "executor_count": len(logical_executor_items),
@@ -286,6 +299,9 @@ def _blocking_scheduler_concurrency_summary(
             logical_executor_count=len(logical_executor_items),
             physical_executor_items=physical_executor_items,
         ),
+        "active_calls_count": active_calls_count,
+        "stuck_or_slow_in_flight": stuck_items,
+        "recent_slow_blocking_calls": recent_slow_items,
     }
     if include_operations:
         summary["top_operations"] = _blocking_operation_summaries(
@@ -298,6 +314,8 @@ def _blocking_pool_summary(pool_name: str, value: dict[str, Any]) -> dict[str, A
     return {
         "pool": _safe_label(pool_name),
         "max_pending": _optional_int_value(value.get("max_pending")),
+        "queue_wait_ms": _latency_summary(value.get("queue_wait_ms")),
+        "exec_duration_ms": _latency_summary(value.get("exec_duration_ms")),
         **{key: _int_value(value.get(key)) for key in _BLOCKING_COUNTER_KEYS},
     }
 
@@ -732,6 +750,25 @@ def _optional_int_value(value: Any) -> int | None:
     if value is None:
         return None
     return _int_value(value)
+
+
+def _float_value(value: Any) -> float:
+    if isinstance(value, bool):
+        return float(value)
+    if isinstance(value, int | float):
+        return float(value)
+    return 0.0
+
+
+def _latency_summary(value: Any) -> dict[str, float | int] | None:
+    if not isinstance(value, dict):
+        return None
+    return {
+        "p50_ms": _float_value(value.get("p50_ms")),
+        "p95_ms": _float_value(value.get("p95_ms")),
+        "max_ms": _float_value(value.get("max_ms")),
+        "sample_count": _int_value(value.get("sample_count")),
+    }
 
 
 def _safe_label(value: Any, *, default: str = "unknown") -> str:

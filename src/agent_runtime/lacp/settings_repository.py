@@ -9,6 +9,8 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS lacp_settings (
@@ -155,6 +157,7 @@ class LacpSettingsRepository:
         file_existed = path.exists()
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(path_key)
+        configure_sqlite_connection(conn, is_long_lived=False)
         if not file_existed or path_key not in self._initialized_db_paths:
             conn.execute(_SCHEMA)
             self._ensure_auto_register_column(conn)

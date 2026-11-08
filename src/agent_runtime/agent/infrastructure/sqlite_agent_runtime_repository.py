@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 
+from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
 from agent_runtime.agent.agent_instance import (
     AGENT_INSTANCE_STATUS_READY,
     AGENT_INSTANCE_STATUS_RUNNING,
@@ -100,7 +101,7 @@ class SqliteAgentRuntimeRepository:
 
         # check_same_thread=False 允许同一进程内不同执行线程复用仓储连接；实际操作由 _lock 串行化。
         self._conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        configure_sqlite_connection(self._conn)
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
         self._migrate_schema()

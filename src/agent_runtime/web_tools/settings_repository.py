@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
 from agent_runtime.web_tools.models import WebToolPolicyCandidate, WebToolsRuntimeSettings
 
 
@@ -70,6 +71,7 @@ class WebToolsSettingsRepository:
         path = self.db_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(path))
+        configure_sqlite_connection(conn, is_long_lived=False)
         conn.execute(_SCHEMA)
         conn.commit()
         return conn

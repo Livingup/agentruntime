@@ -101,6 +101,28 @@ class _FakeTerminalRepository:
         self.chunks.append(chunk)
         return chunk
 
+    def append_output_chunk_auto(
+        self,
+        *,
+        terminal_id: str,
+        command_id: str,
+        stream: str,
+        text: str,
+        byte_offset: int,
+    ) -> int:
+        chunk_index = self.next_output_chunk_index(terminal_id, command_id)
+        self.chunks.append(
+            TerminalOutputChunk(
+                terminal_id=terminal_id,
+                command_id=command_id,
+                chunk_index=chunk_index,
+                byte_offset=byte_offset,
+                stream=stream,
+                chunk=text,
+            )
+        )
+        return chunk_index
+
     def next_output_chunk_index(self, terminal_id: str, command_id: str) -> int:
         return len(self.chunks)
 
@@ -179,7 +201,7 @@ def _scope() -> TerminalRuntimeScope:
 
 def test_read_output_offloads_since_page_and_tail_repo_queries_to_db_pool() -> None:
     configure_blocking_pool(
-        BlockingPool.DB_BLOCKING,
+        BlockingPool.DB_TRACE_LOG,
         max_workers=2,
         isolated=True,
         thread_name_prefix="test-terminal-db",
@@ -231,7 +253,7 @@ def test_read_output_offloads_since_page_and_tail_repo_queries_to_db_pool() -> N
 
 def test_read_output_search_offload_diagnostics_do_not_log_query(caplog: pytest.LogCaptureFixture) -> None:
     configure_blocking_pool(
-        BlockingPool.DB_BLOCKING,
+        BlockingPool.DB_TRACE_LOG,
         max_workers=1,
         isolated=True,
         thread_name_prefix="test-terminal-search",

@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+import atexit
 import json
+import logging
 import re
 import sqlite3
+import threading
+import weakref
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
 from typing import Any, Callable
 
-from agent_runtime.infrastructure.sqlite_maintenance import coordinated_sqlite_repository
+from agent_runtime.infrastructure.sqlite_maintenance import (
+    coordinated_sqlite_repository,
+    configure_sqlite_connection,
+    sqlite_operation_lease,
+)
 from agent_runtime.terminal.terminal import (
     TERMINAL_STATUS_BUSY,
     TERMINAL_STATUS_DELETED,
@@ -25,11 +34,22 @@ from agent_runtime.terminal.terminal_command import (
 )
 from agent_runtime.terminal.terminal_output import TerminalOutputChunk
 
+logger = logging.getLogger(__name__)
+
 _TERMINAL_OUTPUT_LINE_RETENTION_LIMIT = 5000
 _SQLITE_DELETE_BATCH_SIZE = 500
 _LINE_BREAK_PATTERN = re.compile(r"\r\n|\r|\n")
 _LEGACY_TERMINAL_STATUS_CLOSED = "closed"
 _LEGACY_TERMINAL_STATUS_WAITING_INPUT = "waiting_input"
+
+# 输出 chunk 微批参数：后台写线程按时间窗口或条数阈值合并为单事务 executemany + 1 次 commit。
+_CHUNK_FLUSH_INTERVAL_SECONDS = 0.1
+_CHUNK_FLUSH_BATCH_SIZE = 64
+# 待写缓冲上限：超过后入队线程同步溢写，防止写线程卡死时内存无界增长。
+_CHUNK_PENDING_MAX = 8192
+# 裁剪间隔：每终端累计落库 N 个 chunk 执行一次行数裁剪；命令完成边界总是裁剪。
+_CHUNK_PRUNE_INTERVAL = 512
+_WRITER_JOIN_TIMEOUT_SECONDS = 5.0
 
 _SCHEMA = """\
 CREATE TABLE IF NOT EXISTS terminals (
@@ -89,22 +109,311 @@ CREATE INDEX IF NOT EXISTS idx_terminal_output_terminal ON terminal_output_chunk
 CREATE INDEX IF NOT EXISTS idx_terminal_output_command ON terminal_output_chunks(command_id, chunk_index);
 """
 
+# INSERT OR IGNORE：后台写线程与读路径触发的同步 flush 并发落库同一批次时幂等，无重复行。
+_INSERT_CHUNK_SQL = """
+INSERT OR IGNORE INTO terminal_output_chunks (
+    terminal_id, command_id, chunk_index, byte_offset, stream, chunk, encoding, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+def _close_repository_at_exit(
+    repository_ref: "weakref.ReferenceType[SqliteTerminalRepository]",
+) -> None:
+    repository = repository_ref()
+    if repository is None:
+        return
+    try:
+        repository.close()
+    except Exception:  # noqa: BLE001 - atexit 兜底不得抛出
+        pass
+
 
 @coordinated_sqlite_repository(
     lambda repository: Path(repository._data_dir_accessor()).expanduser() / "terminal.db",
  )
 class SqliteTerminalRepository:
+    """终端仓储：输出 chunk 走「pending 内存缓冲 + 后台微批事务合并写」。
+
+    - ``append_output_chunk_auto`` 在仓储内分配 chunk_index 并缓冲输出块（0 磁盘 IO），
+      由后台单写线程按 ``_CHUNK_FLUSH_INTERVAL_SECONDS`` 窗口或 ``_CHUNK_FLUSH_BATCH_SIZE``
+      条合并为单个 SQLite 事务 ``executemany`` 落库；
+    - ``list_output_chunks`` / ``search_output_chunks`` / ``save_command`` /
+      ``delete_terminal_data`` / ``close`` 触发对应终端的同步 flush，保证读己之写；
+    - 行数裁剪从「每次插入」降频为「每 ``_CHUNK_PRUNE_INTERVAL`` 个落库 chunk + 命令完成边界」。
+    """
+
     def __init__(self, data_dir_accessor: Callable[[], str]) -> None:
         self._data_dir_accessor = data_dir_accessor
         self._conn: sqlite3.Connection | None = None
         self._db_path: Path | None = None
+        # _lock 统一保护内存结构（pending/索引计数/写线程状态）与连接上的 SQL 执行，
+        # 与存量方法一致；后台写线程仅短暂持锁做批次快照与落库。
         self._lock = RLock()
+        self._pending: OrderedDict[int, TerminalOutputChunk] = OrderedDict()
+        self._pending_terminals: dict[str, int] = {}
+        self._pending_seq_counter = 0
+        self._next_index: dict[tuple[str, str], int] = {}
+        self._chunks_since_prune: dict[str, int] = {}
+        self._dirty_terminals: set[str] = set()
+        self._writer_thread: threading.Thread | None = None
+        self._writer_wake = threading.Event()
+        self._writer_failures = 0
+        self._closed = False
+        # atexit 持弱引用：仓储可被正常回收，进程退出时仍兜底 flush。
+        atexit.register(_close_repository_at_exit, weakref.ref(self))
 
     def close(self) -> None:
         with self._lock:
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
+            if self._closed:
+                return
+            self._closed = True
+            writer = self._writer_thread
+            self._writer_wake.set()
+        if writer is not None and writer is not threading.current_thread():
+            writer.join(timeout=_WRITER_JOIN_TIMEOUT_SECONDS)
+        try:
+            # 兜底：写线程可能因 join 超时仍有残留 chunk，同步排空后关连接。
+            self._drain_pending_batches()
+            # 最终裁剪：写入过程中的周期裁剪只对已落库行数生效，排空完成后对齐保留上限。
+            with self._lock:
+                dirty_terminals = tuple(self._dirty_terminals)
+                self._dirty_terminals.clear()
+            for terminal_id in dirty_terminals:
+                self._prune_terminal(terminal_id)
+        finally:
+            with self._lock:
+                if self._conn is not None:
+                    self._conn.close()
+                    self._conn = None
+                    self._db_path = None
+
+    def _drain_pending_batches(self) -> None:
+        while True:
+            with self._lock:
+                if not self._pending:
+                    return
+                failed = self._writer_failures > 0
+            if failed:
+                # 写入持续失败（如磁盘故障）时放弃剩余批次，避免 close 无限重试。
+                return
+            self._flush_pending_batch()
+
+    # ------------------------------------------------------------------
+    # 输出 chunk 微批缓冲与落库
+    # ------------------------------------------------------------------
+    def append_output_chunk_auto(
+        self,
+        *,
+        terminal_id: str,
+        command_id: str,
+        stream: str,
+        text: str,
+        byte_offset: int,
+    ) -> int:
+        """分配 chunk_index、构造并缓冲输出块，返回分配到的 chunk_index（0 磁盘 IO）。"""
+        with self._lock:
+            chunk_index = self._allocate_chunk_index_locked(terminal_id, command_id)
+        chunk = TerminalOutputChunk(
+            terminal_id=terminal_id,
+            command_id=command_id,
+            chunk_index=chunk_index,
+            byte_offset=byte_offset,
+            stream=stream,
+            chunk=text,
+        )
+        self._buffer_chunk(chunk)
+        return chunk_index
+
+    def _allocate_chunk_index_locked(self, terminal_id: str, command_id: str) -> int:
+        key = (terminal_id, command_id)
+        cached = self._next_index.get(key)
+        if cached is not None:
+            self._next_index[key] = cached + 1
+            return cached
+        pending_max = max(
+            (
+                item.chunk_index
+                for item in self._pending.values()
+                if item.terminal_id == terminal_id and item.command_id == command_id
+            ),
+            default=-1,
+        )
+        row = self._connection().execute(
+                """
+                SELECT COALESCE(MAX(chunk_index), -1) + 1
+                FROM terminal_output_chunks
+                WHERE terminal_id = ? AND command_id = ?
+                """,
+                (terminal_id, command_id),
+            ).fetchone()
+        db_next = int(row[0]) if row is not None else 0
+        next_index = max(db_next, pending_max + 1)
+        self._next_index[key] = next_index + 1
+        return next_index
+
+    def _buffer_chunk(self, chunk: TerminalOutputChunk) -> None:
+        with self._lock:
+            self._pending_seq_counter += 1
+            seq = self._pending_seq_counter
+            self._pending[seq] = chunk
+            self._pending_terminals[chunk.terminal_id] = self._pending_terminals.get(chunk.terminal_id, 0) + 1
+            self._next_index[(chunk.terminal_id, chunk.command_id)] = chunk.chunk_index + 1
+            self._ensure_writer_locked()
+            overflow = len(self._pending) > _CHUNK_PENDING_MAX
+        self._writer_wake.set()
+        if overflow:
+            # 写线程卡死时的安全阀：入队线程同步溢写最旧批次，防止内存无界增长。
+            self._flush_pending_batch()
+
+    def _ensure_writer_locked(self) -> None:
+        if self._writer_thread is not None and self._writer_thread.is_alive():
+            return
+        self._writer_thread = threading.Thread(
+            target=self._writer_loop,
+            name="terminal-output-db-writer",
+            daemon=True,
+        )
+        self._writer_thread.start()
+
+    def _writer_loop(self) -> None:
+        while True:
+            self._writer_wake.wait(timeout=_CHUNK_FLUSH_INTERVAL_SECONDS)
+            self._writer_wake.clear()
+            wrote = self._flush_pending_batch()
+            with self._lock:
+                closed = self._closed
+                has_pending = bool(self._pending)
+            if closed and not has_pending:
+                return
+            if wrote and has_pending:
+                # 积压超过单批容量时立即继续排空，不等待下一个时间窗口。
+                continue
+
+    def _flush_pending_batch(self) -> int:
+        with self._lock:
+            if not self._pending:
+                return 0
+            batch = list(self._pending.items())[:_CHUNK_FLUSH_BATCH_SIZE]
+        if not batch:
+            return 0
+        self._write_chunks_sync(batch, prune_terminals=False)
+        return len(batch)
+
+    def _flush_terminal_chunks(self, terminal_id: str, *, prune: bool = True) -> None:
+        """同步 flush 指定终端的待写 chunk，保证读己之写与命令完成边界持久化。"""
+        with self._lock:
+            batch = [
+                (seq, item)
+                for seq, item in self._pending.items()
+                if item.terminal_id == terminal_id
+            ]
+        if not batch:
+            if prune:
+                # 无待写数据时命令完成边界仍需裁剪一次。
+                self._prune_terminal(terminal_id)
+            return
+        self._write_chunks_sync(batch, prune_terminals=prune, terminals_for_prune=(terminal_id,))
+
+    def _write_chunks_sync(
+        self,
+        batch: list[tuple[int, TerminalOutputChunk]],
+        *,
+        prune_terminals: bool,
+        terminals_for_prune: tuple[str, ...] = (),
+    ) -> None:
+        # 快照式 flush：批次写入成功前不从 pending 移除，INSERT OR IGNORE 保证
+        # 后台写线程与读路径触发的同步 flush 并发落库时幂等，无读缺口。
+        rows = [_chunk_to_row(chunk) for _, chunk in batch]
+        inserted_terminals: dict[str, int] = {}
+        for _, chunk in batch:
+            inserted_terminals[chunk.terminal_id] = inserted_terminals.get(chunk.terminal_id, 0) + 1
+        db_path = Path(self._data_dir_accessor()).expanduser() / "terminal.db"
+        try:
+            with sqlite_operation_lease(db_path):
+                with self._lock:
+                    conn = self._connection()
+                    conn.executemany(_INSERT_CHUNK_SQL, rows)
+                    conn.commit()
+        except Exception:
+            with self._lock:
+                self._writer_failures += 1
+                failures = self._writer_failures
+                drop = failures >= 3
+            logger.exception(
+                "终端输出 chunk 微批落库失败: records=%d consecutive_failures=%d dropped=%s",
+                len(rows),
+                failures,
+                drop,
+            )
+            if not drop:
+                # 写入失败：保留在 pending 中由后台写线程重试；连续 3 次失败后丢弃防内存膨胀。
+                return
+            with self._lock:
+                for seq, chunk in batch:
+                    if self._pending.get(seq) is chunk:
+                        self._pending.pop(seq)
+                        remaining = self._pending_terminals.get(chunk.terminal_id, 1) - 1
+                        if remaining > 0:
+                            self._pending_terminals[chunk.terminal_id] = remaining
+                        else:
+                            self._pending_terminals.pop(chunk.terminal_id, None)
+                self._writer_failures = 0
+            return
+        with self._lock:
+            self._writer_failures = 0
+            self._dirty_terminals.update(inserted_terminals.keys())
+            for seq, chunk in batch:
+                if self._pending.get(seq) is chunk:
+                    self._pending.pop(seq)
+                    remaining = self._pending_terminals.get(chunk.terminal_id, 1) - 1
+                    if remaining > 0:
+                        self._pending_terminals[chunk.terminal_id] = remaining
+                    else:
+                        self._pending_terminals.pop(chunk.terminal_id, None)
+            prune_due: list[str] = []
+            for terminal_id, count in inserted_terminals.items():
+                total = self._chunks_since_prune.get(terminal_id, 0) + count
+                if total >= _CHUNK_PRUNE_INTERVAL:
+                    prune_due.append(terminal_id)
+                    self._chunks_since_prune.pop(terminal_id, None)
+                else:
+                    self._chunks_since_prune[terminal_id] = total
+        if prune_terminals:
+            for terminal_id in terminals_for_prune:
+                self._prune_terminal(terminal_id)
+            return
+        for terminal_id in prune_due:
+            self._prune_terminal(terminal_id)
+
+    def _discard_terminal_pending(self, terminal_id: str) -> None:
+        """丢弃指定终端的待写 chunk 与索引计数（删除终端时防止后台写线程写回复活数据）。"""
+        with self._lock:
+            stale_seqs = [
+                seq for seq, item in self._pending.items()
+                if item.terminal_id == terminal_id
+            ]
+            for seq in stale_seqs:
+                chunk = self._pending.pop(seq)
+                remaining = self._pending_terminals.get(chunk.terminal_id, 1) - 1
+                if remaining > 0:
+                    self._pending_terminals[chunk.terminal_id] = remaining
+                else:
+                    self._pending_terminals.pop(chunk.terminal_id, None)
+            for key in [key for key in self._next_index if key[0] == terminal_id]:
+                self._next_index.pop(key, None)
+            self._chunks_since_prune.pop(terminal_id, None)
+
+    def _prune_terminal(self, terminal_id: str) -> None:
+        db_path = Path(self._data_dir_accessor()).expanduser() / "terminal.db"
+        try:
+            with sqlite_operation_lease(db_path):
+                with self._lock:
+                    conn = self._connection()
+                    _prune_terminal_output_lines(conn, terminal_id, _TERMINAL_OUTPUT_LINE_RETENTION_LIMIT)
+                    conn.commit()
+        except Exception:
+            logger.exception("终端输出行数裁剪失败: terminal_id=%s", terminal_id)
 
     def reset_runtime_state(self) -> int:
         with self._lock:
@@ -171,6 +480,8 @@ class SqliteTerminalRepository:
             return terminal
 
     def delete_terminal_data(self, terminal_id: str) -> int:
+        # 删除前丢弃该终端的待写 chunk，防止后台写线程在 DELETE 之后把 pending 写回复活数据。
+        self._discard_terminal_pending(terminal_id)
         with self._lock:
             conn = self._connection()
             chunk_result = conn.execute(
@@ -275,6 +586,8 @@ class SqliteTerminalRepository:
             return _row_to_terminal(row) if row else None
 
     def save_command(self, command: TerminalCommand) -> TerminalCommand:
+        # 命令完成边界：先同步落库该终端的待写 chunk，保证命令记录与输出快照一致并总是裁剪一次。
+        self._flush_terminal_chunks(command.terminal_id, prune=True)
         with self._lock:
             conn = self._connection()
             conn.execute(
@@ -374,6 +687,8 @@ class SqliteTerminalRepository:
         offset: int = 0,
         limit: int = 500,
     ) -> list[TerminalOutputChunk]:
+        # 读己之写：回放/续读前先同步落库该终端的待写 chunk。
+        self._flush_terminal_chunks(terminal_id, prune=False)
         with self._lock:
             clauses = ["terminal_id = ?"]
             params: list[Any] = [terminal_id]
@@ -406,6 +721,8 @@ class SqliteTerminalRepository:
         case_sensitive: bool = False,
         limit: int = 100,
     ) -> list[TerminalOutputChunk]:
+        # 读己之写：搜索前先同步落库该终端的待写 chunk。
+        self._flush_terminal_chunks(terminal_id, prune=False)
         with self._lock:
             clauses = ["terminal_id = ?"]
             params: list[Any] = [terminal_id]
@@ -441,7 +758,7 @@ class SqliteTerminalRepository:
         if self._conn is not None:
             self._conn.close()
         self._conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        configure_sqlite_connection(self._conn)
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
         self._conn.commit()

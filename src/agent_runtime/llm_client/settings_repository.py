@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_RESPONSE_HEADER_TIMEOUT_MINUTES = 20
@@ -99,6 +101,7 @@ class LlmClientSettingsRepository:
         path = self.db_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(path))
+        configure_sqlite_connection(conn, is_long_lived=False)
         conn.execute(_SCHEMA)
         conn.commit()
         return conn

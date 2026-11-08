@@ -14,7 +14,7 @@ from agent_runtime.chat_bubble.chat_bubble_message import (
     ChatBubbleInteractionOption,
     ChatBubbleMessage,
 )
-from agent_runtime.infrastructure.sqlite_maintenance import coordinated_sqlite_repository
+from agent_runtime.infrastructure.sqlite_maintenance import coordinated_sqlite_repository, configure_sqlite_connection
 
 _SCHEMA = """\
 CREATE TABLE IF NOT EXISTS chat_bubble_messages (
@@ -198,7 +198,7 @@ class SqliteChatBubbleRepository:
         if self._conn is not None:
             self._conn.close()
         self._conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        configure_sqlite_connection(self._conn)
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
         _ensure_schema_columns(self._conn)

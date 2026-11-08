@@ -76,20 +76,25 @@ class AgentTraceRecorder:
     通过后台队列异步执行大消息 JSON 格式化与磁盘追加写入，避免阻塞 asyncio 事件循环。
     """
 
-    def __init__(self, trace_dir_accessor: Any) -> None:
-        # Trace 文件根目录访问器。通过 Callable 实时读取 ConfigRegistry，支持配置热更新后切换目录。
+    def __init__(self, trace_dir_accessor: Any, *, enabled: bool = False) -> None:
+        # Trace 文件根目录访问器。默认关闭实时 .md 落盘（会话历史已由 messages_log/*.jsonl 与 llm_http_traces.db 完整保存）。
         self._trace_dir_accessor = trace_dir_accessor
+        self._enabled = bool(enabled)
         self._queue: queue.Queue[_TraceWriteTask | _TraceFlushBarrier] = queue.Queue(maxsize=_TRACE_QUEUE_MAX_SIZE)
-        self._writer_thread = threading.Thread(
-            target=self._writer_loop,
-            name="agent-trace-recorder-writer",
-            daemon=True,
-        )
-        self._writer_thread.start()
+        self._writer_thread: threading.Thread | None = None
+        if self._enabled:
+            self._writer_thread = threading.Thread(
+                target=self._writer_loop,
+                name="agent-trace-recorder-writer",
+                daemon=True,
+            )
+            self._writer_thread.start()
 
     def start_trace(self, identity: AgentTraceIdentity) -> Path:
-        """创建 Agent 实例 Trace 文件并写入基础身份信息。"""
+        """返回 Agent 实例逻辑 Trace 路径；仅在显式启用时写入 Markdown 文件。"""
         trace_path = self._trace_path(identity)
+        if not self._enabled:
+            return trace_path
         now = _utc_now_text()
         content = "\n".join([
             f"# Agent Trace: {identity.agent_definition_id}",
@@ -137,12 +142,16 @@ class AgentTraceRecorder:
 
     def _append_section(self, trace_path: Path, title: str, body: str) -> None:
         """以 Markdown 小节形式追加执行过程。"""
+        if not self._enabled:
+            return
         now = _utc_now_text()
         text = _render_section_text(now, title, body)
         self._enqueue(_TraceWriteTask(trace_path=trace_path, mode="a", content_or_factory=text))
 
     def _append_lazy_section(self, trace_path: Path, title: str, body_factory: Callable[[], str]) -> None:
         """在后台写线程中惰性执行大对象 Markdown 格式化与文件追加。"""
+        if not self._enabled:
+            return
         now = _utc_now_text()
         self._enqueue(
             _TraceWriteTask(
@@ -154,7 +163,7 @@ class AgentTraceRecorder:
 
     def flush(self, timeout: float = 5.0) -> None:
         """等待所有已入队的 Trace 写入落盘。"""
-        if not self._writer_thread.is_alive():
+        if not self._enabled or self._writer_thread is None or not self._writer_thread.is_alive():
             return
         barrier = _TraceFlushBarrier()
         try:
@@ -164,7 +173,9 @@ class AgentTraceRecorder:
             pass
 
     def _enqueue(self, task: _TraceWriteTask) -> None:
-        if not self._writer_thread.is_alive():
+        if not self._enabled:
+            return
+        if self._writer_thread is None or not self._writer_thread.is_alive():
             self._execute_batch([task])
             return
         try:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import errno
 import logging
 import os
@@ -13,6 +14,8 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Protocol, TypeVar
 
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +23,22 @@ SQLITE_MAINTENANCE_BUSY_TIMEOUT_MS = 2_000
 SQLITE_MAINTENANCE_LEASE_TIMEOUT_SECONDS = 2.0
 SQLITE_MAINTENANCE_DISK_RESERVE_BYTES = 16 * 1024 * 1024
 _WINDOWS_LOCK_REGION_BYTES = 256
+
+
+def configure_sqlite_connection(conn: sqlite3.Connection, *, is_long_lived: bool = True) -> None:
+    """Apply the high-performance PRAGMA baseline to Runtime SQLite connections.
+
+    In WAL mode, ``synchronous=NORMAL`` eliminates the per-commit physical ``fsync``
+    (which is the default under ``synchronous=FULL``). Process crashes remain safe:
+    committed frames stay in the OS page cache and are flushed at WAL checkpoint.
+    """
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA busy_timeout=30000")
+    if is_long_lived:
+        conn.execute("PRAGMA mmap_size=67108864")
+        conn.execute("PRAGMA cache_size=-16000")
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,6 +383,113 @@ def get_sqlite_maintenance_coordinator() -> SqliteMaintenanceCoordinator:
 
 def sqlite_operation_lease(db_path: Path) -> Any:
     return _GLOBAL_SQLITE_MAINTENANCE_COORDINATOR.operation_lease(db_path)
+
+
+class SqliteWalCheckpointService:
+    """空闲高频 SQLite 库的 WAL Checkpoint 后台维护。
+
+    60s 周期扫描指定高频库；距 -wal 文件最后写入超过 30s 且体积超过 16MB 的库，
+    持 operation_lease 用独立短连接执行 ``PRAGMA wal_checkpoint(PASSIVE)``，
+    防止长连接高并发下 WAL 文件无限增长。扫描动作经 MAINTENANCE 池下沉执行，
+    正常态仅打 DEBUG 日志，不产生任何告警。
+    """
+
+    def __init__(
+        self,
+        db_paths_provider: Callable[[], list[Path]],
+        *,
+        scan_interval_seconds: float = 60.0,
+        idle_threshold_seconds: float = 30.0,
+        wal_size_threshold_bytes: int = 16 * 1024 * 1024,
+    ) -> None:
+        self._db_paths_provider = db_paths_provider
+        self._scan_interval_seconds = max(float(scan_interval_seconds), 1.0)
+        self._idle_threshold_seconds = max(float(idle_threshold_seconds), 0.0)
+        self._wal_size_threshold_bytes = max(int(wal_size_threshold_bytes), 1)
+        self._last_scan_stats: dict[str, int] = {
+            "scanned": 0,
+            "oversized": 0,
+            "checkpointed": 0,
+            "busy": 0,
+        }
+
+    def scan_stats(self) -> dict[str, int]:
+        return dict(self._last_scan_stats)
+
+    def scan_once(self) -> None:
+        scanned = 0
+        oversized = 0
+        checkpointed = 0
+        busy = 0
+        try:
+            paths = list(self._db_paths_provider())
+        except Exception:  # noqa: BLE001 - 路径提供器异常不得中断后台循环
+            logger.exception("SQLite WAL checkpoint scan: db paths provider failed")
+            self._last_scan_stats = {"scanned": 0, "oversized": 0, "checkpointed": 0, "busy": 0}
+            return
+        for db_path in paths:
+            scanned += 1
+            wal_path = Path(str(db_path) + "-wal")
+            try:
+                if not wal_path.exists():
+                    continue
+                wal_stat = wal_path.stat()
+                if wal_stat.st_size < self._wal_size_threshold_bytes:
+                    continue
+                oversized += 1
+                idle_seconds = max(time.time() - wal_stat.st_mtime, 0.0)
+                if idle_seconds < self._idle_threshold_seconds:
+                    continue
+                with sqlite_operation_lease(db_path):
+                    conn = sqlite3.connect(
+                        str(db_path),
+                        timeout=SQLITE_MAINTENANCE_BUSY_TIMEOUT_MS / 1000.0,
+                    )
+                    try:
+                        conn.execute("PRAGMA busy_timeout=%d" % SQLITE_MAINTENANCE_BUSY_TIMEOUT_MS)
+                        row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                        if row is not None and int(row[0]) != 0:
+                            # busy=1：存在未完成读者，WAL 尚未完全截断，下个周期重试。
+                            busy += 1
+                            logger.debug(
+                                "SQLite WAL passive checkpoint busy (will retry next cycle): db=%s wal_bytes=%d",
+                                db_path,
+                                wal_stat.st_size,
+                            )
+                        else:
+                            checkpointed += 1
+                            logger.debug(
+                                "SQLite WAL passive checkpoint completed: db=%s previous_wal_bytes=%d idle_seconds=%.1f",
+                                db_path,
+                                wal_stat.st_size,
+                                idle_seconds,
+                            )
+                    finally:
+                        conn.close()
+            except Exception:  # noqa: BLE001 - 单库失败不影响其余库
+                logger.exception("SQLite WAL checkpoint failed: db=%s", db_path)
+        self._last_scan_stats = {
+            "scanned": scanned,
+            "oversized": oversized,
+            "checkpointed": checkpointed,
+            "busy": busy,
+        }
+
+    async def run_forever(self) -> None:
+        while True:
+            await asyncio.sleep(self._scan_interval_seconds)
+            try:
+                await monitored_to_thread(
+                    self.scan_once,
+                    operation="sqlite_maintenance.wal_checkpoint_scan",
+                    caller="SqliteWalCheckpointService.run_forever",
+                    pool=BlockingPool.MAINTENANCE,
+                    log=logger,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - 后台维护循环不得中断
+                logger.exception("SQLite WAL checkpoint background scan loop failed")
 
 
 _RepositoryType = TypeVar("_RepositoryType", bound=type)

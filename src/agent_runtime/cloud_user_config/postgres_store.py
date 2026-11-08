@@ -381,7 +381,7 @@ class PostgresUserConfigStore:
                 self.reload_cache_from_database,
                 operation="cloud_user_config.postgres.reload_cache_from_database",
                 caller="PostgresCloudUserConfigStore._poll_database_revision",
-                pool=BlockingPool.DB_BLOCKING,
+                pool=BlockingPool.DB_CORE,
                 log=logger,
                 diagnostic_context={"poll_interval_seconds": interval_seconds, "poll_phase": "startup_reload"},
             )
@@ -394,7 +394,7 @@ class PostgresUserConfigStore:
                     self.refresh_cache_if_revision_changed,
                     operation="cloud_user_config.postgres.refresh_cache_if_revision_changed",
                     caller="PostgresCloudUserConfigStore._poll_database_revision",
-                    pool=BlockingPool.DB_BLOCKING,
+                    pool=BlockingPool.DB_CORE,
                     log=logger,
                     diagnostic_context={"poll_interval_seconds": interval_seconds, "poll_phase": "revision_poll"},
                 )

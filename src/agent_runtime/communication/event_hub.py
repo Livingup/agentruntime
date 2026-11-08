@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from agent_runtime.communication.communication_errors import CommunicationGapUnrecoverableError
 from agent_runtime.communication.communication_message import CommunicationMessage
+from agent_runtime.infrastructure.asyncio_diagnostics import PercentileRing
 from agent_runtime.runtime_network_monitor import runtime_network_monitor
 
 logger = logging.getLogger(__name__)
@@ -94,6 +95,10 @@ class InMemoryCommunicationEventHub:
         self._runtime_boot_id = runtime_boot_id or str(uuid4())
         self._states: dict[str, _StreamEventState] = {}
         self._states_lock = threading.RLock()
+        self._yield_latency_rings: dict[str, PercentileRing] = {}
+        self._overflow_disconnect_count = 0
+        # 拥塞阈值：订阅队列深度超过容量的 20% 即视为拥塞流。
+        self._congested_queue_threshold = max(subscriber_queue_size // 5, 1)
         self._global_bytes = 0
         self._reclaimer_stop = threading.Event()
         self._reclaimer_thread: threading.Thread | None = None
@@ -120,7 +125,7 @@ class InMemoryCommunicationEventHub:
         overflow_queues: list[asyncio.Queue[CommunicationMessage | None]] = []
         with state.lock:
             seq = message.seq if message.seq > 0 else state.next_seq
-            saved = _message_with_seq(message, seq)
+            saved = _message_with_seq(message, seq, published_mono=time.perf_counter())
             state.next_seq = max(state.next_seq, seq + 1)
             self._append_locked(state, saved)
             self._evict_stream_locked(state)
@@ -135,6 +140,7 @@ class InMemoryCommunicationEventHub:
         for queue in overflow_queues:
             _signal_subscriber_overflow(queue)
         if overflow_queues:
+            self._overflow_disconnect_count += len(overflow_queues)
             queue_full_total = runtime_network_monitor.event_hub_queue_full(len(overflow_queues))
             runtime_network_monitor.record({
                 "layer": "backend",
@@ -229,8 +235,11 @@ class InMemoryCommunicationEventHub:
         with state.lock:
             first_seq = state.buffer[0].seq if state.buffer else None
             last_seq = state.buffer[-1].seq if state.buffer else None
+            current_max_queue_depth = max((queue.qsize() for queue in state.subscribers), default=0)
             return {
                 "subscriber_count": len(state.subscribers),
+                "current_max_subscriber_queue_depth": current_max_queue_depth,
+                "congested_queue_threshold": self._congested_queue_threshold,
                 "buffered_message_count": len(state.buffer),
                 "buffer_first_seq": first_seq,
                 "buffer_last_seq": last_seq,
@@ -278,6 +287,8 @@ class InMemoryCommunicationEventHub:
                 message = await queue.get()
                 if message is None:
                     raise RuntimeError("通信事件订阅队列已满，请重新连接以恢复实时事件。")
+                if message.published_mono is not None and message.seq > 0:
+                    self.record_yield_latency(stream_id, (time.perf_counter() - message.published_mono) * 1000.0)
                 yield message
         finally:
             with state.lock:
@@ -310,6 +321,61 @@ class InMemoryCommunicationEventHub:
                 state = _StreamEventState()
                 self._states[stream_id] = state
             return state
+
+    def _record_yield_latency_locked(self, stream_id: str, latency_ms: float) -> None:
+        ring = self._yield_latency_rings.setdefault(stream_id, PercentileRing())
+        ring.observe(latency_ms)
+
+    def record_yield_latency(self, stream_id: str, latency_ms: float) -> None:
+        """供外部 SSE 输出层回报 publish→yield 实时投递延迟（内存内省，0 磁盘 IO）。"""
+        with self._states_lock:
+            self._record_yield_latency_locked(stream_id, latency_ms)
+
+    def snapshot(self) -> dict[str, Any]:
+        """全局 SSE 事件推送背压快照：活跃流、订阅者队列水位、拥塞流与投递延迟分位数。"""
+        with self._states_lock:
+            states = dict(self._states)
+            overflow_disconnect_count = self._overflow_disconnect_count
+            threshold = self._congested_queue_threshold
+            latency_rings = dict(self._yield_latency_rings)
+        active_stream_count = 0
+        total_subscribers = 0
+        max_subscriber_queue_size = 0
+        congested_streams: list[dict[str, Any]] = []
+        for stream_id, state in states.items():
+            with state.lock:
+                if not state.subscribers:
+                    continue
+                active_stream_count += 1
+                total_subscribers += len(state.subscribers)
+                for queue in state.subscribers:
+                    depth = queue.qsize()
+                    if depth > max_subscriber_queue_size:
+                        max_subscriber_queue_size = depth
+                current_max = max((queue.qsize() for queue in state.subscribers), default=0)
+                if current_max > threshold:
+                    congested_streams.append({
+                        "stream_id": stream_id,
+                        "queue_depth": current_max,
+                        "subscriber_count": len(state.subscribers),
+                        "last_publish_at": state.last_publish_at,
+                    })
+        congested_streams.sort(key=lambda item: item["queue_depth"], reverse=True)
+        publish_to_yield = {
+            stream_id: ring.summary()
+            for stream_id, ring in sorted(latency_rings.items())[:20]
+            if ring.summary()["sample_count"] > 0
+        }
+        return {
+            "active_stream_count": active_stream_count,
+            "total_subscribers": total_subscribers,
+            "max_subscriber_queue_size": max_subscriber_queue_size,
+            "subscriber_queue_capacity": self._subscriber_queue_size,
+            "congested_queue_threshold": threshold,
+            "congested_streams": congested_streams[:20],
+            "overflow_disconnect_count": overflow_disconnect_count,
+            "publish_to_yield_ms": publish_to_yield,
+        }
 
     def _append_locked(self, state: _StreamEventState, message: CommunicationMessage) -> None:
         size = _approx_message_bytes(message)
@@ -446,7 +512,7 @@ class InMemoryCommunicationEventHub:
                         pass
 
 
-def _message_with_seq(message: CommunicationMessage, seq: int) -> CommunicationMessage:
+def _message_with_seq(message: CommunicationMessage, seq: int, *, published_mono: float | None = None) -> CommunicationMessage:
     return CommunicationMessage(
         message_id=message.message_id,
         stream_id=message.stream_id,
@@ -461,6 +527,7 @@ def _message_with_seq(message: CommunicationMessage, seq: int) -> CommunicationM
         metadata=dict(message.metadata),
         created_at=message.created_at,
         schema_version=message.schema_version,
+        published_mono=published_mono,
     )
 
 

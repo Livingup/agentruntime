@@ -52,6 +52,17 @@ class TerminalRepository(Protocol):
     def append_output_chunk(self, chunk: TerminalOutputChunk) -> TerminalOutputChunk:
         ...
 
+    def append_output_chunk_auto(
+        self,
+        *,
+        terminal_id: str,
+        command_id: str,
+        stream: str,
+        text: str,
+        byte_offset: int,
+    ) -> int:
+        ...
+
     def next_output_chunk_index(self, terminal_id: str, command_id: str) -> int:
         ...
 

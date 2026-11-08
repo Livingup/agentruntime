@@ -18,6 +18,8 @@ from agent_runtime.cloud_user_config.config import (
     CloudUserConfigDatabasePoolConfig,
 )
 
+from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS cloud_user_config_bootstrap_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -175,6 +177,7 @@ class CloudUserConfigBootstrapSettingsRepository:
         path = self.db_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(path))
+        configure_sqlite_connection(conn, is_long_lived=False)
         conn.execute(_SCHEMA)
         conn.commit()
         return conn

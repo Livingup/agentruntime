@@ -56,6 +56,10 @@ class CommunicationMessage:
     # 消息协议版本，便于后续前后端兼容演进。
     schema_version: str = "1.0"
 
+    # 发布时刻的单调时钟戳（perf_counter）：仅用于运行时实时投递延迟测量，
+    # 不序列化到 REST/SSE 载荷（to_dict 不包含）。
+    published_mono: float | None = None
+
     def to_dict(self) -> dict[str, Any]:
         """转换为 REST/SSE 可以直接输出的字典。"""
         return {

@@ -114,9 +114,9 @@ def test_execution_loop_logger_writes_one_safe_instance_file_and_retains_latest_
 
         log_path = logger.log_file_path_for_instance(instance_id)
         assert log_path == tmp_path / "agent-execution-loop" / "agent_instance_1_x.log"
-        assert sorted(path.name for path in log_path.parent.glob("*.log")) == ["agent_instance_1_x.log"]
-
-        snapshot = json.loads(log_path.read_text(encoding="utf-8"))
+        assert not log_path.exists()
+        snapshot = logger.get_instance_snapshot(instance_id)
+        assert snapshot is not None
         assert snapshot["schema_version"] == 2
         assert snapshot["instance_id"] == instance_id
         assert snapshot["retained_frame_count"] == 3
@@ -221,8 +221,9 @@ def test_execution_loop_logger_bounds_instance_events_and_records_without_starte
         )
 
         await logger.flush_all()
-
-        snapshot = json.loads(logger.log_file_path_for_instance(instance_id).read_text(encoding="utf-8"))
+        assert not logger.log_file_path_for_instance(instance_id).exists()
+        snapshot = logger.get_instance_snapshot(instance_id)
+        assert snapshot is not None
         assert snapshot["writer"]["started"] is False
         assert snapshot["writer"]["queue_size"] is None
         assert len(snapshot["instance_events"]) == 128
@@ -327,7 +328,8 @@ def test_shared_execution_loop_logger_records_dispatcher_gateway_and_service_too
             await logger.stop()
 
         assert result.tool_result.success is True
-        snapshot = json.loads(logger.log_file_path_for_instance(instance_id).read_text(encoding="utf-8"))
+        snapshot = logger.get_instance_snapshot(instance_id)
+        assert snapshot is not None
         stages = [step["stage"] for step in snapshot["frames"][0]["steps"]]
         assert stages == [
             "frame.start",

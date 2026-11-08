@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from typing import Any
 from pathlib import Path
 
+from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS context_compression_worker_prompts (
@@ -178,6 +180,7 @@ class ContextCompressionWorkerPromptRepository:
         data_dir = Path(self._data_dir_accessor()).expanduser()
         data_dir.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(data_dir / "context_compression_worker_prompts.db"))
+        configure_sqlite_connection(conn, is_long_lived=False)
         conn.execute(_SCHEMA)
         _ensure_revision_column(conn)
         _migrate_legacy_input_modes(conn)

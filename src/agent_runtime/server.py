@@ -14,7 +14,10 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread, shutdown_blocking_executors
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry, shutdown_runtime_tasks
-from agent_runtime.infrastructure.sqlite_maintenance import acquire_runtime_presence_leases
+from agent_runtime.infrastructure.sqlite_maintenance import (
+    SqliteWalCheckpointService,
+    acquire_runtime_presence_leases,
+)
 from agent_runtime.logs_management.service import (
     controlled_log_database_paths,
     run_pending_log_compactions_at_startup,
@@ -245,6 +248,29 @@ def create_app(
         raise RuntimeError(
             "无法取得受控日志数据库 Runtime presence leases；为避免未协调的离线替换，Runtime 未启动。"
         )
+
+    def _high_frequency_sqlite_db_paths() -> list[Path]:
+        config = ConfigRegistry.instance()
+        return [
+            Path(config.llm_http_trace.data_dir).expanduser() / "llm_http_traces.db",
+            Path(config.terminal.data_dir).expanduser() / "terminal.db",
+            Path(config.agent_runtime.data_dir).expanduser() / "chat_bubbles.db",
+            Path(config.agent_runtime.data_dir).expanduser() / "agent_runtime.db",
+            Path(config.conversation_repository.data_dir).expanduser() / "focus_context.db",
+            Path(config.conversation_repository.data_dir).expanduser() / "conversations.db",
+            Path(config.communication.data_dir).expanduser() / "communication.db",
+        ]
+
+    wal_checkpoint_service = SqliteWalCheckpointService(
+        db_paths_provider=_high_frequency_sqlite_db_paths,
+    )
+    wal_checkpoint_task = get_runtime_task_registry().create_task(
+        wal_checkpoint_service.run_forever(),
+        task_name="sqlite-wal-checkpoint-service",
+        owner_type="server",
+        owner_id="runtime_lifespan",
+        task_class="sqlite_maintenance",
+    )
 
     startup_cloud_user_config_database = ConfigRegistry.instance().cloud_user_config_database
     cloud_user_config_database_active_at_start = (
@@ -1124,6 +1150,7 @@ def create_app(
             "status": "ok",
             "event_loop": event_loop_snapshot,
             "network": network_snapshot,
+            "event_hub": communication_gateway.event_hub_snapshot(),
             "runtime_tasks": runtime_tasks,
             "llm_runtime_event_publish": llm_runtime_event_publish_admission_snapshot(),
             "concurrency": runtime_concurrency_health_snapshot(
@@ -1148,7 +1175,7 @@ def create_app(
             cancelling_limit=top_limit,
             recent_terminal_limit=min(top_limit, 100),
         )
-        return runtime_concurrency_health_snapshot(
+        concurrency_snapshot = runtime_concurrency_health_snapshot(
             event_loop_snapshot=event_loop_snapshot,
             network_snapshot=network_snapshot,
             runtime_task_summary=runtime_tasks,
@@ -1156,6 +1183,8 @@ def create_app(
             operation_limit=bounded_operation_limit,
             include_blocking_operations=detail,
         )
+        concurrency_snapshot["event_hub"] = communication_gateway.event_hub_snapshot()
+        return concurrency_snapshot
 
     app.include_router(
         create_runtime_auth_router(runtime_auth_service),
@@ -1499,4 +1528,5 @@ def run_server(
         app,
         host=effective_host,
         port=port or runtime_cfg.service_port,
+        access_log=False,
     )

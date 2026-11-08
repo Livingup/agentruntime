@@ -492,6 +492,13 @@ class CommunicationService:
             **hub_diagnostics,
         }
 
+    def event_hub_snapshot(self) -> dict[str, Any]:
+        """全局 SSE 事件推送背压快照：订阅队列水位、拥塞流与 publish→yield 延迟分位数。"""
+        hub = getattr(self, "_event_hub", None)
+        if hub is None:
+            return {}
+        return hub.snapshot()
+
     async def _iter_live_gap_messages(
         self,
         stream_id: str,

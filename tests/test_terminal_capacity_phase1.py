@@ -84,6 +84,28 @@ class _MemoryTerminalRepository:
         self.chunks.append(chunk)
         return chunk
 
+    def append_output_chunk_auto(
+        self,
+        *,
+        terminal_id: str,
+        command_id: str,
+        stream: str,
+        text: str,
+        byte_offset: int,
+    ) -> int:
+        chunk_index = self.next_output_chunk_index(terminal_id, command_id)
+        self.chunks.append(
+            TerminalOutputChunk(
+                terminal_id=terminal_id,
+                command_id=command_id,
+                chunk_index=chunk_index,
+                byte_offset=byte_offset,
+                stream=stream,
+                chunk=text,
+            )
+        )
+        return chunk_index
+
     def next_output_chunk_index(self, terminal_id: str, command_id: str) -> int:
         return sum(1 for chunk in self.chunks if chunk.terminal_id == terminal_id and chunk.command_id == command_id)
 

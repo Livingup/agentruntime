@@ -35,7 +35,13 @@ class BlockingPool(str, Enum):
     TERMINAL_RENDER = "terminal_render"
     CPU_RENDER = "cpu_render"
     FILE_RESOURCE = "file_resource"
-    DB_BLOCKING = "db_blocking"
+    # 核心业务状态库（conversations/agent_runtime/scene/file_resource/llm_model_registry/runtime_auth）专用池。
+    DB_CORE = "db_core"
+    # 高频留痕与归档库（llm_http_traces/terminal/chat_bubbles/focus_context/communication）专用池，
+    # 与核心池物理隔离，防止大报文留痕写满线程导致核心状态库排队饥饿。
+    DB_TRACE_LOG = "db_trace_log"
+    # 兼容别名：存量 DB_BLOCKING 引用统一路由到 DB_CORE 池。
+    DB_BLOCKING = DB_CORE
     NETWORK = "network"
     DIAGNOSTIC = "diagnostic"
     MAINTENANCE = "maintenance"
@@ -140,6 +146,54 @@ class _SubmittedBlockingCall:
     operation_snapshot: dict[str, int]
 
 
+# 监控增强参数：分位数滑窗样本数、慢/卡在途任务阈值与 recent-slow 归档上限。
+_PERCENTILE_RING_SIZE = 256
+_STUCK_QUEUE_WAIT_MS = 500
+_STUCK_EXECUTION_MS = 1000
+_RECENT_SLOW_MAX = 50
+
+
+class _PercentileRing:
+    """Fixed-size ring buffer for latency percentile approximation (p50/p95/max)."""
+
+    __slots__ = ("_samples",)
+
+    def __init__(self, size: int = _PERCENTILE_RING_SIZE) -> None:
+        self._samples: deque[float] = deque(maxlen=max(int(size), 1))
+
+    def observe(self, value_ms: float) -> None:
+        self._samples.append(float(value_ms))
+
+    def summary(self) -> dict[str, float]:
+        if not self._samples:
+            return {"p50_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0, "sample_count": 0}
+        ordered = sorted(self._samples)
+        count = len(ordered)
+        p50 = ordered[min(count - 1, max(0, int(count * 0.5) - 1))]
+        p95 = ordered[min(count - 1, max(0, int(count * 0.95) - 1))]
+        return {"p50_ms": p50, "p95_ms": p95, "max_ms": ordered[-1], "sample_count": count}
+
+
+# 公开别名：communication 等模块复用同一分位数环形缓冲实现。
+PercentileRing = _PercentileRing
+
+
+@dataclass(slots=True)
+class _ActiveCallInfo:
+    """In-flight blocking call registration for live introspection."""
+
+    blocking_call_id: str
+    pool_name: str
+    operation: str
+    caller: str
+    phase: str  # "queued" | "executing"
+    submitted_at: float
+    diagnostic_context: dict[str, Any]
+    worker_started_at: float | None = None
+    queue_wait_ms: int | None = None
+    worker_thread_name: str | None = None
+
+
 def default_thread_pool_max_workers() -> int:
     """Return CPython's default ThreadPoolExecutor max_workers formula."""
     return min(32, (os.cpu_count() or 1) + 4)
@@ -158,6 +212,10 @@ def _default_pool_configs() -> dict[str, BlockingPoolConfig]:
     terminal_control_workers = 32
     terminal_workers = 32
     terminal_render_workers = max(4, min(8, _cpu_render_max_workers() * 2))
+    # 核心业务状态库池：稍大的线程配额保障任务/会话状态机不被留痕写入挤占。
+    db_core_workers = max(6, min(16, (os.cpu_count() or 1) + 4))
+    # 高频留痕池：写路径以微批事务为主，线程配额小于核心池即可。
+    db_trace_log_workers = max(4, min(8, os.cpu_count() or 1))
     return {
         BlockingPool.DEFAULT.value: BlockingPoolConfig(
             pool_name=BlockingPool.DEFAULT.value,
@@ -212,12 +270,19 @@ def _default_pool_configs() -> dict[str, BlockingPoolConfig]:
             isolated=True,
             max_pending=io_workers * 4,
         ),
-        BlockingPool.DB_BLOCKING.value: BlockingPoolConfig(
-            pool_name=BlockingPool.DB_BLOCKING.value,
-            max_workers=io_workers,
-            thread_name_prefix="blocking-db",
+        BlockingPool.DB_CORE.value: BlockingPoolConfig(
+            pool_name=BlockingPool.DB_CORE.value,
+            max_workers=db_core_workers,
+            thread_name_prefix="blocking-db-core",
             isolated=True,
-            max_pending=io_workers * 4,
+            max_pending=db_core_workers * 4,
+        ),
+        BlockingPool.DB_TRACE_LOG.value: BlockingPoolConfig(
+            pool_name=BlockingPool.DB_TRACE_LOG.value,
+            max_workers=db_trace_log_workers,
+            thread_name_prefix="blocking-db-trace",
+            isolated=True,
+            max_pending=db_trace_log_workers * 8,
         ),
         BlockingPool.NETWORK.value: BlockingPoolConfig(
             pool_name=BlockingPool.NETWORK.value,
@@ -312,7 +377,12 @@ def _normalize_pool_name(pool: BlockingPool | str | None) -> str:
     if isinstance(pool, BlockingPool):
         return pool.value
     value = str(pool).strip()
-    return value or BlockingPool.DEFAULT.value
+    if not value:
+        return BlockingPool.DEFAULT.value
+    # 旧池名兼容：字符串形式的 "db_blocking" 统一路由到核心池配置。
+    if value == "db_blocking":
+        return BlockingPool.DB_CORE.value
+    return value
 
 
 def _safe_blocking_id_part(value: str, *, max_length: int = 80) -> str:
@@ -637,6 +707,10 @@ class BlockingScheduler:
         self._operation_stats: dict[tuple[str, str], _BlockingStats] = {}
         self._admission_waiters: dict[str, deque[_AdmissionWaiter]] = {}
         self._stats_lock = threading.RLock()
+        self._active_calls: dict[str, _ActiveCallInfo] = {}
+        self._queue_wait_rings: dict[str, _PercentileRing] = {}
+        self._exec_rings: dict[str, _PercentileRing] = {}
+        self._recent_slow_calls: deque[dict[str, Any]] = deque(maxlen=_RECENT_SLOW_MAX)
 
     @property
     def executor_registry(self) -> ExecutorRegistry:
@@ -690,6 +764,7 @@ class BlockingScheduler:
             pool_snapshot=snapshot.pool,
             operation_snapshot=snapshot.operation,
         )
+        self._register_active_call(call)
         self._log_blocking_diagnostic(logging.DEBUG, "blocking call submitted", call, phase="blocking.submitted")
         self._log_executor_state(logging.DEBUG, "blocking executor state before submit", call, executor, phase="blocking.executor_before_submit")
 
@@ -702,6 +777,7 @@ class BlockingScheduler:
                 state["worker_started"] = True
             queue_delay_ms = int((worker_started_at - submitted_at) * 1000)
             worker_thread_name = threading.current_thread().name
+            self._mark_active_executing(actual_call_id, queue_delay_ms, worker_thread_name)
             started_snapshot = self._record_worker_started(pool_name, operation)
             call.pool_snapshot = started_snapshot.pool
             call.operation_snapshot = started_snapshot.operation
@@ -725,6 +801,7 @@ class BlockingScheduler:
                 result = ctx.run(func, *args, **kwargs)
             except BaseException as exc:
                 duration_ms = int((time.perf_counter() - worker_started_at) * 1000)
+                self._finish_active_call(actual_call_id, duration_ms, final_state="failed")
                 failed_snapshot = self._record_worker_failed(pool_name, operation)
                 call.pool_snapshot = failed_snapshot.pool
                 call.operation_snapshot = failed_snapshot.operation
@@ -750,6 +827,7 @@ class BlockingScheduler:
                 )
                 raise
             duration_ms = int((time.perf_counter() - worker_started_at) * 1000)
+            self._finish_active_call(actual_call_id, duration_ms, final_state="success")
             completed_snapshot = self._record_worker_completed(pool_name, operation)
             call.pool_snapshot = completed_snapshot.pool
             call.operation_snapshot = completed_snapshot.operation
@@ -776,6 +854,7 @@ class BlockingScheduler:
         try:
             concurrent_future = executor.submit(_run)
         except BaseException as exc:
+            self._finish_active_call(actual_call_id, 0, final_state="submit_failed")
             submit_failed_snapshot = self._record_submit_failed(pool_name, operation)
             call.pool_snapshot = submit_failed_snapshot.pool
             call.operation_snapshot = submit_failed_snapshot.operation
@@ -872,9 +951,19 @@ class BlockingScheduler:
                     "max_pending": executor_config.get("max_pending"),
                     "operations": operations,
                 }
+            for pool_name, pool_data in pools.items():
+                queue_ring = self._queue_wait_rings.get(pool_name)
+                exec_ring = self._exec_rings.get(pool_name)
+                pool_data["queue_wait_ms"] = queue_ring.summary() if queue_ring else {"p50_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0, "sample_count": 0}
+                pool_data["exec_duration_ms"] = exec_ring.summary() if exec_ring else {"p50_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0, "sample_count": 0}
+            active_calls_count = len(self._active_calls)
+            recent_slow = list(self._recent_slow_calls)
         return {
             "pools": pools,
             "executors": executors,
+            "active_calls_count": active_calls_count,
+            "recent_slow_blocking_calls": recent_slow,
+            "stuck_or_slow_in_flight": self.stuck_or_slow_in_flight(),
         }
 
     def configure_pool(
@@ -1046,6 +1135,87 @@ class BlockingScheduler:
             self._wake_admission_waiters_locked(pool_name)
             return self._snapshot_locked(pool_name, operation)
 
+    def _register_active_call(self, call: _SubmittedBlockingCall) -> None:
+        info = _ActiveCallInfo(
+            blocking_call_id=call.blocking_call_id,
+            pool_name=call.pool_name,
+            operation=call.operation,
+            caller=call.caller,
+            phase="queued",
+            submitted_at=call.submitted_at,
+            diagnostic_context=call.diagnostic_context,
+        )
+        with self._stats_lock:
+            self._active_calls[call.blocking_call_id] = info
+
+    def _mark_active_executing(
+        self,
+        blocking_call_id: str,
+        queue_wait_ms: int,
+        worker_thread_name: str,
+    ) -> None:
+        with self._stats_lock:
+            info = self._active_calls.get(blocking_call_id)
+            if info is None:
+                return
+            info.phase = "executing"
+            info.worker_started_at = time.perf_counter()
+            info.queue_wait_ms = queue_wait_ms
+            info.worker_thread_name = worker_thread_name
+            ring = self._queue_wait_rings.setdefault(info.pool_name, _PercentileRing())
+            ring.observe(queue_wait_ms)
+
+    def _finish_active_call(self, blocking_call_id: str, exec_duration_ms: int, *, final_state: str) -> None:
+        with self._stats_lock:
+            info = self._active_calls.pop(blocking_call_id, None)
+            if info is None:
+                return
+            ring = self._exec_rings.setdefault(info.pool_name, _PercentileRing())
+            ring.observe(exec_duration_ms)
+            queue_wait_ms = info.queue_wait_ms or 0
+            if queue_wait_ms >= _STUCK_QUEUE_WAIT_MS or exec_duration_ms >= _STUCK_EXECUTION_MS:
+                self._recent_slow_calls.append({
+                    "blocking_call_id": info.blocking_call_id,
+                    "pool": info.pool_name,
+                    "operation": info.operation,
+                    "caller": info.caller,
+                    "queue_wait_ms": queue_wait_ms,
+                    "exec_duration_ms": exec_duration_ms,
+                    "final_state": final_state,
+                    "worker_thread_name": info.worker_thread_name,
+                    "recorded_at": time.time(),
+                    "context": dict(info.diagnostic_context),
+                })
+
+    def stuck_or_slow_in_flight(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        """实时列出排队超阈值或执行超阈值的在途阻塞调用（0 磁盘 IO 内存内省）。"""
+        current = time.perf_counter() if now is None else now
+        result: list[dict[str, Any]] = []
+        with self._stats_lock:
+            for info in self._active_calls.values():
+                if info.phase == "queued":
+                    phase_elapsed_ms = int((current - info.submitted_at) * 1000)
+                    if phase_elapsed_ms < _STUCK_QUEUE_WAIT_MS:
+                        continue
+                else:
+                    started = info.worker_started_at or info.submitted_at
+                    phase_elapsed_ms = int((current - started) * 1000)
+                    if phase_elapsed_ms < _STUCK_EXECUTION_MS:
+                        continue
+                result.append({
+                    "blocking_call_id": info.blocking_call_id,
+                    "pool": info.pool_name,
+                    "operation": info.operation,
+                    "caller": info.caller,
+                    "phase": info.phase,
+                    "phase_elapsed_ms": phase_elapsed_ms,
+                    "queue_wait_ms": info.queue_wait_ms,
+                    "worker_thread_name": info.worker_thread_name,
+                    "context": dict(info.diagnostic_context),
+                })
+        result.sort(key=lambda item: item["phase_elapsed_ms"], reverse=True)
+        return result
+
     def _on_concurrent_future_done(
         self,
         done: ConcurrentFuture[Any],
@@ -1062,6 +1232,7 @@ class BlockingScheduler:
                 state["cancelled_before_start_recorded"] = True
                 cancelled_before_start = True
         if cancelled_before_start:
+            self._finish_active_call(call.blocking_call_id, 0, final_state="cancelled_before_start")
             snapshot = self._record_cancelled_before_start(call.pool_name, call.operation)
             call.pool_snapshot = snapshot.pool
             call.operation_snapshot = snapshot.operation

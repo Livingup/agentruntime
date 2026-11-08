@@ -656,7 +656,7 @@ class TerminalService:
             limit=limit,
             operation=operation,
             caller="TerminalService.read_output",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_TRACE_LOG,
             log=logger,
             diagnostic_context={
                 "terminal_id": terminal_id,
@@ -688,7 +688,7 @@ class TerminalService:
             limit=limit,
             operation="terminal.read_output.repo_search",
             caller="TerminalService.read_output",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_TRACE_LOG,
             log=logger,
             diagnostic_context={
                 "terminal_id": terminal_id,
@@ -1531,35 +1531,22 @@ class TerminalService:
         encoded = text.encode("utf-8", errors="replace")
         key = (terminal_id, command_id)
         byte_offset = self._byte_offsets.get(key, 0)
+        # 微批路径：索引分配 + 内存缓冲合并为一次线程跳（0 磁盘 IO），
+        # 磁盘落库由仓储后台写线程按时间窗口/条数阈值批量合并为单事务完成。
         chunk_index = await monitored_to_thread(
-            self._repo.next_output_chunk_index,
-            terminal_id,
-            command_id,
-            operation="terminal.repo.next_output_chunk_index",
-            caller="TerminalService._append_output_chunk",
-            pool=BlockingPool.DB_BLOCKING,
-            log=logger,
-            diagnostic_context={"terminal_id": terminal_id, "command_id": command_id},
-        )
-        chunk = TerminalOutputChunk(
+            self._repo.append_output_chunk_auto,
             terminal_id=terminal_id,
             command_id=command_id,
-            chunk_index=chunk_index,
-            byte_offset=byte_offset,
             stream=stream,
-            chunk=text,
-        )
-        await monitored_to_thread(
-            self._repo.append_output_chunk,
-            chunk,
-            operation="terminal.repo.append_output_chunk",
+            text=text,
+            byte_offset=byte_offset,
+            operation="terminal.repo.append_output_chunk_auto",
             caller="TerminalService._append_output_chunk",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_TRACE_LOG,
             log=logger,
             diagnostic_context={
                 "terminal_id": terminal_id,
                 "command_id": command_id,
-                "chunk_index": chunk_index,
                 "stream": stream,
             },
         )
@@ -1741,7 +1728,7 @@ class TerminalService:
             command_id,
             operation="terminal.repo.get_command",
             caller="TerminalService",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_TRACE_LOG,
             log=logger,
             diagnostic_context={"command_id": command_id},
         )
@@ -1752,7 +1739,7 @@ class TerminalService:
             terminal_id,
             operation="terminal.repo.get_terminal",
             caller="TerminalService",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_TRACE_LOG,
             log=logger,
             diagnostic_context={"terminal_id": terminal_id},
         )
@@ -1763,7 +1750,7 @@ class TerminalService:
             command,
             operation="terminal.repo.save_command",
             caller="TerminalService",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_TRACE_LOG,
             log=logger,
             diagnostic_context={"command_id": command.command_id, "terminal_id": command.terminal_id},
         )
@@ -1774,7 +1761,7 @@ class TerminalService:
             terminal,
             operation="terminal.repo.save_terminal",
             caller="TerminalService",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_TRACE_LOG,
             log=logger,
             diagnostic_context={"terminal_id": terminal.terminal_id, "status": terminal.status},
         )

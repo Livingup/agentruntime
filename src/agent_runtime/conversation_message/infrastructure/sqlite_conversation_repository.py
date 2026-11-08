@@ -15,6 +15,7 @@ from ..message.message_codec import (
     message_to_json_line, json_line_to_message, part_to_dict, part_from_dict,
  )
 from ...infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+from ...infrastructure.sqlite_maintenance import configure_sqlite_connection
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -55,7 +56,7 @@ class SqliteConversationRepository:
         self._lock = RLock()
         self._conn = sqlite3.connect(str(self._data_dir / "conversations.db"), timeout=30, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        configure_sqlite_connection(self._conn)
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
@@ -95,7 +96,7 @@ class SqliteConversationRepository:
             agent_instance_id=agent_instance_id,
             operation="conversation_repo.create",
             caller="SqliteConversationRepository.create",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"conversation_id": conv.id, "task_id": task_id},
         )
 
@@ -138,7 +139,7 @@ class SqliteConversationRepository:
             conversation_id,
             operation="conversation_repo.get",
             caller="SqliteConversationRepository.get",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"conversation_id": conversation_id},
         )
 
@@ -162,7 +163,7 @@ class SqliteConversationRepository:
             conv,
             operation="conversation_repo.save",
             caller="SqliteConversationRepository.save",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"conversation_id": conv.id},
         )
 
@@ -183,7 +184,7 @@ class SqliteConversationRepository:
             conversation_id,
             operation="conversation_repo.delete",
             caller="SqliteConversationRepository.delete",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"conversation_id": conversation_id},
         )
 
@@ -203,7 +204,7 @@ class SqliteConversationRepository:
             msg,
             operation="conversation_repo.append_message",
             caller="SqliteConversationRepository.append_message",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"conversation_id": conversation_id, "message_id": msg.message_id},
         )
 
@@ -219,7 +220,7 @@ class SqliteConversationRepository:
             state,
             operation="conversation_repo.save_state",
             caller="SqliteConversationRepository.save_state",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"conversation_id": conversation_id},
         )
 
@@ -237,7 +238,7 @@ class SqliteConversationRepository:
             state,
             operation="conversation_repo.save_provider_state",
             caller="SqliteConversationRepository.save_provider_state",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"conversation_id": conversation_id, "provider": provider},
         )
 
@@ -260,7 +261,7 @@ class SqliteConversationRepository:
             result_part,
             operation="conversation_repo.save_pending_tool_result",
             caller="SqliteConversationRepository.save_pending_tool_result",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"conversation_id": conversation_id, "tool_use_id": result_part.tool_use_id},
         )
 
@@ -279,7 +280,7 @@ class SqliteConversationRepository:
             assistant_message_index,
             operation="conversation_repo.list_pending_tool_results",
             caller="SqliteConversationRepository.list_pending_tool_results",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"conversation_id": conversation_id},
         )
 
@@ -296,7 +297,7 @@ class SqliteConversationRepository:
             assistant_message_index,
             operation="conversation_repo.clear_pending_tool_results",
             caller="SqliteConversationRepository.clear_pending_tool_results",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"conversation_id": conversation_id},
         )
 
@@ -311,7 +312,7 @@ class SqliteConversationRepository:
             conversation_id,
             operation="conversation_repo.has_pending_tool_results",
             caller="SqliteConversationRepository.has_pending_tool_results",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"conversation_id": conversation_id},
         )
 
@@ -324,7 +325,7 @@ class SqliteConversationRepository:
             self._list_metadata_sync,
             operation="conversation_repo.list_metadata",
             caller="SqliteConversationRepository.list_metadata",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
         )
 
     def _list_by(self, field: str, value: str) -> list[str]:
@@ -338,7 +339,7 @@ class SqliteConversationRepository:
             task_id,
             operation="conversation_repo.list_by_task",
             caller="SqliteConversationRepository.list_by_task",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"task_id": task_id},
         )
 
@@ -349,7 +350,7 @@ class SqliteConversationRepository:
             thread_id,
             operation="conversation_repo.list_by_thread",
             caller="SqliteConversationRepository.list_by_thread",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"thread_id": thread_id},
         )
 
@@ -360,7 +361,7 @@ class SqliteConversationRepository:
             agent_id,
             operation="conversation_repo.list_by_agent",
             caller="SqliteConversationRepository.list_by_agent",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"agent_id": agent_id},
         )
 
@@ -371,7 +372,7 @@ class SqliteConversationRepository:
             agent_instance_id,
             operation="conversation_repo.list_by_agent_instance",
             caller="SqliteConversationRepository.list_by_agent_instance",
-            pool=BlockingPool.DB_BLOCKING,
+            pool=BlockingPool.DB_CORE,
             diagnostic_context={"agent_instance_id": agent_instance_id},
         )
 
@@ -423,7 +424,6 @@ class SqliteConversationRepository:
                 if additions:
                     handle.writelines(additions)
                 handle.flush()
-                os.fsync(handle.fileno())
         self._message_log_seen[cache_key] = seen
 
     def _write_messages_file(self, task_id: str, conversation_id: str, messages: list[Message]) -> None:
@@ -433,6 +433,16 @@ class SqliteConversationRepository:
         if self._messages_file_lines.get(cache_key) == serialized_lines and path.exists():
             return
         path.parent.mkdir(parents=True, exist_ok=True)
+        prev_lines = self._messages_file_lines.get(cache_key)
+        # Fast path: the active message list only grew at the tail (no T1/T2 compression
+        # or history rewrite). Append new lines in-place instead of rewriting the whole
+        # multi-MB file and forcing two physical fsyncs on every agent step.
+        if prev_lines is not None and len(serialized_lines) > len(prev_lines) and serialized_lines[: len(prev_lines)] == prev_lines and path.exists():
+            with path.open("a", encoding="utf-8") as handle:
+                handle.writelines(serialized_lines[len(prev_lines) :])
+                handle.flush()
+            self._messages_file_lines[cache_key] = serialized_lines
+            return
         tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         try:
             with tmp.open("w", encoding="utf-8") as handle:
