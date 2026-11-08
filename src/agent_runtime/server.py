@@ -264,13 +264,7 @@ def create_app(
     wal_checkpoint_service = SqliteWalCheckpointService(
         db_paths_provider=_high_frequency_sqlite_db_paths,
     )
-    wal_checkpoint_task = get_runtime_task_registry().create_task(
-        wal_checkpoint_service.run_forever(),
-        task_name="sqlite-wal-checkpoint-service",
-        owner_type="server",
-        owner_id="runtime_lifespan",
-        task_class="sqlite_maintenance",
-    )
+    wal_checkpoint_task: asyncio.Task[None] | None = None
 
     startup_cloud_user_config_database = ConfigRegistry.instance().cloud_user_config_database
     cloud_user_config_database_active_at_start = (
@@ -693,7 +687,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        nonlocal runtime_loop
+        nonlocal runtime_loop, wal_checkpoint_task
 
         runtime_loop = asyncio.get_running_loop()
         lifespan_started_at = time.perf_counter()
@@ -716,6 +710,14 @@ def create_app(
             runtime_network_monitor.start()
             scene_session_registry.start()
             await codex_oauth_service.open()
+            if wal_checkpoint_task is None or wal_checkpoint_task.done():
+                wal_checkpoint_task = get_runtime_task_registry().create_task(
+                    wal_checkpoint_service.run_forever(),
+                    task_name="sqlite-wal-checkpoint-service",
+                    owner_type="server",
+                    owner_id="runtime_lifespan",
+                    task_class="sqlite_maintenance",
+                )
             if runtime_full_mode_active:
                 await ensure_codex_builtin_provider()
                 await start_mcp_metadata_management()
@@ -757,6 +759,14 @@ def create_app(
                 event_loop_monitor.snapshot().get("status"),
             )
             scene_session_registry.stop()
+            if wal_checkpoint_task is not None and not wal_checkpoint_task.done():
+                get_runtime_task_registry().cancel(
+                    wal_checkpoint_task,
+                    message="runtime lifespan shutdown",
+                    diagnostic_context={"component": "sqlite_maintenance", "phase": "shutdown"},
+                )
+                with suppress(Exception, asyncio.CancelledError):
+                    await wal_checkpoint_task
             if focus_recovery_task is not None and not focus_recovery_task.done():
                 focus_recovery_task.cancel()
                 with suppress(Exception, asyncio.CancelledError):
