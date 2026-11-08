@@ -58,7 +58,9 @@ class LacpClientStatusResponse(BaseModel):
     last_connected_at: str | None = None
     last_disconnected_at: str | None = None
     reconnect_attempt: int = 0
+    # enabled 且尚未被重连对账判定为孤儿的本地期望注册数。
     registration_count: int
+    # 当前 WebSocket 上已获 ack 且未注销的实例数；断线必须为 0。
     registered_count: int
 
 
@@ -76,11 +78,11 @@ def create_lacp_router(
 
     @router.get("/status", response_model=LacpClientStatusResponse)
     def get_client_status() -> LacpClientStatusResponse:
-        registrations = bridge.list_registrations()
+        registration_count, registered_count = bridge.registration_counts()
         return _client_status_response(
             bridge.client_status(),
-            registration_count=len(registrations),
-            registered_count=sum(1 for item in registrations if item.enabled and item.status == "registered"),
+            registration_count=registration_count,
+            registered_count=registered_count,
         )
 
     @router.get("/settings", response_model=LacpSettingsResponse)

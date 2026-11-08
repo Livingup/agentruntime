@@ -46,6 +46,7 @@ class LacpRegistrationRegistry:
             return self._ensure_loaded().get(instance_id)
 
     def is_registered(self, instance_id: str) -> bool:
+        """返回持久化的最后确认状态，仅供恢复或前置过滤，不代表当前连接在线。"""
         item = self.get_registration(instance_id)
         return bool(item and item.enabled and item.status == "registered")
 

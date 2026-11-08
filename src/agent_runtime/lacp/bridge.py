@@ -50,6 +50,9 @@ class AgentRuntimeLacpBridge:
         self._agent_definition_gateway = agent_definition_gateway
         self._execution_engine = execution_engine
         self._lacp_client.set_message_handler(self.handle_inbound_message)
+        self._lacp_client.set_desired_registrations_provider(
+            self._reconcile_desired_registrations
+        )
 
     def set_execution_engine(self, execution_engine: 'AgentExecutionEngine') -> None:
         self._execution_engine = execution_engine
@@ -95,6 +98,33 @@ class AgentRuntimeLacpBridge:
     def client_status(self) -> LacpClientStatus:
         return self._lacp_client.status()
 
+    def registration_counts(self) -> tuple[int, int]:
+        """返回（期望注册数、当前连接有效注册数），供 REST 与 SSE 共用。
+
+        已删除实例的 enabled 记录会在连接恢复时由下方 reconcile 关闭；统计本身只读
+        本地注册簿，避免每条状态推送都对实例仓储执行 N 次同步查询。
+        """
+        registration_count = sum(
+            1 for item in self._registration_registry.list_registrations() if item.enabled
+        )
+        return registration_count, self._lacp_client.registered_count
+
+    def _reconcile_desired_registrations(self) -> list[LacpInstanceRegistration]:
+        desired: list[LacpInstanceRegistration] = []
+        for item in self._registration_registry.list_registrations():
+            if not item.enabled:
+                continue
+            try:
+                instance = self._runtime_gateway.get_agent_instance(item.instance_id)
+            except KeyError:
+                instance = None
+            if instance is None:
+                logger.warning("LACP 跳过已删除实例的注册记录: instance_id=%s", item.instance_id)
+                self._registration_registry.mark_unregistered(item.instance_id)
+                continue
+            desired.append(item)
+        return desired
+
     async def reload_client_from_config(self) -> None:
         await self._lacp_client.reload_from_config()
 
@@ -102,8 +132,8 @@ class AgentRuntimeLacpBridge:
         if self._execution_engine is None:
             logger.warning("LACP inbound message ignored because execution engine is not configured.")
             return False
-        if not self._registration_registry.is_registered(message.to_instance_id):
-            logger.warning("LACP inbound message ignored because target instance is not registered: %s", message.to_instance_id)
+        if not self._lacp_client.is_instance_registered(message.to_instance_id):
+            logger.warning("LACP inbound message ignored because target instance is not registered on the current connection: %s", message.to_instance_id)
             return False
         if not message.content.strip() and not message.attachments:
             logger.warning(

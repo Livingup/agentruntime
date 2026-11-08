@@ -817,6 +817,9 @@ class _LacpRegistrationRegistryLifecycleStub:
         self.list_pending_calls += 1
         return [], []
 
+    def list_registrations(self) -> list[object]:
+        return []
+
 
 def _mcp_definition(service_id: str = "svc_test") -> McpServiceDefinition:
     return McpServiceDefinition(

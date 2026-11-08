@@ -25,6 +25,7 @@ from agent_runtime.lacp.registration_registry import LacpRegistrationRegistry
 logger = logging.getLogger(__name__)
 
 InboundMessageHandler = Callable[[LacpInboundMessage], Awaitable[bool]]
+DesiredRegistrationsProvider = Callable[[], list[LacpInstanceRegistration]]
 
 
 def _safe_ws_owner_id(ws_endpoint: str | None) -> str:
@@ -67,6 +68,9 @@ class LacpClient:
         self._last_disconnected_at: str | None = None
         self._reconnect_attempt = 0
         self._status_listener: Callable[[], None] | None = None
+        self._desired_registrations_provider: DesiredRegistrationsProvider | None = None
+        self._active_registered_ids: set[str] = set()
+        self._connection_generation = 0
 
     def set_status_listener(self, listener: Callable[[], None] | None) -> None:
         self._status_listener = listener
@@ -79,6 +83,23 @@ class LacpClient:
 
     def set_message_handler(self, handler: InboundMessageHandler) -> None:
         self._message_handler = handler
+
+    def set_desired_registrations_provider(self, provider: DesiredRegistrationsProvider | None) -> None:
+        self._desired_registrations_provider = provider
+
+    @property
+    def registered_count(self) -> int:
+        """当前 WebSocket 连接上已获 register_ack 且尚未注销的实例数。"""
+        return len(self._active_registered_ids) if self._ws is not None else 0
+
+    def is_instance_registered(self, instance_id: str) -> bool:
+        """只承认当前连接上的注册，不使用历史持久化状态判断在线。"""
+        return self._ws is not None and instance_id in self._active_registered_ids
+
+    def _desired_registrations(self) -> list[LacpInstanceRegistration]:
+        if self._desired_registrations_provider is not None:
+            return self._desired_registrations_provider()
+        return [item for item in self._registration_registry.list_registrations() if item.enabled]
 
     @property
     def enabled(self) -> bool:
@@ -124,6 +145,8 @@ class LacpClient:
         self._task = None
         ws = self._ws
         self._ws = None
+        self._connection_generation += 1
+        self._active_registered_ids.clear()
         if ws is not None:
             with contextlib_suppress(Exception):
                 await ws.close()
@@ -165,10 +188,11 @@ class LacpClient:
             # 发送未获确认：保持 unregistering 记账，连接恢复后补发，避免注册中心残留。
             self._registration_registry.mark_unregistering(instance_id)
             raise
+        self._active_registered_ids.discard(instance_id)
         self._registration_registry.mark_unregistered(instance_id)
 
     async def report_execution_observation(self, observation: LacpExecutionObservation) -> bool:
-        if not self._registration_registry.is_registered(observation.instance_id):
+        if not self.is_instance_registered(observation.instance_id):
             return False
         ws = self._ws
         if ws is None:
@@ -254,6 +278,9 @@ class LacpClient:
                     **connect_kwargs,
                 ) as ws:
                     self._ws = ws
+                    self._connection_generation += 1
+                    self._active_registered_ids.clear()
+                    connection_generation = self._connection_generation
                     self._last_error = None
                     self._last_connected_at = utc_now_iso()
                     retry_count = 0
@@ -296,7 +323,9 @@ class LacpClient:
                         },
                     )
                     try:
-                        await self._process_pending_registrations()
+                        await self._process_pending_registrations(
+                            connection_generation=connection_generation
+                        )
                         await reader_task
                         connection_exit_reason = "reader_completed"
                     finally:
@@ -344,6 +373,8 @@ class LacpClient:
                 logger.warning("LACP WebSocket connection failed: endpoint_owner_id=%s error_type=%s", endpoint_owner_id, exc.__class__.__name__)
             finally:
                 self._ws = None
+                self._connection_generation += 1
+                self._active_registered_ids.clear()
                 self._last_disconnected_at = utc_now_iso()
                 self._notify_status_changed()
                 pending_reason = "client_stopped" if not self._running else "websocket_disconnected"
@@ -482,35 +513,50 @@ class LacpClient:
         if message.message_id:
             await self._send_json({"type": "ack", "message_id": message.message_id, "received": received})
 
-    async def _process_pending_registrations(self) -> None:
-        """连接建立后补发未完成的注册/注销操作。
+    async def _process_pending_registrations(self, *, connection_generation: int | None = None) -> None:
+        """连接建立后补发注销，并全量恢复当前仍期望注册的本地实例。
 
-        只处理 pending drain，不做全量重放：已 registered 的实例注册由注册中心持久保存，
-        断线重连不重发 register；这里只补发两类未遂操作：
-        - registering：创建钩子或手动开启时未发出/未确认的注册；
-        - unregistering：断线期间记录的注销意图。
+        Registry 在 WS 断开时会移除该连接上的全部实例，因此 persisted registered 只代表
+        历史确认，不能替代本连接注册。registered/failed/registering 的 enabled 记录均需重发。
         """
-        pending_registers, pending_unregisters = self._registration_registry.list_pending()
+        generation = self._connection_generation if connection_generation is None else connection_generation
+        _pending_registers, pending_unregisters = self._registration_registry.list_pending()
         for item in pending_unregisters:
+            if generation != self._connection_generation:
+                return
             try:
                 await self._send_request(
                     {"type": "unregister", "instance_id": item.instance_id},
                     expected_type="unregister_ack",
                 )
+                if generation != self._connection_generation:
+                    return
+                self._active_registered_ids.discard(item.instance_id)
                 self._registration_registry.mark_unregistered(item.instance_id)
             except Exception:
                 logger.exception(
                     "LACP pending unregister replay failed: instance_id=%s", item.instance_id
                 )
-        for item in pending_registers:
+        for item in self._desired_registrations():
+            if generation != self._connection_generation:
+                return
+            current = self._registration_registry.get_registration(item.instance_id)
+            if current is None or not current.enabled:
+                continue
             try:
-                await self._register_one(item)
+                await self._register_one(current, connection_generation=generation)
             except Exception:
                 logger.exception(
-                    "LACP pending register replay failed: instance_id=%s", item.instance_id
+                    "LACP desired register replay failed: instance_id=%s", item.instance_id
                 )
 
-    async def _register_one(self, registration: LacpInstanceRegistration) -> None:
+    async def _register_one(
+        self,
+        registration: LacpInstanceRegistration,
+        *,
+        connection_generation: int | None = None,
+    ) -> None:
+        generation = self._connection_generation if connection_generation is None else connection_generation
         self._registration_registry.mark_registering(registration.instance_id)
         frame = {
             "type": "register",
@@ -523,9 +569,13 @@ class LacpClient:
         try:
             ack = await self._send_request(frame, expected_type="register_ack")
         except Exception as exc:
-            self._registration_registry.mark_failed(registration.instance_id, error_message=str(exc))
+            if generation == self._connection_generation:
+                self._registration_registry.mark_failed(registration.instance_id, error_message=str(exc))
             raise
+        if generation != self._connection_generation:
+            raise RuntimeError("LACP register ack ignored for a superseded WebSocket connection.")
         if bool(ack.get("success")):
+            self._active_registered_ids.add(registration.instance_id)
             self._registration_registry.mark_registered(registration.instance_id)
             return
         error_code = str(ack.get("error_code") or "REGISTER.FAILED")

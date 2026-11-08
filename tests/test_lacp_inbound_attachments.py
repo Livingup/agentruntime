@@ -12,9 +12,20 @@ from agent_runtime.lacp.registration_registry import LacpRegistrationRegistry
 class _LacpClientStub:
     def __init__(self) -> None:
         self.handler = None
+        self.desired_registrations_provider = None
 
     def set_message_handler(self, handler) -> None:
         self.handler = handler
+
+    def set_desired_registrations_provider(self, provider) -> None:
+        self.desired_registrations_provider = provider
+
+    def is_instance_registered(self, instance_id: str) -> bool:
+        return instance_id == "agent-target"
+
+    @property
+    def registered_count(self) -> int:
+        return 1
 
 
 class _RegistrationRegistryStub:

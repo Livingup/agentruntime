@@ -83,10 +83,17 @@ class LacpFactory:
 
             client = cls._client
             registry = cls._registry
+            bridge = cls._bridge
             payload: dict[str, object] = {}
             if client is not None and registry is not None:
-                registrations = registry.list_registrations()
                 status = client.status()
+                if bridge is not None:
+                    registration_count, registered_count = bridge.registration_counts()
+                else:
+                    registration_count = sum(
+                        1 for item in registry.list_registrations() if item.enabled
+                    )
+                    registered_count = client.registered_count
                 payload["status"] = {
                     "enabled": status.enabled,
                     "running": status.running,
@@ -97,10 +104,8 @@ class LacpFactory:
                     "last_connected_at": status.last_connected_at,
                     "last_disconnected_at": status.last_disconnected_at,
                     "reconnect_attempt": status.reconnect_attempt,
-                    "registration_count": len(registrations),
-                    "registered_count": sum(
-                        1 for item in registrations if item.enabled and item.status == "registered"
-                    ),
+                    "registration_count": registration_count,
+                    "registered_count": registered_count,
                 }
             if registration is not None:
                 payload["registration"] = registration.to_dict()

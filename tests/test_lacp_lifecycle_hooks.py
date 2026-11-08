@@ -18,7 +18,7 @@ from agent_runtime.agent.agent_runtime_service import (
 from agent_runtime.agent.infrastructure.in_memory_agent_runtime_repository import (
     InMemoryAgentRuntimeRepository,
 )
-from agent_runtime.lacp.bridge import LacpAgentInstanceLifecycleObserver
+from agent_runtime.lacp.bridge import AgentRuntimeLacpBridge, LacpAgentInstanceLifecycleObserver
 from agent_runtime.lacp.client import LacpClient
 from agent_runtime.lacp.config import LacpConfig
 from agent_runtime.lacp.models import LacpInstanceRegistration
@@ -195,21 +195,29 @@ async def test_unregister_send_failure_keeps_unregistering(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_drain_replays_pending_register_and_unregister_without_full_replay(tmp_path) -> None:
+async def test_reconcile_replays_all_desired_registrations_and_counts_current_connection(tmp_path) -> None:
     client, registry, _ = _make_client(tmp_path)
-    # inst-a: 创建时未发出的注册（registering）
+    # inst-a：未完成注册；inst-b：历史已注册；inst-d：历史失败，三者都仍是期望注册。
     registry.upsert_enabled(_registration("inst-a"))
-    # inst-b: 已注册成功，重连后不应重发 register
     registry.upsert_enabled(_registration("inst-b"))
     registry.mark_registered("inst-b")
-    # inst-c: 断线期间记录的注销
+    registry.upsert_enabled(_registration("inst-d"))
+    registry.mark_failed("inst-d", error_message="timeout")
+    # 历史 registered 不会在未连接时贡献实时计数。
+    assert client.registered_count == 0
+    # inst-c：待注销；inst-e：已禁用，均不得进入注册重放。
     registry.upsert_enabled(_registration("inst-c"))
     registry.mark_registered("inst-c")
     registry.mark_unregistering("inst-c")
+    registry.upsert_enabled(_registration("inst-e"))
+    registry.mark_unregistered("inst-e")
+    client._ws = object()
+    sent_register_ids: list[str] = []
 
     async def fake_send_request(frame, *, expected_type):
         assert expected_type in {"register_ack", "unregister_ack"}
         if expected_type == "register_ack":
+            sent_register_ids.append(frame["instance_id"])
             return {"type": "register_ack", "success": True}
         return {"type": "unregister_ack"}
 
@@ -217,10 +225,86 @@ async def test_drain_replays_pending_register_and_unregister_without_full_replay
 
     await client._process_pending_registrations()
 
-    assert registry.get_registration("inst-a").status == "registered"
-    assert registry.get_registration("inst-b").status == "registered"
+    assert sent_register_ids == ["inst-a", "inst-b", "inst-d"]
+    assert client.registered_count == 3
+    assert client.is_instance_registered("inst-b") is True
     assert registry.get_registration("inst-c").status == "disabled"
-    assert registry.get_registration("inst-c").enabled is False
+    assert registry.get_registration("inst-e").status == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_clears_current_connection_registrations_without_erasing_desired_state(tmp_path) -> None:
+    client, registry, _ = _make_client(tmp_path)
+    registry.upsert_enabled(_registration("inst-a"))
+    client._ws = SimpleNamespace(close=AsyncMock())
+    client._send_request = AsyncMock(return_value={"type": "register_ack", "success": True})
+    await client._register_one(registry.get_registration("inst-a"))
+    assert client.registered_count == 1
+
+    await client.shutdown()
+
+    assert client.registered_count == 0
+    assert client.is_instance_registered("inst-a") is False
+    # 持久化状态仅用于恢复和诊断，不再代表当前在线。
+    assert registry.get_registration("inst-a").status == "registered"
+    assert registry.get_registration("inst-a").enabled is True
+
+
+@pytest.mark.asyncio
+async def test_late_register_ack_from_superseded_connection_does_not_restore_count(tmp_path) -> None:
+    client, registry, _ = _make_client(tmp_path)
+    registry.upsert_enabled(_registration("inst-a"))
+    client._ws = object()
+    request_started = asyncio.Event()
+    release_ack = asyncio.Event()
+
+    async def fake_send_request(frame, *, expected_type):
+        request_started.set()
+        await release_ack.wait()
+        return {"type": "register_ack", "success": True}
+
+    client._send_request = fake_send_request
+    pending = asyncio.create_task(client._register_one(registry.get_registration("inst-a")))
+    await request_started.wait()
+    client._connection_generation += 1
+    client._active_registered_ids.clear()
+    release_ack.set()
+
+    with pytest.raises(RuntimeError, match="superseded"):
+        await pending
+    assert client.registered_count == 0
+    assert registry.get_registration("inst-a").status == "registering"
+
+
+@pytest.mark.asyncio
+async def test_bridge_counts_only_existing_desired_instances_and_disables_orphan_on_reconcile(tmp_path) -> None:
+    client, registry, _ = _make_client(tmp_path)
+    registry.upsert_enabled(_registration("inst-existing"))
+    registry.mark_registered("inst-existing")
+    registry.upsert_enabled(_registration("inst-orphan"))
+    registry.upsert_enabled(_registration("inst-disabled"))
+    registry.mark_unregistered("inst-disabled")
+
+    def get_agent_instance(instance_id: str):
+        if instance_id in {"inst-existing", "inst-disabled"}:
+            return SimpleNamespace(instance_id=instance_id)
+        raise KeyError(instance_id)
+
+    bridge = AgentRuntimeLacpBridge(
+        lacp_client=client,
+        registration_registry=registry,
+        runtime_gateway=SimpleNamespace(get_agent_instance=get_agent_instance),
+        agent_definition_gateway=SimpleNamespace(),
+    )
+    client._ws = object()
+    client._send_request = AsyncMock(return_value={"type": "register_ack", "success": True})
+    await client._process_pending_registrations()
+
+    assert bridge.registration_counts() == (1, 1)
+    assert registry.get_registration("inst-orphan").enabled is False
+    assert registry.get_registration("inst-orphan").status == "disabled"
+    assert client._send_request.await_count == 1
+    assert client._send_request.await_args.args[0]["instance_id"] == "inst-existing"
 
 
 @pytest.mark.asyncio
