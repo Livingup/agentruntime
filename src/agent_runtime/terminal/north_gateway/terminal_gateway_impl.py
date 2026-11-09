@@ -170,4 +170,6 @@ def _read_result_to_dto(result: TerminalOutputReadResult) -> ReadTerminalOutputR
         end_chunk_index=result.end_chunk_index,
         next_chunk_index=result.next_chunk_index,
         has_more=result.has_more,
+        awaiting_input_suspect=result.awaiting_input_suspect,
+        active_line_tail=result.active_line_tail,
     )

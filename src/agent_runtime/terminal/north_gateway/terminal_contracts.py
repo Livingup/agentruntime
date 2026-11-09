@@ -117,8 +117,8 @@ class ReadTerminalOutputResult:
     end_chunk_index: int | None
     next_chunk_index: int | None
     has_more: bool
-
-
+    awaiting_input_suspect: bool = False
+    active_line_tail: str = ""
 @dataclass(frozen=True, slots=True)
 class WriteTerminalInputRequest:
     terminal_id: str

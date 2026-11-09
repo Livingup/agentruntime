@@ -152,7 +152,7 @@ LLM API 没有为其他 Agent 消息、系统辅助消息等设计原生角色�
    - `focus` 不会自动挂起旧问题。问题 B 做完后也必须先单独 `resolve(B, outcome="solved", conclusion=...)`，再于下一轮 `focus` 恢复 A；若 B 未完成就需切回 A，则先将 B `resolve(outcome="shelved", ...)`。
 
 ### 2.3 围绕当前焦点解决问题（`call_id`、`problem_id` 与必填请求 `type`）
-- **文件操作使用专用工具**：修改已有文本文件必须用 file_modify，不用命令行脚本、重定向或其他命令替代；创建、删除、移动分别用对应文件工具。命令行用于运行命令、构建、测试及环境操作，不作为文件修改工具的替代。Runtime 仅对 file_modify 做程序化净 diff 压缩，不尝试解释命令行写入语义。
+- **文件操作使用专用工具**：修改已有文本文件必须用 file_modify，不用命令行脚本、重定向或其他命令替代；同一文件的多处修改请聚合在单次 file_modify 的 edits 列表中，所有编辑块（含可选 start_line，用于局部优先检索与多处重复代码块消歧）均直接基于修改前原始文件快照行号统一定位、互不重叠后一次性写回，无需手工计算前序编辑引起的行号偏移；连续行块多处命中仍会拒绝并返回候选行号与附近上下文。text_search 可选传 context_lines 直接返回命中行前后上下文，减少二次 file_read。创建、删除、移动分别用对应文件工具。命令行用于运行命令、构建、测试及环境操作，不作为文件修改工具的替代。terminal_read_output 返回的 awaiting_input_suspect 仅表示疑似等待交互输入的辅助观察，不是命令完成或失败状态；应据此决定是否使用 terminal_write_input 回应交互。Runtime 仅对 file_modify 做程序化净 diff 压缩，不尝试解释命令行写入语义。
 - **必填唯一 `call_id`**：调用 `focus`、`resolve`、4 个拓扑沟通工具与 28 个业务工具时，必须在请求参数中填写当前会话内唯一的 `call_id`（如 `c1`、`c2`），不得与历史 `call_id` 重复。
 - **绑定 problem_id**：pause_task 不带 problem_id；focus.problem_id 是恢复目标。其余业务 Agent 工具均绑定当前 current_problem_id。
 - **全部 28 个业务工具的请求参数必填 type**，固定工具也不能省略：

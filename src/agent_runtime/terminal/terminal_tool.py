@@ -54,7 +54,7 @@ class TerminalReadOutputToolRequest(ReadProblemScopedToolRequest):
     limit_lines: int = Field(default=200, ge=1, le=2000, description="最多返回多少个输出块；取值范围为 1 到 2000；该值不是最终返回文本的行数。")
     limit_chars: int = Field(default=12000, ge=1000, le=50000, description="最多返回多少个字符，避免一次读取过多内容；取值范围为 1000 到 50000。")
     after_chunk_index: int | None = Field(default=None, ge=0, description="since 模式只读取该输出块序号之后的新内容；如提供则取值必须大于等于 0。可结合上次读取结果中的 end_chunk_index 或 next_chunk_index 继续增量观察。")
-    wait_timeout_ms: int = Field(default=0, ge=0, le=600000, description="读取等待预算，单位毫秒，范围 0 到 600000。0 表示立即读取。tail/page/search 在目标命令结束或预算耗尽时返回；since 配合 after_chunk_index 时还会在游标后的新输出持久化后提前返回。该参数不是命令执行超时。")
+    wait_timeout_ms: int = Field(default=0, ge=0, le=600000, description="读取等待预算，单位毫秒，范围 0 到 600000。0 表示立即读取。tail/page/search 在目标命令结束、检测到疑似等待交互输入提示或预算耗尽时返回；since 配合 after_chunk_index 时还会在游标后的新输出持久化后提前返回。该参数不是命令执行超时，也不会改变命令状态。")
     query: str | None = Field(default=None, description="search 模式要搜索的关键词；使用 search 模式时必须提供。")
     case_sensitive: bool = Field(default=False, description="search 模式是否区分大小写；true 表示区分大小写，false 表示不区分大小写。")
 
@@ -191,7 +191,7 @@ async def terminal_execute_command(request: TerminalExecuteCommandToolRequest, c
 
 @tool(
     name="terminal_read_output",
-    description="读取终端输出，用于观察命令进展、错误信息、交互提示或最终结果。必须传入 terminal_id 和 command_id。支持 tail、page、since、search 四种读取方式。返回输出文本、分页位置，以及 command_status/command_exit_code/command_finished 等命令状态字段（由 Shell Integration 完成钩子维护）。wait_timeout_ms 是读取等待预算而不是执行超时：tail/page/search 在命令结束或预算耗尽时返回；since 配合 after_chunk_index 时还会在游标后的新输出持久化后提前返回。永久运行或等待输入的命令到期仍返回 command_finished=false；wait_timeout_ms=0 立即读取。",
+    description="读取终端输出，用于观察命令进展、错误信息、交互提示或最终结果。必须传入 terminal_id 和 command_id。支持 tail、page、since、search 四种读取方式。返回输出文本、分页位置，以及 command_status/command_exit_code/command_finished 等命令状态字段（由 Shell Integration 完成钩子维护），另附只读辅助诊断 awaiting_input_suspect 与 active_line_tail（仅提示可能正在等待交互输入，不修改命令状态）。wait_timeout_ms 是读取等待预算而不是执行超时：tail/page/search 在命令结束、检测到疑似等待交互提示或预算耗尽时返回；since 配合 after_chunk_index 时还会在游标后的新输出持久化后提前返回。永久运行或等待输入的命令到期仍返回 command_finished=false；wait_timeout_ms=0 立即读取。",
     group="terminal",
     category="business",
 )

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import os
 import re
@@ -36,27 +37,30 @@ LineEndingName = Literal["LF", "CRLF", "CR"]
 class FileModifyEdit(BaseModel):
     """单个连续行替换编辑块。
 
-    Agent 必须提供自己已读取过的原始连续代码行作为 search_lines，工具只在唯一命中
-    时执行替换，避免模糊修改或误改多个相似代码片段。
+    Agent 必须提供自己已读取过的修改前原始连续代码行作为 search_lines；所有编辑块统一基于修改前原始文件快照定位（可选传 start_line 辅助局部优先检索与多处重复代码块消歧，无需计算其他编辑块引起的行号偏移），工具在每个编辑块唯一定位且区间互不重叠时一次性合成写回。
     """
 
     model_config = ConfigDict(extra="forbid")
 
     feature_desc: str = Field(min_length=1, description="本次编辑服务的业务需求或修改目的；长度必须至少 1 个字符。")
-    search_lines: list[str] = Field(min_length=1, description="要精确匹配的原始连续文本行；列表长度必须至少 1 行，每个元素代表一行且不包含换行符。")
+    search_lines: list[str] = Field(min_length=1, description="要精确匹配的修改前原始连续文本行；列表长度必须至少 1 行，每个元素代表一行且不包含换行符。")
     replace_lines: list[str] = Field(default_factory=list, description="替换后的完整文本行；每个元素代表一行且不包含换行符。")
+    start_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="可选的修改前 1-based 大致起始行号（直接填写 file_read 或 text_search 看到的原始行号，无需计算前序 edit 引起的行号偏移）。仅用于局部优先检索与多处相同代码块的候选消歧，仍要求 search_lines 精确匹配，不会按行号盲目覆盖。",
+    )
 
 
 class FileModifyRequest(WriteProblemScopedToolRequest):
     """文本文件内容修改请求。
 
-    file_modify 只负责文本内容修改，不负责创建、删除、移动文件。修改方式固定为
-    连续行精确匹配替换，以保证 Agent 修改具有可审计、可回放和失败可解释的边界。
+    file_modify 只负责文本内容修改，不负责创建、删除、移动文件。所有 edits 统一基于修改前原始文件快照定位、校验区间互不重叠后一次性合成并原子写回，以保证 Agent 修改具有可审计、可回放和失败可解释的边界。同一文件的多处修改请聚合在单次 file_modify 调用中。
     """
 
     project_root: str = Field(min_length=1, description="项目工作区根目录，所有写入目标必须位于该目录内。")
     file_path: str = Field(min_length=1, description="要修改的文本文件路径；可以是绝对路径，也可以是相对 project_root 的路径。")
-    edits: list[FileModifyEdit] = Field(min_length=1, description="按顺序应用的连续行替换编辑列表；列表长度必须至少 1 个编辑块。")
+    edits: list[FileModifyEdit] = Field(min_length=1, description="针对同一份修改前原始文件快照统一按原始行号定位、互不重叠并一次性合成应用的连续行替换编辑列表；列表长度必须至少 1 个编辑块。同一文件的多处修改请聚合在一次调用中，无需手工计算其他编辑块增删行数引起的行号偏移。")
     expected_content_sha256: str | None = Field(default=None, description="可选的修改前文件内容 SHA256，用于防止覆盖并行修改；空白字符串按未提供处理，非法格式会失败。")
     encoding: str | None = Field(default=None, description="可选的文件编码；为空时自动尝试常见文本编码。")
     dry_run: bool = Field(default=False, description="为 true 时只校验并计算是否可修改，不实际写入文件。")
@@ -394,13 +398,100 @@ def _render_text(lines: list[str], newline_sequence: str, *, final_newline: bool
     return text
 
 
-def _find_block_matches(lines: list[str], search_lines: list[str]) -> list[int]:
-    """查找连续行块在当前文件内容中的所有起始行下标。"""
+_START_LINE_HINT_WINDOW = 40
+_DIAGNOSTIC_CONTEXT_PADDING = 2
+_HINT_WINDOW_PADDING = 8
+_MAX_DIAGNOSTIC_LINE_CHARS = 300
+_MAX_CLOSEST_CANDIDATES = 3
+
+
+def _clip_diagnostic_line(line: str) -> str:
+    if len(line) <= _MAX_DIAGNOSTIC_LINE_CHARS:
+        return line
+    return line[:_MAX_DIAGNOSTIC_LINE_CHARS] + "..."
+
+
+def _slice_context_window(lines: list[str], start_index: int, end_index: int) -> dict[str, Any]:
+    total = len(lines)
+    if total == 0:
+        return {"start_line": 1, "end_line": 0, "lines": []}
+    clamped_start = max(0, min(start_index, total - 1))
+    clamped_end = max(clamped_start + 1, min(end_index, total))
+    return {
+        "start_line": clamped_start + 1,
+        "end_line": clamped_end,
+        "lines": [_clip_diagnostic_line(line) for line in lines[clamped_start:clamped_end]],
+    }
+
+
+def _find_block_matches(lines: list[str], search_lines: list[str], *, start_index: int = 0, end_index: int | None = None) -> list[int]:
+    """查找连续行块在指定 0-based 行区间 [start_index, end_index) 内的所有起始行下标。"""
 
     search_size = len(search_lines)
     if search_size > len(lines):
         return []
-    return [index for index in range(0, len(lines) - search_size + 1) if lines[index : index + search_size] == search_lines]
+    upper_limit = len(lines) if end_index is None else min(len(lines), end_index)
+    first_start = max(0, start_index)
+    last_start = upper_limit - search_size
+    if last_start < first_start:
+        return []
+    return [index for index in range(first_start, last_start + 1) if lines[index : index + search_size] == search_lines]
+
+
+def _resolve_edit_match(lines: list[str], edit: FileModifyEdit) -> list[int]:
+    """基于修改前原始文件快照定位单个编辑块；start_line 优先局部检索并在重复代码块间消歧。"""
+    search_size = len(edit.search_lines)
+    if edit.start_line is not None:
+        hint_index = max(0, edit.start_line - 1)
+        window_start = max(0, hint_index - _START_LINE_HINT_WINDOW)
+        window_end = min(len(lines), hint_index + search_size + _START_LINE_HINT_WINDOW)
+        local_matches = _find_block_matches(lines, edit.search_lines, start_index=window_start, end_index=window_end)
+        if len(local_matches) == 1:
+            return local_matches
+        if len(local_matches) > 1 and hint_index in local_matches:
+            return [hint_index]
+        if len(local_matches) > 1:
+            return local_matches
+    return _find_block_matches(lines, edit.search_lines)
+
+
+def _find_closest_candidates(lines: list[str], search_lines: list[str]) -> list[dict[str, Any]]:
+    """当未找到精确匹配时，定位最多 3 个最相似的连续行区间供 Agent 直接修正。"""
+    total = len(lines)
+    search_size = len(search_lines)
+    if total == 0 or search_size == 0:
+        return []
+    window_size = min(total, search_size)
+    target_first = search_lines[0].strip()
+    target_text = "\n".join(search_lines)
+    anchor_indices = [index for index, line in enumerate(lines) if target_first and target_first in line]
+    if not anchor_indices:
+        step = max(1, window_size // 2)
+        anchor_indices = list(range(0, max(1, total - window_size + 1), step))[:80]
+    scored: list[tuple[float, int]] = []
+    seen_starts: set[int] = set()
+    for anchor in anchor_indices[:80]:
+        start = max(0, min(anchor, total - window_size))
+        if start in seen_starts:
+            continue
+        seen_starts.add(start)
+        candidate_text = "\n".join(lines[start : start + window_size])
+        ratio = difflib.SequenceMatcher(None, target_text, candidate_text).ratio()
+        if ratio >= 0.35:
+            scored.append((ratio, start))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    results: list[dict[str, Any]] = []
+    for ratio, start in scored[:_MAX_CLOSEST_CANDIDATES]:
+        context = _slice_context_window(lines, start - _DIAGNOSTIC_CONTEXT_PADDING, start + window_size + _DIAGNOSTIC_CONTEXT_PADDING)
+        results.append(
+            {
+                "start_line": start + 1,
+                "end_line": start + window_size,
+                "similarity": round(ratio, 3),
+                "context": context,
+            }
+        )
+    return results
 
 
 def _write_text_atomically(path: Path, text: str, encoding: str) -> None:
@@ -429,7 +520,7 @@ def _write_text_atomically(path: Path, text: str, encoding: str) -> None:
 
 @tool(
     name="file_modify",
-    description="在项目工作区内通过连续行精确匹配修改文本文件内容；适用于 Agent 小粒度、安全、可审计地修改源码或配置文件。",
+    description="在项目工作区内通过连续行精确匹配修改文本文件内容；所有 edits 统一基于修改前原始文件快照定位（可选传 start_line 辅助局部优先检索与多处重复代码块消歧，无需计算前序编辑引起的行号偏移），校验区间互不重叠后一次性原子写回。同一文件的多处修改请聚合在单次调用中。",
     group="file",
     category="business",
     execution_mode="blocking",
@@ -437,7 +528,7 @@ def _write_text_atomically(path: Path, text: str, encoding: str) -> None:
     blocking_operation="tool.file.modify",
 )
 def file_modify(request: FileModifyRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
-    """基于 search_lines/replace_lines 对文本文件执行受控修改。"""
+    """基于修改前原始文件快照对一个或多个连续行块执行统一行号定位、不重叠校验与原子替换。"""
 
     output_base = {"project_root": request.project_root, "file_path": request.file_path, "dry_run": request.dry_run}
     path_lease = None
@@ -456,34 +547,102 @@ def file_modify(request: FileModifyRequest, ctx: ToolRuntimeContext) -> BaseTool
         if newline_info["newline"] == "MIXED":
             raise FileEditBusinessError("MixedNewlineUnsupported", f"文件存在混合换行符，拒绝自动修改以避免格式扩大化变更: {target.path}", output={"newline_counts": newline_info["newline_counts"]})
 
-        current_lines = old_text.splitlines()
-        applied_edits: list[dict[str, Any]] = []
-        for edit in request.edits:
-            matches = _find_block_matches(current_lines, edit.search_lines)
+        original_lines = old_text.splitlines()
+        total_lines = len(original_lines)
+        resolved_spans: list[tuple[int, int, int, FileModifyEdit]] = []
+        for edit_index, edit in enumerate(request.edits):
+            matches = _resolve_edit_match(original_lines, edit)
             if not matches:
+                failure_output: dict[str, Any] = {
+                    "edit_index": edit_index,
+                    "feature_desc": edit.feature_desc,
+                    "search_line_count": len(edit.search_lines),
+                    "start_line": edit.start_line,
+                    "current_content_sha256": old_sha256,
+                    "total_lines": total_lines,
+                    "closest_candidates": _find_closest_candidates(original_lines, edit.search_lines),
+                }
+                if edit.start_line is not None and total_lines > 0:
+                    hint_idx = max(0, min(edit.start_line - 1, total_lines - 1))
+                    failure_output["hint_window"] = _slice_context_window(original_lines, hint_idx - _HINT_WINDOW_PADDING, hint_idx + len(edit.search_lines) + _HINT_WINDOW_PADDING)
                 raise FileEditBusinessError(
                     "SearchBlockNotFound",
                     f"未找到要替换的连续行块: {edit.feature_desc}",
-                    output={"feature_desc": edit.feature_desc, "search_line_count": len(edit.search_lines)},
+                    output=failure_output,
                 )
             if len(matches) > 1:
+                candidate_contexts = [
+                    {
+                        "start_line": match_index + 1,
+                        "end_line": match_index + len(edit.search_lines),
+                        "context": _slice_context_window(original_lines, match_index - _DIAGNOSTIC_CONTEXT_PADDING, match_index + len(edit.search_lines) + _DIAGNOSTIC_CONTEXT_PADDING),
+                    }
+                    for match_index in matches[:10]
+                ]
                 raise FileEditBusinessError(
                     "SearchBlockNotUnique",
-                    f"要替换的连续行块匹配到多处，请提供更长上下文: {edit.feature_desc}",
-                    output={"feature_desc": edit.feature_desc, "matched_start_lines": [index + 1 for index in matches[:20]], "match_count": len(matches)},
+                    f"要替换的连续行块匹配到多处，请提供 start_line（修改前起始行号）或更长上下文: {edit.feature_desc}",
+                    output={
+                        "edit_index": edit_index,
+                        "feature_desc": edit.feature_desc,
+                        "start_line": edit.start_line,
+                        "matched_start_lines": [index + 1 for index in matches[:20]],
+                        "match_count": len(matches),
+                        "current_content_sha256": old_sha256,
+                        "total_lines": total_lines,
+                        "candidate_contexts": candidate_contexts,
+                    },
                 )
             start_index = matches[0]
             end_index = start_index + len(edit.search_lines)
-            current_lines = current_lines[:start_index] + edit.replace_lines + current_lines[end_index:]
-            applied_edits.append(
-                {
-                    "feature_desc": edit.feature_desc,
-                    "start_line": start_index + 1,
-                    "end_line": end_index,
-                    "deleted_lines": len(edit.search_lines),
-                    "inserted_lines": len(edit.replace_lines),
-                }
-            )
+            resolved_spans.append((start_index, end_index, edit_index, edit))
+
+        ordered_spans = sorted(resolved_spans, key=lambda item: (item[0], item[1], item[2]))
+        for prev_item, next_item in zip(ordered_spans, ordered_spans[1:]):
+            prev_start, prev_end, prev_idx, prev_edit = prev_item
+            next_start, next_end, next_idx, next_edit = next_item
+            if next_start < prev_end:
+                raise FileEditBusinessError(
+                    "OverlappingEditBlocks",
+                    f"同一文件的多个编辑块在原始文件行区间上存在重叠: {prev_edit.feature_desc} 与 {next_edit.feature_desc}",
+                    output={
+                        "current_content_sha256": old_sha256,
+                        "total_lines": total_lines,
+                        "overlapping_edits": [
+                            {
+                                "edit_index": prev_idx,
+                                "feature_desc": prev_edit.feature_desc,
+                                "start_line": prev_start + 1,
+                                "end_line": prev_end,
+                            },
+                            {
+                                "edit_index": next_idx,
+                                "feature_desc": next_edit.feature_desc,
+                                "start_line": next_start + 1,
+                                "end_line": next_end,
+                            },
+                        ],
+                    },
+                )
+
+        merged_lines: list[str] = []
+        cursor = 0
+        for start_index, end_index, _edit_index, edit in ordered_spans:
+            merged_lines.extend(original_lines[cursor:start_index])
+            merged_lines.extend(edit.replace_lines)
+            cursor = end_index
+        merged_lines.extend(original_lines[cursor:])
+        current_lines = merged_lines
+        applied_edits: list[dict[str, Any]] = [
+            {
+                "feature_desc": edit.feature_desc,
+                "start_line": start_index + 1,
+                "end_line": end_index,
+                "deleted_lines": len(edit.search_lines),
+                "inserted_lines": len(edit.replace_lines),
+            }
+            for start_index, end_index, _edit_index, edit in resolved_spans
+        ]
 
         new_text = _render_text(current_lines, newline_info["newline_sequence"], final_newline=newline_info["has_final_newline"])
         new_sha256 = _sha256_bytes(new_text.encode(used_encoding))

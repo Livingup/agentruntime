@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -101,6 +102,8 @@ class TerminalOutputReadResult:
     end_chunk_index: int | None
     next_chunk_index: int | None
     has_more: bool
+    awaiting_input_suspect: bool = False
+    active_line_tail: str = ""
 
 
 class TerminalRuntimeScopeResolver:
@@ -509,8 +512,9 @@ class TerminalService:
         effective_limit_chars = min(max(limit_chars, 1000), self._max_output_chars_per_read)
         if mode == "search" and not query:
             raise ValueError("search 模式必须提供 query。")
+        read_wait_rounds = 0
         if effective_wait_timeout_ms > 0 and command_id is not None:
-            await self._wait_for_read(
+            read_wait_rounds = await self._wait_for_read(
                 terminal_id=terminal_id,
                 command_id=command_id,
                 mode=mode,
@@ -596,6 +600,8 @@ class TerminalService:
                 text=tail_text,
                 limit_chars=effective_limit_chars,
                 has_more=rendered.line_count > tail_lines,
+                active_line_tail="".join(chunk.chunk for chunk in terminal_chunks[-3:]) if terminal_chunks else "",
+                read_wait_rounds=read_wait_rounds,
             )
             logger.info(
                 "读取终端输出完成: terminal_id=%s, command_id=%s, mode=%s, chunks_returned=%s, text_chars=%s, truncated=%s, has_more=%s, status=%s, 耗时=%sms",
@@ -1684,16 +1690,17 @@ class TerminalService:
     ) -> None:
         deadline = time.perf_counter() + (wait_timeout_ms / 1000)
         seen_output_version = self._command_output_versions.get(command_id, 0)
+        wait_rounds = 0
         while True:
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
-                return
+                return wait_rounds
             finish_event = self._command_finish_events.get(command_id)
             if finish_event is not None and finish_event.is_set():
-                return
+                return wait_rounds
             command = await self._repo_get_command(command_id)
             if command is not None and command.status in TERMINAL_COMMAND_FINISHED_STATUSES:
-                return
+                return wait_rounds
             if mode == "since" and after_chunk_index is not None:
                 chunks = await self._read_output_repo_list(
                     terminal_id=terminal_id,
@@ -1704,7 +1711,7 @@ class TerminalService:
                     operation="terminal.read_output.wait_since_probe",
                 )
                 if chunks:
-                    return
+                    return wait_rounds
                 current_version = self._command_output_versions.get(command_id, 0)
                 if current_version > seen_output_version:
                     # Output was signaled between snapshot and version check; re-probe DB.
@@ -1735,18 +1742,32 @@ class TerminalService:
                         except Exception:
                             pass
                 if not done:
-                    return
+                    return wait_rounds
                 if wait_output in done:
                     seen_output_version = self._command_output_versions.get(command_id, seen_output_version)
                 continue
             finish_event = self._command_finish_events.setdefault(command_id, asyncio.Event())
             if finish_event.is_set():
-                return
+                return wait_rounds
+            sleep_seconds = min(remaining, 0.3) if mode in ("tail", "page", "search") else remaining
             try:
-                await asyncio.wait_for(finish_event.wait(), timeout=remaining)
+                await asyncio.wait_for(finish_event.wait(), timeout=sleep_seconds)
+                return wait_rounds
             except asyncio.TimeoutError:
-                return
-            return
+                if mode in ("tail", "page", "search"):
+                    recent_chunks = await self._read_output_repo_list(
+                        terminal_id=terminal_id,
+                        command_id=command_id,
+                        limit=3,
+                        mode=mode,
+                        operation="terminal.read_output.wait_prompt_probe",
+                    )
+                    recent_text = "".join(chunk.chunk for chunk in recent_chunks)
+                    if _detect_awaiting_input_suspect(recent_text, read_wait_rounds=wait_rounds):
+                        return wait_rounds
+                    wait_rounds += 1
+                else:
+                    return wait_rounds
 
     def _register_command_wait_state(self, terminal_id: str, command_id: str) -> None:
         self._command_finish_events[command_id] = asyncio.Event()
@@ -1847,6 +1868,33 @@ class TerminalService:
         return str(path)
 
 
+def _active_line_tail(text: str, *, max_chars: int = 300) -> str:
+    """取最近一次换行/回车后的当前行尾部（有界长度），仅用于观察疑似交互提示。"""
+    if not text:
+        return ""
+    newline_pos = max(text.rfind("\n"), text.rfind("\r"))
+    tail = text[newline_pos + 1:] if newline_pos >= 0 else text
+    tail = tail.replace("\r", "").replace("\n", "").strip()
+    return tail[-max_chars:]
+
+
+def _detect_awaiting_input_suspect(text: str, *, read_wait_rounds: int = 1) -> bool:
+    """基于活动行尾部与短暂静默阈值识别疑似交互提示；仅为只读辅助观察，绝不修改命令状态。"""
+    if read_wait_rounds <= 0:
+        return False
+    tail = _active_line_tail(text)
+    if not tail:
+        return False
+    lowered = tail.lower()
+    if re.search(r"(?:\[|\()?\s*(?:y/n|n/y|yes/no)(?:\s*[\]\)])?\s*[:?]?\s*$", lowered):
+        return True
+    if re.search(r"(?:password|passphrase|continue|press enter|overwrite|confirm|are you sure|输入密码|是否继续|请确认|确认覆盖)[^\n\r]{0,80}[:：?？]\s*$", lowered):
+        return True
+    if re.search(r"[:?？：]\s*$", tail) and len(tail) <= 200:
+        return True
+    return False
+
+
 def _is_definite_unwritten_command_error(exc: BaseException) -> bool:
     """True only when command text is known not to have reached the PTY."""
     return isinstance(exc, BlockingPoolOverloadedError)
@@ -1862,11 +1910,16 @@ def _build_read_result(
     text: str,
     limit_chars: int,
     has_more: bool,
+    active_line_tail: str | None = None,
+    read_wait_rounds: int = 0,
 ) -> TerminalOutputReadResult:
     truncated = len(text) > limit_chars
     actual_text = text[-limit_chars:] if truncated else text
     start_index = chunks[0].chunk_index if chunks else None
     end_index = chunks[-1].chunk_index if chunks else None
+    active_tail = _active_line_tail(active_line_tail) if active_line_tail is not None else _active_line_tail(actual_text)
+    is_running = command is None or command.status not in TERMINAL_COMMAND_FINISHED_STATUSES
+    awaiting_suspect = is_running and _detect_awaiting_input_suspect(active_tail, read_wait_rounds=read_wait_rounds)
     return TerminalOutputReadResult(
         terminal_id=terminal_id,
         command_id=command_id,
@@ -1882,6 +1935,8 @@ def _build_read_result(
         end_chunk_index=end_index,
         next_chunk_index=(end_index + 1) if end_index is not None else None,
         has_more=has_more or truncated,
+        awaiting_input_suspect=awaiting_suspect,
+        active_line_tail=active_tail,
     )
 
 
