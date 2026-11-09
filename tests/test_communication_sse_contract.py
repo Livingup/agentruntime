@@ -586,3 +586,37 @@ def test_global_ring_maintenance_thread_drains_remaining_backlog() -> None:
             hub.close()
 
     asyncio.run(run_case())
+
+
+def test_adapter_sse_closes_cleanly_on_subscriber_overflow_and_subscription_end() -> None:
+    from agent_runtime.communication.communication_errors import CommunicationSubscriberOverflowError
+
+    class _FiniteOrOverflowSubscription(_Subscription):
+        def __init__(self, *, overflow_after_first: bool) -> None:
+            super().__init__()
+            self.overflow_after_first = overflow_after_first
+            self.calls = 0
+
+        async def __anext__(self) -> CommunicationMessage:
+            self.calls += 1
+            if self.calls == 1:
+                return _message(1)
+            if self.overflow_after_first:
+                raise CommunicationSubscriberOverflowError(stream_id="stream-1")
+            raise StopAsyncIteration
+
+    async def run_case(overflow_after_first: bool) -> None:
+        subscription = _FiniteOrOverflowSubscription(overflow_after_first=overflow_after_first)
+        gateway = _Gateway(subscription)
+        router = create_communication_router(gateway)
+        route = next(route for route in router.routes if getattr(route, "path", None) == "/streams/{stream_id}/events")
+        before_active_sse = adapter.runtime_network_monitor.snapshot()["active_sse_connections"]
+        response = await route.endpoint("stream-1", _Request(), after_seq=0)
+        chunks = [chunk async for chunk in response.body_iterator]
+        assert len(chunks) == 1
+        assert chunks[0].startswith("id: 1\nevent: communication.message\n")
+        assert subscription.closed is True
+        assert adapter.runtime_network_monitor.snapshot()["active_sse_connections"] == before_active_sse
+
+    asyncio.run(run_case(True))
+    asyncio.run(run_case(False))

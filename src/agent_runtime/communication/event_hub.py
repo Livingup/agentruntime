@@ -13,7 +13,10 @@ from itertools import islice
 from typing import Any, AsyncIterator, Iterator
 from uuid import uuid4
 
-from agent_runtime.communication.communication_errors import CommunicationGapUnrecoverableError
+from agent_runtime.communication.communication_errors import (
+    CommunicationGapUnrecoverableError,
+    CommunicationSubscriberOverflowError,
+)
 from agent_runtime.communication.communication_message import CommunicationMessage
 from agent_runtime.infrastructure.asyncio_diagnostics import PercentileRing
 from agent_runtime.runtime_network_monitor import runtime_network_monitor
@@ -356,7 +359,7 @@ class InMemoryCommunicationEventHub:
             while True:
                 message = await queue.get()
                 if message is None:
-                    raise RuntimeError("通信事件订阅队列已满，请重新连接以恢复实时事件。")
+                    raise CommunicationSubscriberOverflowError(stream_id=stream_id)
                 if message.published_mono is not None and message.seq > 0:
                     self.record_yield_latency(stream_id, (time.perf_counter() - message.published_mono) * 1000.0)
                 yield message

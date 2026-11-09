@@ -629,8 +629,9 @@ class CommunicationService:
                 cursor = message.seq
                 yield message
         finally:
-            next_live_message.cancel()
-            with suppress(asyncio.CancelledError):
+            if not next_live_message.done():
+                next_live_message.cancel()
+            with suppress(BaseException):
                 await next_live_message
             await subscription.aclose()
 

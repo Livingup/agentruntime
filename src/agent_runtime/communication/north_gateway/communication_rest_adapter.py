@@ -14,7 +14,10 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from agent_runtime.communication.communication_errors import CommunicationGapUnrecoverableError
+from agent_runtime.communication.communication_errors import (
+    CommunicationGapUnrecoverableError,
+    CommunicationSubscriberOverflowError,
+)
 from agent_runtime.communication.communication_message import CommunicationMessage
 from agent_runtime.communication.north_gateway.communication_contracts import (
     CommunicationGateway,
@@ -249,7 +252,14 @@ def create_communication_router(
                             yield _format_sse_auth_invalid(stream_id=stream_id, code=code, detail=detail)
                             return
                     if done:
-                        message = next_message.result()
+                        try:
+                            message = next_message.result()
+                        except StopAsyncIteration:
+                            close_reason = "subscription_ended"
+                            return
+                        except CommunicationSubscriberOverflowError:
+                            close_reason = "subscriber_overflow"
+                            return
                         if message.seq <= 0:
                             yield _format_sse_ephemeral(
                                 event_type=message.type,
@@ -300,8 +310,9 @@ def create_communication_router(
                 })
                 raise
             finally:
-                next_message.cancel()
-                with suppress(asyncio.CancelledError):
+                if not next_message.done():
+                    next_message.cancel()
+                with suppress(BaseException):
                     await next_message
                 await subscription.aclose()
                 active_after = runtime_network_monitor.end_sse_connection()
