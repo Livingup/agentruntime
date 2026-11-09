@@ -1,5 +1,6 @@
 import asyncio
 import json
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -451,5 +452,105 @@ def test_sqlite_owner_gate_rejects_before_durable_append(tmp_path) -> None:
             assert accepted.seq == 1
         finally:
             repository.close()
+
+    asyncio.run(run_case())
+
+
+def test_memory_ring_replays_interleaved_main_and_term_in_scene_seq_order() -> None:
+    async def run_case() -> None:
+        hub = InMemoryCommunicationEventHub(enable_idle_reclaimer=False)
+        try:
+            for seq, event_type in ((1, "unit.event"), (2, "terminal.output.delta"), (3, "unit.event"), (4, "terminal.output.delta")):
+                await hub.publish(replace(_message(seq), type=event_type))
+
+            assert [message.seq for message in hub.list_messages("stream-1", after_seq=0)] == [1, 2, 3, 4]
+            assert [message.seq for message in hub.list_messages("stream-1", after_seq=2)] == [3, 4]
+            assert [message.seq for message in hub.list_latest_messages("stream-1", limit=2)] == [3, 4]
+        finally:
+            hub.close()
+
+    asyncio.run(run_case())
+
+
+def test_memory_ring_evicts_oldest_term_before_main_without_reordering() -> None:
+    async def run_case() -> None:
+        hub = InMemoryCommunicationEventHub(
+            memory_ring_max_events=4,
+            memory_ring_main_min_events=2,
+            memory_ring_terminal_max_events=2,
+            enable_idle_reclaimer=False,
+        )
+        try:
+            for seq, event_type in ((1, "unit.event"), (2, "terminal.output.delta"), (3, "unit.event"), (4, "terminal.output.delta"), (5, "terminal.output.delta")):
+                await hub.publish(replace(_message(seq), type=event_type))
+            assert [message.seq for message in hub.list_messages("stream-1")] == [1, 3, 4, 5]
+
+            await hub.publish(replace(_message(6), type="terminal.output.delta"))
+            assert [message.seq for message in hub.list_messages("stream-1")] == [1, 3, 5, 6]
+
+            await hub.publish(replace(_message(7), type="unit.event"))
+            assert [message.seq for message in hub.list_messages("stream-1")] == [1, 3, 6, 7]
+            diagnostics = hub.get_stream_diagnostics("stream-1")
+            assert diagnostics["ring_main_count"] == 3
+            assert diagnostics["ring_term_count"] == 1
+        finally:
+            hub.close()
+
+    asyncio.run(run_case())
+
+
+def test_global_ring_eviction_is_bounded_and_resumable() -> None:
+    async def run_case() -> None:
+        hub = InMemoryCommunicationEventHub(
+            global_memory_ring_max_bytes=1024 * 1024 * 1024,
+            enable_idle_reclaimer=False,
+        )
+        removed = 0
+        try:
+            for seq in range(1, 201):
+                await hub.publish(_message(seq))
+
+            # 人为形成需要超过 64 次淘汰的全局积压，验证 publish 不再执行 giant loop。
+            hub._global_memory_ring_max_bytes = 1
+            original_remove = hub._remove_message_locked
+
+            def counted_remove(state, message) -> None:
+                nonlocal removed
+                removed += 1
+                original_remove(state, message)
+
+            hub._remove_message_locked = counted_remove  # type: ignore[method-assign]
+            await hub.publish(_message(201, stream_id="stream-new"))
+            assert removed == 64
+            assert hub._global_bytes > 1
+            assert hub._reclaimer_wake.is_set() is True
+
+            assert hub._evict_global(max_steps=1000) is False
+            assert hub._global_bytes <= 1
+        finally:
+            hub.close()
+
+    asyncio.run(run_case())
+
+
+def test_global_ring_maintenance_thread_drains_remaining_backlog() -> None:
+    async def run_case() -> None:
+        hub = InMemoryCommunicationEventHub(
+            global_memory_ring_max_bytes=1024 * 1024 * 1024,
+            enable_idle_reclaimer=True,
+        )
+        try:
+            for seq in range(1, 201):
+                await hub.publish(_message(seq))
+            hub._global_memory_ring_max_bytes = 1
+            await hub.publish(_message(201, stream_id="stream-new"))
+
+            for _ in range(100):
+                if hub._global_bytes <= 1:
+                    break
+                await asyncio.sleep(0.01)
+            assert hub._global_bytes <= 1
+        finally:
+            hub.close()
 
     asyncio.run(run_case())

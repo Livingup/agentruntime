@@ -101,6 +101,9 @@ class TerminalGatewayImpl:
         terminals = await self._service.delete_task_terminals(task_id)
         return [_terminal_to_info(terminal) for terminal in terminals]
 
+    def output_persistence_snapshot(self) -> dict[str, Any]:
+        return self._service.output_persistence_snapshot()
+
     async def shutdown(self) -> None:
         await self._service.shutdown()
 

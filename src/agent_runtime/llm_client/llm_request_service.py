@@ -7,6 +7,7 @@ import copy
 import json
 import logging
 import os
+import random
 import re
 import time
 import uuid
@@ -59,6 +60,12 @@ from agent_runtime.llm_client.llm_request_models import (
 )
 from agent_runtime.llm_client.llm_runtime_event_publish_queue import LlmRuntimeEventPublishQueue
 from agent_runtime.llm_client.llm_stream_events import LlmSemanticStreamParser
+from agent_runtime.llm_client.provider_admission import (
+    ProviderAdmissionController,
+    ProviderAdmissionOverloadedError,
+    ProviderAdmissionScope,
+    parse_retry_after_seconds,
+)
 from agent_runtime.llm_http_trace.models import LlmHttpTraceContext
 from agent_runtime.llm_http_trace.service import LlmHttpTraceService
 
@@ -124,6 +131,7 @@ class LlmRequestService:
         http_trace_service: LlmHttpTraceService | None = None,
         definition_resolver: Any = None,
         media_ingestion: Any = None,
+        provider_admission: ProviderAdmissionController | None = None,
     ) -> None:
         # 具体 API 协议客户端表。key 是 api_format，如 openai_responses。
         self._protocol_clients = {client.api_format: client for client in protocol_clients}
@@ -137,6 +145,40 @@ class LlmRequestService:
         self._http_trace_service = http_trace_service
         self._definition_resolver = definition_resolver
         self._media_ingestion = media_ingestion
+        self._provider_admission = provider_admission or ProviderAdmissionController.from_environment()
+
+    async def _call_with_provider_admission(
+        self,
+        *,
+        scope: ProviderAdmissionScope,
+        call_factory: Callable[[], Awaitable[Any]],
+        request: LlmPromptRequest | None = None,
+    ) -> Any:
+        cancellation_checker = request.cancellation_checker if request is not None else None
+        try:
+            lease = await self._provider_admission.acquire(
+                scope,
+                deadline_at_epoch=(
+                    time.time() + _resolve_default_llm_request_attempt_timeout_seconds()
+                    if request is not None
+                    else None
+                ),
+                cancellation_checker=cancellation_checker,
+            )
+        except asyncio.CancelledError:
+            if cancellation_checker is not None and cancellation_checker():
+                raise LlmRequestCancelled("LLM request cancelled.") from None
+            raise
+        try:
+            return await call_factory()
+        except Exception as exc:
+            retry_after_seconds = _extract_retry_after_seconds(exc)
+            if retry_after_seconds is not None:
+                await self._provider_admission.report_retry_after(scope, retry_after_seconds)
+            raise
+        finally:
+            # lease 只覆盖真实上游流式请求；响应归一化和消息采纳不占在途名额。
+            await asyncio.shield(lease.release())
 
     def set_definition_resolver(self, resolver) -> None:
         self._definition_resolver = resolver
@@ -201,7 +243,10 @@ class LlmRequestService:
         }
         if owns_credentials_and_retries:
             client_request_kwargs["conversation_id"] = conversation_id
-        return await client.request(**client_request_kwargs)
+        return await self._call_with_provider_admission(
+            scope=_provider_admission_scope(resolved, key_index=0, owns_credentials_and_retries=owns_credentials_and_retries),
+            call_factory=lambda: client.request(**client_request_kwargs),
+        )
 
     async def send_prompt(self, request: LlmPromptRequest) -> LlmPromptResponse:
         """发送请求并返回未采纳响应；调用方负责显式追加和保存。"""
@@ -454,9 +499,17 @@ class LlmRequestService:
                     }
                     if owns_credentials_and_retries:
                         client_request_kwargs["conversation_id"] = request.conversation.id
-                    raw_response = await _await_client_request(
-                        client.request(**client_request_kwargs),
-                        request,
+                    raw_response = await self._call_with_provider_admission(
+                        scope=_provider_admission_scope(
+                            resolved,
+                            key_index=key_index,
+                            owns_credentials_and_retries=owns_credentials_and_retries,
+                        ),
+                        call_factory=lambda: _await_client_request(
+                            client.request(**client_request_kwargs),
+                            request,
+                        ),
+                        request=request,
                     )
                     if request.cancellation_checker is not None and request.cancellation_checker():
                         raise LlmRequestCancelled("LLM request cancelled.")
@@ -1062,12 +1115,27 @@ def _should_retry(exc: Exception, retryable_status_codes: tuple[int, ...]) -> bo
     状态码不在列表内时不重试（如 400/401/403 直接换候选）；
     无状态码的连接/超时/响应异常仍按异常类型判定为可重试。
     """
+    if isinstance(exc, ProviderAdmissionOverloadedError):
+        return False
     if not _is_llm_service_call_failure(exc):
         return False
     status_code = _extract_http_status_code(exc)
     if status_code is None:
         return True
     return status_code in tuple(retryable_status_codes or ())
+
+
+def _extract_retry_after_seconds(exc: Exception) -> float | None:
+    value = getattr(exc, "retry_after_seconds", None)
+    if isinstance(value, (int, float)) and value >= 0:
+        return float(value)
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        headers = getattr(exc, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        return parse_retry_after_seconds(headers.get("retry-after"))
+    return None
 
 
 def _extract_http_status_code(exc: Exception) -> int | None:
@@ -1085,7 +1153,15 @@ def _extract_http_status_code(exc: Exception) -> int | None:
 def _is_llm_service_call_failure(exc: Exception) -> bool:
     return isinstance(
         exc,
-        (LlmHttpRequestError, LlmProviderResponseError, TimeoutError, ConnectionError, OSError, httpx.HTTPError),
+        (
+            LlmHttpRequestError,
+            LlmProviderResponseError,
+            ProviderAdmissionOverloadedError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+            httpx.HTTPError,
+        ),
     )
 
 
@@ -1171,12 +1247,23 @@ async def _await_client_request(
             unregister()
 
 
-def _retry_delay(initial: float, maximum: float, retry_index: int) -> float:
-    """计算指数退避等待秒数。"""
+def _retry_delay(initial: float, maximum: float, retry_index: int, *, jitter_ratio: float = 0.2) -> float:
+    """计算指数退避并加入向下抖动；jitter_ratio=0 可用于确定性测试。"""
     delay = initial * (2 ** retry_index)
     if maximum > 0:
-        return min(delay, maximum)
-    return delay
+        delay = min(delay, maximum)
+    if delay <= 0 or jitter_ratio <= 0:
+        return delay
+    ratio = min(1.0, jitter_ratio)
+    return delay * (1.0 - ratio + random.random() * ratio)
+
+
+def _provider_admission_scope(resolved: Any, *, key_index: int, owns_credentials_and_retries: bool) -> ProviderAdmissionScope:
+    return ProviderAdmissionScope(
+        provider_id=str(resolved.provider_id),
+        binding_id=str(resolved.binding_id),
+        key_slot="managed" if owns_credentials_and_retries else str(key_index),
+    )
 
 
 def _resolve_api_key(key: str) -> str:

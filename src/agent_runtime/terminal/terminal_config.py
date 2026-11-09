@@ -24,6 +24,9 @@ class TerminalConfig:
     # 进程内 TerminalOutputRing：按 terminal_id 保留最近 tail。
     output_ring_max_chunks: int = 1000
     output_ring_max_chars: int = 100_000
+    # 输出日志 SQLite pending 全局字节水位；None 表示不启用额外字节背压。
+    output_pending_high_water_bytes: int | None = None
+    output_pending_low_water_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.data_dir, str) or not self.data_dir.strip():
@@ -48,3 +51,13 @@ class TerminalConfig:
             raise ValueError("terminal.output_ring_max_chunks 不能小于 1。")
         if self.output_ring_max_chars < 1000:
             raise ValueError("terminal.output_ring_max_chars 不能小于 1000。")
+        if self.output_pending_high_water_bytes is not None and self.output_pending_high_water_bytes < 1:
+            raise ValueError("terminal.output_pending_high_water_bytes 必须大于 0 或为 None。")
+        if self.output_pending_low_water_bytes is not None and self.output_pending_low_water_bytes < 0:
+            raise ValueError("terminal.output_pending_low_water_bytes 不能为负数。")
+        if (
+            self.output_pending_high_water_bytes is not None
+            and self.output_pending_low_water_bytes is not None
+            and self.output_pending_low_water_bytes >= self.output_pending_high_water_bytes
+        ):
+            raise ValueError("terminal.output_pending_low_water_bytes 必须小于 high_water_bytes。")

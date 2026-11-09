@@ -12,6 +12,8 @@ from agent_runtime.infrastructure.asyncio_diagnostics import (
 from agent_runtime.terminal.terminal import TerminalInstance
 from agent_runtime.terminal.terminal_command import TerminalCommand
 from agent_runtime.terminal.terminal_output import TerminalOutputChunk
+from agent_runtime.terminal.terminal_errors import TerminalOutputPersistenceError
+from agent_runtime.terminal.infrastructure.sqlite_terminal_repository import SqliteTerminalRepository
 from agent_runtime.terminal.terminal_process import TerminalProcessStartRequest, TerminalSessionStartRequest
 from agent_runtime.terminal.terminal_service import (
     TerminalRuntimeScope,
@@ -64,6 +66,12 @@ class _FakeTerminalRepository:
         ]
         self.list_threads: list[str] = []
         self.search_threads: list[str] = []
+        self.persistence_snapshot = {
+            "pending_count": 0,
+            "pending_bytes": 0,
+            "pending_count_limit": 8192,
+            "consecutive_failures": 0,
+        }
 
     def reset_runtime_state(self) -> int:
         return 0
@@ -122,6 +130,9 @@ class _FakeTerminalRepository:
             )
         )
         return chunk_index
+
+    def output_persistence_snapshot(self) -> dict[str, object]:
+        return dict(self.persistence_snapshot)
 
     def next_output_chunk_index(self, terminal_id: str, command_id: str) -> int:
         return len(self.chunks)
@@ -285,3 +296,134 @@ def test_read_output_search_offload_diagnostics_do_not_log_query(caplog: pytest.
     assert all(thread_name.startswith("test-terminal-search") for thread_name in repo.search_threads)
     assert "query_length=18" in caplog.text
     assert "super-secret-query" not in caplog.text
+
+
+def test_output_byte_backpressure_waits_for_low_water_then_appends() -> None:
+    repo = _FakeTerminalRepository()
+    repo.persistence_snapshot.update({"pending_count": 1, "pending_bytes": 120})
+    service = TerminalService(
+        repository=repo,
+        process_manager=_UnusedProcessManager(),
+        scope_resolver=TerminalRuntimeScopeResolver(),
+        output_coalesce_interval_ms=0,
+        output_pending_high_water_bytes=100,
+        output_pending_low_water_bytes=40,
+    )
+
+    async def run_case() -> None:
+        output_task = asyncio.create_task(service._handle_output(_scope(), "term-1", "cmd-1", "stdout", "new-output"))
+        await asyncio.sleep(0.06)
+        assert not output_task.done()
+        waiting = service.output_persistence_snapshot()
+        assert waiting["backpressure_active"] is True
+        assert waiting["backpressure_waiters"] == 1
+        assert len(repo.chunks) == 3
+
+        repo.persistence_snapshot.update({"pending_count": 0, "pending_bytes": 30})
+        await asyncio.wait_for(output_task, timeout=1)
+        assert repo.chunks[-1].chunk == "new-output"
+        resumed = service.output_persistence_snapshot()
+        assert resumed["backpressure_active"] is False
+        assert resumed["backpressure_waiters"] == 0
+        assert resumed["backpressure_wait_count"] == 1
+
+    try:
+        asyncio.run(run_case())
+    finally:
+        shutdown_blocking_executors(wait=True, cancel_futures=True)
+
+
+def test_output_chunk_hard_cap_backpressures_without_byte_threshold() -> None:
+    repo = _FakeTerminalRepository()
+    repo.persistence_snapshot.update({"pending_count": 8192, "pending_bytes": 1})
+    service = _service(repo)
+
+    async def run_case() -> None:
+        output_task = asyncio.create_task(service._handle_output(_scope(), "term-1", "cmd-1", "stdout", "after-cap"))
+        await asyncio.sleep(0.06)
+        assert not output_task.done()
+        repo.persistence_snapshot["pending_count"] = 8191
+        await asyncio.wait_for(output_task, timeout=1)
+        await service._flush_command_outputs("term-1", "cmd-1")
+        assert repo.chunks[-1].chunk == "after-cap"
+
+    try:
+        asyncio.run(run_case())
+    finally:
+        shutdown_blocking_executors(wait=True, cancel_futures=True)
+
+
+def test_output_backpressure_cancellation_releases_waiter() -> None:
+    repo = _FakeTerminalRepository()
+    repo.persistence_snapshot.update({"pending_count": 8192})
+    service = _service(repo)
+
+    async def run_case() -> None:
+        output_task = asyncio.create_task(service._handle_output(_scope(), "term-1", "cmd-1", "stdout", "cancelled"))
+        await asyncio.sleep(0.06)
+        output_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await output_task
+        snapshot = service.output_persistence_snapshot()
+        assert snapshot["backpressure_waiters"] == 0
+        assert snapshot["backpressure_active"] is False
+        assert len(repo.chunks) == 3
+
+    asyncio.run(run_case())
+
+
+def test_repository_write_failures_preserve_pending_and_command_truth(tmp_path, monkeypatch) -> None:
+    repo = SqliteTerminalRepository(lambda: str(tmp_path / "terminal-data"))
+    terminal = TerminalInstance(
+        terminal_id="term-1",
+        owner_type="task",
+        owner_id="task-1",
+        cwd="D:/workspace",
+        shell="powershell",
+    )
+    command = TerminalCommand(
+        command_id="cmd-1",
+        terminal_id="term-1",
+        command_line="echo hello",
+        actual_cwd="D:/workspace",
+        shell="powershell",
+    )
+    repo.save_terminal(terminal)
+    repo.save_command(command)
+    monkeypatch.setattr(repo, "_ensure_writer_locked", lambda: None)
+    repo.append_output_chunk_auto(
+        terminal_id="term-1",
+        command_id="cmd-1",
+        stream="stdout",
+        text="hello",
+        byte_offset=0,
+    )
+    real_connection = repo._connection()
+
+    class _AlwaysFailingConnection:
+        def __getattr__(self, name):
+            return getattr(real_connection, name)
+
+        def executemany(self, _sql, _rows):
+            raise RuntimeError("injected output disk failure")
+
+    repo._conn = _AlwaysFailingConnection()
+    for _ in range(3):
+        assert repo._flush_pending_batch() == 0
+    snapshot = repo.output_persistence_snapshot()
+    assert snapshot["pending_count"] == 1
+    assert snapshot["pending_bytes"] == 5
+    assert snapshot["consecutive_failures"] == 3
+    with pytest.raises(TerminalOutputPersistenceError):
+        repo.list_output_chunks("term-1", command_id="cmd-1")
+
+    completed = command.complete(exit_code=0, stdout_bytes=5, stderr_bytes=0)
+    repo.save_command(completed)
+    assert repo.get_command("cmd-1").status == "completed"
+    assert repo.output_persistence_snapshot()["pending_count"] == 1
+
+    repo._conn = real_connection
+    chunks = repo.list_output_chunks("term-1", command_id="cmd-1")
+    assert [chunk.chunk for chunk in chunks] == ["hello"]
+    assert repo.output_persistence_snapshot()["pending_count"] == 0
+    repo.close()

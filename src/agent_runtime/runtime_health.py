@@ -21,7 +21,19 @@ RUNTIME_CONCURRENCY_DEFAULT_TOP_LIMIT = 20
 RUNTIME_CONCURRENCY_DETAIL_MAX_LIMIT = 100
 RUNTIME_CONCURRENCY_RECENT_SECONDS = 300.0
 
-_BLOCKING_COUNTER_KEYS = ("submitted", "pending", "active", "completed", "failed", "cancelled", "rejected", "overloaded")
+_BLOCKING_COUNTER_KEYS = (
+    "submitted",
+    "pending",
+    "active",
+    "completed",
+    "failed",
+    "cancelled",
+    "rejected",
+    "overloaded",
+    "admission_timeouts",
+    "cancelled_waiters",
+)
+_BLOCKING_POOL_GAUGE_KEYS = ("waiting", "max_waiting")
 _PHYSICAL_EXECUTOR_TOTAL_KEYS = (
     "executor_work_queue_size",
     "executor_thread_count",
@@ -159,6 +171,8 @@ def runtime_concurrency_health_snapshot(
     network_snapshot: dict[str, Any] | None = None,
     runtime_task_summary: dict[str, Any] | None = None,
     blocking_scheduler_snapshot: dict[str, Any] | None = None,
+    provider_admission_snapshot: dict[str, Any] | None = None,
+    terminal_output_persistence_snapshot: dict[str, Any] | None = None,
     top_limit: int = RUNTIME_CONCURRENCY_DEFAULT_TOP_LIMIT,
     operation_limit: int = RUNTIME_CONCURRENCY_DEFAULT_TOP_LIMIT,
     include_blocking_operations: bool = False,
@@ -213,6 +227,8 @@ def runtime_concurrency_health_snapshot(
         "signals": signals,
         "event_loop": event_loop,
         "blocking_scheduler": blocking_scheduler,
+        "provider_admission": provider_admission_snapshot or {},
+        "terminal_output_persistence": terminal_output_persistence_snapshot or {},
         "runtime_tasks": runtime_tasks,
         "network": network,
         "limits": {
@@ -252,7 +268,10 @@ def _blocking_scheduler_concurrency_summary(
         _blocking_executor_summary(name, value) for name, value in executors.items() if isinstance(value, dict)
     ]
     physical_executor_items = _physical_executor_summaries(executors, top_limit=top_limit)
-    logical_totals = {key: sum(_int_value(item.get(key)) for item in pool_items) for key in _BLOCKING_COUNTER_KEYS}
+    logical_totals = {
+        key: sum(_int_value(item.get(key)) for item in pool_items)
+        for key in (*_BLOCKING_COUNTER_KEYS, *_BLOCKING_POOL_GAUGE_KEYS)
+    }
     physical_executor_totals = _physical_executor_totals(physical_executor_items)
     totals = {**logical_totals, **physical_executor_totals}
     operation_count = sum(
@@ -284,6 +303,7 @@ def _blocking_scheduler_concurrency_summary(
         "physical_executor_totals": physical_executor_totals,
         "top_active_pools": _top_nonzero(pool_items, key_names=("active", "pending", "submitted"), limit=top_limit),
         "top_pending_pools": _top_nonzero(pool_items, key_names=("pending", "active", "submitted"), limit=top_limit),
+        "top_waiting_pools": _top_nonzero(pool_items, key_names=("waiting", "pending", "submitted"), limit=top_limit),
         "top_failed_pools": _top_nonzero(pool_items, key_names=("failed", "cancelled", "submitted"), limit=top_limit),
         "top_queued_executors": _top_nonzero(
             physical_executor_items, key_names=("work_queue_size", "alive_thread_count", "thread_count"), limit=top_limit
@@ -314,9 +334,13 @@ def _blocking_pool_summary(pool_name: str, value: dict[str, Any]) -> dict[str, A
     return {
         "pool": _safe_label(pool_name),
         "max_pending": _optional_int_value(value.get("max_pending")),
+        "max_waiters": _optional_int_value(value.get("max_waiters")),
+        "wait_timeout_ms": _optional_int_value(value.get("wait_timeout_ms")),
+        "admission_wait_ms": _latency_summary(value.get("admission_wait_ms")),
         "queue_wait_ms": _latency_summary(value.get("queue_wait_ms")),
         "exec_duration_ms": _latency_summary(value.get("exec_duration_ms")),
         **{key: _int_value(value.get(key)) for key in _BLOCKING_COUNTER_KEYS},
+        **{key: _int_value(value.get(key)) for key in _BLOCKING_POOL_GAUGE_KEYS},
     }
 
 
@@ -331,6 +355,8 @@ def _blocking_executor_summary(executor_name: str, value: dict[str, Any]) -> dic
         "isolated": bool(value.get("isolated")),
         "max_workers": _runtime_int_value(runtime, "max_workers", fallback=value.get("max_workers")),
         "max_pending": _optional_int_value(value.get("max_pending")),
+        "max_waiters": _optional_int_value(value.get("max_waiters")),
+        "wait_timeout_ms": _optional_int_value(value.get("wait_timeout_ms")),
         "work_queue_size": _int_value(runtime.get("work_queue_size")),
         "thread_count": _int_value(runtime.get("thread_count")),
         "alive_thread_count": _int_value(runtime.get("alive_thread_count")),
@@ -594,6 +620,7 @@ def _runtime_concurrency_signals(
     )
     blocking_active = _int_value(logical_totals.get("active"))
     blocking_pending = _int_value(logical_totals.get("pending"))
+    blocking_waiting = _int_value(logical_totals.get("waiting"))
     blocking_rejected = _int_value(logical_totals.get("rejected"))
     blocking_overloaded = _int_value(logical_totals.get("overloaded"))
     executor_queue_size = _int_value(physical_totals.get("executor_work_queue_size"))
@@ -609,13 +636,16 @@ def _runtime_concurrency_signals(
         "blocking_scheduler": {
             "active_operations": blocking_active,
             "pending_operations": blocking_pending,
+            "waiting_operations": blocking_waiting,
+            "admission_timeouts": _int_value(logical_totals.get("admission_timeouts")),
+            "cancelled_waiters": _int_value(logical_totals.get("cancelled_waiters")),
             "rejected_operations": blocking_rejected,
             "overloaded_operations": blocking_overloaded,
             "executor_queue_size": executor_queue_size,
             "executor_unavailable": executor_shutdown_count > 0 or executor_broken_count > 0,
             "saturated": executor_max_workers > 0
             and blocking_active >= executor_max_workers
-            and (blocking_pending > 0 or executor_queue_size > 0),
+            and (blocking_pending > 0 or blocking_waiting > 0 or executor_queue_size > 0),
             "overloaded": blocking_overloaded > 0,
             "recent_rejections": blocking_rejected > 0,
             "recent_failures_or_cancellations": _int_value(logical_totals.get("failed")) > 0

@@ -5,6 +5,7 @@ from agent_runtime.agent_definition.agent_definition import AgentDefinition
 from agent_runtime.communication.runtime_event_publisher import NoopRuntimeEventPublisher
 import asyncio
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -18,12 +19,21 @@ from agent_runtime.agent.tool_dispatch.tool_dispatcher import ToolDispatchResult
 from agent_runtime.communication.runtime_event_publisher import RuntimeCommunicationContext
 from agent_runtime.conversation_message.message.models import Conversation, ToolResultPart, ToolUsePart, Message
 from agent_runtime.conversation_message.infrastructure.sqlite_conversation_repository import SqliteConversationRepository
-from agent_runtime.llm_client.llm_protocol_clients import LlmRequestCancelled, _post_json
+from agent_runtime.llm_client.llm_protocol_clients import LlmHttpRequestError, LlmRequestCancelled, _post_json
 from agent_runtime.llm_client.llm_request_models import LlmPromptRequest
 from agent_runtime.llm_client.llm_request_service import (
     LlmRequestTimeoutError,
     _await_client_request,
     _is_llm_service_call_failure,
+    _retry_delay,
+    _extract_retry_after_seconds,
+)
+from agent_runtime.llm_client.provider_admission import (
+    ProviderAdmissionController,
+    ProviderAdmissionOverloadedError,
+    ProviderAdmissionScope,
+    ProviderAdmissionTimeoutError,
+    parse_retry_after_seconds,
 )
 from agent_runtime.tool.local_tool_definition import LocalToolDefinition
 from agent_runtime.tool.local_tool_service import LocalToolService
@@ -524,6 +534,80 @@ class AgentExecutionFailureBoundaryTests(unittest.TestCase):
                     repository.close()
 
         asyncio.run(run_case())
+
+
+class ProviderAdmissionControllerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.scope = ProviderAdmissionScope("provider-test", "binding-test", "0")
+
+    async def test_waiter_acquires_after_release_and_idle_scope_is_pruned(self) -> None:
+        controller = ProviderAdmissionController(max_inflight=1, max_waiters=1)
+        first = await controller.acquire(self.scope)
+        waiting = asyncio.create_task(controller.acquire(self.scope))
+        await asyncio.sleep(0)
+        self.assertEqual(controller.snapshot()["waiting"], 1)
+
+        await first.release()
+        second = await asyncio.wait_for(waiting, timeout=1)
+        self.assertEqual(controller.snapshot()["inflight"], 1)
+        self.assertEqual(controller.snapshot()["waiting"], 0)
+        await second.release()
+        await second.release()
+        self.assertEqual(controller.snapshot()["scope_count"], 0)
+
+    async def test_cancelled_waiter_is_removed_without_releasing_active_owner(self) -> None:
+        controller = ProviderAdmissionController(max_inflight=1, max_waiters=1)
+        first = await controller.acquire(self.scope)
+        waiting = asyncio.create_task(controller.acquire(self.scope))
+        await asyncio.sleep(0)
+        waiting.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiting
+
+        snapshot = controller.snapshot()
+        self.assertEqual(snapshot["inflight"], 1)
+        self.assertEqual(snapshot["waiting"], 0)
+        await first.release()
+
+    async def test_wait_deadline_and_explicit_cooldown_are_bounded(self) -> None:
+        controller = ProviderAdmissionController(max_inflight=1)
+        first = await controller.acquire(self.scope)
+        started = time.monotonic()
+        with self.assertRaises(ProviderAdmissionTimeoutError):
+            await controller.acquire(self.scope, deadline_at_epoch=time.time() + 0.03)
+        self.assertGreaterEqual(time.monotonic() - started, 0.015)
+        self.assertEqual(controller.snapshot()["waiting"], 0)
+        await first.release()
+
+        await controller.report_retry_after(self.scope, 0.04)
+        started = time.monotonic()
+        lease = await controller.acquire(self.scope)
+        self.assertGreaterEqual(time.monotonic() - started, 0.02)
+        await lease.release()
+
+    async def test_waiter_cap_and_scope_isolation(self) -> None:
+        controller = ProviderAdmissionController(max_inflight=1, max_waiters=0)
+        first = await controller.acquire(self.scope)
+        with self.assertRaises(ProviderAdmissionOverloadedError):
+            await controller.acquire(self.scope)
+        other = await controller.acquire(ProviderAdmissionScope("provider-other", "binding-other", "0"))
+        self.assertEqual(controller.snapshot()["inflight"], 2)
+        await other.release()
+        await first.release()
+
+    def test_retry_after_parser_and_jitter_bounds(self) -> None:
+        self.assertEqual(parse_retry_after_seconds("2.5"), 2.5)
+        self.assertIsNone(parse_retry_after_seconds("invalid"))
+        self.assertIsNone(parse_retry_after_seconds("nan"))
+        self.assertIsNone(parse_retry_after_seconds("inf"))
+        self.assertIsNone(parse_retry_after_seconds(None))
+        error = LlmHttpRequestError(429, "limited", retry_after_seconds=1.25)
+        self.assertEqual(_extract_retry_after_seconds(error), 1.25)
+        for _ in range(20):
+            delay = _retry_delay(1.0, 10.0, 2)
+            self.assertGreaterEqual(delay, 3.2)
+            self.assertLessEqual(delay, 4.0)
+        self.assertEqual(_retry_delay(0.0, 10.0, 2), 0.0)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,8 @@ import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from heapq import merge
+from typing import Any, AsyncIterator, Iterator
 from uuid import uuid4
 
 from agent_runtime.communication.communication_errors import CommunicationGapUnrecoverableError
@@ -19,6 +20,8 @@ from agent_runtime.runtime_network_monitor import runtime_network_monitor
 logger = logging.getLogger(__name__)
 
 TERMINAL_OUTPUT_DELTA_TYPE = "terminal.output.delta"
+_GLOBAL_EVICT_MAX_STEPS_PER_PUBLISH = 64
+_GLOBAL_EVICT_MAX_STEPS_PER_MAINTENANCE = 4096
 
 
 def _is_term_event(message: CommunicationMessage) -> bool:
@@ -33,11 +36,70 @@ def _approx_message_bytes(message: CommunicationMessage) -> int:
     return fixed + payload_size + metadata_size
 
 
+class _StreamRingBuffer:
+    """MAIN/TERM 双队列；遍历按 seq 归并，分类淘汰只访问队首。"""
+
+    def __init__(self) -> None:
+        self._main: deque[CommunicationMessage] = deque()
+        self._term: deque[CommunicationMessage] = deque()
+
+    def __len__(self) -> int:
+        return len(self._main) + len(self._term)
+
+    def __iter__(self) -> Iterator[CommunicationMessage]:
+        return merge(self._main, self._term, key=lambda message: message.seq)
+
+    def __getitem__(self, index: int) -> CommunicationMessage:
+        if not self:
+            raise IndexError("ring buffer is empty")
+        if index == 0:
+            if not self._main:
+                return self._term[0]
+            if not self._term:
+                return self._main[0]
+            return self._main[0] if self._main[0].seq <= self._term[0].seq else self._term[0]
+        if index == -1:
+            if not self._main:
+                return self._term[-1]
+            if not self._term:
+                return self._main[-1]
+            return self._main[-1] if self._main[-1].seq >= self._term[-1].seq else self._term[-1]
+        return list(self)[index]
+
+    def append(self, message: CommunicationMessage) -> None:
+        if _is_term_event(message):
+            self._term.append(message)
+        else:
+            self._main.append(message)
+
+    def clear(self) -> None:
+        self._main.clear()
+        self._term.clear()
+
+    def popleft(self) -> CommunicationMessage:
+        victim = self[0]
+        self.remove(victim)
+        return victim
+
+    def remove(self, message: CommunicationMessage) -> None:
+        target = self._term if _is_term_event(message) else self._main
+        if target and target[0] is message:
+            target.popleft()
+            return
+        target.remove(message)
+
+    def oldest_main(self) -> CommunicationMessage | None:
+        return self._main[0] if self._main else None
+
+    def oldest_term(self) -> CommunicationMessage | None:
+        return self._term[0] if self._term else None
+
+
 @dataclass(slots=True)
 class _StreamEventState:
     lock: threading.RLock = field(default_factory=threading.RLock)
     next_seq: int = 1
-    buffer: deque[CommunicationMessage] = field(default_factory=deque)
+    buffer: _StreamRingBuffer = field(default_factory=_StreamRingBuffer)
     buffer_bytes: int = 0
     main_count: int = 0
     term_count: int = 0
@@ -101,8 +163,9 @@ class InMemoryCommunicationEventHub:
         self._congested_queue_threshold = max(subscriber_queue_size // 5, 1)
         self._global_bytes = 0
         self._reclaimer_stop = threading.Event()
+        self._reclaimer_wake = threading.Event()
         self._reclaimer_thread: threading.Thread | None = None
-        if enable_idle_reclaimer and self._stream_idle_reclaim_seconds > 0:
+        if enable_idle_reclaimer:
             self._reclaimer_thread = threading.Thread(
                 target=self._idle_reclaim_loop,
                 name="communication-ring-reclaimer",
@@ -116,6 +179,7 @@ class InMemoryCommunicationEventHub:
 
     def close(self) -> None:
         self._reclaimer_stop.set()
+        self._reclaimer_wake.set()
         thread = self._reclaimer_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.0)
@@ -136,7 +200,8 @@ class InMemoryCommunicationEventHub:
                 except asyncio.QueueFull:
                     state.subscribers.discard(queue)
                     overflow_queues.append(queue)
-        self._evict_global()
+        if self._evict_global(max_steps=_GLOBAL_EVICT_MAX_STEPS_PER_PUBLISH):
+            self._reclaimer_wake.set()
         for queue in overflow_queues:
             _signal_subscriber_overflow(queue)
         if overflow_queues:
@@ -418,69 +483,65 @@ class InMemoryCommunicationEventHub:
     def _select_victim_locked(self, state: _StreamEventState) -> CommunicationMessage | None:
         if not state.buffer:
             return None
-        # 1) TERM 超预算：必须删最旧 TERM
+        # 1) TERM 超预算：必须删最旧 TERM。
         if state.term_count > self._memory_ring_terminal_max_events:
-            for message in state.buffer:
-                if _is_term_event(message):
-                    return message
+            return state.buffer.oldest_term()
         over_hard = (
             len(state.buffer) > self._memory_ring_max_events
             or state.buffer_bytes > self._memory_ring_max_bytes
         )
         if not over_hard:
             return None
-        # 2) 优先删最旧 TERM
-        for message in state.buffer:
-            if _is_term_event(message):
-                return message
-        # 3) 无 TERM：MAIN 超过软保底时删最旧 MAIN；否则最后手段仍删最旧 MAIN
-        if state.main_count > self._memory_ring_main_min_events:
-            return state.buffer[0]
-        return state.buffer[0]
+        # 2) 优先删最旧 TERM；无 TERM 时删最旧 MAIN。
+        oldest_term = state.buffer.oldest_term()
+        if oldest_term is not None:
+            return oldest_term
+        return state.buffer.oldest_main()
 
-    def _evict_global(self) -> None:
-        guard = 0
-        while self._global_bytes > self._global_memory_ring_max_bytes and guard < 100000:
-            guard += 1
-            stream_id = self._pick_stream_for_global_evict()
-            if stream_id is None:
-                break
-            state = self._state_for(stream_id)
-            with state.lock:
-                if not state.buffer:
-                    self.drop_stream_state(stream_id)
-                    continue
-                victim = self._select_victim_locked(state) or state.buffer[0]
-                if state.buffer and state.buffer[0] is victim:
-                    state.buffer.popleft()
-                else:
-                    try:
-                        state.buffer.remove(victim)
-                    except ValueError:
-                        continue
-                self._remove_message_locked(state, victim)
-
-    def _pick_stream_for_global_evict(self) -> str | None:
+    def _evict_global(self, *, max_steps: int) -> bool:
+        """限量执行全局淘汰；返回是否仍需后续维护。"""
+        if self._global_bytes <= self._global_memory_ring_max_bytes:
+            return False
         with self._states_lock:
             items = list(self._states.items())
-        if not items:
-            return None
 
         def sort_key(item: tuple[str, _StreamEventState]) -> tuple[int, float, float, str]:
             stream_id, state = item
             with state.lock:
-                has_subs = 1 if state.subscribers else 0
-                return (has_subs, state.last_publish_at, state.last_subscribe_at, stream_id)
+                return (1 if state.subscribers else 0, state.last_publish_at, state.last_subscribe_at, stream_id)
 
         items.sort(key=sort_key)
-        return items[0][0]
+        steps = 0
+        for _stream_id, state in items:
+            while self._global_bytes > self._global_memory_ring_max_bytes and steps < max_steps:
+                with state.lock:
+                    if not state.buffer:
+                        break
+                    victim = self._select_victim_locked(state) or state.buffer[0]
+                    if state.buffer[0] is victim:
+                        state.buffer.popleft()
+                    else:
+                        state.buffer.remove(victim)
+                    self._remove_message_locked(state, victim)
+                    steps += 1
+            if steps >= max_steps or self._global_bytes <= self._global_memory_ring_max_bytes:
+                break
+        return self._global_bytes > self._global_memory_ring_max_bytes
 
     def _idle_reclaim_loop(self) -> None:
-        while not self._reclaimer_stop.wait(self._idle_scan_interval_seconds):
+        while not self._reclaimer_stop.is_set():
+            self._reclaimer_wake.wait(timeout=self._idle_scan_interval_seconds)
+            self._reclaimer_wake.clear()
+            if self._reclaimer_stop.is_set():
+                return
             try:
-                self._reclaim_idle_streams()
+                needs_more = self._evict_global(max_steps=_GLOBAL_EVICT_MAX_STEPS_PER_MAINTENANCE)
+                if self._stream_idle_reclaim_seconds > 0:
+                    self._reclaim_idle_streams()
+                if needs_more:
+                    self._reclaimer_wake.set()
             except Exception:  # noqa: BLE001 - 后台回收不得打断进程
-                logger.exception("communication ring idle reclaim failed")
+                logger.exception("communication ring maintenance failed")
 
     def _reclaim_idle_streams(self) -> None:
         now = time.monotonic()

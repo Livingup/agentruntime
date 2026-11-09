@@ -1167,6 +1167,8 @@ def create_app(
                 event_loop_snapshot=event_loop_snapshot,
                 network_snapshot=network_snapshot,
                 runtime_task_summary=runtime_tasks,
+                provider_admission_snapshot=LlmClientFactory.provider_admission_snapshot(),
+                terminal_output_persistence_snapshot=terminal_gateway.output_persistence_snapshot(),
             ),
         }
 
@@ -1192,6 +1194,8 @@ def create_app(
             top_limit=top_limit,
             operation_limit=bounded_operation_limit,
             include_blocking_operations=detail,
+            provider_admission_snapshot=LlmClientFactory.provider_admission_snapshot(),
+            terminal_output_persistence_snapshot=terminal_gateway.output_persistence_snapshot(),
         )
         concurrency_snapshot["event_hub"] = communication_gateway.event_hub_snapshot()
         return concurrency_snapshot

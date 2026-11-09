@@ -12,6 +12,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from agent_runtime.file_tools.workspace_path_locks import workspace_path_locks
 from agent_runtime.subprocess_utils import hidden_subprocess_kwargs
 
 
@@ -213,6 +214,17 @@ def _save_workspace_memory(
     expected_sha256: str,
 ) -> WorkspaceMemorySaveResponse:
     target = _resolve_agent_memory_file(workspace_root, agent_id, require_exists=True)
+    with workspace_path_locks(target):
+        return _save_workspace_memory_locked(workspace_root, agent_id, content, expected_sha256, target)
+
+
+def _save_workspace_memory_locked(
+    workspace_root: Path,
+    agent_id: str,
+    content: str,
+    expected_sha256: str,
+    target: Path,
+) -> WorkspaceMemorySaveResponse:
     current_bytes = _read_memory_bytes(target)
     current_sha256 = _sha256_hex(current_bytes)
     if expected_sha256 != current_sha256:

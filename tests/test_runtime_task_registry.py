@@ -342,6 +342,8 @@ def test_runtime_concurrency_health_snapshot_is_bounded_sanitized_and_diagnostic
         "signals",
         "event_loop",
         "blocking_scheduler",
+        "provider_admission",
+        "terminal_output_persistence",
         "runtime_tasks",
         "network",
         "limits",
@@ -501,6 +503,8 @@ def test_runtime_concurrency_health_snapshot_detail_is_bounded_and_keeps_operati
             "recent_terminal_tasks": [],
         },
         blocking_scheduler_snapshot=blocking_scheduler,
+        provider_admission_snapshot={"inflight": 2, "waiting": 1, "scopes": []},
+        terminal_output_persistence_snapshot={"pending_count": 3, "backpressure_active": True},
         top_limit=2,
         operation_limit=2,
         include_blocking_operations=True,
@@ -514,6 +518,8 @@ def test_runtime_concurrency_health_snapshot_detail_is_bounded_and_keeps_operati
     }
     assert len(snapshot["blocking_scheduler"]["top_active_pools"]) == 2
     assert len(snapshot["blocking_scheduler"]["top_operations"]) == 2
+    assert snapshot["provider_admission"]["inflight"] == 2
+    assert snapshot["terminal_output_persistence"] == {"pending_count": 3, "backpressure_active": True}
     operation = snapshot["blocking_scheduler"]["top_operations"][0]
     assert set(operation) == {
         "pool",
@@ -526,6 +532,8 @@ def test_runtime_concurrency_health_snapshot_detail_is_bounded_and_keeps_operati
         "cancelled",
         "rejected",
         "overloaded",
+        "admission_timeouts",
+        "cancelled_waiters",
     }
 
 

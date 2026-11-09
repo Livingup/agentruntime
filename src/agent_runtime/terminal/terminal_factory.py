@@ -32,6 +32,8 @@ class TerminalFactory:
                 config.output_coalesce_max_bytes,
                 config.output_ring_max_chunks,
                 config.output_ring_max_chars,
+                config.output_pending_high_water_bytes,
+                config.output_pending_low_water_bytes,
             )
             if cls._gateway is None or cls._config_signature != signature:
                 communication_gateway = CommunicationFactory.create()
@@ -62,6 +64,8 @@ class TerminalFactory:
                     output_coalesce_max_bytes=config.output_coalesce_max_bytes,
                     output_ring_max_chunks=config.output_ring_max_chunks,
                     output_ring_max_chars=config.output_ring_max_chars,
+                    output_pending_high_water_bytes=config.output_pending_high_water_bytes,
+                    output_pending_low_water_bytes=config.output_pending_low_water_bytes,
                 )
                 cls._gateway = TerminalGatewayImpl(service)
                 cls._config_signature = signature

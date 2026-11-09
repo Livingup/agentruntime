@@ -199,6 +199,8 @@ class TerminalService:
         output_coalesce_max_bytes: int | None = None,
         output_ring_max_chunks: int = 1000,
         output_ring_max_chars: int = 100_000,
+        output_pending_high_water_bytes: int | None = None,
+        output_pending_low_water_bytes: int | None = None,
     ) -> None:
         self._repo = repository
         self._process_manager = process_manager
@@ -223,6 +225,18 @@ class TerminalService:
             max_chunks=max(1, output_ring_max_chunks),
             max_chars=max(1000, output_ring_max_chars),
         )
+        self._output_pending_high_water_bytes = output_pending_high_water_bytes
+        self._output_pending_low_water_bytes = (
+            output_pending_low_water_bytes
+            if output_pending_low_water_bytes is not None
+            else output_pending_high_water_bytes // 2
+            if output_pending_high_water_bytes is not None
+            else None
+        )
+        self._output_backpressure_active = False
+        self._output_backpressure_waiters = 0
+        self._output_backpressure_wait_count = 0
+        self._output_backpressure_total_wait_ms = 0
         self._locks: dict[str, asyncio.Lock] = {}
         self._byte_offsets: dict[tuple[str, str], int] = {}
         self._stream_bytes: dict[tuple[str, str, str], int] = {}
@@ -953,6 +967,7 @@ class TerminalService:
     ) -> None:
         if not text:
             return
+        await self._await_output_persistence_capacity()
         # Coalesce=0 means immediate write path for tests/low-latency configs.
         if self._output_coalesce_interval_ms <= 0:
             await self._persist_and_publish_output(
@@ -1220,6 +1235,63 @@ class TerminalService:
         for key in [key for key in self._locks if key.startswith(lock_prefix)]:
             self._locks.pop(key, None)
         self._output_ring.clear_terminal(terminal_id)
+
+    def output_persistence_snapshot(self) -> dict[str, Any]:
+        snapshot_reader = getattr(self._repo, "output_persistence_snapshot", None)
+        repository_snapshot = dict(snapshot_reader()) if callable(snapshot_reader) else {}
+        return {
+            **repository_snapshot,
+            "high_water_bytes": self._output_pending_high_water_bytes,
+            "low_water_bytes": self._output_pending_low_water_bytes,
+            "backpressure_active": self._output_backpressure_active,
+            "backpressure_waiters": self._output_backpressure_waiters,
+            "backpressure_wait_count": self._output_backpressure_wait_count,
+            "backpressure_total_wait_ms": self._output_backpressure_total_wait_ms,
+        }
+
+    async def _await_output_persistence_capacity(self) -> None:
+        snapshot_reader = getattr(self._repo, "output_persistence_snapshot", None)
+        if not callable(snapshot_reader):
+            return
+        started_at: float | None = None
+        registered = False
+        try:
+            while True:
+                snapshot = snapshot_reader()
+                pending_count = int(snapshot.get("pending_count", 0))
+                pending_bytes = int(snapshot.get("pending_bytes", 0))
+                count_limit = int(snapshot.get("pending_count_limit", 8192))
+                over_count = pending_count >= count_limit
+                over_bytes = (
+                    self._output_pending_high_water_bytes is not None
+                    and pending_bytes >= self._output_pending_high_water_bytes
+                )
+                if self._output_backpressure_active:
+                    count_resumed = pending_count < count_limit
+                    bytes_resumed = (
+                        self._output_pending_low_water_bytes is None
+                        or pending_bytes <= self._output_pending_low_water_bytes
+                    )
+                    if count_resumed and bytes_resumed:
+                        self._output_backpressure_active = False
+                        return
+                elif not over_count and not over_bytes:
+                    return
+                if started_at is None:
+                    started_at = time.perf_counter()
+                    self._output_backpressure_wait_count += 1
+                self._output_backpressure_active = True
+                if not registered:
+                    self._output_backpressure_waiters += 1
+                    registered = True
+                await asyncio.sleep(0.05)
+        finally:
+            if registered:
+                self._output_backpressure_waiters = max(0, self._output_backpressure_waiters - 1)
+            if started_at is not None:
+                self._output_backpressure_total_wait_ms += int((time.perf_counter() - started_at) * 1000)
+            if self._output_backpressure_waiters == 0:
+                self._output_backpressure_active = False
 
     def live_terminal_count(self) -> int:
         return len(self._live_slots)

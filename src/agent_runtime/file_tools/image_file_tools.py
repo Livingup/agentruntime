@@ -35,6 +35,7 @@ from agent_runtime.file_tools.file_edit_tools import (
     _runtime_metadata,
     _sha256_bytes,
 )
+from agent_runtime.file_tools.workspace_path_locks import workspace_path_lease
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
 from agent_runtime.tool.tool_decorator import tool
 from agent_runtime.tool.tool_execution_models import (
@@ -450,6 +451,7 @@ def _save_single_image_item(
         "url": item.url,
         "file_path": item.file_path,
     }
+    path_lease = None
     try:
         target = _prepare_workspace_target(project_root, item.file_path, allow_missing=True)
         item_base.update(
@@ -472,6 +474,16 @@ def _save_single_image_item(
             target_path=target.path,
             max_bytes=MAX_IMAGE_BYTES,
         )
+        path_lease = workspace_path_lease(target.path)
+        path_lease.acquire()
+        overwriting = target.path.exists()
+        if overwriting:
+            _ensure_existing_regular_file(target, directory_error_code="DirectoryOverwriteDenied")
+            if not item.overwrite:
+                raise FileEditBusinessError(
+                    "FileAlreadyExists",
+                    f"文件已存在且 overwrite=false: {target.path}",
+                )
         with dir_lock:
             parent_directories = _ensure_parent_directory(
                 target,
@@ -498,6 +510,9 @@ def _save_single_image_item(
             "error_code": exc.error_code,
             "error_message": exc.error_message,
         }
+    finally:
+        if path_lease is not None:
+            path_lease.release()
 
 
 @tool(

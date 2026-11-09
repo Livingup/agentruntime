@@ -55,6 +55,8 @@ class BlockingPoolConfig:
     thread_name_prefix: str
     isolated: bool = True
     max_pending: int | None = None
+    max_waiters: int | None = None
+    wait_timeout_ms: int | None = None
 
 
 @dataclass(slots=True)
@@ -67,6 +69,8 @@ class _BlockingStats:
     cancelled: int = 0
     rejected: int = 0
     overloaded: int = 0
+    admission_timeouts: int = 0
+    cancelled_waiters: int = 0
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -78,6 +82,8 @@ class _BlockingStats:
             "cancelled": self.cancelled,
             "rejected": self.rejected,
             "overloaded": self.overloaded,
+            "admission_timeouts": self.admission_timeouts,
+            "cancelled_waiters": self.cancelled_waiters,
         }
 
 
@@ -101,6 +107,7 @@ class _AdmissionWaiter:
     future: asyncio.Future[_AdmissionResult]
     operation: str
     max_pending: int | None
+    enqueued_at: float
     admission: _AdmissionResult | None = None
 
 
@@ -115,14 +122,39 @@ def _complete_admission_waiter(
 class BlockingPoolOverloadedError(RuntimeError):
     """Raised when a blocking pool rejects work before executor submission."""
 
-    def __init__(self, *, pool_name: str, operation: str, pending: int, max_pending: int) -> None:
+    def __init__(
+        self,
+        *,
+        pool_name: str,
+        operation: str,
+        pending: int,
+        max_pending: int | None,
+        waiting: int = 0,
+        max_waiters: int | None = None,
+    ) -> None:
         self.pool_name = pool_name
         self.operation = operation
         self.pending = pending
         self.max_pending = max_pending
+        self.waiting = waiting
+        self.max_waiters = max_waiters
         super().__init__(
             "Blocking pool overloaded: "
-            f"pool={pool_name} operation={operation} pending={pending} max_pending={max_pending}"
+            f"pool={pool_name} operation={operation} pending={pending} max_pending={max_pending} "
+            f"waiting={waiting} max_waiters={max_waiters}"
+        )
+
+
+class BlockingPoolAdmissionTimeoutError(TimeoutError):
+    """Raised when an enabled admission wait deadline expires."""
+
+    def __init__(self, *, pool_name: str, operation: str, wait_timeout_ms: int) -> None:
+        self.pool_name = pool_name
+        self.operation = operation
+        self.wait_timeout_ms = wait_timeout_ms
+        super().__init__(
+            "Blocking pool admission wait timeout: "
+            f"pool={pool_name} operation={operation} wait_timeout_ms={wait_timeout_ms}"
         )
 
 
@@ -349,13 +381,44 @@ def _apply_environment_overrides(configs: dict[str, BlockingPoolConfig]) -> dict
                     pool_name,
                     max_pending_text,
                 )
+        max_waiters = config.max_waiters
+        max_waiters_text = os.environ.get(_env_key_for(pool_name, "MAX_WAITERS"))
+        if max_waiters_text is not None:
+            try:
+                parsed_max_waiters = int(max_waiters_text)
+                max_waiters = None if parsed_max_waiters < 0 else parsed_max_waiters
+            except ValueError:
+                logger.warning(
+                    "Invalid blocking pool max waiters override ignored: pool=%s value=%s",
+                    pool_name,
+                    max_waiters_text,
+                )
+        wait_timeout_ms = config.wait_timeout_ms
+        wait_timeout_text = os.environ.get(_env_key_for(pool_name, "WAIT_TIMEOUT_MS"))
+        if wait_timeout_text is not None:
+            try:
+                parsed_wait_timeout_ms = int(wait_timeout_text)
+                wait_timeout_ms = None if parsed_wait_timeout_ms < 0 else parsed_wait_timeout_ms
+            except ValueError:
+                logger.warning(
+                    "Invalid blocking pool wait timeout override ignored: pool=%s value=%s",
+                    pool_name,
+                    wait_timeout_text,
+                )
         isolated = _parse_env_bool(
             os.environ.get(_env_key_for(pool_name, "ISOLATED")),
             default=config.isolated,
         )
         if pool_name == BlockingPool.DEFAULT.value:
             isolated = True
-        updated[pool_name] = replace(config, max_workers=max_workers, isolated=isolated, max_pending=max_pending)
+        updated[pool_name] = replace(
+            config,
+            max_workers=max_workers,
+            isolated=isolated,
+            max_pending=max_pending,
+            max_waiters=max_waiters,
+            wait_timeout_ms=wait_timeout_ms,
+        )
     return updated
 
 
@@ -546,8 +609,10 @@ class ExecutorRegistry:
         isolated: bool | None = None,
         thread_name_prefix: str | None = None,
         max_pending: int | None = None,
+        max_waiters: int | None = None,
+        wait_timeout_ms: int | None = None,
     ) -> BlockingPoolConfig:
-        """Override a pool configuration and recreate the executor on next use."""
+        """Override a pool configuration and recreate the executor on next use.负数等待配置恢复为 None。"""
         pool_name = _normalize_pool_name(pool)
         with self._lock:
             current = self._config_for_locked(pool_name)
@@ -557,6 +622,12 @@ class ExecutorRegistry:
                 isolated=current.isolated if isolated is None else bool(isolated),
                 thread_name_prefix=thread_name_prefix or current.thread_name_prefix,
                 max_pending=max_pending if max_pending is not None else current.max_pending,
+                max_waiters=(None if max_waiters is not None and max_waiters < 0 else max_waiters)
+                if max_waiters is not None
+                else current.max_waiters,
+                wait_timeout_ms=(None if wait_timeout_ms is not None and wait_timeout_ms < 0 else wait_timeout_ms)
+                if wait_timeout_ms is not None
+                else current.wait_timeout_ms,
             )
             if pool_name == BlockingPool.DEFAULT.value:
                 next_config = replace(next_config, isolated=True)
@@ -579,11 +650,13 @@ class ExecutorRegistry:
             )
             old_executor.shutdown(wait=False, cancel_futures=False)
         logger.info(
-            "Blocking pool configured: pool=%s max_workers=%s max_pending=%s isolated=%s thread_name_prefix=%s "
-            "executor_pool=%s old_executor_replaced=%s",
+            "Blocking pool configured: pool=%s max_workers=%s max_pending=%s max_waiters=%s wait_timeout_ms=%s "
+            "isolated=%s thread_name_prefix=%s executor_pool=%s old_executor_replaced=%s",
             pool_name,
             next_config.max_workers,
             next_config.max_pending,
+            next_config.max_waiters,
+            next_config.wait_timeout_ms,
             next_config.isolated,
             next_config.thread_name_prefix,
             executor_pool_name,
@@ -634,6 +707,8 @@ class ExecutorRegistry:
                 snapshot[pool_name] = {
                     "max_workers": config.max_workers,
                     "max_pending": config.max_pending,
+                    "max_waiters": config.max_waiters,
+                    "wait_timeout_ms": config.wait_timeout_ms,
                     "thread_name_prefix": config.thread_name_prefix,
                     "isolated": config.isolated,
                     "executor_pool": executor_pool,
@@ -710,6 +785,8 @@ class BlockingScheduler:
         self._active_calls: dict[str, _ActiveCallInfo] = {}
         self._queue_wait_rings: dict[str, _PercentileRing] = {}
         self._exec_rings: dict[str, _PercentileRing] = {}
+        self._admission_wait_rings: dict[str, _PercentileRing] = {}
+        self._max_admission_waiters: dict[str, int] = {}
         self._recent_slow_calls: deque[dict[str, Any]] = deque(maxlen=_RECENT_SLOW_MAX)
 
     @property
@@ -744,7 +821,17 @@ class BlockingScheduler:
         queue_slow_threshold_ms = int(slow_queue_seconds * 1000)
         execution_slow_threshold_ms = int(slow_execution_seconds * 1000)
         context = _sanitize_context(diagnostic_context)
-        admission = await self._admit_blocking_call(pool_name, operation, logical_config.max_pending)
+        admission_started_at = time.perf_counter()
+        try:
+            admission = await self._admit_blocking_call(
+                pool_name,
+                operation,
+                logical_config.max_pending,
+                max_waiters=logical_config.max_waiters,
+                wait_timeout_ms=logical_config.wait_timeout_ms,
+            )
+        finally:
+            self._record_admission_wait(pool_name, time.perf_counter() - admission_started_at)
         snapshot = admission.snapshot
         call = _SubmittedBlockingCall(
             blocking_call_id=actual_call_id,
@@ -949,13 +1036,19 @@ class BlockingScheduler:
                 pools[pool_name] = {
                     **stats.to_dict(),
                     "max_pending": executor_config.get("max_pending"),
+                    "max_waiters": executor_config.get("max_waiters"),
+                    "wait_timeout_ms": executor_config.get("wait_timeout_ms"),
+                    "waiting": len(self._admission_waiters.get(pool_name, ())),
+                    "max_waiting": self._max_admission_waiters.get(pool_name, 0),
                     "operations": operations,
                 }
             for pool_name, pool_data in pools.items():
                 queue_ring = self._queue_wait_rings.get(pool_name)
                 exec_ring = self._exec_rings.get(pool_name)
+                admission_wait_ring = self._admission_wait_rings.get(pool_name)
                 pool_data["queue_wait_ms"] = queue_ring.summary() if queue_ring else {"p50_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0, "sample_count": 0}
                 pool_data["exec_duration_ms"] = exec_ring.summary() if exec_ring else {"p50_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0, "sample_count": 0}
+                pool_data["admission_wait_ms"] = admission_wait_ring.summary() if admission_wait_ring else {"p50_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0, "sample_count": 0}
             active_calls_count = len(self._active_calls)
             recent_slow = list(self._recent_slow_calls)
         return {
@@ -974,6 +1067,8 @@ class BlockingScheduler:
         isolated: bool | None = None,
         thread_name_prefix: str | None = None,
         max_pending: int | None = None,
+        max_waiters: int | None = None,
+        wait_timeout_ms: int | None = None,
     ) -> BlockingPoolConfig:
         return self._executor_registry.configure_pool(
             pool,
@@ -981,6 +1076,8 @@ class BlockingScheduler:
             isolated=isolated,
             thread_name_prefix=thread_name_prefix,
             max_pending=max_pending,
+            max_waiters=max_waiters,
+            wait_timeout_ms=wait_timeout_ms,
         )
 
     def shutdown(self, *, wait: bool = False, cancel_futures: bool = False) -> None:
@@ -1000,42 +1097,98 @@ class BlockingScheduler:
         pool_name: str,
         operation: str,
         max_pending: int | None,
+        *,
+        max_waiters: int | None = None,
+        wait_timeout_ms: int | None = None,
     ) -> _AdmissionResult:
         loop = asyncio.get_running_loop()
         with self._stats_lock:
-            pool_stats, _op_stats = self._stats_for_locked(pool_name, operation)
+            pool_stats, op_stats = self._stats_for_locked(pool_name, operation)
             waiters = self._admission_waiters.get(pool_name)
             if not waiters and (max_pending is None or pool_stats.pending < max_pending):
                 return self._record_admitted_locked(pool_name, operation, max_pending)
+            waiting = len(waiters or ())
+            if max_waiters is not None and waiting >= max_waiters:
+                for stats in (pool_stats, op_stats):
+                    stats.rejected += 1
+                    stats.overloaded += 1
+                raise BlockingPoolOverloadedError(
+                    pool_name=pool_name,
+                    operation=operation,
+                    pending=pool_stats.pending,
+                    max_pending=max_pending,
+                    waiting=waiting,
+                    max_waiters=max_waiters,
+                )
             waiter = _AdmissionWaiter(
                 loop=loop,
                 future=loop.create_future(),
                 operation=operation,
                 max_pending=max_pending,
+                enqueued_at=time.perf_counter(),
             )
             self._admission_waiters.setdefault(pool_name, deque()).append(waiter)
+            self._max_admission_waiters[pool_name] = max(
+                self._max_admission_waiters.get(pool_name, 0),
+                waiting + 1,
+            )
             self._wake_admission_waiters_locked(pool_name)
 
         try:
-            return await asyncio.shield(waiter.future)
+            shielded_future = asyncio.shield(waiter.future)
+            if wait_timeout_ms is None:
+                return await shielded_future
+            return await asyncio.wait_for(shielded_future, timeout=wait_timeout_ms / 1000)
+        except asyncio.TimeoutError as exc:
+            self._abandon_admission_waiter(pool_name, operation, waiter, outcome="timeout")
+            if not waiter.future.done():
+                waiter.future.cancel()
+            raise BlockingPoolAdmissionTimeoutError(
+                pool_name=pool_name,
+                operation=operation,
+                wait_timeout_ms=wait_timeout_ms,
+            ) from exc
         except asyncio.CancelledError:
-            with self._stats_lock:
-                waiters = self._admission_waiters.get(pool_name)
-                if waiter.admission is None:
-                    if waiters is not None:
-                        try:
-                            waiters.remove(waiter)
-                        except ValueError:
-                            pass
-                        if not waiters:
-                            self._admission_waiters.pop(pool_name, None)
-                else:
-                    self._release_admission_locked(pool_name, operation)
-                    waiter.admission = None
-                self._wake_admission_waiters_locked(pool_name)
+            self._abandon_admission_waiter(pool_name, operation, waiter, outcome="cancelled")
             if not waiter.future.done():
                 waiter.future.cancel()
             raise
+
+    def _abandon_admission_waiter(
+        self,
+        pool_name: str,
+        operation: str,
+        waiter: _AdmissionWaiter,
+        *,
+        outcome: str,
+    ) -> None:
+        """清理尚未消费或已分配但未恢复的 admission，并唤醒合法后继。"""
+        with self._stats_lock:
+            waiters = self._admission_waiters.get(pool_name)
+            if waiter.admission is None:
+                if waiters is not None:
+                    try:
+                        waiters.remove(waiter)
+                    except ValueError:
+                        pass
+                    if not waiters:
+                        self._admission_waiters.pop(pool_name, None)
+            else:
+                self._release_admission_locked(pool_name, operation)
+                waiter.admission = None
+            pool_stats, op_stats = self._stats_for_locked(pool_name, operation)
+            for stats in (pool_stats, op_stats):
+                if outcome == "timeout":
+                    stats.admission_timeouts += 1
+                else:
+                    stats.cancelled_waiters += 1
+            self._wake_admission_waiters_locked(pool_name)
+
+    def _record_admission_wait(self, pool_name: str, wait_seconds: float) -> None:
+        with self._stats_lock:
+            ring = self._admission_wait_rings.setdefault(pool_name, _PercentileRing())
+            ring.observe(wait_seconds * 1000)
+
 
     def _record_admitted_locked(
         self,
@@ -1406,6 +1559,8 @@ def configure_blocking_pool(
     isolated: bool | None = None,
     thread_name_prefix: str | None = None,
     max_pending: int | None = None,
+    max_waiters: int | None = None,
+    wait_timeout_ms: int | None = None,
 ) -> BlockingPoolConfig:
     return _blocking_scheduler.configure_pool(
         pool,
@@ -1413,6 +1568,8 @@ def configure_blocking_pool(
         isolated=isolated,
         thread_name_prefix=thread_name_prefix,
         max_pending=max_pending,
+        max_waiters=max_waiters,
+        wait_timeout_ms=wait_timeout_ms,
     )
 
 

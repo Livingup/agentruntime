@@ -10,7 +10,9 @@ import pytest
 
 from agent_runtime.infrastructure.asyncio_diagnostics import (
     BlockingPool,
+    BlockingPoolAdmissionTimeoutError,
     BlockingPoolConfig,
+    BlockingPoolOverloadedError,
     BlockingScheduler,
     ExecutorRegistry,
     _executor_debug_snapshot,
@@ -385,6 +387,13 @@ def test_scheduler_waits_over_max_pending_and_runs_after_capacity_releases() -> 
 
         assert started_labels == ["first", "queued", "waiting"]
         assert pool_stats["max_pending"] == 1
+        assert pool_stats["max_waiters"] is None
+        assert pool_stats["wait_timeout_ms"] is None
+        assert pool_stats["waiting"] == 0
+        assert pool_stats["max_waiting"] == 1
+        assert pool_stats["admission_timeouts"] == 0
+        assert pool_stats["cancelled_waiters"] == 0
+        assert pool_stats["admission_wait_ms"]["sample_count"] == 3
         assert pool_stats["submitted"] == 3
         assert pool_stats["completed"] == 3
         assert pool_stats["rejected"] == 0
@@ -487,3 +496,182 @@ def test_global_pool_configuration_and_health_snapshot_api() -> None:
             max_pending=reset_workers * 4,
         )
         shutdown_blocking_executors(wait=True, cancel_futures=True)
+
+
+def _waiter_governance_scheduler(*, max_waiters: int | None = None, wait_timeout_ms: int | None = None) -> BlockingScheduler:
+    return BlockingScheduler(
+        ExecutorRegistry(
+            {
+                BlockingPool.COMMUNICATION.value: BlockingPoolConfig(
+                    pool_name=BlockingPool.COMMUNICATION.value,
+                    max_workers=1,
+                    thread_name_prefix="test-waiter-governance",
+                    isolated=True,
+                    max_pending=1,
+                    max_waiters=max_waiters,
+                    wait_timeout_ms=wait_timeout_ms,
+                )
+            }
+        )
+    )
+
+
+def test_scheduler_admission_timeout_cleans_waiter_without_touching_existing_work() -> None:
+    scheduler = _waiter_governance_scheduler(wait_timeout_ms=50)
+    release_worker = threading.Event()
+    first_started = threading.Event()
+    started_labels: list[str] = []
+
+    def slow_work(label: str) -> str:
+        started_labels.append(label)
+        first_started.set()
+        release_worker.wait(timeout=5)
+        return label
+
+    async def run_case() -> None:
+        first = asyncio.create_task(scheduler.run(slow_work, "first", operation="unit.wait_timeout", caller="test", pool=BlockingPool.COMMUNICATION))
+        while not first_started.is_set():
+            await asyncio.sleep(0.01)
+        queued = asyncio.create_task(scheduler.run(slow_work, "queued", operation="unit.wait_timeout", caller="test", pool=BlockingPool.COMMUNICATION))
+        while scheduler.health_snapshot()["pools"][BlockingPool.COMMUNICATION.value]["pending"] < 1:
+            await asyncio.sleep(0.01)
+
+        with pytest.raises(BlockingPoolAdmissionTimeoutError):
+            await scheduler.run(slow_work, "timeout", operation="unit.wait_timeout", caller="test", pool=BlockingPool.COMMUNICATION)
+
+        pool_stats = scheduler.health_snapshot()["pools"][BlockingPool.COMMUNICATION.value]
+        assert pool_stats["waiting"] == 0
+        assert pool_stats["max_waiting"] == 1
+        assert pool_stats["pending"] == 1
+        assert pool_stats["admission_timeouts"] == 1
+        assert pool_stats["cancelled_waiters"] == 0
+        assert pool_stats["rejected"] == 0
+        assert pool_stats["overloaded"] == 0
+
+        release_worker.set()
+        assert await first == "first"
+        assert await queued == "queued"
+
+    try:
+        asyncio.run(run_case())
+        assert started_labels == ["first", "queued"]
+    finally:
+        release_worker.set()
+        scheduler.shutdown(wait=True, cancel_futures=True)
+
+
+def test_scheduler_waiter_cap_rejects_and_cancel_releases_waiter() -> None:
+    scheduler = _waiter_governance_scheduler(max_waiters=1)
+    release_worker = threading.Event()
+    first_started = threading.Event()
+    started_labels: list[str] = []
+
+    def slow_work(label: str) -> str:
+        started_labels.append(label)
+        first_started.set()
+        release_worker.wait(timeout=5)
+        return label
+
+    async def run_case() -> None:
+        first = asyncio.create_task(scheduler.run(slow_work, "first", operation="unit.waiter_cap", caller="test", pool=BlockingPool.COMMUNICATION))
+        while not first_started.is_set():
+            await asyncio.sleep(0.01)
+        queued = asyncio.create_task(scheduler.run(slow_work, "queued", operation="unit.waiter_cap", caller="test", pool=BlockingPool.COMMUNICATION))
+        while scheduler.health_snapshot()["pools"][BlockingPool.COMMUNICATION.value]["pending"] < 1:
+            await asyncio.sleep(0.01)
+        waiting = asyncio.create_task(scheduler.run(slow_work, "waiting", operation="unit.waiter_cap", caller="test", pool=BlockingPool.COMMUNICATION))
+        while scheduler.health_snapshot()["pools"][BlockingPool.COMMUNICATION.value]["waiting"] < 1:
+            await asyncio.sleep(0.01)
+
+        with pytest.raises(BlockingPoolOverloadedError):
+            await scheduler.run(slow_work, "rejected", operation="unit.waiter_cap", caller="test", pool=BlockingPool.COMMUNICATION)
+
+        pool_stats = scheduler.health_snapshot()["pools"][BlockingPool.COMMUNICATION.value]
+        assert pool_stats["waiting"] == 1
+        assert pool_stats["rejected"] == 1
+        assert pool_stats["overloaded"] == 1
+
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        pool_stats = scheduler.health_snapshot()["pools"][BlockingPool.COMMUNICATION.value]
+        assert pool_stats["waiting"] == 0
+        assert pool_stats["cancelled_waiters"] == 1
+        assert pool_stats["pending"] == 1
+
+        release_worker.set()
+        assert await first == "first"
+        assert await queued == "queued"
+
+    try:
+        asyncio.run(run_case())
+        assert started_labels == ["first", "queued"]
+    finally:
+        release_worker.set()
+        scheduler.shutdown(wait=True, cancel_futures=True)
+
+
+def test_scheduler_cancel_after_admission_assignment_releases_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_runtime.infrastructure import asyncio_diagnostics as diagnostics
+
+    scheduler = _waiter_governance_scheduler()
+    release_worker = threading.Event()
+    first_started = threading.Event()
+
+    def slow_work(label: str) -> str:
+        first_started.set()
+        release_worker.wait(timeout=5)
+        return label
+
+    # 模拟 admission 已写入 waiter、但完成回调尚未把结果恢复给调用方的窗口。
+    monkeypatch.setattr(diagnostics, "_complete_admission_waiter", lambda _future, _admission: None)
+
+    async def run_case() -> None:
+        first = asyncio.create_task(scheduler.run(slow_work, "first", operation="unit.assigned_cancel", caller="test", pool=BlockingPool.COMMUNICATION))
+        while not first_started.is_set():
+            await asyncio.sleep(0.01)
+        queued = asyncio.create_task(scheduler.run(slow_work, "queued", operation="unit.assigned_cancel", caller="test", pool=BlockingPool.COMMUNICATION))
+        while scheduler.health_snapshot()["pools"][BlockingPool.COMMUNICATION.value]["pending"] < 1:
+            await asyncio.sleep(0.01)
+        waiting = asyncio.create_task(scheduler.run(slow_work, "waiting", operation="unit.assigned_cancel", caller="test", pool=BlockingPool.COMMUNICATION))
+        while scheduler.health_snapshot()["pools"][BlockingPool.COMMUNICATION.value]["waiting"] < 1:
+            await asyncio.sleep(0.01)
+
+        release_worker.set()
+        while True:
+            pool_stats = scheduler.health_snapshot()["pools"][BlockingPool.COMMUNICATION.value]
+            if pool_stats["submitted"] == 3 and pool_stats["waiting"] == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert pool_stats["pending"] == 1
+
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        pool_stats = scheduler.health_snapshot()["pools"][BlockingPool.COMMUNICATION.value]
+        assert pool_stats["pending"] == 0
+        assert pool_stats["cancelled_waiters"] == 1
+        assert await first == "first"
+        assert await queued == "queued"
+
+    try:
+        asyncio.run(run_case())
+    finally:
+        release_worker.set()
+        scheduler.shutdown(wait=True, cancel_futures=True)
+
+
+def test_waiter_governance_environment_overrides_and_negative_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_RUNTIME_BLOCKING_POOL_COMMUNICATION_MAX_WAITERS", "7")
+    monkeypatch.setenv("AGENT_RUNTIME_BLOCKING_POOL_COMMUNICATION_WAIT_TIMEOUT_MS", "25")
+    registry = ExecutorRegistry()
+    try:
+        configured = registry.health_snapshot()[BlockingPool.COMMUNICATION.value]
+        assert configured["max_waiters"] == 7
+        assert configured["wait_timeout_ms"] == 25
+
+        reset = registry.configure_pool(BlockingPool.COMMUNICATION, max_waiters=-1, wait_timeout_ms=-1)
+        assert reset.max_waiters is None
+        assert reset.wait_timeout_ms is None
+    finally:
+        registry.shutdown(wait=True, cancel_futures=True)

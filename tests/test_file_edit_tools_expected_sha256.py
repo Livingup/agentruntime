@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
+from agent_runtime.file_tools import file_edit_tools
+from agent_runtime.file_tools.workspace_path_locks import WorkspacePathLockRegistry
 from agent_runtime.file_tools.file_edit_tools import (
     FileCreateRequest,
     FileDeleteRequest,
@@ -378,3 +384,84 @@ def test_file_move_source_and_target_hash_branches(tmp_path: Path) -> None:
     assert ok_overwrite.output["overwritten"] is True
     assert not source.exists()
     assert existing_target.read_text(encoding="utf-8") == "source\n"
+
+
+def _concurrent_modify_request(root: Path, name: str, new: str, digest: str) -> FileModifyRequest:
+    return FileModifyRequest(
+        problem_id="P1",
+        project_root=str(root),
+        file_path=name,
+        edits=[FileModifyEdit(feature_desc=f"replace old with {new}", search_lines=["old"], replace_lines=[new])],
+        expected_content_sha256=digest,
+    )
+
+
+def test_file_modify_same_expected_hash_allows_only_one_writer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "shared.txt"
+    digest = _write(target, "old\n")
+    original_write = file_edit_tools._write_text_atomically
+    first_entered = threading.Event()
+    second_entered = threading.Event()
+    release_first = threading.Event()
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def controlled_write(path: Path, text: str, encoding: str) -> None:
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+            call_index = calls
+        if call_index == 1:
+            first_entered.set()
+            assert release_first.wait(timeout=2)
+        else:
+            second_entered.set()
+        original_write(path, text, encoding)
+
+    monkeypatch.setattr(file_edit_tools, "_write_text_atomically", controlled_write)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(file_modify, _concurrent_modify_request(tmp_path, target.name, "first", digest), _ctx())
+        assert first_entered.wait(timeout=1)
+        second = executor.submit(file_modify, _concurrent_modify_request(tmp_path, target.name, "second", digest), _ctx())
+        second_entered.wait(timeout=0.25)
+        release_first.set()
+        results = [first.result(timeout=2), second.result(timeout=2)]
+
+    assert sum(result.success for result in results) == 1
+    assert [result.error_code for result in results if not result.success] == ["HashMismatch"]
+    assert target.read_text(encoding="utf-8") in {"first\n", "second\n"}
+
+
+def test_file_modify_different_paths_are_not_serialized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first_path = tmp_path / "first.txt"
+    second_path = tmp_path / "second.txt"
+    first_digest = _write(first_path, "old\n")
+    second_digest = _write(second_path, "old\n")
+    original_write = file_edit_tools._write_text_atomically
+    both_writers_entered = threading.Barrier(2)
+
+    def controlled_write(path: Path, text: str, encoding: str) -> None:
+        both_writers_entered.wait(timeout=2)
+        original_write(path, text, encoding)
+
+    monkeypatch.setattr(file_edit_tools, "_write_text_atomically", controlled_write)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(file_modify, _concurrent_modify_request(tmp_path, first_path.name, "first", first_digest), _ctx()),
+            executor.submit(file_modify, _concurrent_modify_request(tmp_path, second_path.name, "second", second_digest), _ctx()),
+        ]
+        results = [future.result(timeout=3) for future in futures]
+
+    assert all(result.success for result in results)
+    assert first_path.read_text(encoding="utf-8") == "first\n"
+    assert second_path.read_text(encoding="utf-8") == "second\n"
+
+
+def test_workspace_path_lock_registry_removes_idle_entries(tmp_path: Path) -> None:
+    registry = WorkspacePathLockRegistry()
+    target = tmp_path / "shared.txt"
+    with registry.lease(target, target):
+        assert registry.snapshot() == {"tracked_paths": 1, "references": 1}
+    assert registry.snapshot() == {"tracked_paths": 0, "references": 0}

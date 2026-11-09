@@ -19,6 +19,7 @@ from agent_runtime.llm_client.llm_protocol_clients import (
     ZhipuChatCompletionsProtocolClient,
 )
 from agent_runtime.llm_client.llm_request_service import LlmRequestService
+from agent_runtime.llm_client.provider_admission import ProviderAdmissionController
 from agent_runtime.llm_http_trace.llm_http_trace_factory import LlmHttpTraceFactory
 
 
@@ -49,8 +50,21 @@ class LlmClientFactory:
     louyi-codex Responses、Anthropic Messages、Gemini generateContent、智谱 Chat Completions。
     """
 
-    @staticmethod
+    _provider_admission: ProviderAdmissionController | None = None
+
+    @classmethod
+    def _provider_admission_controller(cls) -> ProviderAdmissionController:
+        if cls._provider_admission is None:
+            cls._provider_admission = ProviderAdmissionController.from_environment()
+        return cls._provider_admission
+
+    @classmethod
+    def provider_admission_snapshot(cls) -> dict[str, Any]:
+        return cls._provider_admission_controller().snapshot()
+
+    @classmethod
     def create(
+        cls,
         resource_resolver: Any | None = None,
         event_publisher: RuntimeEventPublisher | None = None,
         definition_resolver: Any = None,
@@ -98,4 +112,5 @@ class LlmClientFactory:
             media_ingestion=media_ingestion,
             event_publisher=event_publisher,
             http_trace_service=LlmHttpTraceFactory.create(),
+            provider_admission=cls._provider_admission_controller(),
         )

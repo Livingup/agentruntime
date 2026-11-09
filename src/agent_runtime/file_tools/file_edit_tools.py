@@ -18,6 +18,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent_runtime.file_tools.file_tools import ALWAYS_EXCLUDED_NAMES, _encoding_candidates, _is_binary_file
+from agent_runtime.file_tools.workspace_path_locks import workspace_path_lease
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
 from agent_runtime.tool.tool_decorator import tool
 from agent_runtime.tool.tool_execution_models import (
@@ -439,9 +440,12 @@ def file_modify(request: FileModifyRequest, ctx: ToolRuntimeContext) -> BaseTool
     """基于 search_lines/replace_lines 对文本文件执行受控修改。"""
 
     output_base = {"project_root": request.project_root, "file_path": request.file_path, "dry_run": request.dry_run}
+    path_lease = None
     try:
         target = _prepare_workspace_target(request.project_root, request.file_path, allow_missing=False)
         output_base.update({"project_root": str(target.project_root), "file_path": str(target.path), "relative_path": target.relative_path.as_posix()})
+        path_lease = workspace_path_lease(target.path)
+        path_lease.acquire()
         _ensure_existing_regular_file(target, directory_error_code="DirectoryModificationDenied")
         if _is_binary_file(target.path):
             raise FileEditBusinessError("BinaryFileNotEditable", f"文件可能是二进制文件，默认不修改: {target.path}")
@@ -513,6 +517,9 @@ def file_modify(request: FileModifyRequest, ctx: ToolRuntimeContext) -> BaseTool
         return BaseToolResult(output=output, metadata=_runtime_metadata(ctx, "file_modify"))
     except FileEditBusinessError as exc:
         return _build_failure(exc, output_base)
+    finally:
+        if path_lease is not None:
+            path_lease.release()
 
 
 @tool(
@@ -528,9 +535,12 @@ def file_create(request: FileCreateRequest, ctx: ToolRuntimeContext) -> BaseTool
     """创建文本文件，必要时在受控边界内创建父目录。"""
 
     output_base = {"project_root": request.project_root, "file_path": request.file_path, "dry_run": request.dry_run}
+    path_lease = None
     try:
         target = _prepare_workspace_target(request.project_root, request.file_path, allow_missing=True)
         output_base.update({"project_root": str(target.project_root), "file_path": str(target.path), "relative_path": target.relative_path.as_posix()})
+        path_lease = workspace_path_lease(target.path)
+        path_lease.acquire()
         old_sha256: str | None = None
         overwriting = target.path.exists()
         if overwriting:
@@ -573,6 +583,9 @@ def file_create(request: FileCreateRequest, ctx: ToolRuntimeContext) -> BaseTool
         return BaseToolResult(output=output, metadata=_runtime_metadata(ctx, "file_create"))
     except FileEditBusinessError as exc:
         return _build_failure(exc, output_base)
+    finally:
+        if path_lease is not None:
+            path_lease.release()
 
 
 @tool(
@@ -588,9 +601,12 @@ def file_delete(request: FileDeleteRequest, ctx: ToolRuntimeContext) -> BaseTool
     """删除单个文件，目录删除和递归删除不属于本工具边界。"""
 
     output_base = {"project_root": request.project_root, "file_path": request.file_path, "dry_run": request.dry_run, "reason": request.reason}
+    path_lease = None
     try:
         target = _prepare_workspace_target(request.project_root, request.file_path, allow_missing=False)
         output_base.update({"project_root": str(target.project_root), "file_path": str(target.path), "relative_path": target.relative_path.as_posix()})
+        path_lease = workspace_path_lease(target.path)
+        path_lease.acquire()
         _ensure_existing_regular_file(target, directory_error_code="DirectoryDeletionDenied")
         old_sha256 = _validate_expected_sha256(target.path, request.expected_content_sha256)
 
@@ -612,6 +628,9 @@ def file_delete(request: FileDeleteRequest, ctx: ToolRuntimeContext) -> BaseTool
         return BaseToolResult(output=output, metadata=_runtime_metadata(ctx, "file_delete", request.reason))
     except FileEditBusinessError as exc:
         return _build_failure(exc, output_base)
+    finally:
+        if path_lease is not None:
+            path_lease.release()
 
 
 @tool(
@@ -633,6 +652,7 @@ def file_move(request: FileMoveRequest, ctx: ToolRuntimeContext) -> BaseToolResu
         "dry_run": request.dry_run,
         "reason": request.reason,
     }
+    path_lease = None
     try:
         source = _prepare_workspace_target(request.project_root, request.source_path, allow_missing=False)
         target = _prepare_workspace_target(request.project_root, request.target_path, allow_missing=True)
@@ -645,6 +665,8 @@ def file_move(request: FileMoveRequest, ctx: ToolRuntimeContext) -> BaseToolResu
                 "target_relative_path": target.relative_path.as_posix(),
             }
         )
+        path_lease = workspace_path_lease(source.path, target.path)
+        path_lease.acquire()
         if source.path == target.path:
             raise FileEditBusinessError("SamePath", f"源路径和目标路径相同，无需移动: {source.path}")
         _ensure_existing_regular_file(source, directory_error_code="DirectoryMoveDenied")
@@ -705,3 +727,6 @@ def file_move(request: FileMoveRequest, ctx: ToolRuntimeContext) -> BaseToolResu
         return BaseToolResult(output=output, metadata=_runtime_metadata(ctx, "file_move", request.reason))
     except FileEditBusinessError as exc:
         return _build_failure(exc, output_base)
+    finally:
+        if path_lease is not None:
+            path_lease.release()

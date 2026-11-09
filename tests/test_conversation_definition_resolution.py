@@ -18,6 +18,7 @@ from agent_runtime.llm_client.request_definitions import RequestDefinitionResolv
 from agent_runtime.llm_client.llm_request_models import LlmPromptRequest
 from agent_runtime.llm_client.llm_request_service import LlmRequestService, accept_prompt_response
 from agent_runtime.llm_client.llm_protocol_clients import OpenAIResponsesProtocolClient, LlmRequestCancelled
+from agent_runtime.llm_client.provider_admission import ProviderAdmissionController
 from agent_runtime.llm_model_registry.llm_model_registry_service import ResolvedLlmProviderModel
 from agent_runtime.llm_model_registry.llm_provider_definition import LlmRetryPolicy
 from agent_runtime.prompt_template.runtime_templates import ROLE_SECTION_A1, ROLE_SECTION_A2
@@ -327,3 +328,38 @@ async def test_repository_save_skips_file_rewrites_when_messages_unchanged(tmp_p
         assert len(refreshed.strip().splitlines()) == len(conv.messages)
     finally:
         repo.close()
+
+
+@pytest.mark.asyncio
+async def test_provider_admission_lease_is_released_across_retry_and_success():
+    from urllib.error import HTTPError
+    controller = ProviderAdmissionController(max_inflight=1)
+    attempts = 0
+
+    async def request(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise HTTPError(
+                "https://example.test",
+                503,
+                "retry with shared cooldown",
+                {"Retry-After": "0.01"},
+                None,
+            )
+        return {'output':[{'type':'message','role':'assistant','content':[{'type':'output_text','text':'ok'}]}]}
+
+    service = LlmRequestService(
+        (SimpleNamespace(api_format='openai_responses', request=request),),
+        None,
+        definition_resolver=Definitions().resolver(),
+        provider_admission=controller,
+    )
+    response = await service.send_prompt(LlmPromptRequest(conversation(), model()))
+
+    assert attempts == 2
+    assert response.attempt_count == 2
+    snapshot = controller.snapshot()
+    assert snapshot["inflight"] == 0
+    assert snapshot["waiting"] == 0
+    assert snapshot["scope_count"] == 0

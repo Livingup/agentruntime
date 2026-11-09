@@ -514,7 +514,12 @@ async def _post_json(
                             response_content_type=content_type,
                         )
                     error_text = error_bytes.decode("utf-8", errors="replace")
-                    raise LlmHttpRequestError(status_code, error_text)
+                    from agent_runtime.llm_client.provider_admission import parse_retry_after_seconds
+                    raise LlmHttpRequestError(
+                        status_code,
+                        error_text,
+                        retry_after_seconds=parse_retry_after_seconds(response.headers.get("retry-after")),
+                    )
                 if "text/event-stream" in content_type or expect_stream:
                     if sse_aggregator is None:
                         raise RuntimeError("LLM response is text/event-stream but no SSE aggregator was provided.")
@@ -893,9 +898,10 @@ def _upsert_output_item(output_items: list[dict[str, Any]], item: dict[str, Any]
 class LlmHttpRequestError(RuntimeError):
     """LLM HTTP 请求失败。"""
 
-    def __init__(self, status_code: int, response_text: str) -> None:
+    def __init__(self, status_code: int, response_text: str, *, retry_after_seconds: float | None = None) -> None:
         self.status_code = status_code
         self.response_text = response_text
+        self.retry_after_seconds = retry_after_seconds
         super().__init__(f"LLM HTTP 请求失败: status={status_code}, body={response_text[:500]}")
 
 

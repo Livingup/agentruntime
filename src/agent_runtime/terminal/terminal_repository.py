@@ -63,6 +63,9 @@ class TerminalRepository(Protocol):
     ) -> int:
         ...
 
+    def output_persistence_snapshot(self) -> dict[str, object]:
+        ...
+
     def next_output_chunk_index(self, terminal_id: str, command_id: str) -> int:
         ...
 
