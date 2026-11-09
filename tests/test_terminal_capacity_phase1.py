@@ -466,3 +466,47 @@ def test_terminal_execute_command_tool_rejects_foreign_agent_instance(monkeypatc
 
     asyncio.run(run_case())
 
+
+def test_terminal_execute_command_waits_for_accepted_workspace_write(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from agent_runtime.file_tools.workspace_path_locks import workspace_path_lease
+    from agent_runtime.infrastructure.asyncio_diagnostics import shutdown_blocking_executors
+    from agent_runtime.terminal.terminal_factory import TerminalFactory
+    from agent_runtime.terminal.terminal_tool import TerminalExecuteCommandToolRequest, terminal_execute_command
+    from agent_runtime.tool.tool_execution_models import ToolRuntimeContext
+
+    class _Gateway:
+        def __init__(self) -> None:
+            self.executed = False
+
+        async def execute_command(self, request):
+            self.executed = True
+            return SimpleNamespace(accepted=True, terminal_id=request.terminal_id, command_id="cmd-visible")
+
+    gateway = _Gateway()
+    monkeypatch.setattr(TerminalFactory, "create", lambda: gateway)
+    lease = workspace_path_lease(tmp_path / "pending-write.txt").acquire()
+
+    async def run_case() -> None:
+        task = asyncio.create_task(
+            terminal_execute_command(
+                TerminalExecuteCommandToolRequest(problem_id="P1", command_line="type pending-write.txt", terminal_id="term-visible"),
+                ToolRuntimeContext(),
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        assert gateway.executed is False
+        lease.release()
+        result = await asyncio.wait_for(task, timeout=2)
+        assert result.success is True
+        assert result.output["command_id"] == "cmd-visible"
+        assert gateway.executed is True
+
+    try:
+        asyncio.run(run_case())
+    finally:
+        lease.release()
+        shutdown_blocking_executors(wait=True, cancel_futures=True)
+

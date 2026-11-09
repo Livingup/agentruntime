@@ -9,6 +9,7 @@ from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
 from heapq import merge
+from itertools import islice
 from typing import Any, AsyncIterator, Iterator
 from uuid import uuid4
 
@@ -200,7 +201,11 @@ class InMemoryCommunicationEventHub:
                 except asyncio.QueueFull:
                     state.subscribers.discard(queue)
                     overflow_queues.append(queue)
-        if self._evict_global(max_steps=_GLOBAL_EVICT_MAX_STEPS_PER_PUBLISH):
+        if self._evict_global(
+            max_steps=_GLOBAL_EVICT_MAX_STEPS_PER_PUBLISH,
+            max_candidates=_GLOBAL_EVICT_MAX_STEPS_PER_PUBLISH,
+            sort_candidates=False,
+        ):
             self._reclaimer_wake.set()
         for queue in overflow_queues:
             _signal_subscriber_overflow(queue)
@@ -498,19 +503,29 @@ class InMemoryCommunicationEventHub:
             return oldest_term
         return state.buffer.oldest_main()
 
-    def _evict_global(self, *, max_steps: int) -> bool:
-        """限量执行全局淘汰；返回是否仍需后续维护。"""
+    def _evict_global(
+        self,
+        *,
+        max_steps: int,
+        max_candidates: int | None = None,
+        sort_candidates: bool = True,
+    ) -> bool:
+        """限量淘汰；publish 固定小批量，后台维护才全量排序。"""
         if self._global_bytes <= self._global_memory_ring_max_bytes:
             return False
         with self._states_lock:
-            items = list(self._states.items())
+            if max_candidates is None:
+                items = list(self._states.items())
+            else:
+                items = list(islice(self._states.items(), max(0, max_candidates)))
 
         def sort_key(item: tuple[str, _StreamEventState]) -> tuple[int, float, float, str]:
             stream_id, state = item
             with state.lock:
                 return (1 if state.subscribers else 0, state.last_publish_at, state.last_subscribe_at, stream_id)
 
-        items.sort(key=sort_key)
+        if sort_candidates:
+            items.sort(key=sort_key)
         steps = 0
         for _stream_id, state in items:
             while self._global_bytes > self._global_memory_ring_max_bytes and steps < max_steps:

@@ -463,5 +463,38 @@ def test_workspace_path_lock_registry_removes_idle_entries(tmp_path: Path) -> No
     registry = WorkspacePathLockRegistry()
     target = tmp_path / "shared.txt"
     with registry.lease(target, target):
-        assert registry.snapshot() == {"tracked_paths": 1, "references": 1}
-    assert registry.snapshot() == {"tracked_paths": 0, "references": 0}
+        assert registry.snapshot() == {"tracked_paths": 1, "references": 1, "accepted_writes": 1, "active_writes": 1}
+    assert registry.snapshot() == {"tracked_paths": 0, "references": 0, "accepted_writes": 1, "active_writes": 0}
+
+
+def test_workspace_visibility_waits_only_for_writes_accepted_before_snapshot(tmp_path: Path) -> None:
+    registry = WorkspacePathLockRegistry()
+    first = registry.lease(tmp_path / "first.txt").acquire()
+    visibility_epoch = registry.visibility_snapshot()
+    assert visibility_epoch == 1
+    wait_started = threading.Event()
+    wait_finished = threading.Event()
+
+    def wait_for_first_write() -> None:
+        wait_started.set()
+        registry.wait_for_visibility(visibility_epoch)
+        wait_finished.set()
+
+    waiter = threading.Thread(target=wait_for_first_write)
+    waiter.start()
+    assert wait_started.wait(timeout=1)
+    newer = registry.lease(tmp_path / "newer.txt").acquire()
+    try:
+        assert registry.snapshot()["active_writes"] == 2
+        assert not wait_finished.wait(timeout=0.05)
+        first.release()
+        assert wait_finished.wait(timeout=1)
+        assert registry.snapshot()["active_writes"] == 1
+        assert registry.visibility_snapshot() == 2
+    finally:
+        first.release()
+        newer.release()
+        waiter.join(timeout=1)
+
+    assert registry.visibility_snapshot() is None
+    assert registry.snapshot()["active_writes"] == 0

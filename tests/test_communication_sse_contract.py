@@ -533,6 +533,38 @@ def test_global_ring_eviction_is_bounded_and_resumable() -> None:
     asyncio.run(run_case())
 
 
+def test_global_ring_publish_bounds_candidate_streams_before_background_sort() -> None:
+    async def run_case() -> None:
+        hub = InMemoryCommunicationEventHub(
+            global_memory_ring_max_bytes=1,
+            enable_idle_reclaimer=False,
+        )
+        try:
+            for index in range(200):
+                await hub.publish(_message(index + 1, stream_id=f"stream-{index}"))
+
+            class CountingStates(dict):
+                def __init__(self, initial):
+                    super().__init__(initial)
+                    self.yielded = 0
+
+                def items(self):
+                    for item in super().items():
+                        self.yielded += 1
+                        yield item
+
+            counting_states = CountingStates(hub._states)
+            hub._states = counting_states
+            await hub.publish(_message(201, stream_id="stream-0"))
+            assert counting_states.yielded <= 64
+            assert hub._global_bytes > 1
+            assert hub._evict_global(max_steps=1000) is False
+        finally:
+            hub.close()
+
+    asyncio.run(run_case())
+
+
 def test_global_ring_maintenance_thread_drains_remaining_backlog() -> None:
     async def run_case() -> None:
         hub = InMemoryCommunicationEventHub(

@@ -6,6 +6,11 @@ from typing import Literal
 
 from pydantic import Field
 
+from agent_runtime.file_tools.workspace_path_locks import (
+    wait_for_workspace_write_visibility,
+    workspace_write_visibility_snapshot,
+)
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.terminal.north_gateway.terminal_contracts import (
     CreateTerminalRequest,
     ExecuteTerminalCommandRequest,
@@ -43,10 +48,10 @@ class TerminalExecuteCommandToolRequest(ProblemScopedToolRequest):
 class TerminalReadOutputToolRequest(ReadProblemScopedToolRequest):
     terminal_id: str = Field(min_length=1, description="要观察的终端 ID，必须来自 terminal_create 或 terminal_list。")
     command_id: str = Field(min_length=1, description="要观察的命令 ID，必须来自 terminal_execute_command 返回的 command_id；用于关联读取该命令产生的终端输出，不表示后端会判断 shell 命令是否完成。")
-    mode: Literal["tail", "page", "since", "search"] = Field(default="tail", description="读取方式；可选值仅限 tail、page、since、search。tail 读取终端最新可见输出，page 分页读取输出，since 读取指定输出块之后的新内容，search 搜索输出文本。")
+    mode: Literal["tail", "page", "since", "search"] = Field(default="tail", description="读取方式；可选值仅限 tail、page、since、search。tail 读取终端最新可见输出，page 分页读取输出，since 配合 after_chunk_index 时还会在游标后的新输出持久化后提前返回。该参数不是命令执行超时。")
     tail_lines: int = Field(default=80, ge=1, le=1000, description="tail 模式最多返回最新多少行；取值范围为 1 到 1000。")
-    offset: int = Field(default=0, ge=0, description="page 模式从第几个输出块开始读取；取值必须大于等于 0；该值不是文本行号。")
-    limit_lines: int = Field(default=200, ge=1, le=2000, description="最多读取多少个输出块；取值范围为 1 到 2000；该值不是最终返回文本的行数。")
+    offset: int = Field(default=0, ge=0, description="page 模式从第几个输出块开始读取；取值范围为 0 到 1000；该值不是文本行号。")
+    limit_lines: int = Field(default=200, ge=1, le=2000, description="最多返回多少个输出块；取值范围为 1 到 2000；该值不是最终返回文本的行数。")
     limit_chars: int = Field(default=12000, ge=1000, le=50000, description="最多返回多少个字符，避免一次读取过多内容；取值范围为 1000 到 50000。")
     after_chunk_index: int | None = Field(default=None, ge=0, description="since 模式只读取该输出块序号之后的新内容；如提供则取值必须大于等于 0。可结合上次读取结果中的 end_chunk_index 或 next_chunk_index 继续增量观察。")
     wait_timeout_ms: int = Field(default=0, ge=0, le=600000, description="读取等待预算，单位毫秒，范围 0 到 600000。0 表示立即读取。tail/page/search 在目标命令结束或预算耗尽时返回；since 配合 after_chunk_index 时还会在游标后的新输出持久化后提前返回。该参数不是命令执行超时。")
@@ -74,7 +79,7 @@ class TerminalListToolRequest(ReadProblemScopedToolRequest):
 
 @tool(
     name="terminal_create",
-    description="打开一个可交互的真实终端，返回 terminal_id，供后续发送命令、读取输出或写入交互输入。创建的终端是持久终端，尽量复用可用的终端，不要随意创建新终端，导致资源浪费和内存泄露。你必须显式提供初始 cwd；cwd 只表示 shell 启动目录，之后如果在终端内切换目录，需要你自己记住。一次对话结束后，这些终端会自动清理。",
+    description="打开一个可交互的真实终端，返回 terminal_id，供后续发送命令、读取输出或写入交互输入。创建的终端是持久终端，尽量复用可用的终端，不要随意创建新终端，导致资源浪费和内存泄露。你必须显式提供初始 cwd；cwd 只表示 shell 启动目录，之后如果在终端内 cd，工具返回的 cwd 不会更新，你需要自己根据对话上下文记住当前目录。一次对话结束后，这些终端会自动清理。",
     group="terminal",
     category="business",
 )
@@ -120,6 +125,15 @@ async def terminal_create(request: TerminalCreateToolRequest, ctx: ToolRuntimeCo
     category="business",
 )
 async def terminal_execute_command(request: TerminalExecuteCommandToolRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+    visibility_epoch = workspace_write_visibility_snapshot()
+    if visibility_epoch is not None:
+        await monitored_to_thread(
+            wait_for_workspace_write_visibility,
+            visibility_epoch,
+            operation="workspace.write_visibility.wait",
+            caller="terminal_tool.execute_command",
+            pool=BlockingPool.FILE_RESOURCE,
+        )
     gateway = TerminalFactory.create()
     try:
         result = await gateway.execute_command(
