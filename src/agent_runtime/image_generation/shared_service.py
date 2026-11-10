@@ -26,6 +26,6 @@ def get_image_generation_service() -> ImageGenerationService:
                 ),
                 llm_registry_gateway=LlmModelRegistryFactory.create_image_generation_registry(),
                 file_resource_service=get_file_resource_service(),
-                llm_request_service=LlmClientFactory.create(),
+                llm_request_service=LlmClientFactory.create(force_pythonsdk=True),
             )
         return _image_generation_service

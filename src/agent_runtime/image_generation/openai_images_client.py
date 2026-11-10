@@ -1,17 +1,24 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import time
+from collections.abc import Callable
 from typing import Any
 
-import httpx
+from pythonsdk import (
+    ClientConfig,
+    LLMClientError,
+    OpenAIImagesClient,
+    RequestOptions,
+    RetryPolicy,
+    TransportTimeouts,
+)
 
 from agent_runtime.llm_model_registry.llm_model_registry_service import ResolvedLlmProviderModel
 
 
-_DEFAULT_OPENAI_IMAGES_TIMEOUT_SECONDS = 300.0
-_DEFAULT_OPENAI_IMAGES_CONNECT_TIMEOUT_SECONDS = 30.0
+_OPENAI_IMAGES_CONNECT_TIMEOUT_MS = 30000
+_OPENAI_IMAGES_READ_TIMEOUT_MS = 300000
+_SDK_SINGLE_ATTEMPT = RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False)
 
 
 class OpenAIImagesGenerationError(RuntimeError):
@@ -19,6 +26,11 @@ class OpenAIImagesGenerationError(RuntimeError):
 
 
 class OpenAIImagesGenerationClient:
+    """OpenAI Images 的 SDK 防腐适配器；真实网络请求全部由 pythonsdk 执行。"""
+
+    def __init__(self, client_factory: Callable[[ClientConfig], OpenAIImagesClient] = OpenAIImagesClient) -> None:
+        self._client_factory = client_factory
+
     async def generate(
         self,
         *,
@@ -26,14 +38,7 @@ class OpenAIImagesGenerationClient:
         api_key: str | None,
         body: dict[str, Any],
     ) -> dict[str, Any]:
-        request_body = dict(body)
-        request_body["model"] = resolved_model.model_alias
-        request_body["stream"] = False
-        url = _join_url(resolved_model.api_base_url, "images/generations")
-        headers = _json_headers(resolved_model.custom_headers)
-        if api_key:
-            headers.setdefault("Authorization", f"Bearer {api_key}")
-        return await _post_json(url, headers, request_body)
+        return await self._request("generate_image", resolved_model=resolved_model, api_key=api_key, body=body)
 
     async def edit(
         self,
@@ -42,62 +47,50 @@ class OpenAIImagesGenerationClient:
         api_key: str | None,
         body: dict[str, Any],
     ) -> dict[str, Any]:
+        return await self._request("edit_image", resolved_model=resolved_model, api_key=api_key, body=body)
+
+    async def _request(
+        self,
+        operation: str,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        api_key: str | None,
+        body: dict[str, Any],
+    ) -> dict[str, Any]:
         request_body = dict(body)
+        request_body.pop("response_format", None)
         request_body["model"] = resolved_model.model_alias
         request_body["stream"] = False
-        url = _join_url(resolved_model.api_base_url, "images/edits")
-        headers = _json_headers(resolved_model.custom_headers)
-        if api_key:
-            headers.setdefault("Authorization", f"Bearer {api_key}")
-        return await _post_json(url, headers, request_body)
-
-
-async def _post_json(url: str, headers: dict[str, str], body: dict[str, Any]) -> dict[str, Any]:
-    payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    timeout = httpx.Timeout(
-        _DEFAULT_OPENAI_IMAGES_TIMEOUT_SECONDS,
-        connect=_DEFAULT_OPENAI_IMAGES_CONNECT_TIMEOUT_SECONDS,
-    )
-    started_at = time.perf_counter()
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(url, content=payload, headers=headers)
-        if response.status_code >= 400:
-            raise OpenAIImagesGenerationError(
-                f"OpenAI Images API returned HTTP {response.status_code}: {response.text}"
-            )
+        config = ClientConfig(
+            api_key=api_key or "",
+            base_url=resolved_model.api_base_url or None,
+            custom_headers=_sdk_headers(resolved_model.custom_headers),
+            timeouts=TransportTimeouts(
+                connect_timeout_ms=_OPENAI_IMAGES_CONNECT_TIMEOUT_MS,
+                response_header_timeout_ms=_OPENAI_IMAGES_READ_TIMEOUT_MS,
+                stream_idle_timeout_ms=_OPENAI_IMAGES_READ_TIMEOUT_MS,
+            ),
+            retry_policy=_SDK_SINGLE_ATTEMPT,
+        )
+        client = self._client_factory(config)
         try:
-            data = response.json()
-        except json.JSONDecodeError as exc:
+            response = await getattr(client, operation)(
+                request_body,
+                RequestOptions(retry_policy=_SDK_SINGLE_ATTEMPT),
+            )
+            return dict(response)
+        except asyncio.CancelledError:
+            raise
+        except LLMClientError as exc:
+            raise OpenAIImagesGenerationError(f"OpenAI Images SDK request failed: {exc}") from exc
+        except Exception as exc:
             raise OpenAIImagesGenerationError(
-                f"OpenAI Images API returned invalid JSON: {exc}"
+                f"OpenAI Images SDK request failed: {exc.__class__.__name__}: {exc}"
             ) from exc
-        if not isinstance(data, dict):
-            raise OpenAIImagesGenerationError("OpenAI Images API response must be a JSON object.")
-        return data
-    except asyncio.CancelledError:
-        raise
-    except OpenAIImagesGenerationError:
-        raise
-    except Exception as exc:
-        duration_ms = int((time.perf_counter() - started_at) * 1000)
-        raise OpenAIImagesGenerationError(
-            f"OpenAI Images API request failed after {duration_ms}ms: {exc.__class__.__name__}: {exc}"
-        ) from exc
 
 
-def _json_headers(custom_headers: dict[str, str]) -> dict[str, str]:
+def _sdk_headers(custom_headers: dict[str, str]) -> dict[str, str]:
     headers = dict(custom_headers)
-    _setdefault_header(headers, "Content-Type", "application/json")
-    _setdefault_header(headers, "Accept", "application/json")
-    _setdefault_header(headers, "User-Agent", "mindloop.ai")
+    headers.setdefault("Accept", "application/json")
+    headers.setdefault("User-Agent", "mindloop.ai")
     return headers
-
-
-def _setdefault_header(headers: dict[str, str], key: str, value: str) -> None:
-    if not any(existing.lower() == key.lower() for existing in headers):
-        headers[key] = value
-
-
-def _join_url(base_url: str, path: str) -> str:
-    return base_url.rstrip("/") + "/" + path.lstrip("/")

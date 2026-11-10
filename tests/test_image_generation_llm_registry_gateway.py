@@ -264,6 +264,7 @@ class ImageGenerationLlmRegistryGatewayTests(unittest.TestCase):
         builtins = builtin_image_generation_model_metadata()
         model_ids = {item.model_id for item in builtins}
         self.assertIn("gpt-image-2", model_ids)
+        self.assertIn("gpt-image-2.6-flare", model_ids)
         self.assertIn("gpt-image-2.5-flare", model_ids)
         self.assertIn("gpt-image-2.5-sunburst", model_ids)
         for item in builtins:

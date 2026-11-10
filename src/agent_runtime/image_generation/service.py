@@ -49,6 +49,8 @@ _MIME_BY_OUTPUT_FORMAT = {
 _DEFAULT_OUTPUT_FORMAT = "png"
 _DEFAULT_SIZE = "1024x1024"
 _DEFAULT_QUALITY = "high"
+_DEFAULT_RESPONSES_IMAGE_MODEL = "gpt-image-2.6-flare"
+_RESPONSES_IMAGE_TOOL_CONFIG_KEY = "image_generation_tool"
 _STANDARD_SIZES = {"1024x1024", "1536x1024", "1024x1536"}
 _MAX_SIZE_EDGE = 3840
 _MAX_SIZE_PIXELS = 3840 * 2160
@@ -230,7 +232,6 @@ class ImageGenerationService:
             "size": _normalize_size(request.size),
             "quality": _DEFAULT_QUALITY,
             "output_format": output_format,
-            "response_format": "b64_json",
         }
         if mode == MODE_EDIT:
             images = _image_references_from_request(request.image_urls, request.image_paths)
@@ -345,6 +346,11 @@ class ImageGenerationService:
         )
         input_items = _build_gpt_image_agent_initial_input(request, request_body, mode=mode)
         request_params = _merge_gpt_image_agent_request_params(resolved_model)
+        image_tool = _build_responses_image_generation_tool(
+            request_body,
+            mode=mode,
+            config=request_params.pop(_RESPONSES_IMAGE_TOOL_CONFIG_KEY, None),
+        )
         for fixed_field in ("model", "input", "instructions", "tools"):
             request_params.pop(fixed_field, None)
         request_params.update({
@@ -359,7 +365,7 @@ class ImageGenerationService:
                 conversation_id=conversation_id,
                 input_items=input_items,
                 system_prompt=_GPT_IMAGE_AGENT_SYSTEM_PROMPT,
-                tools=({"type": "image_generation"},),
+                tools=(image_tool,),
                 request_params=request_params,
                 api_key=api_key,
             )
@@ -372,6 +378,42 @@ class ImageGenerationService:
             input_items.append(_build_gpt_image_agent_continue_input(round_index))
         raise RuntimeError(f"{resolved_model.model_id} image agent did not return image data after {_GPT_IMAGE_AGENT_MAX_ROUNDS} rounds.")
 
+
+def _build_responses_image_generation_tool(
+    request_body: dict[str, Any],
+    *,
+    mode: str,
+    config: Any,
+) -> dict[str, Any]:
+    image_model = _DEFAULT_RESPONSES_IMAGE_MODEL
+    if config is not None:
+        if not isinstance(config, dict):
+            raise ValueError(f"{_RESPONSES_IMAGE_TOOL_CONFIG_KEY} must be a JSON object.")
+        configured_model = config.get("model")
+        if configured_model is not None:
+            if not isinstance(configured_model, str) or not configured_model.strip():
+                raise ValueError(f"{_RESPONSES_IMAGE_TOOL_CONFIG_KEY}.model must be a non-empty string.")
+            image_model = configured_model.strip()
+    tool: dict[str, Any] = {
+        "type": "image_generation",
+        "model": image_model,
+        "action": mode,
+        "size": request_body.get("size") or _DEFAULT_SIZE,
+        "quality": request_body.get("quality") or _DEFAULT_QUALITY,
+        "output_format": request_body.get("output_format") or _DEFAULT_OUTPUT_FORMAT,
+    }
+    for field_name in ("background", "output_compression"):
+        value = request_body.get(field_name)
+        if value is not None:
+            tool[field_name] = value
+    if mode == MODE_EDIT:
+        input_fidelity = request_body.get("input_fidelity")
+        if input_fidelity is not None:
+            tool["input_fidelity"] = input_fidelity
+        mask = request_body.get("mask")
+        if mask is not None:
+            tool["input_image_mask"] = mask
+    return tool
 
 
 def _bounded_count(value: int) -> int:
@@ -547,9 +589,6 @@ def _build_gpt_image_agent_initial_input(
         for image in request_body.get("images") or []:
             if isinstance(image, dict) and isinstance(image.get("image_url"), str):
                 content.append({"type": "input_image", "image_url": image["image_url"]})
-        mask = request_body.get("mask")
-        if isinstance(mask, dict) and isinstance(mask.get("image_url"), str):
-            content.append({"type": "input_image", "image_url": mask["image_url"]})
     return [{"type": "message", "role": "user", "content": content}]
 
 

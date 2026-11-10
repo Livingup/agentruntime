@@ -127,7 +127,7 @@ def _resolved_images_model() -> ResolvedLlmProviderModel:
 
 
 class ImageGenerationModesAndIngestionTests(unittest.TestCase):
-    def test_mode_generate_dispatches_to_generate_endpoint_with_response_format(self) -> None:
+    def test_mode_generate_dispatches_to_generate_endpoint_without_legacy_response_format(self) -> None:
         client = _FakeImagesClient({
             "data": [{"b64_json": "base64-data-1", "revised_prompt": "prompt 1"}]
         })
@@ -153,7 +153,7 @@ class ImageGenerationModesAndIngestionTests(unittest.TestCase):
         self.assertEqual(len(client.generate_calls), 1)
         self.assertEqual(len(client.edit_calls), 0)
         sent_body = client.generate_calls[0]["body"]
-        self.assertEqual(sent_body["response_format"], "b64_json")
+        self.assertNotIn("response_format", sent_body)
         self.assertNotIn("images", sent_body)
         self.assertEqual(result.mode, MODE_GENERATE)
         self.assertEqual(len(result.images), 1)
@@ -227,7 +227,7 @@ class ImageGenerationModesAndIngestionTests(unittest.TestCase):
         self.assertEqual(len(client.edit_calls), 1)
         self.assertEqual(len(client.generate_calls), 0)
         sent_body = client.edit_calls[0]["body"]
-        self.assertEqual(sent_body["response_format"], "b64_json")
+        self.assertNotIn("response_format", sent_body)
         self.assertEqual(len(sent_body["images"]), 1)
         self.assertEqual(sent_body["input_fidelity"], "high")
         self.assertEqual(result.mode, MODE_EDIT)
