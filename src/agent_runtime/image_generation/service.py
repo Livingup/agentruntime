@@ -88,6 +88,9 @@ class ImageGenerationService:
     def get_settings(self):
         return self._settings_repository.get_settings()
 
+    def list_responses_model_metadata(self):
+        return self._llm_registry_gateway.list_responses_model_metadata()
+
     def save_settings(
         self,
         *,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from agent_runtime.codex_oauth.models import CODEX_PROVIDER_ID
+from agent_runtime.input_modality import INPUT_MODALITY_IMAGE, INPUT_MODALITY_TEXT
 from agent_runtime.llm_api_protocol import (
     API_FORMAT_CODEX_RESPONSES,
     API_FORMAT_OPENAI_IMAGES_GENERATIONS,
@@ -26,10 +27,10 @@ from agent_runtime.llm_model_registry.north_gateway.llm_model_registry_gateway_i
     LlmModelRegistryGatewayImpl,
 )
 
-GPT_IMAGE_AGENT_MODEL_ID = "gpt-5.5"
-
 
 class ImageGenerationLlmRegistryGateway:
+    """图片专用配置与通用 Responses 模型元数据选项的边界。"""
+
     def __init__(
         self,
         *,
@@ -40,30 +41,36 @@ class ImageGenerationLlmRegistryGateway:
         self._llm_registry_gateway = llm_registry_gateway
 
     def list_model_metadata(self) -> list[LlmModelMetadata]:
-        supported_provider_model_ids = {
-            binding.model_id
-            for provider in self.list_providers()
-            for binding in provider.models
-        }
-        secondary_models = [
+        """只列出图片专用 Registry 中的 OpenAI 生图模型。"""
+        return [
+            item
+            for item in self._image_registry_gateway.list_model_metadata()
+            if _is_image_generation_model_metadata(item)
+        ]
+
+    def list_responses_model_metadata(self) -> list[LlmModelMetadata]:
+        """只读复用通用 LLM Registry 中 gpt 开头的 Responses 顶层模型选项。"""
+        return [
             item
             for item in self._llm_registry_gateway.list_model_metadata()
-            if item.model_id in supported_provider_model_ids
+            if is_openai_responses_model_id(item.model_id)
         ]
-        return _merge_by_model_id(
-            self._image_registry_gateway.list_model_metadata(),
-            secondary_models,
-        )
 
     def get_model_metadata(self, model_id: str) -> LlmModelMetadata:
-        try:
-            return self._image_registry_gateway.get_model_metadata(model_id)
-        except KeyError:
-            return self._llm_registry_gateway.get_model_metadata(model_id)
+        metadata = self._image_registry_gateway.get_model_metadata(model_id)
+        if not _is_image_generation_model_metadata(metadata):
+            raise KeyError(f"图片生成模型元数据不存在或不受支持: {model_id}")
+        return metadata
 
     def save_model_metadata(
         self, request: LlmModelMetadataSaveRequest
     ) -> LlmModelMetadata:
+        metadata = request.to_metadata()
+        if not _is_image_generation_model_metadata(metadata):
+            raise ValueError(
+                "图片生成模型配置仅支持 group=image_generation、gpt-image-* 模型、"
+                "text+image 输入模态且不支持工具调用的 OpenAI 生图模型。"
+            )
         return self._image_registry_gateway.save_model_metadata(request)
 
     def delete_model_metadata(self, model_id: str) -> None:
@@ -75,46 +82,28 @@ class ImageGenerationLlmRegistryGateway:
         return self._image_registry_gateway.ensure_builtin_model_metadata(metadata)
 
     def list_providers(self) -> list[LlmProviderDefinition]:
-        return _merge_by_provider_id(
-            self._filter_provider_bindings(self._image_registry_gateway.list_providers()),
-            self._filter_provider_bindings(self._llm_registry_gateway.list_providers()),
+        """只列出图片专用服务商，不合并通用 LLM 服务商。"""
+        return self._filter_provider_bindings(
+            self._image_registry_gateway.list_providers()
         )
 
     def get_provider(self, provider_id: str) -> LlmProviderDefinition:
-        providers: list[LlmProviderDefinition] = []
-        try:
-            provider = self._image_registry_gateway.get_provider(provider_id)
-            filtered = self._filter_provider_bindings([provider])
-            if filtered:
-                providers.extend(filtered)
-        except KeyError:
-            pass
-        try:
-            provider = self._llm_registry_gateway.get_provider(provider_id)
-        except KeyError:
-            if providers:
-                return providers[0]
-            raise
+        provider = self._image_registry_gateway.get_provider(provider_id)
         filtered = self._filter_provider_bindings([provider])
-        if filtered:
-            providers = _merge_by_provider_id(providers, filtered)
-        if providers:
-            return providers[0]
-        raise KeyError(f"LLM 服务商不存在或不支持图片生成: {provider_id}")
+        if not filtered:
+            raise KeyError(f"LLM 服务商不存在或不支持图片生成: {provider_id}")
+        return filtered[0]
 
     def save_provider(self, request: LlmProviderSaveRequest) -> LlmProviderDefinition:
-        allowed_formats = {
-            API_FORMAT_OPENAI_IMAGES_GENERATIONS,
-            API_FORMAT_OPENAI_RESPONSES,
-        }
         invalid_bindings = [
             f"{binding.id}: {binding.model_id}/{binding.api_format}"
             for binding in request.models
-            if binding.api_format not in allowed_formats
+            if not _is_supported_image_generation_binding(request.provider_id, binding)
         ]
         if invalid_bindings:
             raise ValueError(
-                "图片生成独立 Registry 只能保存 openai_images_generations 或 openai_responses 服务商接入: "
+                "图片生成服务商仅允许 OpenAI gpt-image-* Images 接入或 gpt* Responses 接入，"
+                "且模型类型必须与 api_format 匹配: "
                 + ", ".join(invalid_bindings)
             )
         return self._image_registry_gateway.save_provider(request)
@@ -174,15 +163,7 @@ class ImageGenerationLlmRegistryGateway:
     def resolve_provider_model(
         self, provider_id: str, binding_id: str
     ) -> ResolvedLlmProviderModel:
-        try:
-            resolved = self._image_registry_gateway.resolve_provider_model(
-                provider_id, binding_id
-            )
-            if _is_supported_image_generation_resolved_model(resolved):
-                return resolved
-        except KeyError:
-            pass
-        resolved = self._llm_registry_gateway.resolve_provider_model(
+        resolved = self._image_registry_gateway.resolve_provider_model(
             provider_id, binding_id
         )
         if not _is_supported_image_generation_resolved_model(resolved):
@@ -227,34 +208,61 @@ class ImageGenerationLlmRegistryGateway:
         return filtered
 
 
-def _is_gpt_image_agent_model(metadata: LlmModelMetadata) -> bool:
-    return metadata.model_id == GPT_IMAGE_AGENT_MODEL_ID
+def is_openai_responses_model_id(model_id: str) -> bool:
+    normalized = model_id.strip().lower()
+    return normalized.startswith("gpt") and not normalized.startswith("gpt-image-")
+
+
+def _is_image_generation_model_id(model_id: str) -> bool:
+    return model_id.strip().lower().startswith("gpt-image-")
+
+
+def _is_image_generation_model_metadata(metadata: LlmModelMetadata) -> bool:
+    modalities = set(metadata.supported_input_modalities)
+    return (
+        metadata.group == "image_generation"
+        and _is_image_generation_model_id(metadata.model_id)
+        and not metadata.supports_tool_calling
+        and {INPUT_MODALITY_TEXT, INPUT_MODALITY_IMAGE}.issubset(modalities)
+    )
 
 
 def _is_supported_image_generation_binding(
     provider_id: str, binding: LlmProviderModelBinding
 ) -> bool:
     if binding.api_format == API_FORMAT_OPENAI_IMAGES_GENERATIONS:
-        return provider_id != CODEX_PROVIDER_ID
+        return provider_id != CODEX_PROVIDER_ID and _is_image_generation_model_id(binding.model_id)
     if provider_id == CODEX_PROVIDER_ID:
-        return binding.api_format == API_FORMAT_CODEX_RESPONSES
-    return binding.api_format == API_FORMAT_OPENAI_RESPONSES
+        return (
+            binding.api_format == API_FORMAT_CODEX_RESPONSES
+            and is_openai_responses_model_id(binding.model_id)
+        )
+    return (
+        binding.api_format == API_FORMAT_OPENAI_RESPONSES
+        and is_openai_responses_model_id(binding.model_id)
+    )
 
 
 def _is_supported_image_generation_resolved_model(
     resolved: ResolvedLlmProviderModel,
 ) -> bool:
     if resolved.api_format == API_FORMAT_OPENAI_IMAGES_GENERATIONS:
-        return resolved.provider_id != CODEX_PROVIDER_ID
+        return resolved.provider_id != CODEX_PROVIDER_ID and _is_image_generation_model_id(resolved.model_id)
     if resolved.provider_id == CODEX_PROVIDER_ID:
-        return resolved.api_format == API_FORMAT_CODEX_RESPONSES
-    return resolved.api_format == API_FORMAT_OPENAI_RESPONSES
+        return (
+            resolved.api_format == API_FORMAT_CODEX_RESPONSES
+            and is_openai_responses_model_id(resolved.model_id)
+        )
+    return (
+        resolved.api_format == API_FORMAT_OPENAI_RESPONSES
+        and is_openai_responses_model_id(resolved.model_id)
+    )
 
 
 def _replace_provider_models(
     provider: LlmProviderDefinition,
     models: tuple[LlmProviderModelBinding, ...],
- ) -> LlmProviderDefinition:
+) -> LlmProviderDefinition:
     return LlmProviderDefinition(
         provider_id=provider.provider_id,
         group=provider.group,
@@ -264,42 +272,3 @@ def _replace_provider_models(
         retry=provider.retry,
         models=models,
     )
-
-
-def _merge_by_model_id(
-    primary: list[LlmModelMetadata], secondary: list[LlmModelMetadata]
- ) -> list[LlmModelMetadata]:
-    result = list(primary)
-    seen = {item.model_id for item in result}
-    for item in secondary:
-        if item.model_id not in seen:
-            result.append(item)
-            seen.add(item.model_id)
-    return result
-
-
-def _merge_by_provider_id(
-    primary: list[LlmProviderDefinition], secondary: list[LlmProviderDefinition]
- ) -> list[LlmProviderDefinition]:
-    result = list(primary)
-    indexes = {item.provider_id: index for index, item in enumerate(result)}
-    for item in secondary:
-        index = indexes.get(item.provider_id)
-        if index is None:
-            result.append(item)
-            indexes[item.provider_id] = len(result) - 1
-        else:
-            result[index] = _merge_provider_models(result[index], item)
-    return result
-
-
-def _merge_provider_models(
-    primary: LlmProviderDefinition, secondary: LlmProviderDefinition
- ) -> LlmProviderDefinition:
-    models = list(primary.models)
-    seen = {item.id for item in models}
-    for item in secondary.models:
-        if item.id not in seen:
-            models.append(item)
-            seen.add(item.id)
-    return _replace_provider_models(primary, tuple(models))

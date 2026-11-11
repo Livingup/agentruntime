@@ -74,32 +74,19 @@ class LlmModelRegistryFactory:
     def create_image_generation_registry():
         from agent_runtime.image_generation.llm_registry_gateway import (
             ImageGenerationLlmRegistryGateway,
-        )
-        from agent_runtime.codex_oauth.models import CODEX_PROVIDER_ID
-        from agent_runtime.llm_api_protocol import (
-            API_FORMAT_CODEX_RESPONSES,
-            API_FORMAT_OPENAI_RESPONSES,
+            is_openai_responses_model_id,
         )
 
         llm_registry_gateway = LlmModelRegistryFactory.create()
         image_model_metadata = builtin_image_generation_model_metadata()
 
-        def external_provider_model_resolver(provider_id: str, binding_id: str):
-            try:
-                resolved = llm_registry_gateway.resolve_provider_model(provider_id, binding_id)
-            except Exception:
+        def external_model_metadata_resolver(model_id: str):
+            if not is_openai_responses_model_id(model_id):
                 return None
-            if (
-                resolved.provider_id == CODEX_PROVIDER_ID
-                and resolved.api_format == API_FORMAT_CODEX_RESPONSES
-            ):
-                return resolved
-            if (
-                resolved.provider_id != CODEX_PROVIDER_ID
-                and resolved.api_format == API_FORMAT_OPENAI_RESPONSES
-            ):
-                return resolved
-            return None
+            try:
+                return llm_registry_gateway.get_model_metadata(model_id)
+            except KeyError:
+                return None
 
         repository = LlmModelRegistryFactory._create_repository(
             db_filename="image_generation_llm_registry.sqlite3",
@@ -107,7 +94,7 @@ class LlmModelRegistryFactory:
         )
         service = LlmModelRegistryService(
             repository,
-            external_provider_model_resolver=external_provider_model_resolver,
+            external_model_metadata_resolver=external_model_metadata_resolver,
             builtin_model_metadata=image_model_metadata,
         )
         return ImageGenerationLlmRegistryGateway(

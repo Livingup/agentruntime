@@ -157,6 +157,7 @@ class ResolvedLlmExecutionPolicy:
 
 
 ExternalProviderModelResolver = Callable[[str, str], ResolvedLlmProviderModel | None]
+ExternalModelMetadataResolver = Callable[[str], LlmModelMetadata | None]
 
 
 class LlmModelRegistryService:
@@ -176,12 +177,14 @@ class LlmModelRegistryService:
         repository: LlmModelRegistryRepository,
         *,
         external_provider_model_resolver: ExternalProviderModelResolver | None = None,
+        external_model_metadata_resolver: ExternalModelMetadataResolver | None = None,
         builtin_model_metadata: tuple[LlmModelMetadata, ...] = (),
     ) -> None:
         # LLM 注册仓储。该仓储负责用户自定义模型元数据、服务商定义和执行策略组的持久化与查询，
         # 是后续 Agent 执行引擎选择 LLM 服务商、模型、策略和协议参数的数据基础。
         self._repository = repository
         self._external_provider_model_resolver = external_provider_model_resolver
+        self._external_model_metadata_resolver = external_model_metadata_resolver
         # 内置模型元数据属于运行时静态能力，不属于用户共享配置写入内容。
         # PostgreSQL 共享配置冷启动时通过内存只读默认值提供，避免离线场景因自动写入内置元数据阻塞启动。
         self._builtin_model_metadata = {metadata.model_id: metadata for metadata in builtin_model_metadata}
@@ -244,10 +247,13 @@ class LlmModelRegistryService:
             logger.info("删除 LLM 模型元数据: %s", model_id)
 
     def _find_model_metadata_by_id(self, model_id: str) -> LlmModelMetadata | None:
-        return self._builtin_model_metadata.get(model_id) or self._repository.find_model_metadata_by_id(model_id)
+        metadata = self._builtin_model_metadata.get(model_id) or self._repository.find_model_metadata_by_id(model_id)
+        if metadata is not None or self._external_model_metadata_resolver is None:
+            return metadata
+        return self._external_model_metadata_resolver(model_id)
 
     def _contains_model_metadata(self, model_id: str) -> bool:
-        return model_id in self._builtin_model_metadata or self._repository.contains_model_metadata(model_id)
+        return self._find_model_metadata_by_id(model_id) is not None
 
     # ── 服务商定义管理 ──────────────────────────────────────
 

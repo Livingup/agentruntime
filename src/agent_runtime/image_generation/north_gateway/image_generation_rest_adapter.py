@@ -6,6 +6,18 @@ from pydantic import BaseModel
 from agent_runtime.image_generation.service import ImageGenerationConfigurationError, ImageGenerationService
 
 
+class ImageGenerationResponsesModelResponse(BaseModel):
+    model_id: str
+    context_window: int
+    max_output_tokens: int
+    group: str
+    source: str
+    compression_threshold: int | None = None
+    supports_tool_calling: bool
+    supports_structured_output: bool
+    supported_input_modalities: list[str]
+
+
 class ImageGenerationSettingsResponse(BaseModel):
     llm_policy_group_id: str | None = None
     llm_policy_group_status: str
@@ -19,6 +31,23 @@ class ImageGenerationSettingsUpdateBody(BaseModel):
 
 def create_image_generation_router(service: ImageGenerationService) -> APIRouter:
     router = APIRouter()
+
+    @router.get("/responses-model-options", response_model=list[ImageGenerationResponsesModelResponse])
+    def list_responses_model_options() -> list[ImageGenerationResponsesModelResponse]:
+        return [
+            ImageGenerationResponsesModelResponse(
+                model_id=item.model_id,
+                context_window=item.context_window,
+                max_output_tokens=item.max_output_tokens,
+                group=item.group,
+                source=item.source,
+                compression_threshold=item.compression_threshold,
+                supports_tool_calling=item.supports_tool_calling,
+                supports_structured_output=item.supports_structured_output,
+                supported_input_modalities=list(item.supported_input_modalities),
+            )
+            for item in service.list_responses_model_metadata()
+        ]
 
     @router.get("/settings", response_model=ImageGenerationSettingsResponse)
     def get_settings() -> ImageGenerationSettingsResponse:

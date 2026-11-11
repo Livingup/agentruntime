@@ -1,3 +1,4 @@
+import tempfile
 import unittest
 
 from agent_runtime.codex_oauth.models import CODEX_PROVIDER_ID
@@ -20,15 +21,16 @@ from agent_runtime.llm_model_registry.llm_model_metadata import (
     LLM_MODEL_SOURCE_CUSTOM,
     LlmModelMetadata,
 )
-from agent_runtime.llm_model_registry.llm_model_registry_service import (
-    ResolvedLlmProviderModel,
-)
+from agent_runtime.llm_model_registry.infrastructure.sqlite_llm_model_registry_repository import SqliteLlmModelRegistryRepository
+from agent_runtime.llm_model_registry.llm_model_registry_service import LlmModelRegistryService, ResolvedLlmProviderModel
 from agent_runtime.llm_model_registry.llm_provider_definition import (
     LlmProviderDefinition,
     LlmProviderModelBinding,
     LlmRetryPolicy,
 )
+from agent_runtime.llm_model_registry.north_gateway.llm_model_registry_gateway_impl import LlmModelRegistryGatewayImpl
 from agent_runtime.llm_model_registry.north_gateway.llm_model_registry_contracts import (
+    LlmModelMetadataSaveRequest,
     LlmProviderSaveRequest,
 )
 
@@ -99,7 +101,7 @@ class _FakeGateway:
 
 
 class ImageGenerationLlmRegistryGatewayTests(unittest.TestCase):
-    def test_protocol_support_checks_allow_any_responses_model(self) -> None:
+    def test_protocol_support_checks_allow_only_openai_model_types(self) -> None:
         binding_gpt6 = LlmProviderModelBinding(
             id="gpt-6-b",
             model_id="gpt-6",
@@ -116,13 +118,21 @@ class ImageGenerationLlmRegistryGatewayTests(unittest.TestCase):
         )
         self.assertTrue(_is_supported_image_generation_binding(CODEX_PROVIDER_ID, binding_codex))
 
-        binding_dall_e = LlmProviderModelBinding(
-            id="dalle-b",
-            model_id="dall-e-3",
-            model_alias="dall-e-3",
+        binding_image = LlmProviderModelBinding(
+            id="image-b",
+            model_id="gpt-image-2.6-flare",
+            model_alias="gpt-image-2.6-flare",
             api_format=API_FORMAT_OPENAI_IMAGES_GENERATIONS,
         )
-        self.assertTrue(_is_supported_image_generation_binding("openai", binding_dall_e))
+        self.assertTrue(_is_supported_image_generation_binding("openai", binding_image))
+
+        binding_kimi = LlmProviderModelBinding(
+            id="kimi-b",
+            model_id="kimi-k3.1-pro",
+            model_alias="kimi-k3.1-pro",
+            api_format=API_FORMAT_OPENAI_RESPONSES,
+        )
+        self.assertFalse(_is_supported_image_generation_binding("openai", binding_kimi))
 
         binding_chat = LlmProviderModelBinding(
             id="chat-b",
@@ -156,8 +166,8 @@ class ImageGenerationLlmRegistryGatewayTests(unittest.TestCase):
                 ),
                 LlmProviderModelBinding(
                     id="b-img",
-                    model_id="dall-e-3",
-                    model_alias="dall-e-3",
+                    model_id="gpt-image-2.6-flare",
+                    model_alias="gpt-image-2.6-flare",
                     api_format=API_FORMAT_OPENAI_IMAGES_GENERATIONS,
                 ),
             ),
@@ -183,9 +193,9 @@ class ImageGenerationLlmRegistryGatewayTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError) as ctx:
             gateway.save_provider(invalid_request)
-        self.assertIn("openai_images_generations 或 openai_responses", str(ctx.exception))
+        self.assertIn("模型类型必须与 api_format 匹配", str(ctx.exception))
 
-    def test_list_and_get_model_metadata_aggregates_custom_and_supported_models(self) -> None:
+    def test_configuration_isolated_and_responses_options_use_generic_gpt_metadata(self) -> None:
         image_gw = _FakeGateway(
             models=[
                 LlmModelMetadata(
@@ -194,13 +204,15 @@ class ImageGenerationLlmRegistryGatewayTests(unittest.TestCase):
                     max_output_tokens=32000,
                     group="image_generation",
                     source=LLM_MODEL_SOURCE_BUILTIN,
+                    supported_input_modalities=("text", "image"),
                 ),
                 LlmModelMetadata(
-                    model_id="custom-img-model",
+                    model_id="gpt-image-custom",
                     context_window=16000,
                     max_output_tokens=4096,
                     group="image_generation",
                     source=LLM_MODEL_SOURCE_CUSTOM,
+                    supported_input_modalities=("text", "image"),
                 ),
             ]
         )
@@ -214,6 +226,12 @@ class ImageGenerationLlmRegistryGatewayTests(unittest.TestCase):
                 ),
                 LlmModelMetadata(
                     model_id="gpt-4o",
+                    context_window=128000,
+                    max_output_tokens=4096,
+                    group="default",
+                ),
+                LlmModelMetadata(
+                    model_id="kimi-k3.1-pro",
                     context_window=128000,
                     max_output_tokens=4096,
                     group="default",
@@ -243,22 +261,77 @@ class ImageGenerationLlmRegistryGatewayTests(unittest.TestCase):
             llm_registry_gateway=llm_gw,
         )
 
-        models = gateway.list_model_metadata()
-        model_ids = [m.model_id for m in models]
-        self.assertIn("gpt-image-2", model_ids)
-        self.assertIn("custom-img-model", model_ids)
-        self.assertIn("gpt-6", model_ids)
-        # gpt-4o 没有支持图片生成的 binding，因此不会被自动混入图片模型列表
-        self.assertNotIn("gpt-4o", model_ids)
+        model_ids = [m.model_id for m in gateway.list_model_metadata()]
+        self.assertEqual(set(model_ids), {"gpt-image-2", "gpt-image-custom"})
+        with self.assertRaises(KeyError):
+            gateway.get_model_metadata("gpt-6")
+        self.assertEqual(gateway.list_providers(), [])
+        with self.assertRaises(KeyError):
+            gateway.resolve_provider_model("openai", "b-gpt6")
 
-        # 能够解析出 gpt-6 的模型元数据
-        meta_gpt6 = gateway.get_model_metadata("gpt-6")
-        self.assertEqual(meta_gpt6.model_id, "gpt-6")
+        responses_ids = {item.model_id for item in gateway.list_responses_model_metadata()}
+        self.assertEqual(responses_ids, {"gpt-6", "gpt-4o"})
 
-        # 能够解析出 gpt-6 的服务商接入项
-        resolved = gateway.resolve_provider_model("openai", "b-gpt6")
-        self.assertEqual(resolved.model_id, "gpt-6")
-        self.assertEqual(resolved.api_format, API_FORMAT_OPENAI_RESPONSES)
+    def test_save_model_metadata_accepts_only_openai_image_models(self) -> None:
+        gateway = ImageGenerationLlmRegistryGateway(
+            image_registry_gateway=_FakeGateway(),
+            llm_registry_gateway=_FakeGateway(),
+        )
+        invalid = LlmModelMetadataSaveRequest(
+            model_id="gpt-6.1-sol",
+            context_window=128000,
+            max_output_tokens=8192,
+            group="image_generation",
+            supported_input_modalities=("text", "image"),
+        )
+        with self.assertRaises(ValueError):
+            gateway.save_model_metadata(invalid)
+
+        valid = LlmModelMetadataSaveRequest(
+            model_id="gpt-image-2.7-flare",
+            context_window=32000,
+            max_output_tokens=32000,
+            group="image_generation",
+            supported_input_modalities=("text", "image"),
+        )
+        self.assertEqual(gateway.save_model_metadata(valid).model_id, "gpt-image-2.7-flare")
+
+    def test_image_provider_resolves_external_gpt_metadata_without_external_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = SqliteLlmModelRegistryRepository(
+                registry_dir_accessor=lambda: temp_dir,
+                db_filename="image-test.sqlite3",
+            )
+            generic_metadata = LlmModelMetadata(
+                model_id="gpt-5.5",
+                context_window=128000,
+                max_output_tokens=8192,
+                group="openai",
+                supported_input_modalities=("text", "image"),
+            )
+            service = LlmModelRegistryService(
+                repository,
+                external_model_metadata_resolver=lambda model_id: generic_metadata if model_id == generic_metadata.model_id else None,
+            )
+            gateway = LlmModelRegistryGatewayImpl(service)
+            gateway.save_provider(LlmProviderSaveRequest(
+                provider_id="image-only-openai",
+                group="default",
+                api_base_url="https://image-only.test/v1",
+                custom_headers={},
+                api_keys=(),
+                retry=LlmRetryPolicy(max_retries_per_key=0),
+                models=(LlmProviderModelBinding(
+                    id="gpt-5-5",
+                    model_id="gpt-5.5",
+                    model_alias="gpt-5.5",
+                    api_format=API_FORMAT_OPENAI_RESPONSES,
+                ),),
+            ))
+            resolved = gateway.resolve_provider_model("image-only-openai", "gpt-5-5")
+            self.assertEqual(resolved.model_id, "gpt-5.5")
+            self.assertEqual(resolved.provider_id, "image-only-openai")
+            repository.close()
 
     def test_builtin_image_generation_models_contain_flare_and_sunburst(self) -> None:
         builtins = builtin_image_generation_model_metadata()
