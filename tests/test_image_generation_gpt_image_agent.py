@@ -331,3 +331,92 @@ class GptImageAgentGenerationTests(unittest.TestCase):
         content = captured["input_items"][0]["content"]
         reference_urls = [item["image_url"] for item in content if item["type"] == "input_image"]
         self.assertEqual(reference_urls, ["https://example.test/source.png"])
+
+    def test_no_image_rounds_emit_diagnostic_warnings_without_sensitive_data(self) -> None:
+        calls = []
+
+        async def fake_handler(**kwargs):
+            calls.append(kwargs)
+            return {
+                "id": "resp-no-image",
+                "stop_reason": "completed",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "secret prompt text"}]}],
+            }
+
+        service = ImageGenerationService(
+            settings_repository=_SettingsRepository(),
+            llm_registry_gateway=_RegistryGateway(_resolved_responses_model()),
+            file_resource_service=_FileResourceService(),
+            llm_request_service=_FakeLlmRequestService(fake_handler),
+        )
+
+        with self.assertLogs("agent_runtime.image_generation.service", level="WARNING") as captured:
+            with self.assertRaisesRegex(RuntimeError, "resp-no-image") as raised:
+                asyncio.run(service.generate_image(ImageGenerationRequest(prompt="secret prompt text")))
+
+        self.assertEqual(len(calls), 5)
+        warning_text = "\n".join(captured.output)
+        self.assertEqual(warning_text.count("Responses round returned no image data"), 5)
+        self.assertIn("response_id=resp-no-image", warning_text)
+        self.assertIn("stop_reason=completed", warning_text)
+        self.assertIn('output_items=[{"type":"message"}]', warning_text)
+        self.assertIn("model_alias=gpt-5.5", warning_text)
+        self.assertIn("image_model=gpt-image-2.6-flare", warning_text)
+        self.assertIn("base_url=https://api.openai.test/v1", warning_text)
+        self.assertNotIn("secret prompt text", warning_text)
+        self.assertNotIn("test-key", warning_text)
+        self.assertIn("last round: response_id=resp-no-image", str(raised.exception))
+
+    def test_incomplete_response_without_image_fails_immediately_with_stop_reason(self) -> None:
+        calls = []
+
+        async def fake_handler(**kwargs):
+            calls.append(kwargs)
+            return {
+                "id": "resp-incomplete",
+                "stop_reason": "max_output_tokens",
+                "output": [{"type": "image_generation_call", "status": "incomplete", "result": None}],
+            }
+
+        service = ImageGenerationService(
+            settings_repository=_SettingsRepository(),
+            llm_registry_gateway=_RegistryGateway(_resolved_responses_model()),
+            file_resource_service=_FileResourceService(),
+            llm_request_service=_FakeLlmRequestService(fake_handler),
+        )
+
+        with self.assertLogs("agent_runtime.image_generation.service", level="WARNING") as captured:
+            with self.assertRaisesRegex(RuntimeError, "stop_reason=max_output_tokens"):
+                asyncio.run(service.generate_image(ImageGenerationRequest(prompt="draw an icon")))
+
+        self.assertEqual(len(calls), 1)
+        warning_text = "\n".join(captured.output)
+        self.assertIn('"status":"incomplete"', warning_text)
+        self.assertIn('"has_image_result":false', warning_text)
+        self.assertIn("stop_reason=max_output_tokens", warning_text)
+
+    def test_attempt_failure_warning_contains_provider_model_and_http_status(self) -> None:
+        from agent_runtime.llm_client.llm_protocol_clients import LlmHttpRequestError
+
+        async def fake_handler(**kwargs):
+            raise LlmHttpRequestError(502, '{"error":{"message":"upstream unavailable"}}')
+
+        service = ImageGenerationService(
+            settings_repository=_SettingsRepository(),
+            llm_registry_gateway=_RegistryGateway(_resolved_responses_model()),
+            file_resource_service=_FileResourceService(),
+            llm_request_service=_FakeLlmRequestService(fake_handler),
+        )
+
+        with self.assertLogs("agent_runtime.image_generation.service", level="WARNING") as captured:
+            with self.assertRaisesRegex(RuntimeError, "upstream unavailable"):
+                asyncio.run(service.generate_image(ImageGenerationRequest(prompt="draw an icon")))
+
+        warning_text = "\n".join(captured.output)
+        self.assertIn("provider=openai", warning_text)
+        self.assertIn("binding=gpt-55", warning_text)
+        self.assertIn("api_format=openai_responses", warning_text)
+        self.assertIn("model_alias=gpt-5.5", warning_text)
+        self.assertIn("base_url=https://api.openai.test/v1", warning_text)
+        self.assertIn("http_status=502", warning_text)
+        self.assertIn("upstream unavailable", warning_text)

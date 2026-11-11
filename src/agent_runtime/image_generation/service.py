@@ -192,19 +192,30 @@ class ImageGenerationService:
                         )
                     except Exception as exc:
                         last_error = exc
+                        sdk_cause = exc.__cause__
+                        http_status = getattr(exc, "status_code", None) or getattr(sdk_cause, "status_code", None)
+                        provider_error_code = getattr(sdk_cause, "provider_error_code", None)
                         logger.warning(
-                            "Image generation attempt failed: policy=%s candidate_index=%s provider=%s binding=%s api_key_index=%s retry_index=%s max_retries=%s attempt_count=%s elapsed_ms=%s error=%s: %s",
+                            "Image generation attempt failed: policy=%s candidate_index=%s provider=%s binding=%s "
+                            "api_format=%s model_alias=%s base_url=%s api_key_index=%s retry_index=%s max_retries=%s "
+                            "attempt_count=%s elapsed_ms=%s http_status=%s provider_error_code=%s error=%s: %s",
                             settings.llm_policy_group_id,
                             candidate_index,
                             resolved.provider_id,
                             resolved.binding_id,
+                            resolved.api_format,
+                            resolved.model_alias,
+                            resolved.api_base_url,
                             api_key_index,
                             retry_index,
                             max_retries,
                             attempt_count,
                             int((time.perf_counter() - attempt_started_at) * 1000),
+                            http_status,
+                            provider_error_code,
                             exc.__class__.__name__,
                             exc,
+                            exc_info=retry_index >= max_retries,
                         )
                         if retry_index < max_retries:
                             await _sleep_before_retry(
@@ -362,6 +373,7 @@ class ImageGenerationService:
             "stream": True,
         })
         output_format = str(request_body.get("output_format") or _DEFAULT_OUTPUT_FORMAT)
+        last_round_diagnostic = "no response"
         for round_index in range(_GPT_IMAGE_AGENT_MAX_ROUNDS):
             raw_response = await self._llm_request_service.request_standard_responses(
                 resolved_model=resolved_model,
@@ -377,9 +389,39 @@ class ImageGenerationService:
             data = _extract_gpt_image_agent_image_data(raw_response, output_format=output_format)
             if data:
                 return {"data": data}
+            response_id = raw_response.get("id") or raw_response.get("response_id")
+            stop_reason = raw_response.get("stop_reason")
+            output_items = _responses_output_diagnostics(raw_response)
+            last_round_diagnostic = (
+                f"response_id={response_id}, stop_reason={stop_reason}, output_items={output_items}"
+            )
+            logger.warning(
+                "Image generation Responses round returned no image data: provider=%s binding=%s "
+                "api_format=%s model_alias=%s image_model=%s base_url=%s relay_session_id=%s "
+                "round=%s/%s response_id=%s stop_reason=%s output_items=%s",
+                resolved_model.provider_id,
+                resolved_model.binding_id,
+                resolved_model.api_format,
+                resolved_model.model_alias,
+                image_tool.get("model"),
+                resolved_model.api_base_url,
+                conversation_id,
+                round_index + 1,
+                _GPT_IMAGE_AGENT_MAX_ROUNDS,
+                response_id,
+                stop_reason,
+                output_items,
+            )
+            if stop_reason not in (None, "", "completed"):
+                raise RuntimeError(
+                    f"Responses image generation ended without image data: {last_round_diagnostic}"
+                )
             input_items.extend(_replayable_gpt_image_agent_output_items(raw_response))
             input_items.append(_build_gpt_image_agent_continue_input(round_index))
-        raise RuntimeError(f"{resolved_model.model_id} image agent did not return image data after {_GPT_IMAGE_AGENT_MAX_ROUNDS} rounds.")
+        raise RuntimeError(
+            f"{resolved_model.model_alias} image agent did not return image data after "
+            f"{_GPT_IMAGE_AGENT_MAX_ROUNDS} rounds; last round: {last_round_diagnostic}"
+        )
 
 
 def _build_responses_image_generation_tool(
@@ -642,6 +684,26 @@ def _build_gpt_image_agent_continue_input(round_index: int) -> dict[str, Any]:
             }
         ],
     }
+
+
+def _responses_output_diagnostics(raw_response: dict[str, Any]) -> str:
+    output = raw_response.get("output")
+    if not isinstance(output, list):
+        return "<missing output list>"
+    diagnostics: list[dict[str, Any]] = []
+    for item in output[:20]:
+        if not isinstance(item, dict):
+            diagnostics.append({"type": type(item).__name__})
+            continue
+        item_diagnostic: dict[str, Any] = {"type": item.get("type") or "<missing>"}
+        if item.get("status") is not None:
+            item_diagnostic["status"] = item.get("status")
+        if item.get("type") in {"image_generation_call", "image_generation"}:
+            item_diagnostic["has_image_result"] = bool(
+                item.get("result") or item.get("image") or item.get("b64_json")
+            )
+        diagnostics.append(item_diagnostic)
+    return json.dumps(diagnostics, ensure_ascii=False, separators=(",", ":"))
 
 
 def _extract_gpt_image_agent_image_data(raw_response: dict[str, Any], *, output_format: str) -> list[dict[str, Any]]:

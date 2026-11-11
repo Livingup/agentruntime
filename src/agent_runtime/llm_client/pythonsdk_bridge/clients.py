@@ -90,6 +90,7 @@ async def _consume_sdk_stream(
     trace_inspector: RuntimeHttpTraceInspector,
     stream_event_handler: StreamEventHandler | None,
     custom_body_json: str | None = None,
+    response_metadata: dict[str, Any] | None = None,
 ) -> tuple[Any, Any]:
     """统一消费 pythonsdk 流式生命周期事件，并映射为 agentruntime 内部语义流。"""
     options = RequestOptions(
@@ -199,6 +200,9 @@ async def _consume_sdk_stream(
             elif ev.type == "response_complete":
                 final_output = ev.output
                 final_usage = ev.usage
+                if response_metadata is not None:
+                    response_metadata["response_id"] = ev.response_id
+                    response_metadata["stop_reason"] = ev.stop_reason
 
         if not stream_started_emitted:
             await _emit_stream_event(
@@ -702,18 +706,22 @@ class PythonSdkOpenAIResponsesClient:
         cancel_bridge = CancellationBridge(cancellation_checker)
         trace_inspector = RuntimeHttpTraceInspector(http_trace_service, http_trace_context, is_stream=True)
 
+        response_metadata: dict[str, Any] = {}
         output, usage = await _consume_sdk_stream(
             client,
             sdk_req,
             cancel_bridge=cancel_bridge,
             trace_inspector=trace_inspector,
             stream_event_handler=stream_event_handler,
+            response_metadata=response_metadata,
         )
 
         output_items = [to_serializable_dict(item) for item in (output or [])]
         usage_dict = to_serializable_dict(usage) if usage else {}
 
         return {
+            "id": response_metadata.get("response_id"),
+            "stop_reason": response_metadata.get("stop_reason"),
             "output": output_items,
             "usage": {
                 "input_tokens": usage_dict.get("input_tokens", 0),
