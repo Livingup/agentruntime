@@ -25,7 +25,6 @@ from agent_runtime.lacp.registration_registry import LacpRegistrationRegistry
 logger = logging.getLogger(__name__)
 
 InboundMessageHandler = Callable[[LacpInboundMessage], Awaitable[bool]]
-DesiredRegistrationsProvider = Callable[[], list[LacpInstanceRegistration]]
 
 
 def _safe_ws_owner_id(ws_endpoint: str | None) -> str:
@@ -68,7 +67,9 @@ class LacpClient:
         self._last_disconnected_at: str | None = None
         self._reconnect_attempt = 0
         self._status_listener: Callable[[], None] | None = None
-        self._desired_registrations_provider: DesiredRegistrationsProvider | None = None
+        # 仅记录本进程中由创建、Scene attach 或用户开关明确触发且未注销的实例。
+        # 该集合绝不从持久化注册簿初始化，因此进程重启后为空，不会批量重建历史实例。
+        self._session_registration_ids: set[str] = set()
         self._active_registered_ids: set[str] = set()
         self._connection_generation = 0
 
@@ -84,8 +85,10 @@ class LacpClient:
     def set_message_handler(self, handler: InboundMessageHandler) -> None:
         self._message_handler = handler
 
-    def set_desired_registrations_provider(self, provider: DesiredRegistrationsProvider | None) -> None:
-        self._desired_registrations_provider = provider
+    @property
+    def registration_count(self) -> int:
+        """当前进程内由实际使用或用户操作触发、尚未注销的实例数。"""
+        return len(self._session_registration_ids)
 
     @property
     def registered_count(self) -> int:
@@ -95,11 +98,6 @@ class LacpClient:
     def is_instance_registered(self, instance_id: str) -> bool:
         """只承认当前连接上的注册，不使用历史持久化状态判断在线。"""
         return self._ws is not None and instance_id in self._active_registered_ids
-
-    def _desired_registrations(self) -> list[LacpInstanceRegistration]:
-        if self._desired_registrations_provider is not None:
-            return self._desired_registrations_provider()
-        return [item for item in self._registration_registry.list_registrations() if item.enabled]
 
     @property
     def enabled(self) -> bool:
@@ -165,7 +163,16 @@ class LacpClient:
 
     async def register_instance(self, registration: LacpInstanceRegistration) -> LacpInstanceRegistration:
         self._validate_registration_config()
+        current = self._registration_registry.get_registration(registration.instance_id)
+        if (
+            registration.instance_id in self._session_registration_ids
+            and current is not None
+            and current.enabled
+            and current.status in {"registering", "registered"}
+        ):
+            return current
         updated = self._registration_registry.upsert_enabled(registration)
+        self._session_registration_ids.add(updated.instance_id)
         await self.start()
         self._notify_status_changed()
         if self._ws is not None:
@@ -175,6 +182,7 @@ class LacpClient:
         return updated
 
     async def unregister_instance(self, instance_id: str) -> None:
+        self._session_registration_ids.discard(instance_id)
         current = self._registration_registry.get_registration(instance_id)
         if current is None or not current.enabled:
             return
@@ -514,10 +522,11 @@ class LacpClient:
             await self._send_json({"type": "ack", "message_id": message.message_id, "received": received})
 
     async def _process_pending_registrations(self, *, connection_generation: int | None = None) -> None:
-        """连接建立后补发注销，并全量恢复当前仍期望注册的本地实例。
+        """连接建立后补发注销，并仅恢复本进程中实际使用且开启注册的实例。
 
-        Registry 在 WS 断开时会移除该连接上的全部实例，因此 persisted registered 只代表
-        历史确认，不能替代本连接注册。registered/failed/registering 的 enabled 记录均需重发。
+        持久化注册簿只保存用户开关与最后操作状态，不是进程启动时的实例创建清单。
+        `_session_registration_ids` 在新进程中始终为空；只有创建、Scene attach 或用户
+        手动开启调用 `register_instance` 后才加入，从而避免启动时批量物化历史实例。
         """
         generation = self._connection_generation if connection_generation is None else connection_generation
         _pending_registers, pending_unregisters = self._registration_registry.list_pending()
@@ -532,22 +541,24 @@ class LacpClient:
                 if generation != self._connection_generation:
                     return
                 self._active_registered_ids.discard(item.instance_id)
+                self._session_registration_ids.discard(item.instance_id)
                 self._registration_registry.mark_unregistered(item.instance_id)
             except Exception:
                 logger.exception(
                     "LACP pending unregister replay failed: instance_id=%s", item.instance_id
                 )
-        for item in self._desired_registrations():
+        for instance_id in sorted(tuple(self._session_registration_ids)):
             if generation != self._connection_generation:
                 return
-            current = self._registration_registry.get_registration(item.instance_id)
+            current = self._registration_registry.get_registration(instance_id)
             if current is None or not current.enabled:
+                self._session_registration_ids.discard(instance_id)
                 continue
             try:
                 await self._register_one(current, connection_generation=generation)
             except Exception:
                 logger.exception(
-                    "LACP desired register replay failed: instance_id=%s", item.instance_id
+                    "LACP session register replay failed: instance_id=%s", instance_id
                 )
 
     async def _register_one(

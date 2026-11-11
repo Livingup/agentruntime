@@ -18,6 +18,8 @@ from agent_runtime.agent.agent_runtime_service import (
 from agent_runtime.agent.infrastructure.in_memory_agent_runtime_repository import (
     InMemoryAgentRuntimeRepository,
 )
+from agent_runtime.agent.north_gateway.agent_runtime_contracts import AttachSceneRequest
+from agent_runtime.agent.north_gateway.agent_runtime_gateway_impl import AgentRuntimeGatewayImpl
 from agent_runtime.lacp.bridge import AgentRuntimeLacpBridge, LacpAgentInstanceLifecycleObserver
 from agent_runtime.lacp.client import LacpClient
 from agent_runtime.lacp.config import LacpConfig
@@ -37,10 +39,14 @@ from agent_runtime.lacp.settings_repository import (
 class _RecordingObserver:
     def __init__(self) -> None:
         self.created: list[tuple[str, str]] = []
+        self.activated: list[tuple[str, str]] = []
         self.released: list[str] = []
 
     def on_agent_instance_created(self, instance_id: str, agent_definition_id: str) -> None:
         self.created.append((instance_id, agent_definition_id))
+
+    def on_agent_instance_activated(self, instance_id: str, agent_definition_id: str) -> None:
+        self.activated.append((instance_id, agent_definition_id))
 
     def on_agent_instance_released(self, instance_ids) -> None:
         self.released.extend(instance_ids)
@@ -74,6 +80,7 @@ def _create_scene_task_with_child(service: AgentRuntimeService, *, definition_id
 def test_observer_protocol_satisfied_by_lacp_observer() -> None:
     assert isinstance(LacpAgentInstanceLifecycleObserver(
         lacp_client=AsyncMock(),
+        registration_registry=SimpleNamespace(),
         runtime_gateway=SimpleNamespace(),
         agent_definition_gateway=SimpleNamespace(),
         settings_repository=SimpleNamespace(),
@@ -89,6 +96,32 @@ def test_create_hooks_notify_observer_with_definition_id() -> None:
         (root.instance_id, "def-main"),
         (child.instance_id, "def-main"),
     ]
+
+
+def test_attach_existing_scene_root_emits_activation_only_after_user_attach() -> None:
+    observer = _RecordingObserver()
+    service = _make_service(observer)
+    _task, root = service.create_task_with_root_agent_instance(
+        thread_id="thread-1",
+        current_working_directory="/tmp/ws",
+        agent_definition_id="def-main",
+        llm_provider_id="provider-1",
+        llm_model_binding_id="binding-1",
+        scene_id="scene-1",
+    )
+    scene_gateway = SimpleNamespace(
+        get_scene=lambda workspace_path, scene_id: SimpleNamespace(
+            status="active",
+            bound_agent_definition_id="def-main",
+        )
+    )
+    gateway = AgentRuntimeGatewayImpl(service, scene_gateway=scene_gateway)
+    gateway.set_agent_instance_lifecycle_observer(observer)
+
+    response = gateway.attach_scene("scene-1", AttachSceneRequest(workspace_path="/tmp/ws"))
+
+    assert response.mode == "resumed"
+    assert observer.activated == [(root.instance_id, "def-main")]
 
 
 def test_release_child_hook_notifies_released_ids() -> None:
@@ -195,23 +228,19 @@ async def test_unregister_send_failure_keeps_unregistering(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_reconcile_replays_all_desired_registrations_and_counts_current_connection(tmp_path) -> None:
+async def test_recovery_ignores_history_and_replays_only_session_registrations(tmp_path) -> None:
     client, registry, _ = _make_client(tmp_path)
-    # inst-a：未完成注册；inst-b：历史已注册；inst-d：历史失败，三者都仍是期望注册。
+    # 这些历史 enabled 记录模拟此前所有 Agent；新进程尚未使用任何实例。
     registry.upsert_enabled(_registration("inst-a"))
     registry.upsert_enabled(_registration("inst-b"))
     registry.mark_registered("inst-b")
     registry.upsert_enabled(_registration("inst-d"))
     registry.mark_failed("inst-d", error_message="timeout")
-    # 历史 registered 不会在未连接时贡献实时计数。
-    assert client.registered_count == 0
-    # inst-c：待注销；inst-e：已禁用，均不得进入注册重放。
     registry.upsert_enabled(_registration("inst-c"))
     registry.mark_registered("inst-c")
     registry.mark_unregistering("inst-c")
-    registry.upsert_enabled(_registration("inst-e"))
-    registry.mark_unregistered("inst-e")
     client._ws = object()
+    client.start = AsyncMock()
     sent_register_ids: list[str] = []
 
     async def fake_send_request(frame, *, expected_type):
@@ -223,13 +252,30 @@ async def test_reconcile_replays_all_desired_registrations_and_counts_current_co
 
     client._send_request = fake_send_request
 
+    # 启动/连接恢复不得根据历史 enabled 记录构造并注册实例。
     await client._process_pending_registrations()
-
-    assert sent_register_ids == ["inst-a", "inst-b", "inst-d"]
-    assert client.registered_count == 3
-    assert client.is_instance_registered("inst-b") is True
+    assert sent_register_ids == []
+    assert client.registration_count == 0
+    assert client.registered_count == 0
     assert registry.get_registration("inst-c").status == "disabled"
-    assert registry.get_registration("inst-e").status == "disabled"
+
+    # 用户实际创建/attach 或手动开启后，才加入本进程注册集合。
+    await client.register_instance(_registration("inst-b"))
+    assert sent_register_ids == ["inst-b"]
+    assert client.registration_count == 1
+    assert client.registered_count == 1
+
+    # 重复 attach 不重复发 register，也不让状态回到 registering。
+    await client.register_instance(_registration("inst-b"))
+    assert sent_register_ids == ["inst-b"]
+    assert registry.get_registration("inst-b").status == "registered"
+
+    # 同进程 WebSocket 重连只恢复 inst-b，不回放 inst-a/inst-d。
+    client._active_registered_ids.clear()
+    await client._process_pending_registrations()
+    assert sent_register_ids == ["inst-b", "inst-b"]
+    assert client.registration_count == 1
+    assert client.registered_count == 1
 
 
 @pytest.mark.asyncio
@@ -277,34 +323,33 @@ async def test_late_register_ack_from_superseded_connection_does_not_restore_cou
 
 
 @pytest.mark.asyncio
-async def test_bridge_counts_only_existing_desired_instances_and_disables_orphan_on_reconcile(tmp_path) -> None:
+async def test_bridge_counts_session_registrations_without_loading_history(tmp_path) -> None:
     client, registry, _ = _make_client(tmp_path)
     registry.upsert_enabled(_registration("inst-existing"))
     registry.mark_registered("inst-existing")
     registry.upsert_enabled(_registration("inst-orphan"))
-    registry.upsert_enabled(_registration("inst-disabled"))
-    registry.mark_unregistered("inst-disabled")
 
-    def get_agent_instance(instance_id: str):
-        if instance_id in {"inst-existing", "inst-disabled"}:
-            return SimpleNamespace(instance_id=instance_id)
-        raise KeyError(instance_id)
+    def fail_if_history_is_loaded(instance_id: str):
+        raise AssertionError(f"历史实例不应在连接恢复时加载: {instance_id}")
 
     bridge = AgentRuntimeLacpBridge(
         lacp_client=client,
         registration_registry=registry,
-        runtime_gateway=SimpleNamespace(get_agent_instance=get_agent_instance),
+        runtime_gateway=SimpleNamespace(get_agent_instance=fail_if_history_is_loaded),
         agent_definition_gateway=SimpleNamespace(),
     )
     client._ws = object()
+    client.start = AsyncMock()
     client._send_request = AsyncMock(return_value={"type": "register_ack", "success": True})
-    await client._process_pending_registrations()
 
+    await client._process_pending_registrations()
+    assert bridge.registration_counts() == (0, 0)
+    client._send_request.assert_not_awaited()
+
+    await client.register_instance(_registration("inst-existing"))
     assert bridge.registration_counts() == (1, 1)
-    assert registry.get_registration("inst-orphan").enabled is False
-    assert registry.get_registration("inst-orphan").status == "disabled"
-    assert client._send_request.await_count == 1
-    assert client._send_request.await_args.args[0]["instance_id"] == "inst-existing"
+    # 不再通过扫描仓储判定历史孤儿；实体释放由生命周期钩子负责注销。
+    assert registry.get_registration("inst-orphan").enabled is True
 
 
 @pytest.mark.asyncio
@@ -370,8 +415,26 @@ def _instance(instance_id: str, definition_id: str) -> AgentInstance:
     )
 
 
-def _make_observer(settings: LacpRuntimeSettings) -> tuple[LacpAgentInstanceLifecycleObserver, AsyncMock]:
+def _enabled_registration(instance_id: str) -> LacpInstanceRegistration:
+    return LacpInstanceRegistration(
+        instance_id=instance_id,
+        role_name="role",
+        description="desc",
+        workspace="/tmp/ws",
+        enabled=True,
+        status="registered",
+    )
+
+
+def _make_observer(
+    settings: LacpRuntimeSettings,
+    registrations: dict[str, LacpInstanceRegistration] | None = None,
+) -> tuple[LacpAgentInstanceLifecycleObserver, AsyncMock]:
     client = AsyncMock()
+    items = registrations or {}
+    registration_registry = SimpleNamespace(
+        get_registration=lambda instance_id: items.get(instance_id)
+    )
     runtime_gateway = SimpleNamespace(
         get_agent_instance=lambda instance_id: _instance(instance_id, "def-main")
     )
@@ -382,6 +445,7 @@ def _make_observer(settings: LacpRuntimeSettings) -> tuple[LacpAgentInstanceLife
     )
     observer = LacpAgentInstanceLifecycleObserver(
         lacp_client=client,
+        registration_registry=registration_registry,
         runtime_gateway=runtime_gateway,
         agent_definition_gateway=definition_gateway,
         settings_repository=_StubSettingsRepository(settings),
@@ -390,8 +454,11 @@ def _make_observer(settings: LacpRuntimeSettings) -> tuple[LacpAgentInstanceLife
 
 
 @pytest.mark.asyncio
-async def test_observer_registers_created_instance_when_definition_in_list() -> None:
-    observer, client = _make_observer(_settings(enabled=True, definitions=("def-main",)))
+async def test_observer_registers_created_instance_when_instance_switch_enabled() -> None:
+    observer, client = _make_observer(
+        _settings(enabled=True, definitions=()),
+        {"inst-1": _enabled_registration("inst-1")},
+    )
 
     observer.on_agent_instance_created("inst-1", "def-main")
     await _wait_for(lambda: client.register_instance.called)
@@ -403,8 +470,8 @@ async def test_observer_registers_created_instance_when_definition_in_list() -> 
 
 
 @pytest.mark.asyncio
-async def test_observer_skips_registration_when_definition_not_in_list() -> None:
-    observer, client = _make_observer(_settings(enabled=True, definitions=("other",)))
+async def test_observer_skips_new_instance_without_switch_even_if_definition_in_legacy_list() -> None:
+    observer, client = _make_observer(_settings(enabled=True, definitions=("def-main",)))
 
     observer.on_agent_instance_created("inst-1", "def-main")
     await asyncio.sleep(0.05)
@@ -413,8 +480,90 @@ async def test_observer_skips_registration_when_definition_not_in_list() -> None
 
 
 @pytest.mark.asyncio
+async def test_observer_registers_activated_instance_when_instance_switch_enabled() -> None:
+    observer, client = _make_observer(
+        _settings(enabled=True, definitions=()),
+        {"inst-1": _enabled_registration("inst-1")},
+    )
+
+    observer.on_agent_instance_activated("inst-1", "def-main")
+    await _wait_for(lambda: client.register_instance.called)
+
+    assert client.register_instance.await_args.args[0].instance_id == "inst-1"
+
+
+@pytest.mark.asyncio
+async def test_observer_skips_activated_instance_when_switch_disabled() -> None:
+    observer, client = _make_observer(
+        _settings(enabled=True),
+        {"inst-1": _registration("inst-1")},
+    )
+
+    observer.on_agent_instance_activated("inst-1", "def-main")
+    await asyncio.sleep(0.05)
+
+    client.register_instance.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_sixteen_enabled_history_records_only_two_activated_instances_register(tmp_path) -> None:
+    client, registry, _ = _make_client(tmp_path)
+    selected_ids = [
+        "agent-instance-debae6811483414e87fb2e5efb9e7e45",
+        "agent-instance-dfbaf5f9dd8f483ba4a9d77162a33c51",
+    ]
+    all_ids = [f"inst-history-{index}" for index in range(14)] + selected_ids
+    for instance_id in all_ids:
+        registry.upsert_enabled(_registration(instance_id))
+        registry.mark_registered(instance_id)
+
+    client._ws = object()
+    client.start = AsyncMock()
+    sent_register_ids: list[str] = []
+
+    async def fake_send_request(frame, *, expected_type):
+        if expected_type == "register_ack":
+            sent_register_ids.append(frame["instance_id"])
+            return {"type": "register_ack", "success": True}
+        return {"type": "unregister_ack"}
+
+    client._send_request = fake_send_request
+    observer = LacpAgentInstanceLifecycleObserver(
+        lacp_client=client,
+        registration_registry=registry,
+        runtime_gateway=SimpleNamespace(
+            get_agent_instance=lambda instance_id: _instance(instance_id, "def-main")
+        ),
+        agent_definition_gateway=SimpleNamespace(
+            get_agent_definition=lambda agent_id: SimpleNamespace(
+                name="Main", description="main agent", agent_id=agent_id
+            )
+        ),
+        settings_repository=_StubSettingsRepository(_settings(enabled=True, definitions=())),
+    )
+
+    # 新进程连接后：16 条历史 enabled 记录都不能被当作待创建/待注册实例。
+    await client._process_pending_registrations()
+    assert sent_register_ids == []
+
+    # 用户只打开其中两个 Agent；只有这两个实例按各自开关完成注册。
+    for instance_id in selected_ids:
+        observer.on_agent_instance_activated(instance_id, "def-main")
+    await _wait_for(lambda: len(sent_register_ids) == 2)
+
+    assert set(sent_register_ids) == set(selected_ids)
+    assert client.registration_count == 2
+    assert client.registered_count == 2
+    assert all(client.is_instance_registered(instance_id) for instance_id in selected_ids)
+    assert all(not client.is_instance_registered(instance_id) for instance_id in all_ids[:14])
+
+
+@pytest.mark.asyncio
 async def test_observer_skips_registration_when_lacp_disabled() -> None:
-    observer, client = _make_observer(_settings(enabled=False))
+    observer, client = _make_observer(
+        _settings(enabled=False),
+        {"inst-1": _enabled_registration("inst-1")},
+    )
 
     observer.on_agent_instance_created("inst-1", "def-main")
     await asyncio.sleep(0.05)

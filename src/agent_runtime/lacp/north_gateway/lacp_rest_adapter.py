@@ -35,6 +35,7 @@ class LacpSettingsResponse(BaseModel):
     registry_url: str
     api_key: str | None = None
     api_key_configured: bool
+    # 历史配置兼容字段；实例是否注册只由各自的用户开关决定。
     auto_register_definition_ids: list[str] = Field(default_factory=list)
     db_path: str
     updated_at: str | None = None
@@ -58,7 +59,7 @@ class LacpClientStatusResponse(BaseModel):
     last_connected_at: str | None = None
     last_disconnected_at: str | None = None
     reconnect_attempt: int = 0
-    # enabled 且尚未被重连对账判定为孤儿的本地期望注册数。
+    # 本进程中由创建、Scene attach 或用户开关实际触发且未注销的实例数。
     registration_count: int
     # 当前 WebSocket 上已获 ack 且未注销的实例数；断线必须为 0。
     registered_count: int

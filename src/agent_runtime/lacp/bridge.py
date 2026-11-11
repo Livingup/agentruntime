@@ -50,9 +50,6 @@ class AgentRuntimeLacpBridge:
         self._agent_definition_gateway = agent_definition_gateway
         self._execution_engine = execution_engine
         self._lacp_client.set_message_handler(self.handle_inbound_message)
-        self._lacp_client.set_desired_registrations_provider(
-            self._reconcile_desired_registrations
-        )
 
     def set_execution_engine(self, execution_engine: 'AgentExecutionEngine') -> None:
         self._execution_engine = execution_engine
@@ -99,31 +96,11 @@ class AgentRuntimeLacpBridge:
         return self._lacp_client.status()
 
     def registration_counts(self) -> tuple[int, int]:
-        """返回（期望注册数、当前连接有效注册数），供 REST 与 SSE 共用。
+        """返回（本进程实际使用的注册意图数、当前连接有效注册数）。
 
-        已删除实例的 enabled 记录会在连接恢复时由下方 reconcile 关闭；统计本身只读
-        本地注册簿，避免每条状态推送都对实例仓储执行 N 次同步查询。
+        历史注册簿只保存每实例开关，不贡献本进程的注册目标；统计不得扫描实例仓储。
         """
-        registration_count = sum(
-            1 for item in self._registration_registry.list_registrations() if item.enabled
-        )
-        return registration_count, self._lacp_client.registered_count
-
-    def _reconcile_desired_registrations(self) -> list[LacpInstanceRegistration]:
-        desired: list[LacpInstanceRegistration] = []
-        for item in self._registration_registry.list_registrations():
-            if not item.enabled:
-                continue
-            try:
-                instance = self._runtime_gateway.get_agent_instance(item.instance_id)
-            except KeyError:
-                instance = None
-            if instance is None:
-                logger.warning("LACP 跳过已删除实例的注册记录: instance_id=%s", item.instance_id)
-                self._registration_registry.mark_unregistered(item.instance_id)
-                continue
-            desired.append(item)
-        return desired
+        return self._lacp_client.registration_count, self._lacp_client.registered_count
 
     async def reload_client_from_config(self) -> None:
         await self._lacp_client.reload_from_config()
@@ -265,30 +242,39 @@ class LacpAgentInstanceLifecycleObserver:
     """Agent 实例生命周期到 LACP 注册/注销的联动观察者。
 
     实现 AgentInstanceLifecycleObserver 协议，由组合根注入 AgentRuntimeService：
-    - 实例创建且其 agent 定义在自动注册清单内、全局门禁通过时，投递注册；
+    - 实例创建或用户打开 Scene 恢复实例时，仅在该实例开关已开启时投递注册；
+    - 新实例默认无注册记录，不会因定义白名单而自动开启；
     - 实例释放（从仓储物理删除）时投递注销，断线场景由客户端 pending 记账补发。
 
-    协议方法在 AgentRuntimeService 操作锁内被调用，因此这里只做事件循环任务投递，
-    全部判定与网络动作都在投递出的异步任务内执行，不在锁内 await。
+    观察者只做事件循环任务投递，全部判定与网络动作都在异步任务内执行。
     """
 
     def __init__(
         self,
         *,
         lacp_client: LacpClient,
+        registration_registry: LacpRegistrationRegistry,
         runtime_gateway: "AgentRuntimeGateway",
         agent_definition_gateway: "AgentDefinitionNorthGateway",
         settings_repository: LacpSettingsRepository | PostgresLacpSettingsRepository,
     ) -> None:
         self._lacp_client = lacp_client
+        self._registration_registry = registration_registry
         self._runtime_gateway = runtime_gateway
         self._agent_definition_gateway = agent_definition_gateway
         self._settings_repository = settings_repository
 
     def on_agent_instance_created(self, instance_id: str, agent_definition_id: str) -> None:
         self._spawn(
-            self._register_created_instance(instance_id, agent_definition_id),
+            self._register_instance_if_enabled(instance_id, agent_definition_id),
             task_class="auto_registration",
+        )
+
+    def on_agent_instance_activated(self, instance_id: str, agent_definition_id: str) -> None:
+        """用户打开 Scene 并实际恢复该实例后，按其实例开关恢复 LACP 注册。"""
+        self._spawn(
+            self._register_instance_if_enabled(instance_id, agent_definition_id),
+            task_class="activation_registration",
         )
 
     def on_agent_instance_released(self, instance_ids: Sequence[str]) -> None:
@@ -297,12 +283,13 @@ class LacpAgentInstanceLifecycleObserver:
             return
         self._spawn(self._unregister_released_instances(ids), task_class="auto_unregistration")
 
-    async def _register_created_instance(self, instance_id: str, agent_definition_id: str) -> None:
+    async def _register_instance_if_enabled(self, instance_id: str, agent_definition_id: str) -> None:
         try:
             settings = self._settings_repository.get_settings()
             if not settings.enabled:
                 return
-            if agent_definition_id not in settings.auto_register_definition_ids:
+            current = self._registration_registry.get_registration(instance_id)
+            if current is None or not current.enabled:
                 return
             instance = self._runtime_gateway.get_agent_instance(instance_id)
             definition = self._agent_definition_gateway.get_agent_definition(
@@ -320,7 +307,7 @@ class LacpAgentInstanceLifecycleObserver:
             await self._lacp_client.register_instance(registration)
         except Exception:
             logger.exception(
-                "LACP 自动注册失败: instance_id=%s agent_definition_id=%s",
+                "LACP 实例按需注册失败: instance_id=%s agent_definition_id=%s",
                 instance_id,
                 agent_definition_id,
             )

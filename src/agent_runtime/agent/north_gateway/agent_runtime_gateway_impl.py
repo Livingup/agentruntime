@@ -61,13 +61,32 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         # project.workspace_path，并校验 scene 与 workspace 归属；conversation_id 按 task 维度管理。
         self._scene_gateway = scene_gateway
         self._communication_gateway = communication_gateway
+        self._lifecycle_observer: AgentInstanceLifecycleObserver | None = None
 
     def set_agent_instance_lifecycle_observer(
         self,
         observer: AgentInstanceLifecycleObserver | None,
     ) -> None:
         """透传 Agent 实例生命周期观察者到领域服务（组合根装配外部联动时调用）。"""
+        self._lifecycle_observer = observer
         self._service.set_lifecycle_observer(observer)
+
+    def _notify_instance_activated(self, instance: AgentInstance) -> None:
+        """仅在用户 attach Scene、实际取得既有实例后发布激活事件。"""
+        observer = self._lifecycle_observer
+        if observer is None:
+            return
+        try:
+            observer.on_agent_instance_activated(
+                instance.instance_id,
+                instance.agent_definition_id,
+            )
+        except Exception:
+            logger.exception(
+                "Agent 实例激活观察者处理失败: instance_id=%s agent_definition_id=%s",
+                instance.instance_id,
+                instance.agent_definition_id,
+            )
 
     def create_task_with_root_agent_instance(
         self,
@@ -389,6 +408,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
                 task=task,
                 instance=instance,
             )
+            self._notify_instance_activated(instance)
             return AttachSceneResponse(
                 mode="resumed",
                 task=task,
@@ -415,6 +435,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
                 task=task,
                 instance=instance,
             )
+            self._notify_instance_activated(instance)
             return AttachSceneResponse(
                 mode="resumed",
                 task=task,

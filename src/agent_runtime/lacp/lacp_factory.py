@@ -90,9 +90,7 @@ class LacpFactory:
                 if bridge is not None:
                     registration_count, registered_count = bridge.registration_counts()
                 else:
-                    registration_count = sum(
-                        1 for item in registry.list_registrations() if item.enabled
-                    )
+                    registration_count = client.registration_count
                     registered_count = client.registered_count
                 payload["status"] = {
                     "enabled": status.enabled,
@@ -142,6 +140,7 @@ class LacpFactory:
                 )
                 lifecycle_observer = LacpAgentInstanceLifecycleObserver(
                     lacp_client=cls.create_client(),
+                    registration_registry=cls.create_registry(),
                     runtime_gateway=runtime_gateway,
                     agent_definition_gateway=agent_definition_gateway,
                     settings_repository=cls.create_settings_repository(),

@@ -45,14 +45,18 @@ def _require_non_blank(value: str, field_name: str) -> None:
 
 @runtime_checkable
 class AgentInstanceLifecycleObserver(Protocol):
-    """Agent 实例出生/死亡事件的同步观察者协议。
+    """Agent 实例创建、Scene 激活与释放事件的同步观察者协议。
 
-    协议方法会在 AgentRuntimeService 操作锁内被调用，实现必须非阻塞：
-    只能记录意图或投递异步任务，不允许网络 IO 或长计算。
+    创建/释放方法会在 AgentRuntimeService 操作锁内被调用，激活方法在 Scene attach
+    调用链中触发；所有实现都必须非阻塞，只能记录意图或投递异步任务。
     """
 
     def on_agent_instance_created(self, instance_id: str, agent_definition_id: str) -> None:
         """Agent 实例首次落库后触发；agent_definition_id 用于外部按定义决定后续动作。"""
+        ...
+
+    def on_agent_instance_activated(self, instance_id: str, agent_definition_id: str) -> None:
+        """用户打开 Scene、从仓储恢复既有实例后触发；启动扫描不得触发该事件。"""
         ...
 
     def on_agent_instance_released(self, instance_ids: Sequence[str]) -> None:
