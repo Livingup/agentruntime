@@ -1,4 +1,4 @@
-from agent_runtime.conversation_message.message.models import AssistantMessage, UserMessage, ToolMessage, TextPart, replace_message
+from agent_runtime.conversation_message.message.models import AssistantMessage, UserMessage, ToolMessage, TextPart, ToolResultPart, ToolUsePart, replace_message
 from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
 from agent_runtime.llm_client.llm_request_models import LlmPromptResponse
 import asyncio
@@ -232,6 +232,51 @@ def _pause_result(timeout_seconds: float) -> BaseToolResult:
             "pause_wake_mode": "external_or_timeout" if timeout_seconds > 0 else "external_only",
         },
     )
+
+
+@pytest.mark.parametrize(
+    ("timeout_input", "should_strip"),
+    [
+        ({}, True),
+        ({"timeout_seconds": -1}, True),
+        ({"timeout_seconds": -1.0}, True),
+        ({"timeout_seconds": "-1"}, True),
+        ({"timeout_seconds": 60}, False),
+        ({"timeout_seconds": 0.25}, False),
+        ({"timeout_seconds": "60"}, False),
+    ],
+)
+@pytest.mark.parametrize("with_tool_message", [True, False])
+def test_pause_round_retention_depends_on_timeout(timeout_input, should_strip, with_tool_message) -> None:
+    engine = object.__new__(AgentExecutionEngine)
+    conversation = Conversation(id="pause-retention", general_system_prompt_template_id="runtime.general")
+    before_user = UserMessage(content=[TextPart(text="开始任务")])
+    after_user = UserMessage(content=[TextPart(text="恢复执行")])
+    conversation.append_message(before_user)
+    conversation.append_message(
+        AssistantMessage(
+            content=[
+                TextPart(text="等待外部事件"),
+                ToolUsePart(tool_use_id="pause-retention-call", name="pause_task", input={"reason": "wait", **timeout_input}),
+            ],
+            source_provider=API_FORMAT_OPENAI_RESPONSES,
+        )
+    )
+    if with_tool_message:
+        result = pause_task(PauseTaskRequest(reason="wait", **timeout_input))
+        conversation.append_message(
+            ToolMessage(results=[ToolResultPart(
+                tool_use_id="pause-retention-call",
+                output=normalize_tool_result_output(result.output),
+                is_error=False,
+            )])
+        )
+    conversation.append_message(after_user)
+    original_messages = tuple(conversation.messages)
+
+    assert engine._strip_pause_task_round_messages(conversation, 1) is should_strip
+    expected_messages = (before_user, after_user) if should_strip else original_messages
+    assert tuple(conversation.messages) == expected_messages
 
 
 def test_pause_task_timeout_seconds_validation_and_metadata() -> None:

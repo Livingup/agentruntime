@@ -2464,7 +2464,7 @@ class AgentExecutionEngine:
                     )
                 if loop_decision != "continue":
                     if loop_decision == "pause" and self._strip_pause_task_round_messages(conversation, assistant_message_index):
-                        # 设计：pause_task 是纯循环控制，调用与结果仅记 Trace，不入 Conversation.messages。
+                        # 仅无限等待的 pause_task 调用与结果不入 Conversation.messages；有限等待保留。
                         # Trace 已完整记录本轮 assistant 与工具结果；此处原子移除后刷新统计并落库。
                         await self.refresh_conversation_statistics(conversation)
                         await self._conversation_repository.save(conversation)
@@ -4315,11 +4315,11 @@ class AgentExecutionEngine:
         )
 
     def _strip_pause_task_round_messages(self, conversation, assistant_message_index) -> bool:
-        """设计：pause_task 是纯循环控制，其调用与结果仅记 Trace，不入 Conversation.messages。
+        """仅将无限等待的 pause_task 调用与结果从 Conversation.messages 移除。
 
-        仅当本轮 assistant 消息只包含 pause_task 调用（独占调用规则保证成立）时，移除该
-        assistant 消息（连同其直接文本/思考块）及紧随的聚合 ToolMessage；其他消息一律不动。
-        message_user(request_response) 等真实沟通产生的 pause 不满足条件，不会被移除。
+        仅当本轮工具调用全部为 pause_task，且 timeout_seconds 均为 -1（省略时默认 -1）
+        时，移除 assistant 消息（连同其直接文本/思考块）及紧随的聚合 ToolMessage。
+        有限等待、非法超时、混合工具调用与 message_user(request_response) 等轮次保持原样。
         """
         messages = conversation.messages
         if not isinstance(assistant_message_index, int) or not 0 <= assistant_message_index < len(messages):
@@ -4332,6 +4332,13 @@ class AgentExecutionEngine:
             return False
         if not all(isinstance(p, ToolUsePart) and p.name == "pause_task" for p in tool_parts):
             return False
+        for part in tool_parts:
+            try:
+                timeout_seconds = float(part.input.get("timeout_seconds", -1))
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if timeout_seconds != -1:
+                return False
         end = assistant_message_index + 1
         if end < len(messages) and isinstance(messages[end], ToolMessage):
             end += 1
