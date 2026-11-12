@@ -30,7 +30,14 @@ from agent_runtime.focus_context.focus_service import FocusContextService
 from agent_runtime.conversation_message.message.projection import project_messages
 from agent_runtime.focus_context.inner_brain_prompt import select_context_compactor_prompt
 from agent_runtime.focus_context.inner_brain_tools import T2_HELPER_TOOL_NAMES
-from agent_runtime.focus_context.t2_compactor import T2CompactorRunner, T2StagingEditor
+from agent_runtime.focus_context.t2_compactor import (
+    T2_MAX_REQUEST_ROUNDS,
+    T2CompactorRunner,
+    T2StagingEditor,
+)
+from agent_runtime.focus_context.infrastructure.sqlite_focus_context_repository import (
+    SqliteFocusContextRepository,
+)
 from agent_runtime.llm_client.llm_request_models import LlmPromptResponse
 from agent_runtime.llm_client.request_definitions import RequestDefinitionResolver
 from agent_runtime.tool.local_tool_factory import LocalToolFactory
@@ -140,13 +147,13 @@ def _tool_names(messages):
     ]
 
 
-def _runner(send_prompt) -> T2CompactorRunner:
+def _runner(send_prompt, *, repository=None) -> T2CompactorRunner:
     return T2CompactorRunner(
         llm_request_service=SimpleNamespace(send_prompt=send_prompt),
         local_tool_gateway=LocalToolFactory.create(),
         llm_registry_gateway=None,
         runtime_gateway=None,
-        repository=None,
+        repository=repository,
     )
 
 
@@ -253,6 +260,98 @@ async def test_t2_runner_selects_protocol_prompt_and_finishes_without_mutating_s
     assert '[CompactionMessage]' not in index
     assert '[SystemMessage]' not in index
     assert set(T2_HELPER_TOOL_NAMES).issubset(request.conversation.tool_ids)
+
+
+@pytest.mark.parametrize('finish_on_round', [None, 2, 35, 50])
+@pytest.mark.parametrize('response_kind', ['plain', 'rejected_edit'])
+@pytest.mark.asyncio
+async def test_t2_runner_uses_50_round_limit_and_keeps_explicit_finish(
+    tmp_path, finish_on_round, response_kind,
+):
+    assert T2_MAX_REQUEST_ROUNDS == 50
+    conv = _conversation()
+    pid = _focus(conv)
+    _add_round(conv, 'file_create', {'call_id': 'write-1', 'problem_id': pid})
+    conv.append_message(UserMessage(message_id='msg_keep_user', content=[TextPart(text='keep')]))
+    _resolve(conv, pid)
+    original = list(conv.messages)
+    original_focus_state = json.dumps(conv.state.focus_state, sort_keys=True)
+    rounds = 0
+    forked = None
+
+    async def send(request):
+        nonlocal rounds, forked
+        rounds += 1
+        forked = request.conversation
+        assert list(conv.messages) == original
+        assert json.dumps(conv.state.focus_state, sort_keys=True) == original_focus_state
+        if rounds == 1:
+            return _llm_response(
+                ToolUsePart(
+                    tool_use_id='edit-1', name='edit_work',
+                    input={'edits': [{'op': 'delete_problem_work', 'problem_ids': [pid]}]},
+                )
+            )
+        if rounds == finish_on_round:
+            return _llm_response(
+                ToolUsePart(
+                    tool_use_id=f'finish-{rounds}', name='finish_compaction', input={},
+                )
+            )
+        if response_kind == 'plain':
+            return _llm_response(TextPart(text='Continue reviewing historical context.'))
+        return _llm_response(
+            ToolUsePart(
+                tool_use_id=f'edit-{rounds}', name='edit_work',
+                input={'edits': [{'op': 'delete_calls', 'call_ids': ['missing-call']}]},
+            )
+        )
+
+    repository = SqliteFocusContextRepository(tmp_path)
+    try:
+        new_messages, _new_state, summary = await _runner(
+            send, repository=repository,
+        ).run(
+            conv,
+            resolved_model=SimpleNamespace(api_format='openai_responses'),
+            target_budget_tokens=100_000,
+        )
+        expected_rounds = finish_on_round or 50
+        assert rounds == expected_rounds
+        assert summary['status'] == 'committed'
+        assert 'file_create' not in _tool_names(new_messages)
+        assert 'msg_keep_user' in {m.message_id for m in new_messages}
+        assert list(conv.messages) == original
+        assert json.dumps(conv.state.focus_state, sort_keys=True) == original_focus_state
+
+        rows = repository.list_t2_edit_log(conversation_id=conv.id)
+        commits = [row for row in rows if row['tool_name'] == '__t2_commit__']
+        assert len(commits) == 1
+        assert commits[0]['request_round'] == expected_rounds
+        commit = json.loads(commits[0]['result'])
+        if finish_on_round is None:
+            assert commit['note'] == 'timeout_fallback_without_explicit_finish'
+            assert not any(row['tool_name'] == 'finish_compaction' for row in rows)
+        else:
+            assert 'note' not in commit
+            assert sum(row['tool_name'] == 'finish_compaction' for row in rows) == 1
+
+        reminders = [
+            part.text
+            for message in forked.messages
+            if type(message) is UserMessage
+            for part in message.content
+            if isinstance(part, TextPart)
+            and part.text.startswith('请使用 edit_work / edit_communication')
+        ]
+        last_plain_round = expected_rounds if finish_on_round is None else expected_rounds - 1
+        expected_reminders = [
+            f'请使用 edit_work / edit_communication 压缩上下文后调用 finish_compaction。剩余 {50 - request_round} 次请求。'
+            for request_round in range(2, last_plain_round + 1)
+        ] if response_kind == 'plain' else []
+        assert reminders == expected_reminders
+    finally:
+        repository.close()
 
 
 def test_delete_problem_work_removes_all_work_but_preserves_communication_and_definitions():

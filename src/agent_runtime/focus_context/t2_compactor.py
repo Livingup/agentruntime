@@ -67,6 +67,7 @@ logger = logging.getLogger(__name__)
 
 # 前端 LLM TimeLine 依据该 purpose 将 T2 压缩轮次渲染为独立的压缩样式块。
 T2_LLM_PURPOSE = 't2_context_compaction'
+T2_MAX_REQUEST_ROUNDS = 50
 
 
 def _preview_text(value: Any, limit: int = 2000) -> str:
@@ -1646,7 +1647,7 @@ class T2CompactorRunner:
 
         token = current_t2_compactor_editor.set(editor)
         try:
-            for request_round in range(1, 31):
+            for request_round in range(1, T2_MAX_REQUEST_ROUNDS + 1):
                 editor.rounds = request_round
                 render_opts: dict[str, object] = {
                     'helper_agent_definitions': {
@@ -1685,7 +1686,7 @@ class T2CompactorRunner:
                         UserMessage(
                             content=[
                                 TextPart(
-                                    text=f'请使用 edit_work / edit_communication 压缩上下文后调用 finish_compaction。剩余 {30 - request_round} 次请求。'
+                                    text=f'请使用 edit_work / edit_communication 压缩上下文后调用 finish_compaction。剩余 {T2_MAX_REQUEST_ROUNDS - request_round} 次请求。'
                                 )
                             ]
                         )
@@ -1799,13 +1800,13 @@ class T2CompactorRunner:
                         )
                     return editor.staging_messages, editor.state, summary
 
-            # If 30 rounds elapsed without explicit finish_compaction, validate and commit any staged edits
+            # If the request limit is reached without explicit finish_compaction, validate and commit staged edits
             summary = editor.finish_compaction()
             if self.repository is not None:
                 self.repository.append_t2_edit_log(
                     t2_id=editor.job_id,
                     conversation_id=conversation.id,
-                    request_round=30,
+                    request_round=T2_MAX_REQUEST_ROUNDS,
                     tool_name='__t2_commit__',
                     tool_arguments={},
                     result={**summary, 'note': 'timeout_fallback_without_explicit_finish'},
