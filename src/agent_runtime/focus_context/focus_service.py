@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import asdict, replace
+import hashlib
 import json
 import logging
 import re
@@ -11,6 +12,7 @@ import uuid
 from .file_modify_cache import (
     freeze_segment_file_modify_cache,
     open_segment_file_modify_cache,
+    reconcile_file_modify_cache_after_t2,
     release_segment_file_modify_cache,
 )
 from .focus_tools import FocusRequest, ResolveRequest
@@ -21,7 +23,8 @@ from .retention_policy import (
     get_part_call_id,
     resolve_tool_call_type,
 )
-from .unit_slicer import arguments, output_text
+from .unit_slicer import arguments, output_text, unit_hash
+from .inner_brain_prompt import PROMPT_VERSION
 from agent_runtime.communication.runtime_event_publisher import (
     RuntimeCommunicationContext,
 )
@@ -237,6 +240,14 @@ def reconcile_state(conversation) -> FocusState:
         current_problem_id=current_problem_id,
         shelved_problems=shelved_problems,
     )
+
+
+def _t2_snapshot_id(messages, state: FocusState, collaboration, target_budget: int) -> str:
+    semantic_state = state.to_dict()
+    semantic_state.pop('session_version', None)
+    semantic_state.pop('t2_no_safe_snapshot_id', None)
+    payload = [unit_hash(messages), semantic_state, collaboration, target_budget, PROMPT_VERSION]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
 
 
 class FocusContextService:
@@ -761,6 +772,9 @@ class FocusContextService:
         本地估算器只覆盖消息本体、不含系统提示/工具 Schema/协议渲染开销；真实 usage 缺失时
         才退回本地估算，并用进入时的「真实-估算」差值校准 T1 落地后的复核，避免误触发。
         """
+        pending_check = getattr(self.conversations, 'has_pending_tool_results', None)
+        if pending_check and await pending_check(conversation.id):
+            return False
         await self.apply_ready_patches(conversation, ctx, allow_last_assistant=True)
         local_tokens = sum(estimate_message_tokens(m) for m in conversation.messages)
         usage_tokens = context_usage_tokens(conversation)
@@ -786,6 +800,11 @@ class FocusContextService:
             return False
 
         current_state = FocusState.from_dict(conversation.state.focus_state)
+        context_reader = getattr(self.t2_runner, 'collaboration_snapshot', None)
+        collaboration = context_reader(ctx.metadata.get('agent_instance_id')) if callable(context_reader) else {}
+        signature = _t2_snapshot_id(conversation.messages, current_state, collaboration, target_budget_tokens)
+        if current_state.t2_no_safe_snapshot_id == signature:
+            return False
         await self.publish(
             ctx,
             conversation.id,
@@ -794,7 +813,7 @@ class FocusContextService:
             'compaction_started',
         )
         try:
-            new_messages, new_state, _ = await self.t2_runner.run(
+            new_messages, new_state, summary = await self.t2_runner.run(
                 conversation,
                 resolved_model=resolved_model,
                 target_budget_tokens=target_budget_tokens,
@@ -811,6 +830,12 @@ class FocusContextService:
                 'compaction_failed',
             )
             raise
+        no_safe_id = (
+            _t2_snapshot_id(new_messages, new_state, collaboration, target_budget_tokens)
+            if summary.get('completion_reason') == 'no_safe_candidates' and summary.get('review_completed')
+            else None
+        )
+        new_state = replace(new_state, t2_no_safe_snapshot_id=no_safe_id)
         if new_messages != list(conversation.messages) or new_state != FocusState.from_dict(conversation.state.focus_state):
             old_messages, old_conversation_state = conversation.messages, deepcopy(conversation.state)
             updated_state = replace(new_state, session_version=new_state.session_version + 1)
@@ -837,6 +862,7 @@ class FocusContextService:
             except BaseException:
                 conversation.messages, conversation.state = old_messages, old_conversation_state
                 raise
+            reconcile_file_modify_cache_after_t2(conversation.id, new_messages)
             await self.publish(
                 ctx,
                 conversation.id,

@@ -82,6 +82,8 @@ Desktop.ini
 !/tests/test_openai_responses_compactor.py
 !/tests/test_openai_responses_compaction.py
 !/tests/test_t2_compaction_protocol.py
+!/tests/test_t2_value_policy.py
+!/tests/test_t2_review_contract.py
 !/tests/test_scene_session_registry.py
 !/tests/test_runtime_auth_token_transport.py
 !/tests/test_runtime_auth_session_lifecycle.py

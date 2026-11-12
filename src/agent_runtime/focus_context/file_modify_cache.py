@@ -316,6 +316,33 @@ def release_segment_file_modify_cache(conversation_id: str, segment_id: str) -> 
             _ACTIVE_SEGMENTS.pop(key, None)
 
 
+def reconcile_file_modify_cache_after_t2(conversation_id: str, messages: list[Message]) -> None:
+    """Invalidate indivisible cumulative diffs whose source calls T2 removed.
+
+    Run only after the edited conversation has been saved. A partial cumulative diff
+    cannot be reconstructed without replaying disk writes; retaining the surviving
+    original calls is safer. A subsequent write starts a fresh in-memory baseline.
+    """
+    present = {
+        part.tool_use_id
+        for message in messages if isinstance(message, AssistantMessage)
+        for part in message.content if isinstance(part, ToolUsePart)
+    }
+    conv_id = conversation_id or "__default__"
+    with _LOCK:
+        for (owner, _segment), entries in _OPEN_SEGMENT_CACHES.items():
+            if owner != conv_id:
+                continue
+            for path, entry in list(entries.items()):
+                if not set(entry.source_tool_use_ids).issubset(present):
+                    del entries[path]
+        # Closed segments have normally drained through T1 before T2 starts.
+        # Invalidate an affected frozen record too, rather than resurrecting its diff.
+        for key, frozen in list(_FROZEN_SEGMENT_STATES.items()):
+            if key[0] == conv_id and not set(frozen.replaceable_tool_use_ids).issubset(present):
+                del _FROZEN_SEGMENT_STATES[key]
+
+
 def clear_conversation_file_modify_cache(conversation_id: str) -> None:
     """Clear all open and frozen file_modify caches for a conversation (e.g., on end_task)."""
     conv_id = conversation_id or "__default__"

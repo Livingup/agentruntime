@@ -656,13 +656,16 @@ def test_t2_staging_editor_work_and_communication_and_auto_subagent_cleanup():
     add_round(conv, 'file_create', {'call_id': 'c7', 'problem_id': p2, 'file_path': 'b.py', 'content': '2'}, 'ok')
     assert lifecycle(service, conv, 'resolve', {'call_id': 'c8', 'problem_id': p2, 'outcome': 'shelved', 'conclusion': 'P2 shelved'}).success
 
+    # Separate old shelved work from the four-request protected suffix.
+    for index in range(2):
+        conv.append_message(AssistantMessage(content=[TextPart(text=f'business response {index}')], source_provider='test'))
     # P3: currently active open problem
     p3 = _focused(lifecycle(service, conv, 'focus', {'call_id': 'c9', 'title': 'P3 active', 'problem_id': None}))
     add_round(conv, 'file_create', {'call_id': 'c10', 'problem_id': p3, 'file_path': 'c.py', 'content': '3'}, 'ok')
 
     editor = T2StagingEditor(conv, target_budget_tokens=1000)
 
-    # 1. Shelved problem cannot use delete_problem_work, and active problem cannot be edited
+    # 1. Shelved whole deletion and the recent active request are protected.
     res_reject = editor.edit_work([
         {'op': 'delete_problem_work', 'problem_ids': [p2]},
         {'op': 'delete_calls', 'call_ids': ['c10']},
@@ -833,6 +836,8 @@ async def test_t2_runner_writes_audit_edit_log(tmp_path):
         p1 = _focused(lifecycle(service, conv, 'focus', {'call_id': 'c1', 'title': 'P1 done', 'problem_id': None}))
         add_round(conv, 'file_create', {'call_id': 'c2', 'problem_id': p1, 'file_path': 'a.py', 'content': '1'}, 'ok')
         assert lifecycle(service, conv, 'resolve', {'call_id': 'c3', 'problem_id': p1, 'outcome': 'solved', 'conclusion': 'done'}).success
+        for index in range(4):
+            conv.append_message(AssistantMessage(content=[TextPart(text=f'business response {index}')], source_provider='test'))
 
         rounds = []
 
@@ -841,7 +846,11 @@ async def test_t2_runner_writes_audit_edit_log(tmp_path):
             if len(rounds) == 1:
                 parts = [ToolUsePart(name='edit_work', input={'edits': [{'op': 'delete_problem_work', 'problem_ids': [p1]}]}, tool_use_id='e1')]
             else:
-                parts = [ToolUsePart(name='finish_compaction', input={}, tool_use_id='f1')]
+                parts = [ToolUsePart(name='finish_compaction', input={
+                    'completion_reason': 'review_complete',
+                    'reviewed_scopes': ['work', 'communication', 'inherited_background'],
+                    'retention_reasons': 'No remaining historical work is needed.',
+                }, tool_use_id='f1')]
             from agent_runtime.llm_client.llm_request_models import LlmPromptResponse
             return LlmPromptResponse(assistant_message=AssistantMessage(content=parts, source_provider='openai_responses'), raw_response={})
 

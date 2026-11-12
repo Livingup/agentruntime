@@ -126,7 +126,7 @@ def _focus(conv, call_id='focus-1', title='closed work') -> str:
 
 
 def _resolve(conv, problem_id, call_id='resolve-1', outcome='solved'):
-    return _lifecycle(
+    output = _lifecycle(
         _service(), conv, 'resolve',
         {
             'call_id': call_id,
@@ -135,6 +135,11 @@ def _resolve(conv, problem_id, call_id='resolve-1', outcome='solved'):
             'conclusion': f'{problem_id} {outcome}',
         },
     )
+    for index in range(4):
+        conv.append_message(AssistantMessage(
+            content=[TextPart(text=f'recent business response {index}')], source_provider='test',
+        ))
+    return output
 
 
 def _tool_names(messages):
@@ -155,6 +160,14 @@ def _runner(send_prompt, *, repository=None) -> T2CompactorRunner:
         runtime_gateway=None,
         repository=repository,
     )
+
+
+def _finish_review():
+    return {
+        'completion_reason': 'review_complete',
+        'reviewed_scopes': ['work', 'communication', 'inherited_background'],
+        'retention_reasons': 'Required user context and protocol identities are retained.',
+    }
 
 
 def _llm_response(*calls):
@@ -236,7 +249,7 @@ async def test_t2_runner_selects_protocol_prompt_and_finishes_without_mutating_s
         captured.append((request, request.conversation.messages[-1].content[0].text))
         return _llm_response(
             ToolUsePart(
-                tool_use_id='finish-1', name='finish_compaction', input={},
+                tool_use_id='finish-1', name='finish_compaction', input=_finish_review(),
             )
         )
 
@@ -295,7 +308,7 @@ async def test_t2_runner_uses_50_round_limit_and_keeps_explicit_finish(
         if rounds == finish_on_round:
             return _llm_response(
                 ToolUsePart(
-                    tool_use_id=f'finish-{rounds}', name='finish_compaction', input={},
+                    tool_use_id=f'finish-{rounds}', name='finish_compaction', input=_finish_review(),
                 )
             )
         if response_kind == 'plain':
@@ -319,6 +332,8 @@ async def test_t2_runner_uses_50_round_limit_and_keeps_explicit_finish(
         expected_rounds = finish_on_round or 50
         assert rounds == expected_rounds
         assert summary['status'] == 'committed'
+        assert summary['completion_reason'] == ('review_complete' if finish_on_round else 'request_limit')
+        assert summary['review_completed'] is bool(finish_on_round)
         assert 'file_create' not in _tool_names(new_messages)
         assert 'msg_keep_user' in {m.message_id for m in new_messages}
         assert list(conv.messages) == original
@@ -676,7 +691,7 @@ async def test_finish_result_is_applied_to_original_conversation_by_focus_servic
                 )
             )
         return _llm_response(
-            ToolUsePart(tool_use_id='finish-1', name='finish_compaction', input={})
+            ToolUsePart(tool_use_id='finish-1', name='finish_compaction', input=_finish_review())
         )
 
     save = AsyncMock()

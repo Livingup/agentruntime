@@ -175,7 +175,19 @@ class EditCommunicationRequest(BaseToolRequest):
 
 
 class FinishCompactionRequest(BaseToolRequest):
-    pass
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_ensure_all_props_required)
+
+    completion_reason: Literal["review_complete", "no_safe_candidates"] = Field(
+        description="review_complete=审阅和必要编辑完成；no_safe_candidates=经审阅无安全候选。50轮兜底由Runtime标记，不可自行声称。",
+    )
+    reviewed_scopes: list[Literal["work", "communication", "inherited_background"]] = Field(
+        min_length=3, max_length=3,
+        description="必须覆盖work、communication、inherited_background三个范围，各出现一次；不存在的范围也确认已检查。",
+    )
+    retention_reasons: str = Field(
+        min_length=1,
+        description="说明必留细节、未完成依赖、风险与超预算原因；无则明确说明。模型自评仅作审计，不替代程序校验。",
+    )
 
 
 @tool(
@@ -219,7 +231,7 @@ def submit_read_extraction(request: SubmitReadExtractionRequest) -> Any:
 @tool(
     name="edit_work",
     description=(
-        "已终结问题整问题删除，已终结问题与挂起问题已闭合段的精确删执行、多对一工作归并、"
+        "对保护区之外的当前／挂起／已终结问题按信息价值精确删执行、多对一工作归并；仅已终结问题可整题删除。"
         "单条工作消息删除／替换，以及继承背景整体改写／删除；强制跳过沟通、拓扑及所有 Agent 定义。"
         "同一批中的每个 op 独立校验与回滚。仅限 context_compactor 串行调用。"
     ),
@@ -259,7 +271,7 @@ def edit_communication(request: EditCommunicationRequest) -> Any:
 @tool(
     name="finish_compaction",
     description=(
-        "无参数。校验暂存编辑副本、标记 T2 编辑结束并返回提交摘要；T2 runner 随即退出并返回暂存 messages/state，"
+        "提交结束原因、全范围审阅与保留理由，校验暂存副本并返回实际token与保护统计；预算非硬门槛。runner返回暂存 messages/state，"
         "由外层 Runtime 校验、保存并原子替换原始会话，保存失败恢复原始状态。本工具不直接写原始会话。仅限 context_compactor 串行调用。"
     ),
     group="context_compaction_internal",
@@ -268,4 +280,4 @@ def edit_communication(request: EditCommunicationRequest) -> Any:
     allowed_loop_decisions=("continue", "complete"),
 )
 def finish_compaction(request: FinishCompactionRequest) -> Any:
-    return get_t2_editor().finish_compaction()
+    return get_t2_editor().finish_compaction(review=request.model_dump(mode="json"))
