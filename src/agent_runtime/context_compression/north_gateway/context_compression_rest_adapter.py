@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter
 from pydantic import BaseModel
@@ -33,11 +33,20 @@ class ContextCompressionSettingsUpdateBody(BaseModel):
     openai_responses_compaction_policy_group_id: str | None = None
 
 
+class InnerBrainPromptSection(BaseModel):
+    """一份独立的内脑模板；同一层级可有协议适配版本。"""
+
+    tier: Literal["t0", "t1", "t2"]
+    variant: Literal["default", "developer", "special_user"]
+    prompt_text: str
+
+
 class InnerBrainPromptResponse(BaseModel):
-    """上下文内脑系统提示词响应。"""
+    """只读模板目录；版本号仍标识全部模板合计内容。"""
 
     prompt_text: str
     prompt_version: str
+    sections: list[InnerBrainPromptSection]
 
 
 
@@ -110,8 +119,24 @@ def create_context_compression_router(
 
     @router.get("/inner-brain-prompt", response_model=InnerBrainPromptResponse)
     async def get_inner_brain_prompt() -> InnerBrainPromptResponse:
-        """获取 内脑系统提示词全文。"""
-        from agent_runtime.focus_context.inner_brain_prompt import INNER_BRAIN_PROMPT, PROMPT_VERSION
-        return InnerBrainPromptResponse(prompt_text=INNER_BRAIN_PROMPT, prompt_version=PROMPT_VERSION)
+        """获取兼容全文及可独立展示的内脑模板。"""
+        from agent_runtime.focus_context.inner_brain_prompt import (
+            CONTEXT_COMPACTOR_DEVELOPER_PROMPT,
+            CONTEXT_COMPACTOR_SPECIAL_USER_PROMPT,
+            CONTEXT_EXTRACTOR_PROMPT,
+            CONTEXT_READ_EXTRACTOR_PROMPT,
+            INNER_BRAIN_PROMPT,
+            PROMPT_VERSION,
+        )
+        return InnerBrainPromptResponse(
+            prompt_text=INNER_BRAIN_PROMPT,
+            prompt_version=PROMPT_VERSION,
+            sections=[
+                InnerBrainPromptSection(tier="t0", variant="default", prompt_text=CONTEXT_EXTRACTOR_PROMPT),
+                InnerBrainPromptSection(tier="t1", variant="default", prompt_text=CONTEXT_READ_EXTRACTOR_PROMPT),
+                InnerBrainPromptSection(tier="t2", variant="developer", prompt_text=CONTEXT_COMPACTOR_DEVELOPER_PROMPT),
+                InnerBrainPromptSection(tier="t2", variant="special_user", prompt_text=CONTEXT_COMPACTOR_SPECIAL_USER_PROMPT),
+            ],
+        )
 
     return router

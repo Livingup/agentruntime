@@ -66,3 +66,29 @@ class ContextCompressionRestAdapterTests(unittest.TestCase):
         data = resp.json()
         self.assertTrue(len(data["prompt_text"]) > 0)
         self.assertTrue(len(data["prompt_version"]) > 0)
+
+    def test_prompt_sections_are_independent_and_match_runtime_templates(self) -> None:
+        from agent_runtime.focus_context.inner_brain_prompt import (
+            CONTEXT_COMPACTOR_DEVELOPER_PROMPT,
+            CONTEXT_COMPACTOR_SPECIAL_USER_PROMPT,
+            CONTEXT_EXTRACTOR_PROMPT,
+            CONTEXT_READ_EXTRACTOR_PROMPT,
+            INNER_BRAIN_PROMPT,
+            PROMPT_VERSION,
+        )
+
+        data = self._client.get("/api/context-compression/inner-brain-prompt").json()
+        self.assertEqual(data["prompt_text"], INNER_BRAIN_PROMPT)
+        self.assertEqual(data["prompt_version"], PROMPT_VERSION)
+        self.assertEqual(
+            [(section["tier"], section["variant"]) for section in data["sections"]],
+            [("t0", "default"), ("t1", "default"), ("t2", "developer"), ("t2", "special_user")],
+        )
+        self.assertEqual(
+            [section["prompt_text"] for section in data["sections"]],
+            [CONTEXT_EXTRACTOR_PROMPT, CONTEXT_READ_EXTRACTOR_PROMPT,
+             CONTEXT_COMPACTOR_DEVELOPER_PROMPT, CONTEXT_COMPACTOR_SPECIAL_USER_PROMPT],
+        )
+        for section in data["sections"]:
+            self.assertNotIn("=== T", section["prompt_text"])
+        self.assertNotEqual(data["sections"][2]["prompt_text"], data["sections"][3]["prompt_text"])
