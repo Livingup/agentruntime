@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import math
 import threading
 import time
+from bisect import bisect_left
 from collections import deque, OrderedDict
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 NETWORK_LOG_MAX_BYTES = 10 * 1024 * 1024
@@ -17,10 +19,70 @@ AUTH_FAILURE_LOG_SAMPLE_WINDOW_SECONDS = 60.0
 AUTH_FAILURE_LOG_SAMPLE_MAX_KEYS = 512
 
 
+HTTP_METRICS_WINDOW_SECONDS = 60
+HTTP_METRICS_MAX_ROUTES = 128
+HTTP_LATENCY_BOUNDS_MS = (10, 50, 100, 250, 500, 1000, 2000, 5000, 10000)
+
+
+class _HttpStats:
+    def __init__(self) -> None:
+        self.requests = 0
+        self.errors = 0
+        self.slow = 0
+        self.counts = [0] * (len(HTTP_LATENCY_BOUNDS_MS) + 1)
+        self.sum_ms = 0.0
+        self.max_ms = 0.0
+
+    def observe(self, duration: Any, *, error: bool, slow: bool) -> None:
+        self.requests += 1
+        self.errors += int(error)
+        self.slow += int(slow)
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and math.isfinite(duration) and duration >= 0:
+            self.counts[bisect_left(HTTP_LATENCY_BOUNDS_MS, duration)] += 1
+            self.sum_ms += duration
+            self.max_ms = max(self.max_ms, duration)
+
+    def merge(self, other: _HttpStats) -> None:
+        self.requests += other.requests
+        self.errors += other.errors
+        self.slow += other.slow
+        self.counts = [left + right for left, right in zip(self.counts, other.counts)]
+        self.sum_ms += other.sum_ms
+        self.max_ms = max(self.max_ms, other.max_ms)
+
+    def snapshot(self) -> dict[str, Any]:
+        count = sum(self.counts)
+
+        def upper_bound(percentile: float) -> int | None:
+            if not count:
+                return None
+            rank = math.ceil(count * percentile)
+            cumulative = 0
+            for bound, bucket_count in zip((*HTTP_LATENCY_BOUNDS_MS, None), self.counts):
+                cumulative += bucket_count
+                if cumulative >= rank:
+                    return bound
+            return None
+
+        return {
+            "requests": self.requests, "errors": self.errors, "slow": self.slow,
+            "latency_count": count, "bucket_upper_bounds_ms": [*HTTP_LATENCY_BOUNDS_MS, None],
+            "bucket_counts": list(self.counts), "histogram_kind": "non_cumulative",
+            "p50_upper_bound_ms": upper_bound(0.5), "p95_upper_bound_ms": upper_bound(0.95),
+            "mean_ms": round(self.sum_ms / count, 3) if count else None,
+            "max_ms": round(self.max_ms, 3) if count else None,
+        }
+
+
 class RuntimeNetworkMonitor:
     """纯内存实时网络与 SSE 状态监控器（已下线冗余的 network-backend.jsonl 磁盘写线程）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, clock: Callable[[], float] | None = None) -> None:
+        self._clock = clock or time.monotonic
+        self._http_lifetime = _HttpStats()
+        self._http_windows: deque[tuple[int, _HttpStats]] = deque()
+        self._http_routes: dict[tuple[str, str], _HttpStats] = {}
+        self._cancelled_http_requests = 0
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=256)
         self._recent_anomalies: deque[dict[str, Any]] = deque(maxlen=128)
         self._lock = threading.RLock()
@@ -77,9 +139,42 @@ class RuntimeNetworkMonitor:
             self._event_hub_queue_full_count += max(count, 0)
             return self._event_hub_queue_full_count
 
+    def _recent_http_stats(self) -> _HttpStats:
+        cutoff = int(self._clock()) - HTTP_METRICS_WINDOW_SECONDS
+        while self._http_windows and self._http_windows[0][0] <= cutoff:
+            self._http_windows.popleft()
+        result = _HttpStats()
+        for _, stats in self._http_windows:
+            result.merge(stats)
+        return result
+
+    def http_metrics_snapshot(self, *, include_routes: bool = False, limit: int = 20) -> dict[str, Any]:
+        with self._lock:
+            result = {
+                "phase": "response.headers", "population": "all_observed_http_results",
+                "window_seconds": HTTP_METRICS_WINDOW_SECONDS, "bucket_seconds": 1,
+                "lifetime": self._http_lifetime.snapshot(),
+                "recent": self._recent_http_stats().snapshot(),
+                "route_limit": HTTP_METRICS_MAX_ROUTES,
+            }
+            if include_routes:
+                result["routes"] = [
+                    {"method": method, "route": route, **stats.snapshot()}
+                    for (method, route), stats in sorted(
+                        self._http_routes.items(), key=lambda item: item[1].requests, reverse=True,
+                    )[:max(1, min(int(limit), 100))]
+                ]
+            return result
+
     def snapshot(self) -> dict[str, int]:
         with self._lock:
+            recent = self._recent_http_stats()
             return {
+                "completed_http_requests": self._http_lifetime.requests,
+                "cancelled_http_requests": self._cancelled_http_requests,
+                "recent_error_http_requests": recent.errors,
+                "recent_slow_http_requests": recent.slow,
+                "http_metrics_window_seconds": HTTP_METRICS_WINDOW_SECONDS,
                 "active_http_requests": self._active_http_requests,
                 "active_sse_connections": self._active_sse_connections,
                 "total_http_requests": self._total_http_requests,
@@ -113,23 +208,51 @@ class RuntimeNetworkMonitor:
             self._suppressed_auth_failure_records += 1
             return False, 0
 
-    def record(self, event: dict[str, Any]) -> None:
+    def record(self, event: dict[str, Any], *, retain: bool = True) -> None:
         event_type = str(event.get("type") or "")
         duration_ms = event.get("duration_ms")
-        status_code = event.get("status_code")
-        is_slow = isinstance(duration_ms, (int, float)) and duration_ms >= 1000
+        status_code = event.get("status", event.get("status_code"))
+        is_http_result = event_type in {"http.request.end", "http.request.error"}
+        # SSE lifetime and time to the first business event are not HTTP latency.
+        is_slow = (
+            is_http_result
+            and isinstance(duration_ms, (int, float))
+            and not isinstance(duration_ms, bool)
+            and math.isfinite(duration_ms)
+            and duration_ms >= 1000
+        )
         is_error = (
             bool(event.get("error_type"))
-            or "error" in event_type
+            or event_type.endswith((".error", ".failed", ".timeout"))
             or "overflow" in event_type
             or (isinstance(status_code, int) and status_code >= 400)
         )
         with self._lock:
+            if is_http_result:
+                self._http_lifetime.observe(duration_ms, error=is_error, slow=is_slow)
+                second = int(self._clock())
+                while self._http_windows and self._http_windows[0][0] <= second - HTTP_METRICS_WINDOW_SECONDS:
+                    self._http_windows.popleft()
+                if not self._http_windows or self._http_windows[-1][0] != second:
+                    self._http_windows.append((second, _HttpStats()))
+                self._http_windows[-1][1].observe(duration_ms, error=is_error, slow=is_slow)
+                method = str(event.get("method") or "OTHER").upper()
+                if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}:
+                    method = "OTHER"
+                route = str(event.get("route") or "<middleware-or-unmatched>")[:160]
+                key = (method, route)
+                if key not in self._http_routes and len(self._http_routes) >= HTTP_METRICS_MAX_ROUTES - 1:
+                    key = ("OTHER", "<other-routes>")
+                if key not in self._http_routes:
+                    self._http_routes[key] = _HttpStats()
+                self._http_routes[key].observe(duration_ms, error=is_error, slow=is_slow)
+            elif event_type == "http.request.cancelled":
+                self._cancelled_http_requests += 1
             if is_slow:
                 self._slow_http_requests += 1
-            if is_error:
+            if is_http_result and is_error:
                 self._error_http_requests += 1
-            if not is_slow and not is_error and not event_type.startswith("sse."):
+            if not retain or (not is_slow and not is_error and not event_type.startswith("sse.")):
                 return
         record = _sanitize_record({
             **event,

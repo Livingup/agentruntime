@@ -342,6 +342,7 @@ def test_runtime_concurrency_health_snapshot_is_bounded_sanitized_and_diagnostic
         "signals",
         "event_loop",
         "blocking_scheduler",
+        "anyio_thread_pool",
         "provider_admission",
         "terminal_output_persistence",
         "runtime_tasks",
@@ -1282,6 +1283,43 @@ def test_stage7_mcp_ready_owner_and_reconnect_diagnostics_are_task_correlated(mo
     asyncio.run(run_case())
 
 
+def test_anyio_thread_pool_snapshot_is_bounded_and_failure_isolated() -> None:
+    from agent_runtime.runtime_health import runtime_anyio_thread_pool_snapshot
+
+    limiter = SimpleNamespace(statistics=lambda: SimpleNamespace(
+        total_tokens=2, borrowed_tokens=2, tasks_waiting=5, borrowers=("secret-borrower",),
+    ))
+    assert runtime_anyio_thread_pool_snapshot(limiter) == {
+        "available": True, "capacity": 2, "active": 2, "waiting": 5, "saturated": True,
+    }
+    assert runtime_anyio_thread_pool_snapshot(None) == {"available": False}
+
+    def fail_statistics():
+        raise RuntimeError("private diagnostic payload")
+
+    assert runtime_anyio_thread_pool_snapshot(SimpleNamespace(statistics=fail_statistics)) == {
+        "available": False, "error_type": "RuntimeError",
+    }
+
+
+def test_anyio_thread_pool_snapshot_can_read_lifespan_limiter_from_worker() -> None:
+    import anyio
+    from agent_runtime.runtime_health import runtime_anyio_thread_pool_snapshot
+
+    async def run_case():
+        limiter = anyio.CapacityLimiter(2)
+        await limiter.acquire()
+        try:
+            snapshot = await asyncio.to_thread(runtime_anyio_thread_pool_snapshot, limiter)
+            assert snapshot == {
+                "available": True, "capacity": 2, "active": 1, "waiting": 0, "saturated": False,
+            }
+        finally:
+            limiter.release()
+
+    asyncio.run(run_case())
+
+
 def test_stage8_agent_execution_background_task_is_registry_managed(monkeypatch) -> None:
     async def run_case() -> None:
         registry = RuntimeTaskRegistry(completed_task_retention=8)
@@ -1317,6 +1355,15 @@ def test_stage8_agent_execution_background_task_is_registry_managed(monkeypatch)
             def get_task(self, task_id: str) -> AgentTask:
                 assert task_id == self.task.task_id
                 return self.task
+
+            def start_task(self, task_id: str) -> AgentTask:
+                return self.get_task(task_id)
+
+            def start_agent_instance(self, instance_id: str) -> AgentInstance:
+                from agent_runtime.agent.agent_instance import AGENT_INSTANCE_STATUS_RUNNING
+
+                self.instance = replace(self.get_agent_instance(instance_id), status=AGENT_INSTANCE_STATUS_RUNNING)
+                return self.instance
 
             def enqueue_agent_instance_user_message(self, instance_id: str, **kwargs: object):
                 pending = PendingAgentUserMessage(

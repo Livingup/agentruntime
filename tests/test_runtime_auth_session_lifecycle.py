@@ -1,4 +1,10 @@
+import asyncio
+import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
 
 from fastapi import FastAPI
 from starlette.testclient import TestClient
@@ -209,3 +215,135 @@ def test_auth_me_endpoint_returns_code_when_unauthenticated_and_renewed_session(
     data = resp.json()
     assert data["authenticated"] is False
     assert data["code"] == "auth_session_expired"
+
+
+def test_auth_repository_initializes_once_and_closes_connections(tmp_path, monkeypatch) -> None:
+    repository = SqliteRuntimeAuthRepository(lambda: str(tmp_path))
+    connect = sqlite3.connect
+    ensure_schema = repository._ensure_schema
+    connections = []
+    schema_calls = []
+
+    def tracked_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        connections.append(conn)
+        return conn
+
+    def tracked_schema(conn):
+        schema_calls.append(conn)
+        ensure_schema(conn)
+
+    monkeypatch.setattr(sqlite3, "connect", tracked_connect)
+    monkeypatch.setattr(repository, "_ensure_schema", tracked_schema)
+    for _ in range(3):
+        assert repository.has_accounts() is False
+    assert len(schema_calls) == 1
+    assert len(connections) == 3
+    for conn in connections:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            conn.execute("SELECT 1")
+
+
+def test_auth_repository_failed_initialization_closes_and_retries(tmp_path, monkeypatch) -> None:
+    repository = SqliteRuntimeAuthRepository(lambda: str(tmp_path))
+    ensure_schema = repository._ensure_schema
+    connections = []
+
+    def flaky_schema(conn):
+        connections.append(conn)
+        if len(connections) == 1:
+            raise RuntimeError("schema unavailable")
+        ensure_schema(conn)
+
+    monkeypatch.setattr(repository, "_ensure_schema", flaky_schema)
+    with pytest.raises(RuntimeError, match="schema unavailable"):
+        repository.has_accounts()
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connections[0].execute("SELECT 1")
+    assert repository.has_accounts() is False
+    assert repository.has_accounts() is False
+    assert len(connections) == 2
+
+
+def test_auth_repository_initializes_changed_or_recreated_data_path(tmp_path, monkeypatch) -> None:
+    data_dir = tmp_path / "first"
+    repository = SqliteRuntimeAuthRepository(lambda: str(data_dir))
+    ensure_schema = repository._ensure_schema
+    initialized = []
+
+    def tracked_schema(conn):
+        initialized.append(data_dir)
+        ensure_schema(conn)
+
+    monkeypatch.setattr(repository, "_ensure_schema", tracked_schema)
+    assert repository.has_accounts() is False
+    assert repository.has_accounts() is False
+    data_dir = tmp_path / "second"
+    assert repository.has_accounts() is False
+    assert repository.has_accounts() is False
+    (data_dir / "runtime_auth.sqlite3").unlink()
+    assert repository.has_accounts() is False
+    assert len(initialized) == 3
+
+
+def test_runtime_auth_operation_keeps_event_loop_responsive() -> None:
+    from agent_runtime.server import _run_runtime_auth_operation
+
+    entered = threading.Event()
+    release = threading.Event()
+    worker_threads = []
+    request = SimpleNamespace(state=SimpleNamespace(network_trace_id="trace-auth-test"))
+
+    def blocking_check(token, *, renew):
+        worker_threads.append(threading.get_ident())
+        entered.set()
+        assert release.wait(3), "event loop did not release the worker"
+        return (token, renew)
+
+    async def scenario():
+        loop_thread = threading.get_ident()
+        task = asyncio.create_task(_run_runtime_auth_operation(
+            request, "runtime_auth.test", blocking_check, "token", renew=False,
+        ))
+        try:
+            for _ in range(200):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.005)
+            assert entered.is_set()
+            assert worker_threads == [worker_threads[0]]
+            assert worker_threads[0] != loop_thread
+            assert not task.done()
+        finally:
+            release.set()
+            result = await task
+        assert result == ("token", False)
+
+    asyncio.run(scenario())
+    assert request.state.runtime_request_phases_ms["runtime_auth.test"] >= 0
+
+
+def test_runtime_auth_operation_preserves_errors_and_safe_diagnostics(monkeypatch) -> None:
+    import agent_runtime.server as server
+    from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
+
+    captured = {}
+    request = SimpleNamespace(state=SimpleNamespace(network_trace_id="trace-auth-test"))
+
+    async def failing_worker(func, *args, **kwargs):
+        captured.update(kwargs)
+        assert args == ("secret-token",)
+        raise LookupError("auth database unavailable")
+
+    monkeypatch.setattr(server, "monitored_to_thread", failing_worker)
+    with pytest.raises(LookupError, match="auth database unavailable"):
+        asyncio.run(server._run_runtime_auth_operation(
+            request, "runtime_auth.test", lambda token: None, "secret-token", renew=False,
+        ))
+    assert captured["pool"] == BlockingPool.DB_CORE
+    assert captured["renew"] is False
+    assert captured["diagnostic_context"] == {
+        "component": "runtime_auth", "trace_id": "trace-auth-test",
+    }
+    assert "secret-token" not in str(captured["diagnostic_context"])
+    assert request.state.runtime_request_phases_ms["runtime_auth.test"] >= 0

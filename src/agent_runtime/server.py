@@ -46,6 +46,29 @@ def _runtime_auth_failure_body(reason: RuntimeAuthFailureReason) -> dict[str, st
     }
 
 
+async def _run_runtime_auth_operation(request, operation: str, func, *args, **kwargs):
+    """Run synchronous authentication I/O in DB_CORE, never on the ASGI event loop."""
+    started_at = time.perf_counter()
+    try:
+        return await monitored_to_thread(
+            func, *args,
+            operation=operation,
+            caller="runtime_auth_middleware",
+            pool=BlockingPool.DB_CORE,
+            diagnostic_context={
+                "component": "runtime_auth",
+                "trace_id": getattr(request.state, "network_trace_id", None),
+            },
+            **kwargs,
+        )
+    finally:
+        phases = getattr(request.state, "runtime_request_phases_ms", None)
+        if phases is None:
+            phases = {}
+            request.state.runtime_request_phases_ms = phases
+        phases[operation] = round(phases.get(operation, 0.0) + (time.perf_counter() - started_at) * 1000, 3)
+
+
 # 所有前端离开后，只有连续 30 分钟没有新的任务/执行活动，才允许自动释放 scene。
 SCENE_VACANT_IDLE_EXPIRATION_SECONDS: float = 30 * 60
 
@@ -689,7 +712,10 @@ def create_app(
     async def lifespan(application: FastAPI):
         nonlocal runtime_loop, wal_checkpoint_task
 
+        from anyio.to_thread import current_default_thread_limiter
+
         runtime_loop = asyncio.get_running_loop()
+        application.state.anyio_thread_limiter = current_default_thread_limiter()
         lifespan_started_at = time.perf_counter()
         logger.info(
             "Runtime lifespan diagnostic: trace_id=%s stream_id=%s event_type=%s service_id=%s "
@@ -892,7 +918,10 @@ def create_app(
             return await call_next(request)
         if path == "/api/health":
             return await call_next(request)
-        if not runtime_auth_service.has_accounts():
+        has_accounts = await _run_runtime_auth_operation(
+            request, "runtime_auth.has_accounts", runtime_auth_service.has_accounts,
+        )
+        if not has_accounts:
             method = request.method.upper()
             if not is_no_account_api_allowed_path(path, method):
                 request.state.runtime_auth_failure_code = "auth_bootstrap_required"
@@ -920,7 +949,10 @@ def create_app(
             return await call_next(request)
         if _is_runtime_auth_exempt_path(path):
             return await call_next(request)
-        auth_check = runtime_auth_service.check_token(_runtime_auth_token_from_request(request), renew=True)
+        auth_check = await _run_runtime_auth_operation(
+            request, "runtime_auth.check_token", runtime_auth_service.check_token,
+            _runtime_auth_token_from_request(request), renew=True,
+        )
         if auth_check.session is None:
             failure_reason = auth_check.failure_reason
             request.state.runtime_auth_failure_code = failure_reason.value if failure_reason is not None else "auth_token_invalid"
@@ -938,10 +970,16 @@ def create_app(
             # 中间件栈中 bootstrap guard 位于认证外层；账号尚未创建或请求未认证时，
             # 必须把请求继续交给 runtime_auth_middleware，让 no-account 最小 API 表面
             # 和普通 401 登录态错误优先生效，避免用 bootstrap readiness 503 掩盖认证边界。
-            if (
-                not runtime_auth_service.has_accounts()
-                or runtime_auth_service.check_token(_runtime_auth_token_from_request(request), renew=False).session is None
-            ):
+            has_accounts = await _run_runtime_auth_operation(
+                request, "runtime_auth.bootstrap.has_accounts", runtime_auth_service.has_accounts,
+            )
+            if not has_accounts:
+                return await call_next(request)
+            auth_check = await _run_runtime_auth_operation(
+                request, "runtime_auth.bootstrap.check_token", runtime_auth_service.check_token,
+                _runtime_auth_token_from_request(request), renew=False,
+            )
+            if auth_check.session is None:
                 return await call_next(request)
             try:
                 full_mode_ready = _activate_runtime_full_mode_if_ready()
@@ -987,6 +1025,7 @@ def create_app(
         if not request.url.path.startswith("/api/"):
             return await call_next(request)
         trace_id = request.headers.get("x-network-trace-id") or request.query_params.get("network_trace_id") or new_network_trace_id("http")
+        request.state.network_trace_id = trace_id
         started_at = time.perf_counter()
         active_http = runtime_network_monitor.begin_http_request()
         path = _safe_network_path(str(request.url.path), dict(request.query_params))
@@ -1003,6 +1042,10 @@ def create_app(
             })
         try:
             response = await call_next(request)
+        except asyncio.CancelledError:
+            runtime_network_monitor.end_http_request()
+            runtime_network_monitor.record({"type": "http.request.cancelled"}, retain=False)
+            raise
         except Exception as exc:
             active_after = runtime_network_monitor.end_http_request()
             duration_ms = round((time.perf_counter() - started_at) * 1000)
@@ -1019,12 +1062,15 @@ def create_app(
                 "event_loop": event_loop_snapshot,
                 "error_type": exc.__class__.__name__,
                 "error_message": exc.__class__.__name__ if is_codex_oauth_request else str(exc),
+                "route": getattr(request.scope.get("route"), "path", None),
+                "phase": "response.headers",
+                "request_phases_ms": getattr(request.state, "runtime_request_phases_ms", {}),
             })
             logger.error(
                 "Runtime HTTP request diagnostic: trace_id=%s stream_id=%s event_type=%s service_id=%s "
                 "operation=%s phase=%s task_name=%s duration_ms=%s timeout_seconds=%s "
                 "method=%s path=%s active_http_requests=%s event_loop_status=%s event_loop_last_lag_ms=%s "
-                "event_loop_max_lag_ms=%s event_loop_blocked_tick_count=%s error_type=%s error=%s",
+                "event_loop_max_lag_ms=%s event_loop_blocked_tick_count=%s error_type=%s error=%s request_phases_ms=%s",
                 trace_id,
                 None,
                 "http.request",
@@ -1043,6 +1089,7 @@ def create_app(
                 event_loop_snapshot.get("blocked_tick_count"),
                 exc.__class__.__name__,
                 exc.__class__.__name__ if is_codex_oauth_request else exc,
+                getattr(request.state, "runtime_request_phases_ms", {}),
                 exc_info=not is_codex_oauth_request,
             )
             raise
@@ -1050,32 +1097,32 @@ def create_app(
         duration_ms = round((time.perf_counter() - started_at) * 1000)
         event_loop_snapshot = event_loop_monitor.snapshot()
         auth_code = getattr(request.state, "runtime_auth_failure_code", None) if response.status_code == 401 else None
+        admitted = True
         suppressed_since_last_record = 0
         if auth_code is not None:
             endpoint_key = f"{request.method} {_redact_codex_network_path(request.url.path)}"
-            admitted, suppressed_count = runtime_network_monitor.admit_auth_failure_record(endpoint_key)
-            if not admitted:
-                response.headers["x-network-trace-id"] = trace_id
-                return response
-            suppressed_since_last_record = suppressed_count
+            admitted, suppressed_since_last_record = runtime_network_monitor.admit_auth_failure_record(endpoint_key)
 
-        if should_record_start or duration_ms >= 1000 or response.status_code >= 400:
-            record_payload = {
-                "layer": "backend",
-                "type": "http.request.end",
-                "trace_id": trace_id,
-                "method": request.method,
-                "path": path,
-                "status": response.status_code,
-                "duration_ms": duration_ms,
-                "active_http_requests": active_after,
-                "event_loop": event_loop_snapshot,
-                **runtime_network_monitor.snapshot(),
-            }
-            if auth_code is not None:
-                record_payload["auth_failure_code"] = auth_code
-                record_payload["suppressed_since_last_record"] = suppressed_since_last_record
-            runtime_network_monitor.record(record_payload)
+        record_payload = {
+            "layer": "backend",
+            "type": "http.request.end",
+            "trace_id": trace_id,
+            "method": request.method,
+            "path": path,
+            "route": getattr(request.scope.get("route"), "path", None),
+            "status": response.status_code,
+            "duration_ms": duration_ms,
+            "phase": "response.headers",
+            "request_phases_ms": getattr(request.state, "runtime_request_phases_ms", {}),
+            "active_http_requests": active_after,
+            "event_loop": event_loop_snapshot,
+        }
+        if auth_code is not None:
+            record_payload["auth_failure_code"] = auth_code
+            record_payload["suppressed_since_last_record"] = suppressed_since_last_record
+        runtime_network_monitor.record(record_payload, retain=admitted)
+
+        if admitted and (should_record_start or duration_ms >= 1000 or response.status_code >= 400):
             log_level = logging.WARNING if duration_ms >= 1000 or response.status_code >= 400 else logging.DEBUG
             if auth_code is not None:
                 logger.log(
@@ -1083,13 +1130,13 @@ def create_app(
                     "Runtime HTTP request diagnostic: trace_id=%s stream_id=%s event_type=%s service_id=%s "
                     "operation=%s phase=%s task_name=%s duration_ms=%s timeout_seconds=%s "
                     "status=%s method=%s path=%s active_http_requests=%s event_loop_status=%s event_loop_last_lag_ms=%s "
-                    "event_loop_max_lag_ms=%s event_loop_blocked_tick_count=%s auth_failure_code=%s suppressed_since_last_record=%s",
+                    "event_loop_max_lag_ms=%s event_loop_blocked_tick_count=%s auth_failure_code=%s suppressed_since_last_record=%s request_phases_ms=%s",
                     trace_id,
                     None,
                     "http.request",
                     None,
                     "http.request",
-                    "response.completed",
+                    "response.headers",
                     _current_task_name(),
                     duration_ms,
                     None,
@@ -1103,6 +1150,7 @@ def create_app(
                     event_loop_snapshot.get("blocked_tick_count"),
                     auth_code,
                     suppressed_since_last_record,
+                    record_payload["request_phases_ms"],
                 )
             else:
                 logger.log(
@@ -1110,13 +1158,13 @@ def create_app(
                     "Runtime HTTP request diagnostic: trace_id=%s stream_id=%s event_type=%s service_id=%s "
                     "operation=%s phase=%s task_name=%s duration_ms=%s timeout_seconds=%s "
                     "status=%s method=%s path=%s active_http_requests=%s event_loop_status=%s event_loop_last_lag_ms=%s "
-                    "event_loop_max_lag_ms=%s event_loop_blocked_tick_count=%s",
+                    "event_loop_max_lag_ms=%s event_loop_blocked_tick_count=%s request_phases_ms=%s",
                     trace_id,
                     None,
                     "http.request",
                     None,
                     "http.request",
-                    "response.completed",
+                    "response.headers",
                     _current_task_name(),
                     duration_ms,
                     None,
@@ -1128,6 +1176,7 @@ def create_app(
                     event_loop_snapshot.get("last_lag_ms"),
                     event_loop_snapshot.get("max_lag_ms"),
                     event_loop_snapshot.get("blocked_tick_count"),
+                    record_payload["request_phases_ms"],
                 )
         response.headers["x-network-trace-id"] = trace_id
         return response
@@ -1155,6 +1204,7 @@ def create_app(
     def health_check() -> dict[str, object]:
         event_loop_snapshot = event_loop_monitor.snapshot()
         network_snapshot = runtime_network_monitor.snapshot()
+        network_snapshot["http"] = runtime_network_monitor.http_metrics_snapshot()
         runtime_tasks = runtime_task_health_summary()
         return {
             "status": "ok",
@@ -1169,6 +1219,7 @@ def create_app(
                 runtime_task_summary=runtime_tasks,
                 provider_admission_snapshot=LlmClientFactory.provider_admission_snapshot(),
                 terminal_output_persistence_snapshot=terminal_gateway.output_persistence_snapshot(),
+                anyio_thread_limiter=getattr(app.state, "anyio_thread_limiter", None),
             ),
         }
 
@@ -1196,8 +1247,12 @@ def create_app(
             include_blocking_operations=detail,
             provider_admission_snapshot=LlmClientFactory.provider_admission_snapshot(),
             terminal_output_persistence_snapshot=terminal_gateway.output_persistence_snapshot(),
+            anyio_thread_limiter=getattr(app.state, "anyio_thread_limiter", None),
         )
         concurrency_snapshot["event_hub"] = communication_gateway.event_hub_snapshot()
+        concurrency_snapshot["network"]["http"] = runtime_network_monitor.http_metrics_snapshot(
+            include_routes=detail, limit=top_limit,
+        )
         return concurrency_snapshot
 
     app.include_router(

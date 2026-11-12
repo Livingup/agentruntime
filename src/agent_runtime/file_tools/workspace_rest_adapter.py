@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from pathlib import Path
 from typing import Literal
 
@@ -390,20 +391,57 @@ _GIT_STATUS_MAX_CONCURRENT_REPOSITORIES = 4
 _GitStatusResponseCacheEntry = tuple[float, WorkspaceGitStatusResponse]
 _git_status_response_cache: dict[str, _GitStatusResponseCacheEntry] = {}
 _git_status_response_cache_lock = threading.Lock()
+_GIT_STATUS_MAX_IN_FLIGHT_WORKSPACES = 32
+_GIT_STATUS_SHARED_WAIT_SECONDS = 10.0
+_git_status_in_flight: dict[str, Future[WorkspaceGitStatusResponse]] = {}
 
 
 def _read_workspace_git_status(root: Path) -> WorkspaceGitStatusResponse:
-    """扫描工作区下的 Git 仓库，并返回按层级顺序排列的仓库状态汇总。"""
+    """Share one refresh per workspace, preserving the existing short result TTL."""
     cache_key = _normalise_path_for_compare(root)
-    now = time.monotonic()
     with _git_status_response_cache_lock:
         cached_response = _git_status_response_cache.get(cache_key)
         if cached_response is not None:
             cached_at, response = cached_response
-            if now - cached_at <= _GIT_STATUS_RESPONSE_CACHE_TTL_SECONDS:
+            if time.monotonic() - cached_at <= _GIT_STATUS_RESPONSE_CACHE_TTL_SECONDS:
                 return response
             _git_status_response_cache.pop(cache_key, None)
+        pending = _git_status_in_flight.get(cache_key)
+        owns_refresh = pending is None
+        if pending is None:
+            if len(_git_status_in_flight) >= _GIT_STATUS_MAX_IN_FLIGHT_WORKSPACES:
+                raise HTTPException(status_code=503, detail="Git 状态采集繁忙，请稍后重试。", headers={"Retry-After": "1"})
+            pending = Future()
+            _git_status_in_flight[cache_key] = pending
 
+    if not owns_refresh:
+        try:
+            return pending.result(timeout=_GIT_STATUS_SHARED_WAIT_SECONDS)
+        except FutureTimeoutError as exc:
+            if pending.done():
+                return pending.result()
+            # A timed-out waiter must not cancel or duplicate the owner's work.
+            raise HTTPException(status_code=503, detail="等待 Git 状态采集超时，请稍后重试。", headers={"Retry-After": "1"}) from exc
+
+    try:
+        result = _collect_workspace_git_status(root)
+        with _git_status_response_cache_lock:
+            if cache_key not in _git_status_response_cache and len(_git_status_response_cache) >= _GIT_REPOSITORY_DISCOVERY_CACHE_MAX_ENTRIES:
+                oldest_key = min(_git_status_response_cache, key=lambda key: _git_status_response_cache[key][0])
+                _git_status_response_cache.pop(oldest_key, None)
+            _git_status_response_cache[cache_key] = (time.monotonic(), result)
+        pending.set_result(result)
+        return result
+    except BaseException as exc:
+        pending.set_exception(exc)
+        raise
+    finally:
+        with _git_status_response_cache_lock:
+            _git_status_in_flight.pop(cache_key, None)
+
+
+def _collect_workspace_git_status(root: Path) -> WorkspaceGitStatusResponse:
+    """Collect outside the cache lock so independent workspaces do not serialize."""
     repository_paths, scan_truncated = _get_cached_git_repositories(root)
     sorted_repository_paths = _sort_repository_paths(root, repository_paths)
     if len(sorted_repository_paths) <= 1:
@@ -443,11 +481,6 @@ def _read_workspace_git_status(root: Path) -> WorkspaceGitStatusResponse:
         reason=reason,
         scan_truncated=scan_truncated,
     )
-    with _git_status_response_cache_lock:
-        if len(_git_status_response_cache) >= _GIT_REPOSITORY_DISCOVERY_CACHE_MAX_ENTRIES:
-            oldest_key = min(_git_status_response_cache, key=lambda key: _git_status_response_cache[key][0])
-            _git_status_response_cache.pop(oldest_key, None)
-        _git_status_response_cache[cache_key] = (time.monotonic(), result)
     return result
 
 

@@ -88,6 +88,7 @@ Desktop.ini
 !/tests/test_runtime_auth_token_transport.py
 !/tests/test_runtime_auth_session_lifecycle.py
 !/tests/test_runtime_network_auth_failure_sampling.py
+!/tests/test_runtime_network_monitor.py
 !/tests/test_system_settings_persistence_inventory.py
 !/tests/test_cloud_user_config_migration.py
 !/tests/test_cloud_user_config_config_center.py
@@ -111,6 +112,7 @@ Desktop.ini
 !/tests/test_release_windows_subprocess_visibility.py
 !/tests/test_desktop_server_stream_rotation.py
 !/tests/test_workspace_tree_lazy_loading.py
+!/tests/test_workspace_git_status_cache.py
 !/tests/test_workspace_memory_rest_adapter.py
 !/tests/test_pause_task_timeout.py
 !/tests/test_scene_task_completion.py

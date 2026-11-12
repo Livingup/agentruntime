@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
-from typing import Callable
+from typing import Callable, Iterator
 
 from agent_runtime.auth.models import RuntimeAccount, RuntimeDeviceSession
 from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
@@ -21,6 +22,7 @@ class SqliteRuntimeAuthRepository:
     def __init__(self, data_dir_accessor: Callable[[], str]) -> None:
         self._data_dir_accessor = data_dir_accessor
         self._lock = RLock()
+        self._initialized_db_path: Path | None = None
 
     def has_accounts(self) -> bool:
         with self._lock, self._connect() as conn:
@@ -112,15 +114,25 @@ class SqliteRuntimeAuthRepository:
             )
             conn.commit()
 
-    def _connect(self) -> sqlite3.Connection:
-        db_path = self._db_path()
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        # All callers hold _lock, so a successful schema initialization is published once.
+        db_path = self._db_path().resolve()
+        needs_schema = self._initialized_db_path != db_path or not db_path.is_file()
+        if needs_schema:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(db_path), timeout=30)
-        conn.row_factory = sqlite3.Row
-        configure_sqlite_connection(conn, is_long_lived=False)
-        conn.execute("PRAGMA foreign_keys=ON")
-        self._ensure_schema(conn)
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            configure_sqlite_connection(conn, is_long_lived=False)
+            conn.execute("PRAGMA foreign_keys=ON")
+            if needs_schema:
+                self._ensure_schema(conn)
+                self._initialized_db_path = db_path
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _db_path(self) -> Path:
         return Path(self._data_dir_accessor()).expanduser() / "runtime_auth.sqlite3"

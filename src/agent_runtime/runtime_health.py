@@ -165,6 +165,26 @@ def runtime_concurrency_limit(
     return min(limit, maximum)
 
 
+def runtime_anyio_thread_pool_snapshot(limiter: Any | None) -> dict[str, Any]:
+    """Inspect the lifespan-captured limiter; never create one in a worker thread."""
+    if limiter is None:
+        return {"available": False}
+    try:
+        stats = limiter.statistics()
+        capacity = None if stats.total_tokens == float("inf") else int(stats.total_tokens)
+        active = int(stats.borrowed_tokens)
+        waiting = int(stats.tasks_waiting)
+        return {
+            "available": True,
+            "capacity": capacity,
+            "active": active,
+            "waiting": waiting,
+            "saturated": capacity is not None and active >= capacity,
+        }
+    except Exception as exc:
+        return {"available": False, "error_type": type(exc).__name__}
+
+
 def runtime_concurrency_health_snapshot(
     *,
     event_loop_snapshot: dict[str, Any] | None = None,
@@ -173,6 +193,7 @@ def runtime_concurrency_health_snapshot(
     blocking_scheduler_snapshot: dict[str, Any] | None = None,
     provider_admission_snapshot: dict[str, Any] | None = None,
     terminal_output_persistence_snapshot: dict[str, Any] | None = None,
+    anyio_thread_limiter: Any | None = None,
     top_limit: int = RUNTIME_CONCURRENCY_DEFAULT_TOP_LIMIT,
     operation_limit: int = RUNTIME_CONCURRENCY_DEFAULT_TOP_LIMIT,
     include_blocking_operations: bool = False,
@@ -227,6 +248,7 @@ def runtime_concurrency_health_snapshot(
         "signals": signals,
         "event_loop": event_loop,
         "blocking_scheduler": blocking_scheduler,
+        "anyio_thread_pool": runtime_anyio_thread_pool_snapshot(anyio_thread_limiter),
         "provider_admission": provider_admission_snapshot or {},
         "terminal_output_persistence": terminal_output_persistence_snapshot or {},
         "runtime_tasks": runtime_tasks,
@@ -243,6 +265,10 @@ def _event_loop_concurrency_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
     status = _safe_label(snapshot.get("status"), default="unknown")
     return {
         "status": status,
+        "status_scope": _safe_label(snapshot.get("status_scope"), default="last_tick"),
+        "last_tick_status": _safe_label(snapshot.get("last_tick_status"), default="unknown"),
+        "last_tick_age_ms": _optional_int_value(snapshot.get("last_tick_age_ms")),
+        "recent_window_seconds": _optional_int_value(snapshot.get("recent_window_seconds")),
         "monitor_running": bool(snapshot.get("monitor_running")),
         "last_lag_ms": _int_value(snapshot.get("last_lag_ms")),
         "max_lag_ms": _int_value(snapshot.get("max_lag_ms")),
@@ -612,12 +638,11 @@ def _runtime_concurrency_signals(
     )
     executor_view = blocking_scheduler.get("executor_view") if isinstance(blocking_scheduler.get("executor_view"), dict) else {}
     event_loop_status = str(event_loop.get("status") or "unknown")
-    blocked_recently = event_loop_status == "blocked_recently" or _timestamp_recent(
-        event_loop.get("last_blocked_tick_at")
-    )
-    slow_recently = event_loop_status in {"slow_recently", "blocked_recently"} or _timestamp_recent(
-        event_loop.get("last_slow_tick_at")
-    )
+    blocked_recently = event_loop_status == "blocked_recently"
+    slow_recently = event_loop_status in {"slow_recently", "blocked_recently"}
+    if event_loop.get("status_scope") != "recent_window":
+        blocked_recently = blocked_recently or _timestamp_recent(event_loop.get("last_blocked_tick_at"))
+        slow_recently = slow_recently or _timestamp_recent(event_loop.get("last_slow_tick_at"))
     blocking_active = _int_value(logical_totals.get("active"))
     blocking_pending = _int_value(logical_totals.get("pending"))
     blocking_waiting = _int_value(logical_totals.get("waiting"))
@@ -668,11 +693,9 @@ def _runtime_concurrency_signals(
             "event_hub_queue_pressure": _int_value(network.get("event_hub_queue_full_count")) > 0,
             "dropped_or_queued_logs": _int_value(network.get("dropped_log_records")) > 0
             or _int_value(network.get("queued_log_records")) > 0,
-            "reported_failures": any(
-                _int_value(value) > 0
-                for key, value in network.items()
-                if isinstance(key, str) and ("error" in key.lower() or "fail" in key.lower())
-            ),
+            "reported_failures": _int_value(network.get(
+                "recent_error_http_requests", network.get("error_http_requests"),
+            )) > 0,
         },
     }
 
@@ -880,6 +903,9 @@ class EventLoopLagMonitor:
         self._last_tick_at: float | None = None
         self._last_slow_tick_at: float | None = None
         self._last_blocked_tick_at: float | None = None
+        self._last_tick_mono: float | None = None
+        self._last_slow_tick_mono: float | None = None
+        self._last_blocked_tick_mono: float | None = None
 
     def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -943,10 +969,14 @@ class EventLoopLagMonitor:
 
     def snapshot(self) -> dict[str, Any]:
         monitor_running = self._task is not None and not self._task.done()
+        now = time.perf_counter()
+        last_tick_status = "blocked" if self._last_lag_seconds >= self._blocked_threshold_seconds else (
+            "slow" if self._last_lag_seconds >= self._slow_threshold_seconds else "ok"
+        )
         status = "ok"
-        if self._last_lag_seconds >= self._blocked_threshold_seconds:
+        if self._last_blocked_tick_mono is not None and now - self._last_blocked_tick_mono <= RUNTIME_CONCURRENCY_RECENT_SECONDS:
             status = "blocked_recently"
-        elif self._last_lag_seconds >= self._slow_threshold_seconds:
+        elif self._last_slow_tick_mono is not None and now - self._last_slow_tick_mono <= RUNTIME_CONCURRENCY_RECENT_SECONDS:
             status = "slow_recently"
         snapshot = EventLoopHealthSnapshot(
             status=status,
@@ -959,7 +989,13 @@ class EventLoopLagMonitor:
             last_slow_tick_at=self._last_slow_tick_at,
             last_blocked_tick_at=self._last_blocked_tick_at,
         )
-        return snapshot.to_dict()
+        return {
+            **snapshot.to_dict(),
+            "status_scope": "recent_window",
+            "recent_window_seconds": RUNTIME_CONCURRENCY_RECENT_SECONDS,
+            "last_tick_status": last_tick_status,
+            "last_tick_age_ms": max(0, int((now - self._last_tick_mono) * 1000)) if self._last_tick_mono is not None else None,
+        }
 
     async def _run(self) -> None:
         expected = time.perf_counter() + self._interval_seconds
@@ -970,6 +1006,7 @@ class EventLoopLagMonitor:
             self._last_lag_seconds = lag_seconds
             self._max_lag_seconds = max(self._max_lag_seconds, lag_seconds)
             self._last_tick_at = time.time()
+            self._last_tick_mono = now
             get_runtime_task_registry().mark_progress(
                 asyncio.current_task() or "event-loop-lag-monitor",
                 diagnostic_context={
@@ -982,6 +1019,7 @@ class EventLoopLagMonitor:
             if lag_seconds >= self._blocked_threshold_seconds:
                 self._blocked_tick_count += 1
                 self._last_blocked_tick_at = time.time()
+                self._last_blocked_tick_mono = now
                 logger.error(
                     "Event loop lag diagnostic: trace_id=%s stream_id=%s event_type=%s service_id=%s "
                     "operation=%s phase=%s task_name=%s duration_ms=%s timeout_seconds=%s "
@@ -1003,6 +1041,7 @@ class EventLoopLagMonitor:
             elif lag_seconds >= self._slow_threshold_seconds:
                 self._slow_tick_count += 1
                 self._last_slow_tick_at = time.time()
+                self._last_slow_tick_mono = now
                 logger.warning(
                     "Event loop lag diagnostic: trace_id=%s stream_id=%s event_type=%s service_id=%s "
                     "operation=%s phase=%s task_name=%s duration_ms=%s timeout_seconds=%s "
