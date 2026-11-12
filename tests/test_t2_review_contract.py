@@ -1,10 +1,12 @@
 """T2 review contracts, live collaboration facts, and no-safe-snapshot retry guard."""
+import json
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from agent_runtime.conversation_message.message.models import AssistantMessage, TextPart, ToolUsePart, UserMessage
+from agent_runtime.conversation_message.message.models import AgentDefinitionMessage, AssistantMessage, TextPart, ToolUsePart, UserMessage
 from agent_runtime.focus_context.models import FocusState
 from agent_runtime.focus_context.inner_brain_prompt import select_context_compactor_prompt
 from agent_runtime.focus_context.inner_brain_tools import FinishCompactionRequest
@@ -35,6 +37,46 @@ def test_value_prompt_index_and_metrics_agree_on_active_editability():
         assert '当前进行中的问题：保护区之外' in prompt
         assert '不要求固定压缩率' in prompt
         assert '50次T2请求只是防无限循环' in prompt
+
+
+@pytest.mark.parametrize('developer_supported', [True, False])
+def test_t2_context_has_only_identity_collaboration_and_index(developer_supported):
+    conv = _conversation()
+    pid = _focus(conv)
+    _tail(conv)
+    facts = {
+        'unreleased_agents': [{'instance_id': 'child-live', 'runtime_status': 'paused', 'relation': 'child'}],
+        'pending_results': 'not_tracked; infer obligations from communication history',
+        'availability': 'available',
+    }
+    editor = T2StagingEditor(
+        conv, target_budget_tokens=12345, job_id='t2-log-only-id', collaboration_context=facts,
+    )
+    template = select_context_compactor_prompt(developer_supported=developer_supported)
+    assert set(re.findall(r'\{\{(\w+)\}\}', template)) == {
+        'target_agent_name', 'target_instance_id', 'pending_work_and_agents_table', 'history_index',
+    }
+    prompt = _runner(None)._render_system_prompt(
+        editor, agent_instance_id='agent', developer_supported=developer_supported,
+    )
+    for removed_label in ('源快照：', '当前 token：', '当前焦点及挂起工作：', '保护记录及必留信息：'):
+        assert removed_label not in template and removed_label not in prompt
+    assert 't2-log-only-id' not in prompt
+    assert editor.job_id == 't2-log-only-id'  # Internal audit identity is unchanged.
+    assert '{{' not in prompt
+    facts_line = next(line for line in prompt.splitlines() if line.startswith('真实协作状态：'))
+    assert json.loads(facts_line.removeprefix('真实协作状态：')) == facts
+    assert prompt.count('结构化编辑索引：') == 1
+    assert prompt.count(f'title="{editor.state.problems[0].title}"') == 1
+    assert f'焦点问题 (保护区之外可精确编辑): {pid}' in prompt
+    assert '## 3. 工作分段' in prompt and '## 6. 保护记录' in prompt
+    assert f'"tokens_after": {editor.current_tokens()}' in prompt
+    assert '"target_token_budget": 12345' in prompt
+    for record in editor.protection.records:
+        if developer_supported and isinstance(record, AgentDefinitionMessage):
+            assert '所有 Agent 定义（developer 消息，无可用编辑目标）' in prompt
+        else:
+            assert record.message_id in prompt
 
 
 def test_finish_requires_complete_review_and_reports_real_metrics_above_budget():

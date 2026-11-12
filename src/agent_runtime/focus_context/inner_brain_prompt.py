@@ -148,12 +148,8 @@ _CONTEXT_COMPACTOR_PROMPT_TEMPLATE = """# 身份与权限
 # 目标与运行上下文
 
 目标业务 Agent：{{target_agent_name}}（{{target_instance_id}}）
-源快照：{{source_snapshot_id}}
-当前 token：{{current_total_tokens}}；参考预算：{{target_token_budget}}
-当前焦点及挂起工作：{{active_and_shelved_problems_table}}
-未释放 Agent、待返回结果和其他未完成事项：{{pending_work_and_agents_table}}
-保护记录及必留信息：{{protected_records_table}}
-工作分段、终态、继承背景、来源和已知依赖索引：{{history_index}}
+真实协作状态：{{pending_work_and_agents_table}}
+结构化编辑索引：{{history_index}}
 
 唯一目的：删除或忠实编辑不再需要的信息，降低上下文负担，同时保全当前任务及已明确后续工作需要的信息。不是写一篇更短的总结。
 按信息价值逐块判断，而不是按消息类型、问题终态或年龄一刀切：

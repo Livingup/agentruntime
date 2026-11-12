@@ -1675,59 +1675,13 @@ class T2CompactorRunner:
         agent_instance_id: str | None,
         developer_supported: bool,
     ) -> str:
-        """渲染 context_compactor 定义提示词，动态注入运行上下文、问题表与保护项。"""
-        problems_table = '\n'.join(
-            f'- problem_id={p.problem_id} | title="{p.title}" | state={p.state} | outcome={p.outcome} '
-            f'| conclusion="{p.conclusion or ""}"'
-            for p in editor.state.problems
-        ) or '- (无)'
-        pending_table = (
-            '\n'.join(
-                f'- 未完成问题 problem_id={p.problem_id} | state={p.state} | title="{p.title}" | last_conclusion="{(editor.state.shelved_problems.get(p.problem_id) or {}).get("last_conclusion", p.conclusion or "")}"'
-                for p in editor.state.problems
-                if p.state in {'open', 'shelved'}
-            )
-            or '- (未登记未完成问题；不代表没有协作责任)'
-        )
-        boundary_idx = editor._boundary_index()
-        current_definition_id = next(
-            (
-                m.message_id
-                for m in reversed(editor.staging_messages)
-                if isinstance(m, AgentDefinitionMessage)
-            ),
-            None,
-        )
-        protected_records = '\n'.join(
-            filter(
-                None,
-                [
-                    (
-                        f'- 所有 Agent 定义（【@Agent定义】user 消息；最新 message_id={current_definition_id or "(未知)"}）：不可编辑或由整体操作连带移除'
-                        if not developer_supported
-                        else '- 所有 Agent 定义（developer 消息，无可用编辑目标）：不可编辑或由整体操作连带移除'
-                    ),
-                    f'- 接力边界【@系统】user 消息 message_id={editor.state.inherited_until_message_id}：不可单条编辑（仅继承背景整体操作）'
-                    if boundary_idx >= 0
-                    else None,
-                    f'- 近期保护最多4个完整业务请求轮且≤20k；本次实际 {editor.protection.recent_rounds} 轮 / {editor.protection.recent_tokens} tokens。',
-                    '- 当前问题只保护状态锚点与具体硬保护项，不保护整个活跃段。',
-                    '- 平台原生密文压缩项：不可按明文工作消息单条编辑；整题删除时保留',
-                    '- 挂起问题的 focus/resolve 与未释放子 Agent 的 create_subagent：不可删',
-                ],
-            )
-        )
+        """注入目标身份、真实协作状态与索引；问题、保护和统计统一由索引提供。"""
         return render_prompt_template(
             select_context_compactor_prompt(developer_supported=developer_supported),
             {
                 'target_agent_name': self._target_agent_name(agent_instance_id),
                 'target_instance_id': agent_instance_id or '(未知)',
-                'source_snapshot_id': editor.job_id,
-                'current_total_tokens': editor.current_tokens(),
-                'target_token_budget': editor.target_budget_tokens,
-                'active_and_shelved_problems_table': problems_table,
-                'pending_work_and_agents_table': pending_table + '\nRuntime协作快照：' + json.dumps(editor.collaboration_context, ensure_ascii=False),
-                'protected_records_table': protected_records,
+                'pending_work_and_agents_table': json.dumps(editor.collaboration_context, ensure_ascii=False),
                 'history_index': render_t2_compactor_index(editor, developer_supported=developer_supported),
             },
         )
