@@ -541,14 +541,17 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         for task in tasks:
             if task.is_terminal:
                 continue
+            task_conversation_ids: list[str] = []
             for instance_id in task.agent_instance_ids:
                 try:
-                    self._service.get_agent_instance(instance_id)
+                    instance = self._service.get_agent_instance(instance_id)
                 except KeyError:
                     continue
+                if instance.conversation_id:
+                    task_conversation_ids.append(instance.conversation_id)
                 self._service.cancel_agent_instance(instance_id)
                 cancelled_instance_count += 1
-            _delete_task_terminals(task.task_id)
+            _delete_task_terminals(task.task_id, task_conversation_ids)
             self._service.cancel_task(task.task_id)
             cancelled_task_count += 1
 
@@ -566,7 +569,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         )
 
 
-def _delete_task_terminals(task_id: str) -> None:
+def _delete_task_terminals(task_id: str, conversation_ids: list[str] | None = None) -> None:
     async def delete() -> None:
         try:
             from agent_runtime.terminal.terminal_factory import TerminalFactory
@@ -598,6 +601,13 @@ def _delete_task_terminals(task_id: str) -> None:
                 },
             )
             logger.exception("Scene detach 清理任务终端失败: task_id=%s", task_id)
+        if conversation_ids:
+            try:
+                from agent_runtime.file_resource.shared_service import get_shared_file_resource_service
+                file_resource_service = get_shared_file_resource_service()
+                await asyncio.to_thread(file_resource_service.release_conversations_resources, conversation_ids)
+            except Exception:
+                logger.warning("Scene detach 清理任务会话 OSS 资源失败: task_id=%s", task_id, exc_info=True)
 
     try:
         asyncio.get_running_loop()

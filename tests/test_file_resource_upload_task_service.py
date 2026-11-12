@@ -156,3 +156,160 @@ def test_get_local_image_content_serves_valid_local_image_and_rejects_invalid_pa
         res_non_image = client.get("/api/file-resources/local-image/content", params={"path": str(text_path)})
         assert res_non_image.status_code == 400
 
+
+def _minimal_png_bytes(fill_byte: int = 0) -> bytes:
+    import struct
+    import zlib
+
+    width, height = 1, 1
+    raw_row = bytes([0, fill_byte & 0xFF, 0, 0, 255])
+    compressed = zlib.compress(raw_row)
+    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", compressed) + _chunk(b"IEND", b"")
+
+
+def test_conversation_resource_bindings_evict_oss_only_when_all_conversations_released_and_keep_local_preview() -> None:
+    import base64
+    from agent_runtime.file_resource.infrastructure.sqlite_file_resource_archive_repository import (
+        SqliteFileResourceArchiveRepository,
+    )
+    from agent_runtime.file_resource.local_storage import LocalResourceStorage
+    from agent_runtime.file_resource.north_gateway.resource_create_contracts import Base64CreateRequest
+    from agent_runtime.file_resource.service import FileResourceService
+    from agent_runtime.file_resource.south_gateway.object_storage.in_memory import InMemoryObjectStorageGateway
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        repo = SqliteFileResourceArchiveRepository(tmp_root / "archive")
+        local_storage = LocalResourceStorage(str(tmp_root / "local"))
+        oss_gateway = InMemoryObjectStorageGateway("https://oss.example.com/resources")
+        service = FileResourceService(repo, local_storage, oss_gateway)
+        try:
+            png_b64 = base64.b64encode(_minimal_png_bytes(10)).decode("utf-8")
+            created = service.create_resources_from_base64_contents(
+                [Base64CreateRequest(resource_base64_content=png_b64, resource_mime_type="image/png")]
+            )[0]
+            rid = created.resource_id
+            assert created.object_storage_url == f"https://oss.example.com/resources/{rid}"
+            assert oss_gateway.get_stored_content(rid) is not None
+
+            # 两个会话同时关联该 resource_id（例如父会话与子 Agent 会话共享）
+            service.bind_conversation_resources("conv-parent", [rid])
+            service.bind_conversation_resources("conv-child", [rid])
+            assert repo.has_conversation_bindings(rid) is True
+
+            # 仅释放 conv-child：因为 conv-parent 仍关联，只删当前关联，不清理 OSS
+            evicted_first = service.release_conversation_resources("conv-child")
+            assert evicted_first == []
+            assert repo.has_conversation_bindings(rid) is True
+            assert oss_gateway.get_stored_content(rid) is not None
+            assert service.get_resources([rid])[0].object_storage_url == f"https://oss.example.com/resources/{rid}"
+
+            # 再释放 conv-parent：所有关联会话均已删除，自动清理 OSS，但保留本地历史预览与档案
+            evicted_second = service.release_conversation_resources("conv-parent")
+            assert evicted_second == [rid]
+            assert repo.has_conversation_bindings(rid) is False
+            assert oss_gateway.get_stored_content(rid) is None
+            access_after_evict = service.get_resources([rid])[0]
+            assert access_after_evict is not None
+            assert access_after_evict.object_storage_url == ""
+            assert access_after_evict.resource_base64_content == png_b64
+            assert Path(access_after_evict.local_storage_path).exists()
+            assert repo.get_archive_by_object_storage_url("") is None
+
+            # 后续新会话再次上传同内容文件（SHA-256 去重命中但 OSS 已清空）：自动重新上传 OSS 并回填 URL
+            recreated = service.create_resources_from_base64_contents(
+                [Base64CreateRequest(resource_base64_content=png_b64, resource_mime_type="image/png")]
+            )[0]
+            assert recreated.resource_id == rid
+            assert recreated.object_storage_url == f"https://oss.example.com/resources/{rid}"
+            assert oss_gateway.get_stored_content(rid) is not None
+        finally:
+            repo.close()
+
+
+def test_release_unreferenced_resource_object_storage_respects_active_conversation_binding() -> None:
+    import base64
+    from agent_runtime.file_resource.infrastructure.sqlite_file_resource_archive_repository import (
+        SqliteFileResourceArchiveRepository,
+    )
+    from agent_runtime.file_resource.local_storage import LocalResourceStorage
+    from agent_runtime.file_resource.north_gateway.resource_create_contracts import Base64CreateRequest
+    from agent_runtime.file_resource.service import FileResourceService
+    from agent_runtime.file_resource.south_gateway.object_storage.in_memory import InMemoryObjectStorageGateway
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        repo = SqliteFileResourceArchiveRepository(tmp_root / "archive")
+        local_storage = LocalResourceStorage(str(tmp_root / "local"))
+        oss_gateway = InMemoryObjectStorageGateway("https://oss.example.com/resources")
+        service = FileResourceService(repo, local_storage, oss_gateway)
+        try:
+            png1 = base64.b64encode(_minimal_png_bytes(21)).decode("utf-8")
+            png2 = base64.b64encode(_minimal_png_bytes(42)).decode("utf-8")
+            created = service.create_resources_from_base64_contents(
+                [
+                    Base64CreateRequest(resource_base64_content=png1, resource_mime_type="image/png"),
+                    Base64CreateRequest(resource_base64_content=png2, resource_mime_type="image/png"),
+                ]
+            )
+            unbound_rid = created[0].resource_id
+            bound_rid = created[1].resource_id
+            service.bind_conversation_resources("conv-active", [bound_rid])
+
+            # 未绑定任何会话的附件（如输入框撤回）：直接清理 OSS 对象并保留本地缓存
+            assert service.release_unreferenced_resource_object_storage(unbound_rid) is True
+            assert oss_gateway.get_stored_content(unbound_rid) is None
+            assert service.get_resources([unbound_rid])[0].object_storage_url == ""
+
+            # 已绑定会话的附件：不允许被未引用清理误删 OSS
+            assert service.release_unreferenced_resource_object_storage(bound_rid) is False
+            assert oss_gateway.get_stored_content(bound_rid) is not None
+        finally:
+            repo.close()
+
+
+def test_sqlite_conversation_repository_automatically_binds_and_releases_file_resources() -> None:
+    import base64
+    from agent_runtime.conversation_message.infrastructure.sqlite_conversation_repository import (
+        SqliteConversationRepository,
+    )
+    from agent_runtime.conversation_message.message.models import Conversation, ImagePart, TextPart, UserMessage
+    from agent_runtime.file_resource.infrastructure.sqlite_file_resource_archive_repository import (
+        SqliteFileResourceArchiveRepository,
+    )
+    from agent_runtime.file_resource.local_storage import LocalResourceStorage
+    from agent_runtime.file_resource.north_gateway.resource_create_contracts import Base64CreateRequest
+    from agent_runtime.file_resource.service import FileResourceService
+    from agent_runtime.file_resource.south_gateway.object_storage.in_memory import InMemoryObjectStorageGateway
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        archive_repo = SqliteFileResourceArchiveRepository(tmp_root / "archive")
+        local_storage = LocalResourceStorage(str(tmp_root / "local"))
+        oss_gateway = InMemoryObjectStorageGateway("https://oss.example.com/resources")
+        file_service = FileResourceService(archive_repo, local_storage, oss_gateway)
+        conv_repo = SqliteConversationRepository(tmp_root / "conv", file_resource_service_getter=lambda: file_service)
+        try:
+            png_b64 = base64.b64encode(_minimal_png_bytes(99)).decode("utf-8")
+            rid = file_service.create_resources_from_base64_contents(
+                [Base64CreateRequest(resource_base64_content=png_b64, resource_mime_type="image/png")]
+            )[0].resource_id
+            conv = Conversation(id="conv-1", general_system_prompt_template_id="tpl", tool_ids=())
+            msg = UserMessage(content=(TextPart(text="hello"), ImagePart(resource_id=rid)))
+            conv.append_message(msg)
+            asyncio.run(conv_repo.create(conv, task_id="task-1", thread_id="th-1", agent_id="ag-1", agent_instance_id="inst-1"))
+            assert archive_repo.has_conversation_bindings(rid) is True
+            assert oss_gateway.get_stored_content(rid) is not None
+
+            asyncio.run(conv_repo.delete("conv-1"))
+            assert archive_repo.has_conversation_bindings(rid) is False
+            assert oss_gateway.get_stored_content(rid) is None
+            assert file_service.get_resources([rid])[0].resource_base64_content == png_b64
+        finally:
+            conv_repo.close()
+            archive_repo.close()
+

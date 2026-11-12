@@ -5,13 +5,15 @@
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 from agent_runtime.conversation_message.message.models import (
     Conversation,
     ConversationState,
     ToolResultPart,
     Message,
+    conversation_resource_ids,
+    message_resource_ids,
 )
 
 
@@ -22,10 +24,31 @@ class InMemoryConversationRepository:
     仅用于开发调试和单元测试场景。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, file_resource_service_getter: Callable[[], Any] | None = None) -> None:
         self._store: dict[str, Conversation] = {}
         self._hierarchy: dict[str, dict[str, str]] = {}
         self._pending_tool_results: dict[tuple[str, int, str], ToolResultPart] = {}
+        self._file_resource_service_getter = file_resource_service_getter
+
+    def _resolve_file_resource_service(self) -> Any | None:
+        if self._file_resource_service_getter is None:
+            return None
+        try:
+            return self._file_resource_service_getter()
+        except Exception:
+            return None
+
+    def _bind_resources(self, conversation_id: str, resource_ids: list[str]) -> None:
+        if not resource_ids:
+            return
+        service = self._resolve_file_resource_service()
+        if service is not None and hasattr(service, "bind_conversation_resources"):
+            service.bind_conversation_resources(conversation_id, resource_ids)
+
+    def _release_resources(self, conversation_id: str) -> None:
+        service = self._resolve_file_resource_service()
+        if service is not None and hasattr(service, "release_conversation_resources"):
+            service.release_conversation_resources(conversation_id)
 
     async def create(
         self, conv: Conversation, *, task_id: str, thread_id: str,
@@ -36,6 +59,7 @@ class InMemoryConversationRepository:
             "task_id": task_id, "thread_id": thread_id,
             "agent_id": agent_id, "agent_instance_id": agent_instance_id,
         }
+        self._bind_resources(conv.id, conversation_resource_ids(conv))
 
     async def get(self, conversation_id: str) -> Conversation:
         conv = self._store.get(conversation_id)
@@ -45,14 +69,17 @@ class InMemoryConversationRepository:
 
     async def save(self, conv: Conversation) -> None:
         self._store[conv.id] = conv
+        self._bind_resources(conv.id, conversation_resource_ids(conv))
 
     async def delete(self, conversation_id: str) -> None:
         self._store.pop(conversation_id, None)
         self._hierarchy.pop(conversation_id, None)
+        self._release_resources(conversation_id)
 
     async def append_message(self, conversation_id: str, msg: Message) -> None:
         conv = await self.get(conversation_id)
         conv.append_message(msg)
+        self._bind_resources(conversation_id, message_resource_ids(msg))
 
     async def save_state(self, conversation_id: str, state: ConversationState) -> None:
         conv = await self.get(conversation_id)

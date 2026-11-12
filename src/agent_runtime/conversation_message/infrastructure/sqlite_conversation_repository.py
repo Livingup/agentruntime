@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS conversation_configuration (
 
 
 class SqliteConversationRepository:
-    def __init__(self, data_dir: str | Path) -> None:
+    def __init__(self, data_dir: str | Path, file_resource_service_getter: Any | None = None) -> None:
         self._data_dir = Path(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
@@ -62,6 +62,40 @@ class SqliteConversationRepository:
         self._conn.commit()
         self._message_log_seen: dict[tuple[str, str], dict[str, tuple[str, dict[str, Any] | None]]] = {}
         self._messages_file_lines: dict[tuple[str, str], tuple[str, ...]] = {}
+        self._file_resource_service_getter = file_resource_service_getter
+
+    def _resolve_file_resource_service(self) -> Any | None:
+        getter = self._file_resource_service_getter
+        if getter is None:
+            try:
+                from agent_runtime.file_resource.shared_service import get_shared_file_resource_service
+                getter = get_shared_file_resource_service
+            except Exception:
+                return None
+        try:
+            return getter()
+        except Exception:
+            return None
+
+    def _bind_conversation_file_resources(self, conv: Conversation) -> None:
+        from agent_runtime.conversation_message.message.models import conversation_resource_ids
+        resource_ids = conversation_resource_ids(conv)
+        if not resource_ids:
+            return
+        service = self._resolve_file_resource_service()
+        if service is not None and hasattr(service, "bind_conversation_resources"):
+            try:
+                service.bind_conversation_resources(conv.id, resource_ids)
+            except Exception:
+                pass
+
+    def _release_conversation_file_resources(self, conversation_id: str) -> None:
+        service = self._resolve_file_resource_service()
+        if service is not None and hasattr(service, "release_conversation_resources"):
+            try:
+                service.release_conversation_resources(conversation_id)
+            except Exception:
+                pass
 
     def close(self) -> None:
         with self._lock:
@@ -84,6 +118,7 @@ class SqliteConversationRepository:
             except BaseException:
                 self._conn.rollback()
                 raise
+        self._bind_conversation_file_resources(conv)
 
     async def create(self, conv: Conversation, *, task_id: str, thread_id: str,
                      agent_id: str, agent_instance_id: str) -> None:
@@ -156,6 +191,7 @@ class SqliteConversationRepository:
             except BaseException:
                 self._conn.rollback()
                 raise
+        self._bind_conversation_file_resources(conv)
 
     async def save(self, conv: Conversation) -> None:
         await monitored_to_thread(
@@ -177,6 +213,7 @@ class SqliteConversationRepository:
                 self._msg_path(task_id, conversation_id).unlink(missing_ok=True)
             self._conn.execute("DELETE FROM conversations WHERE id=?", (conversation_id,))
             self._conn.commit()
+        self._release_conversation_file_resources(conversation_id)
 
     async def delete(self, conversation_id: str) -> None:
         await monitored_to_thread(

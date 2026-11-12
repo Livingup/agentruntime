@@ -415,6 +415,7 @@ class SubagentRuntime:
             if child_task_id is not None:
                 task_id = task_id or child_task_id
             eligibility_by_child[child_instance_id] = (is_releasable, error_message)
+        released_conversation_ids: list[str] = []
         for child_instance_id in normalized_child_ids:
             is_releasable, error_message = eligibility_by_child[child_instance_id]
             if not is_releasable:
@@ -444,9 +445,19 @@ class SubagentRuntime:
                 )
                 continue
             released_ids = [instance.instance_id for instance in released_instances]
+            released_conversation_ids.extend(
+                instance.conversation_id for instance in released_instances if instance.conversation_id
+            )
             task_id = updated_task.task_id
             all_released_ids.extend(released_ids)
             success_count += 1
+        if released_conversation_ids:
+            try:
+                from agent_runtime.file_resource.shared_service import get_shared_file_resource_service
+                file_resource_service = get_shared_file_resource_service()
+                await asyncio.to_thread(file_resource_service.release_conversations_resources, released_conversation_ids)
+            except Exception:
+                logger.warning("释放子 Agent 会话关联的 OSS 资源失败: conversation_ids=%s", released_conversation_ids, exc_info=True)
             result_lines.append(_end_subagent_result_line(child_instance_id, succeeded=True))
             await self._publish_subagent_released(
                 parent_instance_id=parent_instance_id,

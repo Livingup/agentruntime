@@ -281,6 +281,30 @@ def media_parts(message: Message):
             yield part
 
 
+def message_resource_ids(message: Message) -> list[str]:
+    resource_ids: list[str] = []
+    seen: set[str] = set()
+    for part in media_parts(message):
+        resource_id = getattr(part, "resource_id", None)
+        if isinstance(resource_id, str) and resource_id.strip():
+            normalized = resource_id.strip()
+            if normalized not in seen:
+                seen.add(normalized)
+                resource_ids.append(normalized)
+    return resource_ids
+
+
+def conversation_resource_ids(conversation: Conversation) -> list[str]:
+    resource_ids: list[str] = []
+    seen: set[str] = set()
+    for message in conversation.messages:
+        for resource_id in message_resource_ids(message):
+            if resource_id not in seen:
+                seen.add(resource_id)
+                resource_ids.append(resource_id)
+    return resource_ids
+
+
 def replace_message(message: Message, **changes: Any) -> Message:
     changes["message_id"] = new_message_id()
     changes["created_at"] = message.created_at

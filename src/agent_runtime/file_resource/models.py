@@ -153,6 +153,21 @@ class FileResourceArchive:
             resource_created_at_iso8601=datetime.now(timezone.utc).isoformat(),
         )
 
+    def with_object_storage_url(self, object_storage_url: str) -> FileResourceArchive:
+        """返回更新对象存储访问地址后的档案副本。"""
+
+        return FileResourceArchive(
+            resource_id=self.resource_id,
+            resource_content_hash=self.resource_content_hash,
+            resource_category=self.resource_category,
+            resource_mime_type=self.resource_mime_type,
+            resource_size_in_bytes=self.resource_size_in_bytes,
+            local_storage_path=self.local_storage_path,
+            object_storage_url=object_storage_url,
+            resource_metadata=self.resource_metadata,
+            resource_created_at_iso8601=self.resource_created_at_iso8601,
+        )
+
 
 # ── 档案仓储接口 ──────────────────────────────────────────────
 
@@ -180,6 +195,19 @@ class FileResourceArchiveRepository(Protocol):
     def delete_archive(self, resource_id: str) -> None:
         """删除档案。"""
 
+    def bind_conversation_resources(
+        self,
+        conversation_id: str,
+        resource_ids: list[str] | set[str],
+    ) -> None:
+        """建立会话 ID 与资源 ID 的引用关联。"""
+
+    def unbind_conversation(self, conversation_id: str) -> list[str]:
+        """解除指定会话关联的所有资源，并返回解绑后已无任何会话关联的资源 ID 列表。"""
+
+    def has_conversation_bindings(self, resource_id: str) -> bool:
+        """判断指定资源是否仍存在关联的会话 ID。"""
+
 
 class InMemoryFileResourceArchiveRepository:
     """基于内存的统一文件资源档案仓储实现。
@@ -191,6 +219,8 @@ class InMemoryFileResourceArchiveRepository:
         self._archive_by_id: dict[str, FileResourceArchive] = {}
         self._resource_id_by_hash: dict[str, str] = {}
         self._resource_id_by_object_storage_url: dict[str, str] = {}
+        self._conversation_resources: dict[str, set[str]] = {}
+        self._resource_conversations: dict[str, set[str]] = {}
 
     def get_archive_by_id(self, resource_id: str) -> FileResourceArchive | None:
         """根据资源标识获取档案。"""
@@ -210,7 +240,8 @@ class InMemoryFileResourceArchiveRepository:
 
     def get_archive_by_object_storage_url(self, object_storage_url: str) -> FileResourceArchive | None:
         """根据对象存储访问 URL 获取档案。"""
-
+        if not object_storage_url:
+            return None
         resource_id = self._resource_id_by_object_storage_url.get(object_storage_url)
         if resource_id is None:
             return None
@@ -224,7 +255,10 @@ class InMemoryFileResourceArchiveRepository:
             self._resource_id_by_object_storage_url.pop(previous.object_storage_url, None)
         self._archive_by_id[archive.resource_id] = archive
         self._resource_id_by_hash[archive.resource_content_hash] = archive.resource_id
-        self._resource_id_by_object_storage_url[archive.object_storage_url] = archive.resource_id
+        if archive.object_storage_url:
+            self._resource_id_by_object_storage_url[archive.object_storage_url] = archive.resource_id
+        else:
+            self._resource_id_by_object_storage_url.pop("", None)
 
     def delete_archive(self, resource_id: str) -> None:
         """删除档案并移除对应内容哈希索引。"""
@@ -233,3 +267,51 @@ class InMemoryFileResourceArchiveRepository:
         if archive is not None:
             self._resource_id_by_hash.pop(archive.resource_content_hash, None)
             self._resource_id_by_object_storage_url.pop(archive.object_storage_url, None)
+        conversation_ids = self._resource_conversations.pop(resource_id, set())
+        for conversation_id in conversation_ids:
+            bound = self._conversation_resources.get(conversation_id)
+            if bound is not None:
+                bound.discard(resource_id)
+                if not bound:
+                    self._conversation_resources.pop(conversation_id, None)
+
+    def bind_conversation_resources(
+        self,
+        conversation_id: str,
+        resource_ids: list[str] | set[str],
+    ) -> None:
+        normalized_cid = (conversation_id or "").strip()
+        if not normalized_cid:
+            return
+        valid_rids = [rid.strip() for rid in resource_ids if isinstance(rid, str) and rid.strip()]
+        if not valid_rids:
+            return
+        conv_set = self._conversation_resources.setdefault(normalized_cid, set())
+        for rid in valid_rids:
+            conv_set.add(rid)
+            self._resource_conversations.setdefault(rid, set()).add(normalized_cid)
+
+    def unbind_conversation(self, conversation_id: str) -> list[str]:
+        normalized_cid = (conversation_id or "").strip()
+        if not normalized_cid:
+            return []
+        bound_rids = self._conversation_resources.pop(normalized_cid, None)
+        if not bound_rids:
+            return []
+        unreferenced: list[str] = []
+        for rid in sorted(bound_rids):
+            conv_ids = self._resource_conversations.get(rid)
+            if conv_ids is not None:
+                conv_ids.discard(normalized_cid)
+                if not conv_ids:
+                    self._resource_conversations.pop(rid, None)
+                    unreferenced.append(rid)
+            else:
+                unreferenced.append(rid)
+        return unreferenced
+
+    def has_conversation_bindings(self, resource_id: str) -> bool:
+        normalized_rid = (resource_id or "").strip()
+        if not normalized_rid:
+            return False
+        return bool(self._resource_conversations.get(normalized_rid))

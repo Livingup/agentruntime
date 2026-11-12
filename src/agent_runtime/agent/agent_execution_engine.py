@@ -4444,6 +4444,7 @@ class AgentExecutionEngine:
             if task.root_agent_instance_id != instance_id:
                 relation = task.child_relation_of(instance_id)
                 released_agent_instance_ids: list[str] = []
+                released_conversation_ids: list[str] = []
                 if relation is not None and not relation.is_released:
                     _updated_task, released_instances = self._runtime_gateway.release_child_agent_instance(
                         relation.parent_instance_id,
@@ -4451,8 +4452,13 @@ class AgentExecutionEngine:
                         reason=failure_message,
                     )
                     released_agent_instance_ids = [instance.instance_id for instance in released_instances]
+                    released_conversation_ids = [
+                        instance.conversation_id for instance in released_instances if instance.conversation_id
+                    ]
                 else:
                     self._runtime_gateway.fail_agent_instance(instance_id, failure_message)
+                if released_conversation_ids:
+                    await self._release_conversations_file_resources(released_conversation_ids)
                 self._trace_recorder.record_failure(trace_path, failure_message)
                 await self._publish_loop_decision_event(
                     communication_context,
@@ -4490,6 +4496,36 @@ class AgentExecutionEngine:
                 logger.info("Agent 任务终态清理终端完成: task_id=%s terminal_count=%s", task_id, len(deleted))
         except Exception:
             logger.exception("Agent 任务终态清理终端失败: task_id=%s", task_id)
+        await self._release_task_file_resources(task_id)
+
+    async def _release_task_file_resources(self, task_id: str) -> None:
+        try:
+            conversation_ids = await self._conversation_repository.list_by_task(task_id)
+            if conversation_ids:
+                await self._release_conversations_file_resources(conversation_ids)
+        except Exception:
+            logger.exception("Agent 任务终态清理会话 OSS 资源失败: task_id=%s", task_id)
+
+    async def _release_conversations_file_resources(self, conversation_ids: list[str] | set[str]) -> None:
+        valid_cids = [cid.strip() for cid in conversation_ids if isinstance(cid, str) and cid.strip()]
+        if not valid_cids:
+            return
+        try:
+            getter = self._file_resource_service_getter
+            if getter is None:
+                from agent_runtime.file_resource.shared_service import get_shared_file_resource_service
+                getter = get_shared_file_resource_service
+            service = getter() if getter is not None else None
+            if service is not None and hasattr(service, "release_conversations_resources"):
+                evicted = await asyncio.to_thread(service.release_conversations_resources, valid_cids)
+                if evicted:
+                    logger.info(
+                        "会话终态释放 OSS 文件资源完成: conversation_count=%s evicted_resource_count=%s",
+                        len(valid_cids),
+                        len(evicted),
+                    )
+        except Exception:
+            logger.warning("会话终态释放 OSS 文件资源失败: conversation_ids=%s", valid_cids, exc_info=True)
 
     async def _publish_loop_decision_event(
         self,

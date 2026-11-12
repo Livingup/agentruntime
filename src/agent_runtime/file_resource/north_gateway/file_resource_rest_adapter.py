@@ -325,6 +325,12 @@ def create_file_resource_router() -> APIRouter:
             raise HTTPException(status_code=500, detail="资源内容解码失败。") from exc
         return Response(content=content, media_type=resource.resource_mime_type)
 
+    @router.delete("/{resource_id}")
+    def delete_unreferenced_resource(resource_id: str) -> dict[str, object]:
+        service = get_file_resource_service()
+        oss_deleted = service.release_unreferenced_resource_object_storage(resource_id)
+        return {"resource_id": resource_id, "oss_deleted": oss_deleted}
+
     return router
 
 

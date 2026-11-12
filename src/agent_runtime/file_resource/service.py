@@ -201,6 +201,47 @@ class FileResourceService:
         for rid in resource_ids:
             self._delete_single_resource(rid)
 
+    def bind_conversation_resources(
+        self,
+        conversation_id: str,
+        resource_ids: list[str] | set[str],
+    ) -> None:
+        """建立会话 ID 与资源 ID 的引用关联。"""
+        self._archive_repository.bind_conversation_resources(conversation_id, resource_ids)
+
+    def release_conversation_resources(self, conversation_id: str) -> list[str]:
+        """解除单个会话的资源关联；当某资源无任何关联会话时，清理其 OSS 对象并保留本地历史预览。"""
+        return self.release_conversations_resources([conversation_id])
+
+    def release_conversations_resources(self, conversation_ids: list[str] | set[str]) -> list[str]:
+        """批量解除会话的资源关联；当某资源无任何关联会话时，清理其 OSS 对象并保留本地历史预览。"""
+        candidate_resource_ids: list[str] = []
+        seen: set[str] = set()
+        for conversation_id in conversation_ids:
+            normalized_cid = (conversation_id or "").strip()
+            if not normalized_cid:
+                continue
+            for rid in self._archive_repository.unbind_conversation(normalized_cid):
+                if rid not in seen:
+                    seen.add(rid)
+                    candidate_resource_ids.append(rid)
+        evicted_resource_ids: list[str] = []
+        for rid in candidate_resource_ids:
+            if self._archive_repository.has_conversation_bindings(rid):
+                continue
+            if self._evict_single_resource_object_storage(rid):
+                evicted_resource_ids.append(rid)
+        return evicted_resource_ids
+
+    def release_unreferenced_resource_object_storage(self, resource_id: str) -> bool:
+        """若指定资源不存在任何关联会话，清理其 OSS 对象并保留本地缓存文件。"""
+        normalized_rid = (resource_id or "").strip()
+        if not normalized_rid:
+            return False
+        if self._archive_repository.has_conversation_bindings(normalized_rid):
+            return False
+        return self._evict_single_resource_object_storage(normalized_rid)
+
     # ── 内部：资源接入 ─────────────────────────────────────────
 
     def _create_from_local_file(
@@ -304,11 +345,19 @@ class FileResourceService:
         validated_mime = self._metadata_parser.assert_supported_mime_type(mime_type)
         content_hash = hashlib.sha256(content).hexdigest()
 
-        # 去重
+        # 去重（若历史档案已回收 OSS URL，则重新上传 OSS 并回填 URL）
         existing = self._archive_repository.get_archive_by_content_hash(content_hash)
         if existing is not None:
-            self._emit_progress(progress_callback, "completed", "资源已存在，复用已有档案。", 100)
-            return existing
+            if existing.object_storage_url:
+                self._emit_progress(progress_callback, "completed", "资源已存在，复用已有档案。", 100)
+                return existing
+            return self._restore_existing_archive_object_storage(
+                existing=existing,
+                content=content,
+                validated_mime=validated_mime,
+                progress_callback=progress_callback,
+                cancel_checker=cancel_checker,
+            )
 
         self._ensure_not_cancelled(cancel_checker)
         self._emit_progress(progress_callback, "processing", "正在解析文件元数据。", 12)
@@ -443,6 +492,71 @@ class FileResourceService:
             self._object_storage_gateway.delete_resource_content(resource_id)
         except Exception:
             logger.warning("删除 OSS 对象失败: resource_id=%s", resource_id, exc_info=True)
+
+    def _restore_existing_archive_object_storage(
+        self,
+        *,
+        existing: FileResourceArchive,
+        content: bytes,
+        validated_mime: str,
+        progress_callback: FileResourceProgressCallback | None = None,
+        cancel_checker: FileResourceCancelChecker | None = None,
+    ) -> FileResourceArchive:
+        """为已回收 OSS URL 的既有档案重新上传 OSS 并更新档案。"""
+        self._ensure_not_cancelled(cancel_checker)
+        self._local_storage.store_resource_content(
+            resource_category=existing.resource_category,
+            resource_content_hash=existing.resource_content_hash,
+            resource_mime_type=validated_mime,
+            resource_content=content,
+        )
+        self._ensure_not_cancelled(cancel_checker)
+        self._emit_progress(progress_callback, "oss_uploading", "正在重新上传到 OSS。", 30, 0, len(content))
+        try:
+            oss_result = self._object_storage_gateway.upload_resource_content(
+                resource_id=existing.resource_id,
+                resource_content=content,
+                resource_mime_type=validated_mime,
+                progress_callback=lambda uploaded, total: self._emit_progress(
+                    progress_callback,
+                    "oss_uploading",
+                    f"正在上传到 OSS: {uploaded}/{total} bytes。",
+                    30 + int((uploaded / total) * 60) if total > 0 else 30,
+                    uploaded,
+                    total,
+                ),
+                cancel_checker=cancel_checker,
+            )
+        except ObjectStorageUploadCancelledError as exc:
+            raise FileResourceCancelledError("文件上传已取消。") from exc
+        try:
+            self._ensure_not_cancelled(cancel_checker)
+        except FileResourceCancelledError:
+            self._object_storage_gateway.delete_resource_content(existing.resource_id)
+            raise
+        restored = existing.with_object_storage_url(oss_result.object_storage_url)
+        self._archive_repository.save_archive(restored)
+        self._emit_progress(progress_callback, "completed", "资源已重新同步到 OSS。", 100)
+        return restored
+
+    def _evict_single_resource_object_storage(self, resource_id: str) -> bool:
+        """仅删除单个资源的 OSS 对象并清空档案中的 object_storage_url，保留本地缓存与档案供历史预览。"""
+        archive = self._archive_repository.get_archive_by_id(resource_id)
+        if archive is None or not archive.object_storage_url:
+            return False
+        try:
+            self._object_storage_gateway.delete_resource_content(resource_id)
+        except Exception:
+            logger.warning("清理无关联会话资源的 OSS 对象失败: resource_id=%s", resource_id, exc_info=True)
+            return False
+        if self._archive_repository.has_conversation_bindings(resource_id):
+            return False
+        try:
+            self._archive_repository.save_archive(archive.with_object_storage_url(""))
+        except Exception:
+            logger.warning("清空资源档案 object_storage_url 失败: resource_id=%s", resource_id, exc_info=True)
+            return False
+        return True
 
     # ── 内部：工具方法 ─────────────────────────────────────────
 

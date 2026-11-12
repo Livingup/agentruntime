@@ -31,6 +31,13 @@ CREATE INDEX IF NOT EXISTS idx_file_resource_archives_content_hash
     ON file_resource_archives(resource_content_hash);
 CREATE INDEX IF NOT EXISTS idx_file_resource_archives_object_storage_url
     ON file_resource_archives(object_storage_url);
+CREATE TABLE IF NOT EXISTS file_resource_conversation_bindings (
+    conversation_id TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, resource_id)
+);
+CREATE INDEX IF NOT EXISTS idx_file_resource_conversation_bindings_resource_id
+    ON file_resource_conversation_bindings(resource_id);
 """
 
 
@@ -96,6 +103,8 @@ class SqliteFileResourceArchiveRepository:
         return _row_to_archive(row) if row is not None else None
 
     def get_archive_by_object_storage_url(self, object_storage_url: str) -> FileResourceArchive | None:
+        if not object_storage_url:
+            return None
         with self._lock:
             row = self._conn.execute(
                 """
@@ -109,7 +118,7 @@ class SqliteFileResourceArchiveRepository:
                        resource_metadata_json,
                        resource_created_at_iso8601
                 FROM file_resource_archives
-                WHERE object_storage_url = ?
+                WHERE object_storage_url = ? AND object_storage_url != ''
                 """,
                 (object_storage_url,),
             ).fetchone()
@@ -160,7 +169,78 @@ class SqliteFileResourceArchiveRepository:
                 "DELETE FROM file_resource_archives WHERE resource_id = ?",
                 (resource_id,),
             )
+            self._conn.execute(
+                "DELETE FROM file_resource_conversation_bindings WHERE resource_id = ?",
+                (resource_id,),
+            )
             self._conn.commit()
+
+    def bind_conversation_resources(
+        self,
+        conversation_id: str,
+        resource_ids: list[str] | set[str],
+    ) -> None:
+        normalized_cid = (conversation_id or "").strip()
+        if not normalized_cid:
+            return
+        valid_rids = sorted(set(rid.strip() for rid in resource_ids if isinstance(rid, str) and rid.strip()))
+        if not valid_rids:
+            return
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT OR IGNORE INTO file_resource_conversation_bindings (conversation_id, resource_id)
+                VALUES (?, ?)
+                """,
+                [(normalized_cid, rid) for rid in valid_rids],
+            )
+            self._conn.commit()
+
+    def unbind_conversation(self, conversation_id: str) -> list[str]:
+        normalized_cid = (conversation_id or "").strip()
+        if not normalized_cid:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT resource_id FROM file_resource_conversation_bindings
+                WHERE conversation_id = ?
+                ORDER BY resource_id ASC
+                """,
+                (normalized_cid,),
+            ).fetchall()
+            if not rows:
+                return []
+            bound_rids = [str(row[0]) for row in rows]
+            self._conn.execute(
+                "DELETE FROM file_resource_conversation_bindings WHERE conversation_id = ?",
+                (normalized_cid,),
+            )
+            placeholders = ", ".join("?" for _ in bound_rids)
+            remaining_rows = self._conn.execute(
+                f"""
+                SELECT DISTINCT resource_id FROM file_resource_conversation_bindings
+                WHERE resource_id IN ({placeholders})
+                """,
+                tuple(bound_rids),
+            ).fetchall()
+            self._conn.commit()
+        remaining_rids = {str(row[0]) for row in remaining_rows}
+        return [rid for rid in bound_rids if rid not in remaining_rids]
+
+    def has_conversation_bindings(self, resource_id: str) -> bool:
+        normalized_rid = (resource_id or "").strip()
+        if not normalized_rid:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM file_resource_conversation_bindings
+                WHERE resource_id = ? LIMIT 1
+                """,
+                (normalized_rid,),
+            ).fetchone()
+        return row is not None
 
 
 def _row_to_archive(row: Any) -> FileResourceArchive:

@@ -24,6 +24,8 @@ def get_file_resource_service() -> FileResourceService:
             )
         return _file_resource_service
 
+get_shared_file_resource_service = get_file_resource_service
+
 
 def get_file_resource_upload_task_service():
     global _file_resource_upload_task_service

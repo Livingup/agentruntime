@@ -597,6 +597,16 @@ def create_agent_runtime_router(
                 status_code=409,
                 detail="待发送消息不存在或已进入会话发送，无法撤回。",
             )
+        if removed_message.attachments:
+            try:
+                from agent_runtime.file_resource.shared_service import get_shared_file_resource_service
+                file_resource_service = get_shared_file_resource_service()
+                for attachment in removed_message.attachments:
+                    rid = getattr(attachment, "resource_id", None)
+                    if isinstance(rid, str) and rid.strip():
+                        await asyncio.to_thread(file_resource_service.release_unreferenced_resource_object_storage, rid.strip())
+            except Exception:
+                logger.warning("撤回待发送消息时清理未关联附件 OSS 失败: pending_message_id=%s", pending_message_id, exc_info=True)
         return RemovePendingUserMessageResponse(
             status="removed",
             agent_instance=await _instance_response(updated, conversation_repository, llm_registry_gateway),
