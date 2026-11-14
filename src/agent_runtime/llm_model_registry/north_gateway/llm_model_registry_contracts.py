@@ -60,6 +60,12 @@ class LlmModelMetadataSaveRequest:
     # 支持的输入模态列表。
     supported_input_modalities: tuple[str, ...] = (INPUT_MODALITY_TEXT,)
 
+    # 模型按百万 Token 计费的官方基准单价（单位：元 / 百万 Tokens；按高峰、<200K、5m 缓存设定，0 表示免费，None 表示未配置）
+    input_price_per_million: float | None = None
+    output_price_per_million: float | None = None
+    cache_creation_price_per_million: float | None = None
+    cache_read_price_per_million: float | None = None
+
     def to_metadata(self) -> LlmModelMetadata:
         """转换为 LlmModelMetadata 聚合根。"""
         return LlmModelMetadata(
@@ -72,6 +78,10 @@ class LlmModelMetadataSaveRequest:
             supports_tool_calling=self.supports_tool_calling,
             supports_structured_output=self.supports_structured_output,
             supported_input_modalities=self.supported_input_modalities,
+            input_price_per_million=self.input_price_per_million,
+            output_price_per_million=self.output_price_per_million,
+            cache_creation_price_per_million=self.cache_creation_price_per_million,
+            cache_read_price_per_million=self.cache_read_price_per_million,
         )
 
     @classmethod
@@ -87,6 +97,10 @@ class LlmModelMetadataSaveRequest:
             supports_tool_calling=metadata.supports_tool_calling,
             supports_structured_output=metadata.supports_structured_output,
             supported_input_modalities=metadata.supported_input_modalities,
+            input_price_per_million=metadata.input_price_per_million,
+            output_price_per_million=metadata.output_price_per_million,
+            cache_creation_price_per_million=metadata.cache_creation_price_per_million,
+            cache_read_price_per_million=metadata.cache_read_price_per_million,
         )
 
 

@@ -48,6 +48,7 @@ from agent_runtime.llm_api_protocol import (
     API_FORMAT_OPENAI_RESPONSES,
     API_FORMAT_ZHIPU_CHAT_COMPLETIONS,
 )
+from agent_runtime.llm_client.llm_cost_calculator import calculate_llm_request_cost
 from agent_runtime.llm_client.llm_protocol_clients import (
     LlmHttpRequestError,
     LlmProviderResponseError,
@@ -535,6 +536,7 @@ class LlmRequestService:
                     assistant_message = normalization_result.message
                     _ensure_complete_assistant_message(assistant_message)
                     token_usage = _extract_token_usage(resolved.api_format, raw_response)
+                    request_cost = calculate_llm_request_cost(resolved, token_usage)
                 except LlmRequestCancelled as exc:
                     cancelled_payload = {
                         **request_payload,
@@ -641,6 +643,7 @@ class LlmRequestService:
                         "duration_ms": int((time.perf_counter() - request_attempt_started_at) * 1000),
                         "call_duration_ms": int((time.perf_counter() - call_started_at) * 1000),
                         "token_usage": token_usage,
+                        "cost": request_cost,
                         "context_window_max": resolved.context_window,
                     }
                     await self._event_publisher.publish(
@@ -668,6 +671,7 @@ class LlmRequestService:
                         model_alias=resolved.model_alias,
                         llm_call_id=llm_call_id,
                         llm_request_id=llm_request_id,
+                        cost=request_cost,
                     )
         if last_error is not None:
             if request.next_resolved_model is None:

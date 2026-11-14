@@ -69,6 +69,32 @@ def validate_non_negative_int(value: int, field_name: str) -> None:
         raise ValueError(f"{field_name} 必须是非负整数。")
 
 
+def validate_optional_non_negative_price(
+    value: float | int | None,
+    field_name: str,
+) -> float | None:
+    """校验可选的模型单价（元 / 百万 Tokens，允许 None 或非负有限数字）。"""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} 必须是非负数字或 null。")
+    numeric = float(value)
+    if numeric != numeric or abs(numeric) == float("inf") or numeric < 0:
+        raise ValueError(f"{field_name} 不能为负数或非有限数值。")
+    return numeric
+
+
+def validate_optional_price_multiplier(
+    value: float | int | None,
+    field_name: str,
+) -> float | None:
+    """校验可选的价格系数（None 或 0 均规范化为 None，表示免费不计费）。"""
+    numeric = validate_optional_non_negative_price(value, field_name)
+    if numeric is None or numeric == 0.0:
+        return None
+    return numeric
+
+
 def validate_modalities(values: Iterable[str]) -> tuple[str, ...]:
     """校验模型支持的输入模态数组并返回去重后的不可变元组。
 

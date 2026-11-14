@@ -8,15 +8,22 @@ from typing import Any
 from agent_runtime.input_modality import INPUT_MODALITY_TEXT
 from agent_runtime.llm_model_registry.llm_registry_validation import (
     validate_modalities,
+    validate_optional_non_negative_price,
     validate_optional_text,
     validate_positive_int,
     validate_registry_id,
- )
+)
 
 
 LLM_MODEL_SOURCE_BUILTIN = "builtin"
 LLM_MODEL_SOURCE_CUSTOM = "custom"
 SUPPORTED_LLM_MODEL_SOURCES = frozenset({LLM_MODEL_SOURCE_BUILTIN, LLM_MODEL_SOURCE_CUSTOM})
+_PRICE_FIELDS = (
+    "input_price_per_million",
+    "output_price_per_million",
+    "cache_creation_price_per_million",
+    "cache_read_price_per_million",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +61,12 @@ class LlmModelMetadata:
         default_factory=lambda: (INPUT_MODALITY_TEXT,)
     )
 
+    # 模型按百万 Token 计费的官方基准单价（单位：元 / 百万 Tokens；按高峰、<200K、5m 缓存设定，0 表示免费，None 表示未配置）
+    input_price_per_million: float | None = None
+    output_price_per_million: float | None = None
+    cache_creation_price_per_million: float | None = None
+    cache_read_price_per_million: float | None = None
+
     def __post_init__(self) -> None:
         """实体创建时校验模型元数据的核心业务规则。"""
         validate_registry_id(self.model_id, "model_id")
@@ -74,6 +87,16 @@ class LlmModelMetadata:
             "supported_input_modalities",
             validate_modalities(self.supported_input_modalities),
         )
+        for field_name in _PRICE_FIELDS:
+            object.__setattr__(
+                self,
+                field_name,
+                validate_optional_non_negative_price(getattr(self, field_name), f"model.{field_name}"),
+            )
+
+    def has_pricing(self) -> bool:
+        """只要四项官方基准单价中任一项已配置（含 0），即视为模型具备价格定义。"""
+        return any(getattr(self, field_name) is not None for field_name in _PRICE_FIELDS)
 
     def to_dict(self) -> dict[str, Any]:
         """将模型元数据转换为外部接口和迁移脚本可复用的字典结构。"""
@@ -89,6 +112,10 @@ class LlmModelMetadata:
         }
         if self.compression_threshold is not None:
             data["compression_threshold"] = self.compression_threshold
+        for field_name in _PRICE_FIELDS:
+            value = getattr(self, field_name)
+            if value is not None:
+                data[field_name] = value
         return data
 
     @classmethod
@@ -109,4 +136,8 @@ class LlmModelMetadata:
             supported_input_modalities=tuple(
                 str(item) for item in data.get("supported_input_modalities", [INPUT_MODALITY_TEXT])
             ),
+            input_price_per_million=data.get("input_price_per_million"),
+            output_price_per_million=data.get("output_price_per_million"),
+            cache_creation_price_per_million=data.get("cache_creation_price_per_million"),
+            cache_read_price_per_million=data.get("cache_read_price_per_million"),
         )

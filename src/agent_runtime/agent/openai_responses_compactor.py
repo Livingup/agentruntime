@@ -36,6 +36,7 @@ from agent_runtime.conversation_message.message.models import (
 )
 from agent_runtime.conversation_message.message.operations import render_messages
 from agent_runtime.conversation_message.message.conversation_state import recompute_state
+from agent_runtime.llm_client.llm_cost_calculator import calculate_llm_request_cost
 from agent_runtime.llm_client.llm_request_models import LlmPromptRequest
 from agent_runtime.conversation_message.south_gateway.resource_resolver.contracts import (
     ResourceResolver,
@@ -245,6 +246,8 @@ async def execute_openai_responses_compaction(
 
                         if event_publisher is not None and communication_context is not None:
                             try:
+                                raw_usage = data.get("usage") or {}
+                                request_cost = calculate_llm_request_cost(current_model, raw_usage)
                                 await event_publisher.publish(
                                     communication_context,
                                     "llm.response.completed",
@@ -263,7 +266,8 @@ async def execute_openai_responses_compaction(
                                         "duration_ms": duration_ms,
                                         "tool_use_part_count": 0,
                                         "thinking_part_count": 0,
-                                        "token_usage": data.get("usage") or {},
+                                        "token_usage": raw_usage,
+                                        "cost": request_cost,
                                         "context_window_max": current_model.context_window,
                                         "label": "云端上下文压缩完成",
                                         "purpose": "context_compression",

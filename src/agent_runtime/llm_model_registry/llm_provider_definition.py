@@ -9,6 +9,7 @@ from agent_runtime.llm_model_registry.llm_registry_validation import (
     validate_api_format,
     validate_json_string,
     validate_non_negative_int,
+    validate_optional_price_multiplier,
     validate_optional_text,
     validate_registry_id,
     validate_unique_registry_ids,
@@ -157,6 +158,9 @@ class LlmProviderModelBinding:
     # 是否支持 OpenAI Responses 云端上下文压缩（通过 compaction_trigger 流内标记触发）
     support_openai_responses_compact: bool = False
 
+    # 渠道商价格系数（None 或 0 均规范化为 None，表示免费不计费；如 0.5 表示 5 折，1 表示原价）
+    price_multiplier: float | None = None
+
     def __post_init__(self) -> None:
         """实体创建时校验服务商模型接入项业务规则。"""
         validate_registry_id(self.id, "provider_model.id")
@@ -170,6 +174,14 @@ class LlmProviderModelBinding:
         validate_json_string(self.thinking, "thinking")
         validate_json_string(self.custom_request_params, "custom_request_params")
         validate_optional_text(self.api_base_url, "provider_model.api_base_url")
+        object.__setattr__(
+            self,
+            "price_multiplier",
+            validate_optional_price_multiplier(
+                self.price_multiplier,
+                "provider_model.price_multiplier",
+            ),
+        )
         object.__setattr__(
             self,
             "custom_headers",
@@ -198,6 +210,8 @@ class LlmProviderModelBinding:
         if self.api_keys:
             data["api_keys"] = [item.to_dict() for item in self.api_keys]
         data["support_openai_responses_compact"] = bool(self.support_openai_responses_compact)
+        if self.price_multiplier is not None:
+            data["price_multiplier"] = self.price_multiplier
         return data
 
     @classmethod
@@ -219,6 +233,7 @@ class LlmProviderModelBinding:
                 if isinstance(item, dict)
             ),
             support_openai_responses_compact=bool(data.get("support_openai_responses_compact", False)),
+            price_multiplier=data.get("price_multiplier"),
         )
 
 

@@ -686,6 +686,7 @@ def _sdk_owned_binding(binding: LlmProviderModelBinding) -> LlmProviderModelBind
         api_base_url=None,
         custom_headers=dict(binding.custom_headers),
         api_keys=(),
+        price_multiplier=binding.price_multiplier,
     )
 
 

@@ -43,7 +43,11 @@ CREATE TABLE IF NOT EXISTS llm_model_metadata (
     source                              TEXT NOT NULL DEFAULT 'custom',
     supports_tool_calling               INTEGER NOT NULL,
     supports_structured_output          INTEGER NOT NULL,
-    supported_input_modalities_json     TEXT NOT NULL
+    supported_input_modalities_json     TEXT NOT NULL,
+    input_price_per_million             REAL,
+    output_price_per_million            REAL,
+    cache_creation_price_per_million    REAL,
+    cache_read_price_per_million        REAL
 );
 CREATE INDEX IF NOT EXISTS idx_llm_model_metadata_group ON llm_model_metadata(group_name);
 
@@ -78,6 +82,7 @@ CREATE TABLE IF NOT EXISTS llm_provider_model_bindings (
     api_base_url                        TEXT,
     custom_headers_json                 TEXT NOT NULL,
     support_openai_responses_compact    INTEGER NOT NULL DEFAULT 0,
+    price_multiplier                    REAL,
     PRIMARY KEY (provider_id, binding_id),
     UNIQUE (provider_id, position),
     FOREIGN KEY (provider_id) REFERENCES llm_provider_definitions(provider_id) ON DELETE CASCADE
@@ -159,7 +164,9 @@ class SqliteLlmModelRegistryRepository:
                 """
                 SELECT model_id, context_window, max_output_tokens, group_name,
                        compression_threshold, source, supports_tool_calling,
-                       supports_structured_output, supported_input_modalities_json
+                       supports_structured_output, supported_input_modalities_json,
+                       input_price_per_million, output_price_per_million,
+                       cache_creation_price_per_million, cache_read_price_per_million
                 FROM llm_model_metadata
                 ORDER BY model_id ASC
                 """
@@ -173,7 +180,9 @@ class SqliteLlmModelRegistryRepository:
                 """
                 SELECT model_id, context_window, max_output_tokens, group_name,
                        compression_threshold, source, supports_tool_calling,
-                       supports_structured_output, supported_input_modalities_json
+                       supports_structured_output, supported_input_modalities_json,
+                       input_price_per_million, output_price_per_million,
+                       cache_creation_price_per_million, cache_read_price_per_million
                 FROM llm_model_metadata
                 WHERE model_id = ?
                 """,
@@ -189,8 +198,10 @@ class SqliteLlmModelRegistryRepository:
                 INSERT INTO llm_model_metadata (
                     model_id, context_window, max_output_tokens, group_name,
                     compression_threshold, source, supports_tool_calling,
-                    supports_structured_output, supported_input_modalities_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    supports_structured_output, supported_input_modalities_json,
+                    input_price_per_million, output_price_per_million,
+                    cache_creation_price_per_million, cache_read_price_per_million
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(model_id) DO UPDATE SET
                     context_window = excluded.context_window,
                     max_output_tokens = excluded.max_output_tokens,
@@ -199,7 +210,11 @@ class SqliteLlmModelRegistryRepository:
                     source = excluded.source,
                     supports_tool_calling = excluded.supports_tool_calling,
                     supports_structured_output = excluded.supports_structured_output,
-                    supported_input_modalities_json = excluded.supported_input_modalities_json
+                    supported_input_modalities_json = excluded.supported_input_modalities_json,
+                    input_price_per_million = excluded.input_price_per_million,
+                    output_price_per_million = excluded.output_price_per_million,
+                    cache_creation_price_per_million = excluded.cache_creation_price_per_million,
+                    cache_read_price_per_million = excluded.cache_read_price_per_million
                 """,
                 _model_metadata_to_row(metadata),
             )
@@ -290,8 +305,8 @@ class SqliteLlmModelRegistryRepository:
                         INSERT INTO llm_provider_model_bindings (
                             provider_id, binding_id, position, model_id, model_alias, api_format,
                             tool_choice, thinking, custom_request_params, api_base_url, custom_headers_json,
-                            support_openai_responses_compact
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            support_openai_responses_compact, price_multiplier
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             provider.provider_id,
@@ -306,6 +321,7 @@ class SqliteLlmModelRegistryRepository:
                             binding.api_base_url,
                             _json_dumps(binding.custom_headers),
                             _bool_to_int(binding.support_openai_responses_compact),
+                            binding.price_multiplier,
                         ),
                     )
                     conn.executemany(
@@ -498,7 +514,7 @@ class SqliteLlmModelRegistryRepository:
             """
             SELECT provider_id, binding_id, position, model_id, model_alias, api_format,
                    tool_choice, thinking, custom_request_params, api_base_url, custom_headers_json,
-                   support_openai_responses_compact
+                   support_openai_responses_compact, price_multiplier
             FROM llm_provider_model_bindings
             WHERE provider_id = ?
             ORDER BY position ASC
@@ -543,6 +559,7 @@ class SqliteLlmModelRegistryRepository:
             custom_headers=_json_loads_dict(row[10]),
             api_keys=api_keys,
             support_openai_responses_compact=bool(row[11]) if len(row) > 11 and row[11] is not None else False,
+            price_multiplier=float(row[12]) if len(row) > 12 and row[12] is not None else None,
         )
 
     def _row_to_execution_policy(self, row: tuple[Any, ...]) -> LlmExecutionPolicy:
@@ -593,6 +610,10 @@ def _model_metadata_to_row(metadata: LlmModelMetadata) -> tuple[Any, ...]:
         _bool_to_int(metadata.supports_tool_calling),
         _bool_to_int(metadata.supports_structured_output),
         _json_dumps(list(metadata.supported_input_modalities)),
+        metadata.input_price_per_million,
+        metadata.output_price_per_million,
+        metadata.cache_creation_price_per_million,
+        metadata.cache_read_price_per_million,
     )
 
 
@@ -607,6 +628,10 @@ def _row_to_model_metadata(row: tuple[Any, ...]) -> LlmModelMetadata:
         supports_tool_calling=bool(row[6]),
         supports_structured_output=bool(row[7]),
         supported_input_modalities=tuple(str(item) for item in _json_loads_list(row[8])),
+        input_price_per_million=float(row[9]) if len(row) > 9 and row[9] is not None else None,
+        output_price_per_million=float(row[10]) if len(row) > 10 and row[10] is not None else None,
+        cache_creation_price_per_million=float(row[11]) if len(row) > 11 and row[11] is not None else None,
+        cache_read_price_per_million=float(row[12]) if len(row) > 12 and row[12] is not None else None,
     )
 
 
@@ -620,6 +645,17 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             "ALTER TABLE llm_model_metadata "
             "ADD COLUMN source TEXT NOT NULL DEFAULT 'custom'"
         )
+    for price_col in (
+        "input_price_per_million",
+        "output_price_per_million",
+        "cache_creation_price_per_million",
+        "cache_read_price_per_million",
+    ):
+        if price_col not in columns:
+            conn.execute(
+                f"ALTER TABLE llm_model_metadata "
+                f"ADD COLUMN {price_col} REAL"
+            )
 
     binding_cols = {
         str(row[1])
@@ -630,6 +666,22 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             "ALTER TABLE llm_provider_model_bindings "
             "ADD COLUMN support_openai_responses_compact INTEGER NOT NULL DEFAULT 0"
         )
+    if "price_multiplier" not in binding_cols:
+        conn.execute(
+            "ALTER TABLE llm_provider_model_bindings "
+            "ADD COLUMN price_multiplier REAL"
+        )
+    for legacy_price_col in (
+        "input_price_per_million",
+        "output_price_per_million",
+        "cache_creation_price_per_million",
+        "cache_read_price_per_million",
+    ):
+        if legacy_price_col in binding_cols:
+            conn.execute(
+                f"ALTER TABLE llm_provider_model_bindings "
+                f"DROP COLUMN {legacy_price_col}"
+            )
 
     policy_cols = {
         str(row[1])

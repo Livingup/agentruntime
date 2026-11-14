@@ -66,6 +66,10 @@ class LlmModelMetadataBody(BaseModel):
     supported_input_modalities: list[str] = Field(
         default_factory=lambda: [INPUT_MODALITY_TEXT]
     )
+    input_price_per_million: float | None = None
+    output_price_per_million: float | None = None
+    cache_creation_price_per_million: float | None = None
+    cache_read_price_per_million: float | None = None
 
 
 class LlmModelMetadataPatchBody(BaseModel):
@@ -78,6 +82,10 @@ class LlmModelMetadataPatchBody(BaseModel):
     supports_tool_calling: bool | None = None
     supports_structured_output: bool | None = None
     supported_input_modalities: list[str] | None = None
+    input_price_per_million: float | None = None
+    output_price_per_million: float | None = None
+    cache_creation_price_per_million: float | None = None
+    cache_read_price_per_million: float | None = None
 
 
 class LlmModelMetadataResponse(BaseModel):
@@ -92,6 +100,10 @@ class LlmModelMetadataResponse(BaseModel):
     supports_tool_calling: bool = False
     supports_structured_output: bool = False
     supported_input_modalities: list[str] = Field(default_factory=list)
+    input_price_per_million: float | None = None
+    output_price_per_million: float | None = None
+    cache_creation_price_per_million: float | None = None
+    cache_read_price_per_million: float | None = None
 
 
 class LlmApiKeyBody(BaseModel):
@@ -124,6 +136,7 @@ class LlmProviderModelBindingBody(BaseModel):
     custom_headers: dict[str, str] = Field(default_factory=dict)
     api_keys: list[LlmApiKeyBody] = Field(default_factory=list)
     support_openai_responses_compact: bool = False
+    price_multiplier: float | None = None
 
 
 class LlmProviderBody(BaseModel):
@@ -165,6 +178,7 @@ class LlmProviderModelBindingPatchBody(BaseModel):
     custom_headers: dict[str, str] | None = None
     api_keys: list[LlmApiKeyBody] | None = None
     support_openai_responses_compact: bool | None = None
+    price_multiplier: float | None = None
 
 
 class ReorderIdsBody(BaseModel):
@@ -268,6 +282,11 @@ class ResolvedLlmProviderModelResponse(BaseModel):
     supports_structured_output: bool
     supported_input_modalities: list[str] = Field(default_factory=list)
     support_openai_responses_compact: bool = False
+    price_multiplier: float | None = None
+    input_price_per_million: float | None = None
+    output_price_per_million: float | None = None
+    cache_creation_price_per_million: float | None = None
+    cache_read_price_per_million: float | None = None
 
 
 class LlmRegistryMetadataResponse(BaseModel):
@@ -929,6 +948,7 @@ def _managed_codex_binding(binding: LlmProviderModelBinding) -> LlmProviderModel
         api_base_url=None,
         custom_headers=dict(binding.custom_headers),
         api_keys=(),
+        price_multiplier=binding.price_multiplier,
     )
 
 
@@ -998,6 +1018,22 @@ def _patch_model_request(
             tuple(body.supported_input_modalities)
             if "supported_input_modalities" in fields and body.supported_input_modalities is not None
             else current.supported_input_modalities
+        ),
+        input_price_per_million=(
+            body.input_price_per_million
+            if "input_price_per_million" in fields else current.input_price_per_million
+        ),
+        output_price_per_million=(
+            body.output_price_per_million
+            if "output_price_per_million" in fields else current.output_price_per_million
+        ),
+        cache_creation_price_per_million=(
+            body.cache_creation_price_per_million
+            if "cache_creation_price_per_million" in fields else current.cache_creation_price_per_million
+        ),
+        cache_read_price_per_million=(
+            body.cache_read_price_per_million
+            if "cache_read_price_per_million" in fields else current.cache_read_price_per_million
         ),
     )
 
@@ -1081,6 +1117,10 @@ def _patch_provider_binding(
             body.support_openai_responses_compact
             if "support_openai_responses_compact" in fields and body.support_openai_responses_compact is not None
             else current.support_openai_responses_compact
+        ),
+        price_multiplier=(
+            body.price_multiplier
+            if "price_multiplier" in fields else current.price_multiplier
         ),
     )
 
@@ -1260,6 +1300,10 @@ def _body_to_model_request(
         supports_tool_calling=body.supports_tool_calling,
         supports_structured_output=body.supports_structured_output,
         supported_input_modalities=tuple(body.supported_input_modalities),
+        input_price_per_million=body.input_price_per_million,
+        output_price_per_million=body.output_price_per_million,
+        cache_creation_price_per_million=body.cache_creation_price_per_million,
+        cache_read_price_per_million=body.cache_read_price_per_million,
     )
 
 
@@ -1525,4 +1569,5 @@ def _body_to_binding(body: LlmProviderModelBindingBody) -> LlmProviderModelBindi
         custom_headers=dict(body.custom_headers),
         api_keys=tuple(_body_to_api_key(item) for item in body.api_keys),
         support_openai_responses_compact=body.support_openai_responses_compact,
+        price_multiplier=body.price_multiplier,
     )

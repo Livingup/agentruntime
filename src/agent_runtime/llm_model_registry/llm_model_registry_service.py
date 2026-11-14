@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Callable
 
 from agent_runtime.llm_api_protocol import API_FORMAT_CODEX_RESPONSES, get_sdk_platform_for_api_format
@@ -93,6 +94,20 @@ class ResolvedLlmProviderModel:
     # 支持的输入模态。
     supported_input_modalities: tuple[str, ...]
     support_openai_responses_compact: bool = False
+    price_multiplier: float | None = None
+    input_price_per_million: float | None = None
+    output_price_per_million: float | None = None
+    cache_creation_price_per_million: float | None = None
+    cache_read_price_per_million: float | None = None
+
+    def has_pricing(self) -> bool:
+        """只要有效单价中任一项非空，即视为启用了费用计算。"""
+        return (
+            self.input_price_per_million is not None
+            or self.output_price_per_million is not None
+            or self.cache_creation_price_per_million is not None
+            or self.cache_read_price_per_million is not None
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """转换为对 CLI/REST 友好的字典结构。"""
@@ -117,6 +132,11 @@ class ResolvedLlmProviderModel:
             "supports_structured_output": self.supports_structured_output,
             "supported_input_modalities": list(self.supported_input_modalities),
             "support_openai_responses_compact": bool(self.support_openai_responses_compact),
+            "price_multiplier": self.price_multiplier,
+            "input_price_per_million": self.input_price_per_million,
+            "output_price_per_million": self.output_price_per_million,
+            "cache_creation_price_per_million": self.cache_creation_price_per_million,
+            "cache_read_price_per_million": self.cache_read_price_per_million,
         }
 
 
@@ -416,6 +436,10 @@ class LlmModelRegistryService:
             if managed_codex
             else provider.retry
         )
+        effective_multiplier, eff_in, eff_out, eff_cw, eff_cr = _resolve_effective_pricing(
+            metadata,
+            binding,
+        )
         return ResolvedLlmProviderModel(
             provider_id=provider.provider_id,
             binding_id=binding.id,
@@ -437,6 +461,11 @@ class LlmModelRegistryService:
             supports_structured_output=metadata.supports_structured_output,
             supported_input_modalities=metadata.supported_input_modalities,
             support_openai_responses_compact=bool(getattr(binding, "support_openai_responses_compact", False)),
+            price_multiplier=effective_multiplier,
+            input_price_per_million=eff_in,
+            output_price_per_million=eff_out,
+            cache_creation_price_per_million=eff_cw,
+            cache_read_price_per_million=eff_cr,
         )
 
     def _validate_execution_policy_references(self, policy: LlmExecutionPolicy) -> None:
@@ -512,3 +541,32 @@ class LlmModelRegistryService:
                 "LLM 服务商模型接入项正被执行策略组引用，不能删除: "
                 + ", ".join(referenced_by)
             )
+
+
+def _scale_price(base_price: float | None, multiplier: float) -> float | None:
+    if base_price is None:
+        return None
+    return float(Decimal(str(base_price)) * Decimal(str(multiplier)))
+
+
+def _resolve_effective_pricing(
+    metadata: LlmModelMetadata,
+    binding: LlmProviderModelBinding,
+) -> tuple[float | None, float | None, float | None, float | None, float | None]:
+    raw_multiplier = getattr(binding, "price_multiplier", None)
+    multiplier = (
+        float(raw_multiplier)
+        if isinstance(raw_multiplier, (int, float))
+        and not isinstance(raw_multiplier, bool)
+        and raw_multiplier > 0
+        else None
+    )
+    if multiplier is None or not metadata.has_pricing():
+        return (multiplier, None, None, None, None)
+    return (
+        multiplier,
+        _scale_price(metadata.input_price_per_million, multiplier),
+        _scale_price(metadata.output_price_per_million, multiplier),
+        _scale_price(metadata.cache_creation_price_per_million, multiplier),
+        _scale_price(metadata.cache_read_price_per_million, multiplier),
+    )
