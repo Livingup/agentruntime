@@ -136,7 +136,9 @@ def test_local_multimodal_tool_output_renders_to_openai_responses_function_call_
         assert rendered.input[-1]["call_id"] == "call_1"
         assert output_items[0]["type"] == "input_text"
         assert "Image generation prompt: draw a cat" in output_items[0]["text"]
-        assert output_items[1] == {"type": "input_image", "image_url": "https://example.test/image.png"}
+        assert output_items[1] == {"type": "input_text", "text": '<multimodal_file type="image" url="https://example.test/image.png">'}
+        assert output_items[2] == {"type": "input_image", "image_url": "https://example.test/image.png"}
+        assert output_items[3] == {"type": "input_text", "text": "</multimodal_file>"}
 
     asyncio.run(run_case())
 

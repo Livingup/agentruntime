@@ -66,4 +66,6 @@ async def test_paired_tool_image_remains_native_responses_output():
     assert last_item['call_id'] == 'call'
     assert last_item['output'][0]['type'] == 'input_text'
     assert 'prompt' in last_item['output'][0]['text']
-    assert last_item['output'][1] == {'type': 'input_image', 'image_url': 'https://example.test/image.png'}
+    assert last_item['output'][1] == {'type': 'input_text', 'text': '<multimodal_file type="image" url="https://example.test/image.png">'}
+    assert last_item['output'][2] == {'type': 'input_image', 'image_url': 'https://example.test/image.png'}
+    assert last_item['output'][3] == {'type': 'input_text', 'text': '</multimodal_file>'}

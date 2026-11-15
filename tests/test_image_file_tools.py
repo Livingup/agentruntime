@@ -122,17 +122,27 @@ class ImageFileToolsTests(unittest.TestCase):
             async def resolve(resource_id):
                 return ResolvedResource(resource_id, 'image/png', 'image',
                     'https://example.test/assets/remote.png' if resource_id=='remote' else None,
-                    expected_b64 if resource_id=='local' else None, None)
+                    expected_b64 if resource_id=='local' else None,
+                    resolved_local_path if resource_id=='local' else None)
             resolver = SimpleNamespace(resolve_resource=resolve)
             openai_items = asyncio.run(tool_result_output_to_openai_responses_output(parts, resolver))
             self.assertEqual(openai_items, [
+                {'type':'input_text','text':'<multimodal_file type="image" url="https://example.test/assets/remote.png">'},
                 {'type':'input_image','image_url':'https://example.test/assets/remote.png'},
+                {'type':'input_text','text':'</multimodal_file>'},
+                {'type':'input_text','text':f'<multimodal_file type="image" path="{resolved_local_path}">'},
                 {'type':'input_image','image_url':f'data:image/png;base64,{expected_b64}'},
+                {'type':'input_text','text':'</multimodal_file>'},
             ])
             claude = asyncio.run(tool_result_output_to_claude_content(parts, resolver))
-            self.assertEqual([block['source']['type'] for block in claude], ['url','base64'])
+            self.assertEqual([block['type'] for block in claude], ['text','image','text','text','image','text'])
+            self.assertEqual([block['source']['type'] for block in claude if block['type'] == 'image'], ['url','base64'])
             text, media = asyncio.run(tool_result_output_to_gemini_response_parts(parts, resolver))
-            self.assertEqual(text, '')
+            self.assertEqual(
+                text,
+                '<multimodal_file type="image" url="https://example.test/assets/remote.png">\n</multimodal_file>\n'
+                f'<multimodal_file type="image" path="{resolved_local_path}">\n</multimodal_file>',
+            )
             self.assertIn('fileData', media[0]); self.assertIn('inlineData', media[1])
             fallback = asyncio.run(tool_result_output_to_text(parts, resolver))
             self.assertIn('resource_id=remote', fallback); self.assertIn('resource_id=local', fallback)

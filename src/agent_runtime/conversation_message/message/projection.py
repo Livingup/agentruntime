@@ -10,6 +10,7 @@ from .models import (
     LocalAgentMessage, RemoteAgentMessage, SystemMessage, TextPart, ThinkingPart,
     ToolMessage, ToolUsePart, UserMessage,
  )
+from .multimodal_url_markers import multimodal_file_close_marker, multimodal_file_open_marker
 from .tool_pairing import ToolIdMapper, ToolPairIndex
 from ..south_gateway.resource_resolver.contracts import resolve_resource_access
 
@@ -79,6 +80,40 @@ def native_input_modalities(conversation, target: str) -> set[str]:
     return required
 
 
+async def _native_media_block(part, resource, target: str, resolver) -> dict | None:
+    """Build the provider-native payload block for a media part, or None when text fallback is needed."""
+    url, data, mime = resource.object_storage_url, resource.base64_content, resource.mime_type
+    if not url and not data:
+        raise ValueError(f"Resource has neither URL nor content: {part.resource_id}")
+    if target in RESPONSES:
+        if part.kind == "image":
+            return {"type": "input_image", "image_url": url or f"data:{mime};base64,{data}"}
+        return {"type": "input_file", **({"file_url": url} if url else {"file_data": f"data:{mime};base64,{data}"})}
+    if target == "anthropic_messages":
+        source = {"type": "url", "url": url} if url else {"type": "base64", "media_type": mime, "data": data}
+        return {"type": "image" if part.kind == "image" else "document", "source": source}
+    if target == "gemini_generate_content":
+        return {"fileData": {"mimeType": mime, "fileUri": url}} if url else {"inlineData": {"mimeType": mime, "data": data}}
+    if part.kind == "image":
+        return {"type": "image_url", "image_url": {"url": url or f"data:{mime};base64,{data}"}}
+    if part.kind == "pdf":
+        if target == "zhipu_chat_completions":
+            return {"type": "file_url", "file_url": {"url": url or f"data:{mime};base64,{data}"}}
+        file_ref = (
+            {"file_id": url}
+            if url and url.startswith("file-")
+            else {"file_data": f"data:{mime};base64,{data or await resolver.get_base64(part.resource_id)}"}
+        )
+        return {"type": "file", "file": file_ref}
+    if part.kind == "audio":
+        data = data or await resolver.get_base64(part.resource_id)
+        fmt = "mp3" if mime in {"audio/mpeg", "audio/mp3"} else "wav" if mime in {"audio/wav", "audio/x-wav"} else None
+        if fmt is None:
+            return None
+        return {"type": "input_audio", "input_audio": {"data": data, "format": fmt}}
+    return None
+
+
 async def render_media(parts, target: str, resolver, options: dict, *, assistant=False) -> list[dict]:
     blocks = []
     modalities = set(options.get("supported_input_modalities", ("text", "image", "pdf")))
@@ -97,33 +132,18 @@ async def render_media(parts, target: str, resolver, options: dict, *, assistant
             blocks.append(_text(target, await media_reference(part, resolver), assistant=assistant))
             continue
         resource = await resolve_resource_access(resolver, part.resource_id)
-        url, data, mime = resource.object_storage_url, resource.base64_content, resource.mime_type
-        if not url and not data:
-            raise ValueError(f"Resource has neither URL nor content: {part.resource_id}")
-        if target in RESPONSES:
-            if part.kind == "image":
-                blocks.append({"type": "input_image", "image_url": url or f"data:{mime};base64,{data}"})
-            else:
-                blocks.append({"type": "input_file", **({"file_url": url} if url else {"file_data": f"data:{mime};base64,{data}"})})
-        elif target == "anthropic_messages":
-            source = {"type": "url", "url": url} if url else {"type": "base64", "media_type": mime, "data": data}
-            blocks.append({"type": "image" if part.kind == "image" else "document", "source": source})
-        elif target == "gemini_generate_content":
-            blocks.append({"fileData": {"mimeType": mime, "fileUri": url}} if url else {"inlineData": {"mimeType": mime, "data": data}})
-        elif part.kind == "image":
-            blocks.append({"type": "image_url", "image_url": {"url": url or f"data:{mime};base64,{data}"}})
-        elif part.kind == "pdf":
-            if target == "zhipu_chat_completions":
-                blocks.append({"type": "file_url", "file_url": {"url": url or f"data:{mime};base64,{data}"}})
-            else:
-                blocks.append({"type": "file", "file": ({"file_id": url} if url and url.startswith("file-") else {"file_data": f"data:{mime};base64,{data or await resolver.get_base64(part.resource_id)}"})})
-        elif part.kind == "audio":
-            data = data or await resolver.get_base64(part.resource_id)
-            fmt = "mp3" if mime in {"audio/mpeg", "audio/mp3"} else "wav" if mime in {"audio/wav", "audio/x-wav"} else None
-            if fmt is None:
-                blocks.append(_text(target, await media_reference(part, resolver)))
-            else:
-                blocks.append({"type": "input_audio", "input_audio": {"data": data, "format": fmt}})
+        native_block = await _native_media_block(part, resource, target, resolver)
+        if native_block is None:
+            blocks.append(_text(target, await media_reference(part, resolver), assistant=assistant))
+            continue
+        raw_url = resource.object_storage_url.strip() if isinstance(resource.object_storage_url, str) else ""
+        raw_path = resource.local_storage_path.strip() if isinstance(resource.local_storage_path, str) else ""
+        marker = multimodal_file_open_marker(part.kind, raw_url or None, path=raw_path or None)
+        if marker is not None:
+            blocks.append(_text(target, marker, assistant=assistant))
+        blocks.append(native_block)
+        if marker is not None:
+            blocks.append(_text(target, multimodal_file_close_marker(), assistant=assistant))
     return blocks
 
 

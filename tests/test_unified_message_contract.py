@@ -299,3 +299,50 @@ def test_tool_pair_validation_rejects_orphan_and_missing_results():
     for messages in ([owner], [result], [owner, result, replace(result, message_id="duplicate")], [owner, UserMessage(content=(TextPart("interrupt"),))]):
         with pytest.raises(ValueError):
             ToolPairIndex(messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", PROVIDERS)
+async def test_multimodal_file_markers_wrap_native_media_across_all_providers(target):
+    class MarkerResolver:
+        async def resolve_resource(self, resource_id):
+            if resource_id == "img-url":
+                return ResolvedResource(
+                    resource_id, "image/png", "image",
+                    "https://files.test/priority.png", None, "/tmp/ignored-when-url-present.png",
+                )
+            if resource_id == "img-local":
+                return ResolvedResource(
+                    resource_id, "image/png", "image",
+                    None, "YQ==", "/tmp/local-fallback.png",
+                )
+            raise KeyError(resource_id)
+
+        async def get_base64(self, resource_id):
+            return "YQ=="
+
+    conv = Conversation(
+        id=f"markers-{target}",
+        general_system_prompt_template_id="general",
+        messages=[
+            UserMessage(content=(TextPart("inspect"), ImagePart("img-url"), ImagePart("img-local"))),
+        ],
+    )
+    rendered = await render_messages(
+        conv,
+        target,
+        MarkerResolver(),
+        options={"supported_input_modalities": ("text", "image", "pdf")},
+    )
+    payload = rendered.input if hasattr(rendered, "input") else getattr(rendered, "messages", getattr(rendered, "contents", []))
+    text = json.dumps(payload, ensure_ascii=False)
+    assert '<multimodal_file type=\\"image\\" url=\\"https://files.test/priority.png\\">' in text
+    assert "ignored-when-url-present.png" not in text
+    assert '<multimodal_file type=\\"image\\" path=\\"/tmp/local-fallback.png\\">' in text
+    assert text.count("</multimodal_file>") == 2
+
+    downgraded = await project_messages(
+        conv, target, MarkerResolver(), options={"supported_input_modalities": ("text",)}
+    )
+    downgraded_text = json.dumps(downgraded, ensure_ascii=False)
+    assert "<multimodal_file" not in downgraded_text

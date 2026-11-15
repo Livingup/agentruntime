@@ -145,7 +145,9 @@ class ImageGenerationToolResultTests(unittest.TestCase):
             openai_items,
             [
                 {"type": "input_text", "text": "Image generation prompt: Create an enterprise SaaS dashboard"},
+                {"type": "input_text", "text": '<multimodal_file type="image" url="https://example.test/image.png">'},
                 {"type": "input_image", "image_url": "https://example.test/image.png"},
+                {"type": "input_text", "text": "</multimodal_file>"},
             ],
         )
 
@@ -154,17 +156,67 @@ class ImageGenerationToolResultTests(unittest.TestCase):
             claude_blocks,
             [
                 {"type": "text", "text": "Image generation prompt: Create an enterprise SaaS dashboard"},
+                {"type": "text", "text": '<multimodal_file type="image" url="https://example.test/image.png">'},
                 {"type": "image", "source": {"type": "url", "url": "https://example.test/image.png"}},
+                {"type": "text", "text": "</multimodal_file>"},
             ],
         )
 
         gemini_text, gemini_parts = asyncio.run(tool_result_output_to_gemini_response_parts(tool_output, resolver))
         self.assertEqual(
             gemini_text,
-            "Image generation prompt: Create an enterprise SaaS dashboard",
+            'Image generation prompt: Create an enterprise SaaS dashboard\n<multimodal_file type="image" url="https://example.test/image.png">\n</multimodal_file>',
         )
         self.assertEqual(
             gemini_parts,
             [{"fileData": {"mimeType": "image/png", "fileUri": "https://example.test/image.png"}}],
+        )
+
+    def test_tool_result_media_falls_back_to_local_path_marker_and_prefers_url(self) -> None:
+        resolver = _StubResourceResolver(
+            {
+                "resource-local-only": ResolvedResource(
+                    resource_id="resource-local-only",
+                    mime_type="image/png",
+                    resource_category="image",
+                    object_storage_url=None,
+                    base64_content="YQ==",
+                    local_storage_path="D:/tmp/local-only.png",
+                ),
+                "resource-no-location": ResolvedResource(
+                    resource_id="resource-no-location",
+                    mime_type="image/png",
+                    resource_category="image",
+                    object_storage_url=None,
+                    base64_content="YQ==",
+                    local_storage_path=None,
+                ),
+            }
+        )
+
+        local_items = asyncio.run(
+            tool_result_output_to_openai_responses_output(
+                [{"kind": "image", "resource_id": "resource-local-only"}],
+                resolver,
+            )
+        )
+        self.assertEqual(
+            local_items,
+            [
+                {"type": "input_text", "text": '<multimodal_file type="image" path="D:/tmp/local-only.png">'},
+                {"type": "input_image", "image_url": "data:image/png;base64,YQ=="},
+                {"type": "input_text", "text": "</multimodal_file>"},
+            ],
+        )
+
+        no_location_items = asyncio.run(
+            tool_result_output_to_openai_responses_output(
+                [{"kind": "image", "resource_id": "resource-no-location"}],
+                resolver,
+            )
+        )
+        self.assertEqual(
+            no_location_items,
+            [{"type": "input_image", "image_url": "data:image/png;base64,YQ=="}],
         )
 
