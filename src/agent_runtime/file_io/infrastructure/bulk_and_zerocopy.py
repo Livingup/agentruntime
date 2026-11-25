@@ -331,6 +331,8 @@ class BulkScanner:
         status = "ok"
         err_code: str | None = None
         pending_dirs: list[tuple[Path, int]] | None = None
+        fold_prune = os.name == "nt" and bool(prune_dir_names)
+        prune_folded = frozenset(name.casefold() for name in prune_dir_names) if fold_prune else prune_dir_names
         try:
             while True:
                 def _scan_step(
@@ -380,7 +382,12 @@ class BulkScanner:
                             )
                             if predicate is None or predicate(info):
                                 batch.append(info)
-                            if (is_dir and not is_sym and entry.name not in prune_dir_names
+                            pruned = (
+                                entry.name.casefold() in prune_folded
+                                if fold_prune
+                                else entry.name in prune_dir_names
+                            )
+                            if (is_dir and not is_sym and not pruned
                                     and (max_depth is None or depth < max_depth)):
                                 sub_dirs.append((entry_path, depth + 1))
                         # Preserve lexicographical DFS order.

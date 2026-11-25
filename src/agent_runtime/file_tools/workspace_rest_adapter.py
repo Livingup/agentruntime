@@ -517,9 +517,18 @@ _GIT_SCAN_EXCLUDED_NAMES = {
     name.casefold()
     for name in _EXCLUDED_NAMES
     | {
+        ".gradle",
+        ".hg",
         ".next",
+        ".nox",
+        ".nuxt",
+        ".parcel-cache",
+        ".svelte-kit",
+        ".svn",
+        ".tox",
         ".turbo",
         ".vite",
+        "build-resources",
         "coverage",
         "out",
         "release",
@@ -873,6 +882,36 @@ def _repository_sort_key(workspace_root: Path, repository_path: Path) -> tuple[i
     return depth, _normalise_relative_path_for_sort(relative_path)
 
 
+def _parse_git_status_porcelain_v2(output: str) -> tuple[str | None, str | None, bool]:
+    """Parse `git status --porcelain=v2 --branch` for branch head, oid, and dirty state."""
+    branch_head: str | None = None
+    branch_oid: str | None = None
+    dirty = False
+    for raw_line in output.splitlines():
+        if raw_line.startswith("# branch.head "):
+            head_value = raw_line[len("# branch.head ") :].strip()
+            if head_value:
+                branch_head = head_value
+        elif raw_line.startswith("# branch.oid "):
+            oid_value = raw_line[len("# branch.oid ") :].strip()
+            if oid_value:
+                branch_oid = oid_value
+        elif raw_line and not raw_line.startswith("# "):
+            dirty = True
+    return branch_head, branch_oid, dirty
+
+
+def _read_git_branch_fallback(repository_root: Path) -> tuple[str | None, str, str | None]:
+    branch_ok, branch_output = _run_git(repository_root, "branch", "--show-current")
+    branch = branch_output if branch_ok and branch_output else None
+    if branch:
+        return branch, branch, None
+    commit_ok, commit_output = _run_git(repository_root, "rev-parse", "--short", "HEAD")
+    if commit_ok and commit_output:
+        return None, f"HEAD@{commit_output}", "detached_head"
+    return None, "HEAD", "branch_unavailable"
+
+
 def _read_git_repository_status(workspace_root: Path, repository_root: Path) -> WorkspaceGitRepositoryStatusResponse:
     relative_path = _relative_path_for_workspace(workspace_root, repository_root)
     top_level_ok, top_level = _run_git(repository_root, "rev-parse", "--show-toplevel")
@@ -893,23 +932,36 @@ def _read_git_repository_status(workspace_root: Path, repository_root: Path) -> 
             reason="not_git_repository_root",
         )
 
-    branch_ok, branch_output = _run_git(repository_root, "branch", "--show-current")
-    branch = branch_output if branch_ok and branch_output else None
-    display_ref = branch
-    reason = None
-    if not display_ref:
-        commit_ok, commit_output = _run_git(repository_root, "rev-parse", "--short", "HEAD")
-        if commit_ok and commit_output:
-            display_ref = f"HEAD@{commit_output}"
-            reason = "detached_head"
-        else:
-            display_ref = "HEAD"
-            reason = "branch_unavailable"
+    status_ok, status_output = _run_git(
+        repository_root,
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+    )
+    branch: str | None = None
+    display_ref = "HEAD"
+    reason: str | None = None
+    dirty = False
 
-    dirty_ok, dirty_output = _run_git(repository_root, "--no-optional-locks", "status", "--porcelain")
-    dirty = bool(dirty_output) if dirty_ok else False
-    if not dirty_ok and reason is None:
-        reason = "dirty_status_unavailable"
+    if status_ok:
+        branch_head, branch_oid, dirty = _parse_git_status_porcelain_v2(status_output)
+        if branch_head == "(detached)":
+            if branch_oid and branch_oid != "(initial)":
+                display_ref = f"HEAD@{branch_oid[:7]}"
+                reason = "detached_head"
+            else:
+                branch, display_ref, reason = _read_git_branch_fallback(repository_root)
+        elif branch_head:
+            branch = branch_head
+            display_ref = branch_head
+        else:
+            branch, display_ref, reason = _read_git_branch_fallback(repository_root)
+    else:
+        branch, display_ref, reason = _read_git_branch_fallback(repository_root)
+        if reason is None:
+            reason = "dirty_status_unavailable"
+
     display_text = f"{display_ref}{'*' if dirty else ''}"
 
     return _git_repository_status_response(

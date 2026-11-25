@@ -235,9 +235,35 @@ class PromptVariableContext:
 
 
 GIT_SCAN_PRUNE_DIRS = frozenset({
-    ".git", ".hg", ".svn", "__pycache__", ".mypy_cache", ".pytest_cache",
-    ".ruff_cache", "node_modules", ".venv", "venv",
+    ".git",
+    ".hg",
+    ".svn",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".vite",
+    ".svelte-kit",
+    ".parcel-cache",
+    ".gradle",
+    ".tox",
+    ".nox",
+    "build",
+    "build-resources",
+    "coverage",
+    "dist",
+    "htmlcov",
+    "node_modules",
+    "out",
+    "release",
+    "target",
+    ".venv",
+    "venv",
 })
+_GIT_SCAN_PRUNE_DIRS_FOLDED = frozenset(name.casefold() for name in GIT_SCAN_PRUNE_DIRS)
 
 
 def discover_git_roots_under(root: Path) -> list[str]:
@@ -249,7 +275,7 @@ def discover_git_roots_under(root: Path) -> list[str]:
         current_path = Path(current_root)
         if ".git" in dir_names:
             discovered.append(str(current_path))
-        dir_names[:] = [name for name in dir_names if name not in GIT_SCAN_PRUNE_DIRS]
+        dir_names[:] = [name for name in dir_names if name.casefold() not in _GIT_SCAN_PRUNE_DIRS_FOLDED]
     return sorted(discovered)
 
 

@@ -169,3 +169,124 @@ def test_in_flight_bound_keeps_existing_and_warm_cache_available(tmp_path, monke
     expected = adapter.WorkspaceGitStatusResponse(workspace_path=str(warm))
     adapter._git_status_response_cache[adapter._normalise_path_for_compare(warm)] = (time.monotonic(), expected)
     assert adapter._read_workspace_git_status(warm) is expected
+
+
+def test_git_discovery_prunes_build_output_directories_case_insensitively(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "app" / ".git").mkdir(parents=True)
+    for ignored_name in ("Build-Resources", "Release", "build", "dist", "node_modules"):
+        (tmp_path / ignored_name / "nested" / ".git").mkdir(parents=True)
+
+    discovered, truncated = adapter._discover_git_repositories(tmp_path)
+
+    assert truncated is False
+    assert set(discovered) == {tmp_path, tmp_path / "app"}
+
+
+@pytest.mark.asyncio
+async def test_prompt_git_scan_prunes_build_outputs_across_sync_and_file_io(tmp_path: Path) -> None:
+    import os
+    from agent_runtime.agent.agent_execution_engine import _is_git_directory
+    from agent_runtime.file_io.file_io_factory import FileIoFactory
+    from agent_runtime.prompt_template.prompt_variables import GIT_SCAN_PRUNE_DIRS, discover_git_roots_under
+
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    for ignored_name in ("build-resources", "release", "build", "dist"):
+        (tmp_path / ignored_name / "sub" / ".git").mkdir(parents=True)
+    if os.name == "nt":
+        (tmp_path / "Build-Resources" / "win" / ".git").mkdir(parents=True)
+
+    assert discover_git_roots_under(tmp_path) == [str(tmp_path / "repo")]
+
+    async with FileIoFactory.create() as files:
+        found: list[str] = []
+        async for batch in files.iter_dir(tmp_path, predicate=_is_git_directory, prune_dir_names=GIT_SCAN_PRUNE_DIRS):
+            found.extend(str(Path(entry.path).parent) for entry in batch)
+    assert found == [str(tmp_path / "repo")]
+
+
+def test_read_git_repository_status_uses_two_calls_for_unborn_committed_and_detached(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def _git(repo: Path, *args: str) -> str:
+        completed = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=True, text=True)
+        return completed.stdout.strip()
+
+    def _tracked_calls(repo: Path):
+        recorded: list[tuple[str, ...]] = []
+        real_run_git = adapter._run_git
+
+        def spy(root: Path, *args: str):
+            recorded.append(args)
+            return real_run_git(root, *args)
+
+        monkeypatch.setattr(adapter, "_run_git", spy)
+        result = adapter._read_git_repository_status(tmp_path, repo)
+        monkeypatch.setattr(adapter, "_run_git", real_run_git)
+        assert len(recorded) == 2
+        assert recorded[0] == ("rev-parse", "--show-toplevel")
+        assert recorded[1] == ("--no-optional-locks", "status", "--porcelain=v2", "--branch")
+        return result
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+
+    unborn_clean = _tracked_calls(repo)
+    assert unborn_clean.branch is not None
+    assert unborn_clean.dirty is False
+    assert unborn_clean.display_text == unborn_clean.branch
+    assert unborn_clean.reason is None
+
+    (repo / "untracked.txt").write_text("hello", encoding="utf-8")
+    unborn_dirty = _tracked_calls(repo)
+    assert unborn_dirty.dirty is True
+    assert unborn_dirty.display_text == f"{unborn_dirty.branch}*"
+
+    _git(repo, "add", "untracked.txt")
+    _git(repo, "commit", "-m", "initial")
+    committed_clean = _tracked_calls(repo)
+    assert committed_clean.branch == unborn_clean.branch
+    assert committed_clean.dirty is False
+    assert committed_clean.display_text == committed_clean.branch
+
+    (repo / "untracked.txt").write_text("changed", encoding="utf-8")
+    committed_dirty = _tracked_calls(repo)
+    assert committed_dirty.dirty is True
+    assert committed_dirty.display_text == f"{committed_dirty.branch}*"
+
+    _git(repo, "checkout", "--quiet", "--detach", "HEAD")
+    head_sha = _git(repo, "rev-parse", "--short", "HEAD")
+    detached_dirty = _tracked_calls(repo)
+    assert detached_dirty.branch is None
+    assert detached_dirty.dirty is True
+    assert detached_dirty.reason == "detached_head"
+    assert detached_dirty.display_text.startswith(f"HEAD@{head_sha[:7]}")
+    assert detached_dirty.display_text.endswith("*")
+
+
+def test_read_git_repository_status_fallbacks_when_porcelain_v2_fails(tmp_path: Path, monkeypatch) -> None:
+    responses = iter([
+        (True, str(tmp_path)),
+        (False, ""),
+        (True, "main"),
+    ])
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run_git(root: Path, *args: str):
+        calls.append(args)
+        return next(responses)
+
+    monkeypatch.setattr(adapter, "_run_git", fake_run_git)
+    result = adapter._read_git_repository_status(tmp_path, tmp_path)
+
+    assert result.branch == "main"
+    assert result.dirty is False
+    assert result.display_text == "main"
+    assert result.reason == "dirty_status_unavailable"
+    assert calls == [
+        ("rev-parse", "--show-toplevel"),
+        ("--no-optional-locks", "status", "--porcelain=v2", "--branch"),
+        ("branch", "--show-current"),
+    ]
