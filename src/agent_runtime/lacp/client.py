@@ -117,8 +117,23 @@ class LacpClient:
             reconnect_attempt=self._reconnect_attempt,
         )
 
+    async def _aconfig(self) -> LacpConfig:
+        return await monitored_to_thread(
+            self._config_accessor,
+            operation="lacp.client.read_config",
+            caller="LacpClient._aconfig",
+            pool=BlockingPool.DB_CORE,
+        )
+
+    async def _ensure_registry_loaded(self) -> None:
+        aensure = getattr(self._registration_registry, "aensure_loaded", None)
+        if callable(aensure):
+            await aensure()
+
     async def start(self) -> None:
-        if not self.enabled:
+        await self._ensure_registry_loaded()
+        config = await self._aconfig()
+        if not config.enabled:
             return
         if self._task is not None and not self._task.done():
             return
@@ -162,7 +177,11 @@ class LacpClient:
         self._notify_status_changed()
 
     async def register_instance(self, registration: LacpInstanceRegistration) -> LacpInstanceRegistration:
-        self._validate_registration_config()
+        config = await self._aconfig()
+        config_error = self._connection_config_error(config)
+        if config_error is not None:
+            raise ValueError(config_error)
+        await self._ensure_registry_loaded()
         current = self._registration_registry.get_registration(registration.instance_id)
         if (
             registration.instance_id in self._session_registration_ids
@@ -182,6 +201,7 @@ class LacpClient:
         return updated
 
     async def unregister_instance(self, instance_id: str) -> None:
+        await self._ensure_registry_loaded()
         self._session_registration_ids.discard(instance_id)
         current = self._registration_registry.get_registration(instance_id)
         if current is None or not current.enabled:
@@ -220,7 +240,7 @@ class LacpClient:
             diagnostic_context={"phase": "client_run_loop.started", "task_id": run_task_id},
         )
         while self._running:
-            config = self._config_accessor()
+            config = await self._aconfig()
             if not config.enabled:
                 registry.mark_progress(
                     run_task_or_id,
@@ -617,7 +637,7 @@ class LacpClient:
         self._pending_requests[request_id] = future
         try:
             await self._send_json(frame)
-            timeout = self._config_accessor().request_timeout_seconds
+            timeout = (await self._aconfig()).request_timeout_seconds
             self._mark_client_run_loop_progress(
                 {
                     "phase": "pending_request.waiting",

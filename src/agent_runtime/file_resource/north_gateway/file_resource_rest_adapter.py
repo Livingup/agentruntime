@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import base64
+from collections.abc import Callable
 from dataclasses import asdict
+import errno
 import json
 import logging
 import mimetypes
@@ -13,6 +14,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from agent_runtime.config import ConfigRegistry
+from agent_runtime.file_io import CallContext, FileIoError
 from agent_runtime.file_resource.models import ImageResourceMetadata, PdfResourceMetadata
 from agent_runtime.file_resource.north_gateway.resource_create_contracts import Base64CreateRequest, RemoteUrlCreateRequest
 from agent_runtime.file_resource.settings_repository import (
@@ -24,7 +26,12 @@ from agent_runtime.file_resource.shared_service import get_file_resource_service
 from agent_runtime.file_resource.south_gateway.object_storage.runtime_configured import (
     ObjectStorageConfigurationError,
 )
-from agent_runtime.file_resource.upload_task_service import FileResourceUploadTaskEvent, TERMINAL_UPLOAD_STATUSES
+from agent_runtime.file_resource.service import FileResourceService
+from agent_runtime.file_resource.upload_task_service import (
+    FileResourceUploadTaskEvent, FileResourceUploadTaskService, TERMINAL_UPLOAD_STATUSES,
+    UploadCapacityError, UploadServiceClosedError,
+ )
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 
 logger = logging.getLogger(__name__)
 
@@ -109,23 +116,40 @@ class ObjectStorageSettingsUpdateBody(BaseModel):
     connect_timeout_seconds: int = DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS
 
 
-def create_file_resource_router() -> APIRouter:
+def create_file_resource_router(
+    *, service_getter: Callable[[], FileResourceService] | None = None,
+    upload_task_service: FileResourceUploadTaskService | None = None,
+    sqlite_engine: Any | None = None,
+    file_io_service: Any | None = None,
+) -> APIRouter:
     router = APIRouter()
 
+    async def resources_service() -> FileResourceService:
+        if service_getter is not None:
+            return service_getter()
+        return await monitored_to_thread(get_file_resource_service, caller='file_resource_rest',
+                                         operation='resolve_service', pool=BlockingPool.DB_CORE)
+
+    async def jobs_service() -> FileResourceUploadTaskService:
+        if upload_task_service is not None:
+            return upload_task_service
+        return await monitored_to_thread(get_file_resource_upload_task_service, caller='file_resource_rest',
+                                         operation='resolve_jobs', pool=BlockingPool.DB_CORE)
+
     @router.post("", response_model=CreateFileResourcesResponse)
-    def create_resources(body: CreateFileResourcesBody) -> CreateFileResourcesResponse:
+    async def create_resources(body: CreateFileResourcesBody) -> CreateFileResourcesResponse:
         if not body.resources:
             raise HTTPException(status_code=400, detail="resources 不能为空。")
         try:
-            service = get_file_resource_service()
-            created = service.create_resources_from_base64_contents([
+            service = await resources_service()
+            created = await service.acreate_resources_from_base64_contents([
                 Base64CreateRequest(
                     resource_base64_content=item.base64_content,
                     resource_mime_type=item.mime_type,
                 )
                 for item in body.resources
             ])
-            resolved = service.get_resources([item.resource_id for item in created])
+            resolved = await service.aget_resource_metadata_batch([item.resource_id for item in created])
         except ValueError as exc:
             logger.warning(
                 "创建统一文件资源失败: count=%s mime_types=%s reason=%s",
@@ -158,12 +182,12 @@ def create_file_resource_router() -> APIRouter:
         return CreateFileResourcesResponse(resources=responses)
 
     @router.post("/from-urls", response_model=CreateFileResourcesResponse)
-    def create_resources_from_urls(body: CreateFileResourcesFromUrlsBody) -> CreateFileResourcesResponse:
+    async def create_resources_from_urls(body: CreateFileResourcesFromUrlsBody) -> CreateFileResourcesResponse:
         if not body.resources:
             raise HTTPException(status_code=400, detail="resources 不能为空。")
         try:
-            service = get_file_resource_service()
-            created = service.create_resources_from_remote_urls([
+            service = await resources_service()
+            created = await service.acreate_resources_from_remote_urls([
                 RemoteUrlCreateRequest(
                     resource_url=item.url,
                     resource_mime_type=item.mime_type,
@@ -171,7 +195,7 @@ def create_file_resource_router() -> APIRouter:
                 )
                 for item in body.resources
             ])
-            resolved = service.get_resources([item.resource_id for item in created])
+            resolved = await service.aget_resource_metadata_batch([item.resource_id for item in created])
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         responses: list[FileResourceResponse] = []
@@ -182,33 +206,32 @@ def create_file_resource_router() -> APIRouter:
         return CreateFileResourcesResponse(resources=responses)
 
     @router.post("/upload-tasks", response_model=FileResourceUploadTaskResponse)
-    def create_upload_task(body: CreateFileResourcesBody) -> FileResourceUploadTaskResponse:
+    async def create_upload_task(body: CreateFileResourcesBody) -> FileResourceUploadTaskResponse:
         if not body.resources:
             raise HTTPException(status_code=400, detail="resources 不能为空。")
-        task_service = get_file_resource_upload_task_service()
-        task = task_service.create_task(
-            resources=[
-                Base64CreateRequest(
-                    resource_base64_content=item.base64_content,
-                    resource_mime_type=item.mime_type,
-                )
-                for item in body.resources
-            ],
-            names=[item.name for item in body.resources],
-        )
+        task_service = await jobs_service()
+        try:
+            task = task_service.create_task(
+                resources=[Base64CreateRequest(item.base64_content, item.mime_type) for item in body.resources],
+                names=[item.name for item in body.resources],
+            )
+        except UploadCapacityError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except UploadServiceClosedError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return _upload_task_response(task_service.snapshot(task))
 
     @router.get("/upload-tasks/{task_id}", response_model=FileResourceUploadTaskResponse)
-    def get_upload_task(task_id: str) -> FileResourceUploadTaskResponse:
-        task_service = get_file_resource_upload_task_service()
+    async def get_upload_task(task_id: str) -> FileResourceUploadTaskResponse:
+        task_service = await jobs_service()
         task = task_service.get_task(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail=f"上传任务不存在: {task_id}")
         return _upload_task_response(task_service.snapshot(task))
 
     @router.post("/upload-tasks/{task_id}/cancel", response_model=FileResourceUploadTaskResponse)
-    def cancel_upload_task(task_id: str) -> FileResourceUploadTaskResponse:
-        task_service = get_file_resource_upload_task_service()
+    async def cancel_upload_task(task_id: str) -> FileResourceUploadTaskResponse:
+        task_service = await jobs_service()
         task = task_service.cancel_task(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail=f"上传任务不存在: {task_id}")
@@ -220,7 +243,7 @@ def create_file_resource_router() -> APIRouter:
         request: Request,
         after_seq: int = Query(default=0, ge=0),
     ) -> StreamingResponse:
-        task_service = get_file_resource_upload_task_service()
+        task_service = await jobs_service()
         task = task_service.get_task(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail=f"上传任务不存在: {task_id}")
@@ -258,7 +281,7 @@ def create_file_resource_router() -> APIRouter:
 
     @router.get("/object-storage-settings", response_model=ObjectStorageSettingsResponse)
     def get_object_storage_settings() -> ObjectStorageSettingsResponse:
-        repository = _object_storage_settings_repository()
+        repository = _object_storage_settings_repository(sqlite_engine)
         return _object_storage_settings_response(repository)
 
     @router.put("/object-storage-settings", response_model=ObjectStorageSettingsResponse)
@@ -269,7 +292,7 @@ def create_file_resource_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=f"不支持的对象存储服务商: {body.gateway_provider}")
         if body.connect_timeout_seconds <= 0:
             raise HTTPException(status_code=400, detail="对象存储连接超时时间必须大于 0。")
-        repository = _object_storage_settings_repository()
+        repository = _object_storage_settings_repository(sqlite_engine)
         current = repository.get_settings()
         next_access_key_id = (
             current.object_storage_access_key_id
@@ -295,10 +318,19 @@ def create_file_resource_router() -> APIRouter:
         return _object_storage_settings_response(repository)
 
     @router.get("/local-image/content")
-    def get_local_image_content(
+    async def get_local_image_content(
         path: str = Query(..., min_length=1, description="本地图片文件绝对路径"),
     ) -> Response:
-        content, mime_type = _read_local_image_for_preview(path)
+        if file_io_service is not None:
+            content, mime_type = await _read_local_image_for_preview_with_file_io(file_io_service, path)
+        else:
+            content, mime_type = await monitored_to_thread(
+                _read_local_image_for_preview,
+                path,
+                pool=BlockingPool.FILE_RESOURCE,
+                caller="file_resource_rest",
+                operation="local_image_preview",
+            )
         return Response(
             content=content,
             media_type=mime_type,
@@ -306,32 +338,68 @@ def create_file_resource_router() -> APIRouter:
         )
 
     @router.get("/{resource_id}", response_model=FileResourceResponse)
-    def get_resource(resource_id: str) -> FileResourceResponse:
-        service = get_file_resource_service()
-        resource = service.get_resources([resource_id])[0]
+    async def get_resource(resource_id: str) -> FileResourceResponse:
+        service = await resources_service()
+        resource = (await service.aget_resource_metadata_batch([resource_id]))[0]
         if resource is None:
             raise HTTPException(status_code=404, detail=f"资源不存在: {resource_id}")
         return _resource_response(resource, name=None)
 
     @router.get("/{resource_id}/content")
-    def get_resource_content(resource_id: str) -> Response:
-        service = get_file_resource_service()
-        resource = service.get_resources([resource_id])[0]
-        if resource is None:
+    async def get_resource_content(resource_id: str) -> Response:
+        service = await resources_service()
+        result = await service.aget_resource_content(resource_id)
+        if result is None:
             raise HTTPException(status_code=404, detail=f"资源不存在: {resource_id}")
-        try:
-            content = base64.b64decode(resource.resource_base64_content)
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail="资源内容解码失败。") from exc
-        return Response(content=content, media_type=resource.resource_mime_type)
+        content, mime = result
+        return Response(content=content, media_type=mime)
 
     @router.delete("/{resource_id}")
-    def delete_unreferenced_resource(resource_id: str) -> dict[str, object]:
-        service = get_file_resource_service()
-        oss_deleted = service.release_unreferenced_resource_object_storage(resource_id)
+    async def delete_unreferenced_resource(resource_id: str) -> dict[str, object]:
+        service = await resources_service()
+        oss_deleted = await service.arelease_unreferenced_resource_object_storage(resource_id)
         return {"resource_id": resource_id, "oss_deleted": oss_deleted}
 
     return router
+
+
+async def _read_local_image_for_preview_with_file_io(file_io_service: Any, raw_path: str) -> tuple[bytes, str]:
+    normalized = (raw_path or "").strip()
+    if not normalized:
+        raise HTTPException(status_code=400, detail="图片路径不能为空。")
+    file_path = Path(normalized).expanduser()
+    if not file_path.is_absolute():
+        raise HTTPException(status_code=400, detail=f"本地图片路径必须为绝对路径: {normalized}")
+
+    ctx = CallContext(caller_id="file_resource.local_image_preview")
+    try:
+        st = await file_io_service.stat(file_path, ctx=ctx)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"图片文件不存在: {file_path}") from exc
+    except (OSError, FileIoError) as exc:
+        raise HTTPException(status_code=500, detail=f"读取图片文件状态失败: {file_path}") from exc
+
+    resolved_path = Path(st.path)
+    if not st.is_file:
+        raise HTTPException(status_code=400, detail=f"路径不是普通文件: {resolved_path}")
+    if st.size <= 0:
+        raise HTTPException(status_code=400, detail=f"图片文件内容为空: {resolved_path}")
+    if st.size > MAX_LOCAL_IMAGE_PREVIEW_BYTES:
+        raise HTTPException(status_code=413, detail=f"图片文件大小超过预览上限: {resolved_path}")
+
+    try:
+        content = await file_io_service.read_bounded(resolved_path, MAX_LOCAL_IMAGE_PREVIEW_BYTES, ctx=ctx)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"图片文件不存在: {resolved_path}") from exc
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise HTTPException(status_code=413, detail=f"图片文件大小超过预览上限: {resolved_path}") from exc
+        raise HTTPException(status_code=500, detail=f"读取图片文件失败: {resolved_path}") from exc
+    except FileIoError as exc:
+        raise HTTPException(status_code=500, detail=f"读取图片文件失败: {resolved_path}") from exc
+
+    mime_type = _detect_local_preview_image_mime_type(resolved_path, content)
+    return content, mime_type
 
 
 def _read_local_image_for_preview(raw_path: str) -> tuple[bytes, str]:
@@ -392,9 +460,10 @@ def _detect_local_preview_image_mime_type(path: Path, content: bytes) -> str:
     raise HTTPException(status_code=400, detail=f"文件不是受支持的图片格式: {path}")
 
 
-def _object_storage_settings_repository() -> ObjectStorageSettingsRepository:
+def _object_storage_settings_repository(sqlite_engine: Any | None = None) -> ObjectStorageSettingsRepository:
     return create_object_storage_settings_repository(
         data_dir_accessor=lambda: ConfigRegistry.instance().file_resource_service.local_resource_storage_root_path,
+        sqlite_engine=sqlite_engine,
     )
 
 

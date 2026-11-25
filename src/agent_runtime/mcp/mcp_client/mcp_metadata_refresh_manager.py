@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_METADATA_POLL_INTERVAL_SECONDS = 30.0
 _DEFAULT_METADATA_OPERATION_TIMEOUT_SECONDS = 15.0
+_METADATA_CHECKPOINT_SECONDS = 600.0
 _METADATA_DIAGNOSTIC_SLOW_PHASE_SECONDS = 1.0
 
 
@@ -102,6 +104,7 @@ class McpMetadataRefreshManager:
         self._poll_task: asyncio.Task[None] | None = None
         self._stop_event: asyncio.Event | None = None
         self._persist_tasks: set[asyncio.Task[None]] = set()
+        self._next_checkpoint: dict[str, float] = {}
 
     @property
     def running(self) -> bool:
@@ -113,14 +116,18 @@ class McpMetadataRefreshManager:
 
         该方法必须在 start() 之前执行，保证后台刷新开始前所有消费者已有非网络基线。
         """
-        snapshots = await monitored_to_thread(
-            self._snapshot_repository.load_all,
-            operation="mcp.metadata_cache.load_all",
-            caller="McpMetadataRefreshManager.load_persisted_metadata",
-            pool=BlockingPool.DIAGNOSTIC,
-            log=logger,
-            diagnostic_context={"cache_operation": "load_all"},
-        )
+        aload_all = getattr(self._snapshot_repository, "aload_all", None)
+        if callable(aload_all):
+            snapshots = await aload_all()
+        else:
+            snapshots = await monitored_to_thread(
+                self._snapshot_repository.load_all,
+                operation="mcp.metadata_cache.load_all",
+                caller="McpMetadataRefreshManager.load_persisted_metadata",
+                pool=BlockingPool.DIAGNOSTIC,
+                log=logger,
+                diagnostic_context={"cache_operation": "load_all"},
+            )
         self._registry.hydrate(snapshots)
         logger.info("已加载 MCP 元数据本地缓存：%d 个服务快照", len(snapshots))
 
@@ -166,8 +173,11 @@ class McpMetadataRefreshManager:
 
     async def refresh_once(self) -> None:
         """执行一轮完整元数据刷新。单个服务失败不影响其他服务。"""
-        definitions = {definition.service_id: definition for definition in self._service.list_services()}
+        definitions = {definition.service_id: definition for definition in await self._service.alist_services()}
         current_service_ids = set(definitions)
+        for service_id in tuple(self._next_checkpoint):
+            if service_id not in definitions or not definitions[service_id].enabled:
+                del self._next_checkpoint[service_id]
 
         for service_id in self._registry.service_ids():
             definition = definitions.get(service_id)
@@ -185,7 +195,7 @@ class McpMetadataRefreshManager:
         defer_checker = getattr(self._service, "get_metadata_refresh_defer_reason", None)
         if callable(defer_checker):
             try:
-                defer_reason = defer_checker(service_id)
+                defer_reason = await defer_checker(service_id)
             except Exception:
                 defer_reason = None
             if defer_reason:
@@ -202,8 +212,7 @@ class McpMetadataRefreshManager:
                         failed_at=time.time(),
                         previous=None,
                     )
-                    if self._registry.upsert(snapshot):
-                        self._schedule_save(snapshot)
+                    self._record_snapshot(snapshot)
                 return
 
         try:
@@ -223,43 +232,49 @@ class McpMetadataRefreshManager:
                 previous=previous,
             )
 
-        if self._registry.upsert(snapshot):
+        self._record_snapshot(snapshot)
+
+    def _record_snapshot(self, snapshot: McpServiceMetadataSnapshot) -> None:
+        changed = self._registry.upsert(snapshot)
+        now = time.monotonic()
+        deadline = self._next_checkpoint.setdefault(snapshot.service_id, now + _METADATA_CHECKPOINT_SECONDS)
+        if changed or now >= deadline:
+            self._next_checkpoint[snapshot.service_id] = now + _METADATA_CHECKPOINT_SECONDS
             self._schedule_save(snapshot)
 
     async def _build_success_snapshot(self, service_id: str) -> McpServiceMetadataSnapshot:
         detail = await self._with_operation_timeout(
-            self._service.get_service_detail(service_id),
+            lambda: self._service.get_service_detail(service_id),
             service_id=service_id,
             operation="get_service_detail",
         )
 
         tool_items: list[McpCachedTool] = []
         if bool(detail.get("supports_tools")):
-            tool_summaries = await self._with_operation_timeout(
-                self._service.list_tools(service_id),
-                service_id=service_id,
-                operation="list_tools",
-            )
-            tool_names = [item.name for item in tool_summaries]
-            tool_details = []
-            if tool_names:
-                tool_details = await self._with_operation_timeout(
-                    self._service.get_tool_detail(service_id, tool_names),
-                    service_id=service_id,
-                    operation="get_tool_detail",
+            list_infos = getattr(self._service, "list_tool_infos", None)
+            if callable(list_infos):
+                infos = await self._with_operation_timeout(
+                    lambda: list_infos(service_id), service_id=service_id, operation="list_tools",
                 )
-            detail_by_name = {item.name: item for item in tool_details}
-            for summary in tool_summaries:
-                tool_detail = detail_by_name.get(summary.name)
-                if tool_detail is not None:
-                    tool_items.append(McpCachedTool.from_tool_info(tool_detail))
-                else:
-                    tool_items.append(McpCachedTool.from_tool_summary(summary))
+                tool_items = [McpCachedTool.from_tool_info(item) for item in infos]
+            else:
+                # Compatibility with injected services exposing only summary/detail methods.
+                summaries = await self._with_operation_timeout(
+                    lambda: self._service.list_tools(service_id), service_id=service_id, operation="list_tools",
+                )
+                names = [item.name for item in summaries]
+                if names:
+                    infos = await self._with_operation_timeout(
+                        lambda: self._service.get_tool_detail(service_id, names),
+                        service_id=service_id, operation="get_tool_detail",
+                    )
+                    by_name = {item.name: McpCachedTool.from_tool_info(item) for item in infos}
+                    tool_items = [by_name.get(item.name) or McpCachedTool.from_tool_summary(item) for item in summaries]
 
         resource_items: list[McpCachedResource] = []
         if bool(detail.get("supports_resources")):
             resources = await self._with_operation_timeout(
-                self._service.list_resources(service_id),
+                lambda: self._service.list_resources(service_id),
                 service_id=service_id,
                 operation="list_resources",
             )
@@ -279,7 +294,7 @@ class McpMetadataRefreshManager:
 
     async def _with_operation_timeout(
         self,
-        awaitable,
+        call: Callable[[], Awaitable[Any]],
         *,
         service_id: str,
         operation: str,
@@ -302,7 +317,7 @@ class McpMetadataRefreshManager:
             )
             operation_started_at = time.perf_counter()
             try:
-                result = await awaitable
+                result = await call()
             except asyncio.CancelledError:
                 _log_metadata_diagnostic(
                     logging.WARNING,
@@ -365,7 +380,11 @@ class McpMetadataRefreshManager:
             timeout_seconds=self._operation_timeout_seconds,
         )
         wait_started_at = time.perf_counter()
-        done, _pending = await asyncio.wait({task}, timeout=self._operation_timeout_seconds)
+        try:
+            done, _pending = await asyncio.wait({task}, timeout=self._operation_timeout_seconds)
+        except asyncio.CancelledError:
+            get_runtime_task_registry().cancel(task, message="mcp metadata refresh cancelled")
+            raise
         if task in done:
             wait_ms = _duration_ms_since(wait_started_at)
             try:
@@ -517,8 +536,11 @@ class McpMetadataRefreshManager:
             logger.exception("MCP 元数据后台刷新循环异常退出。")
 
     def _schedule_save(self, snapshot: McpServiceMetadataSnapshot) -> None:
-        task = get_runtime_task_registry().create_task(
-            monitored_to_thread(
+        asave = getattr(self._snapshot_repository, "asave", None)
+        coro = (
+            asave(snapshot)
+            if callable(asave)
+            else monitored_to_thread(
                 self._snapshot_repository.save,
                 snapshot,
                 operation="mcp.metadata_cache.save",
@@ -526,7 +548,10 @@ class McpMetadataRefreshManager:
                 pool=BlockingPool.DIAGNOSTIC,
                 log=logger,
                 diagnostic_context={"service_id": snapshot.service_id, "cache_operation": "save"},
-            ),
+            )
+        )
+        task = get_runtime_task_registry().create_task(
+            coro,
             task_name=f"mcp-metadata-cache-save-{snapshot.service_id}",
             owner_type="mcp_metadata_refresh_manager",
             owner_id=snapshot.service_id,
@@ -534,11 +559,20 @@ class McpMetadataRefreshManager:
             diagnostic_context={"service_id": snapshot.service_id, "cache_operation": "save"},
         )
         self._persist_tasks.add(task)
-        task.add_done_callback(self._on_persist_task_done)
+
+        def save_done(done: asyncio.Task[None]) -> None:
+            if (done.cancelled() or done.exception() is not None) and snapshot.service_id in self._next_checkpoint:
+                self._next_checkpoint[snapshot.service_id] = 0.0
+            self._on_persist_task_done(done)
+
+        task.add_done_callback(save_done)
 
     def _schedule_delete(self, service_id: str) -> None:
-        task = get_runtime_task_registry().create_task(
-            monitored_to_thread(
+        adelete = getattr(self._snapshot_repository, "adelete", None)
+        coro = (
+            adelete(service_id)
+            if callable(adelete)
+            else monitored_to_thread(
                 self._snapshot_repository.delete,
                 service_id,
                 operation="mcp.metadata_cache.delete",
@@ -546,7 +580,10 @@ class McpMetadataRefreshManager:
                 pool=BlockingPool.DIAGNOSTIC,
                 log=logger,
                 diagnostic_context={"service_id": service_id, "cache_operation": "delete"},
-            ),
+            )
+        )
+        task = get_runtime_task_registry().create_task(
+            coro,
             task_name=f"mcp-metadata-cache-delete-{service_id}",
             owner_type="mcp_metadata_refresh_manager",
             owner_id=service_id,

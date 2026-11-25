@@ -1,12 +1,7 @@
 # -*- coding: utf-8 -*-
-"""LLM 客户端运行时通用设置仓储实现。
-
-负责管理 LLM 客户端通用的运行态配置（如 HTTP 响应头首包等待超时时间等），
-支持本地 SQLite 兜底存储与 PostgreSQL 云端用户配置（cloud_user_config_items）。
-"""
+"""LLM 运行时共享设置以 PostgreSQL 为写权威；SQLite 类仅保留给显式的旧格式调用方。"""
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sqlite3
@@ -16,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
 
 logger = logging.getLogger(__name__)
@@ -107,6 +103,20 @@ class LlmClientSettingsRepository:
         return conn
 
 
+class _BootstrapLlmClientSettingsRepository:
+    """引导未完成：内部调用可读取默认值，无本地写入目标。"""
+
+    def get_settings(self) -> LlmClientRuntimeSettings:
+        return LlmClientRuntimeSettings()
+
+    def save_settings(self, *, response_header_timeout_minutes: int) -> LlmClientRuntimeSettings:
+        from agent_runtime.cloud_user_config.postgres_store import CloudUserConfigWriteUnavailableError
+
+        if response_header_timeout_minutes <= 0:
+            raise ValueError("response_header_timeout_minutes 必须为正整数。")
+        raise CloudUserConfigWriteUnavailableError("尚未配置 PostgreSQL，无法保存 LLM 客户端共享设置。")
+
+
 class PostgresLlmClientSettingsRepository:
     """LLM 客户端用户共享设置的云端 PostgreSQL 仓储。
 
@@ -176,15 +186,7 @@ def get_current_llm_client_settings_repository() -> Any | None:
     return _CURRENT_SETTINGS_REPOSITORY
 
 
-def resolve_llm_response_header_timeout_seconds() -> float:
-    """获取当前生效的 LLM 响应首包/响应头等待超时时间（秒）。
-
-    优先级：
-    1. 环境变量 SPREAD_AI_LLM_RESPONSE_HEADER_TIMEOUT_SECONDS（秒级直接覆盖）
-    2. 环境变量 SPREAD_AI_LLM_RESPONSE_HEADER_TIMEOUT_MINUTES（分钟级覆盖）
-    3. 运行态设置仓储（Postgres 共享配置 / 本地 SQLite 设置）
-    4. 缺省默认值 20 分钟 (1200 秒)
-    """
+def _timeout_override_seconds() -> float | None:
     raw_sec = os.environ.get("SPREAD_AI_LLM_RESPONSE_HEADER_TIMEOUT_SECONDS")
     if raw_sec is not None and raw_sec.strip():
         try:
@@ -203,7 +205,10 @@ def resolve_llm_response_header_timeout_seconds() -> float:
         except ValueError:
             pass
 
-    repo = _CURRENT_SETTINGS_REPOSITORY
+    return None
+
+
+def _read_timeout_seconds(repo: Any | None) -> float:
     if repo is not None:
         try:
             settings = repo.get_settings()
@@ -215,22 +220,45 @@ def resolve_llm_response_header_timeout_seconds() -> float:
     return float(DEFAULT_RESPONSE_HEADER_TIMEOUT_MINUTES * 60)
 
 
-def create_llm_client_settings_repository(data_dir_accessor: Callable[[], str]):
-    """按当前运行模式创建 LLM Client 设置仓储。"""
+def resolve_llm_response_header_timeout_seconds() -> float:
+    """同步调用方：环境秒 → 环境分钟 → 当前仓储 → 默认 20 分钟。"""
+    override = _timeout_override_seconds()
+    return override if override is not None else _read_timeout_seconds(_CURRENT_SETTINGS_REPOSITORY)
+
+
+async def aresolve_llm_response_header_timeout_seconds() -> float:
+    """请求协程不能在事件循环执行同步仓储读取（包括首次加载共享设置快照）。"""
+    override = _timeout_override_seconds()
+    if override is not None:
+        return override
+    repo = _CURRENT_SETTINGS_REPOSITORY
+    if repo is None:
+        return float(DEFAULT_RESPONSE_HEADER_TIMEOUT_MINUTES * 60)
+    return await monitored_to_thread(
+        _read_timeout_seconds, repo, operation="llm.read_header_timeout",
+        caller="llm_client_settings", pool=BlockingPool.DB_CORE,
+    )
+
+
+def create_llm_client_settings_repository(
+    data_dir_accessor: Callable[[], str] | None = None,
+    *,
+    sqlite_engine: Any | None = None,
+) -> PostgresLlmClientSettingsRepository | _BootstrapLlmClientSettingsRepository:
+    """旧调用签名可传本地路径函数；共享设置不得据此创建、读取或写入 SQLite。"""
     from agent_runtime.cloud_user_config.postgres_store import PostgresUserConfigStore
     from agent_runtime.config import ConfigRegistry
 
-    try:
-        if ConfigRegistry.instance().cloud_user_config_database.is_postgresql_enabled:
-            store = PostgresUserConfigStore(
-                lambda: ConfigRegistry.instance().cloud_user_config_database,
-            )
-            repo = PostgresLlmClientSettingsRepository(lambda: store)
-            set_current_llm_client_settings_repository(repo)
-            return repo
-    except Exception:
-        pass
+    if not ConfigRegistry.instance().cloud_user_config_database.is_postgresql_enabled:
+        set_current_llm_client_settings_repository(None)
+        return _BootstrapLlmClientSettingsRepository()
 
-    repo = LlmClientSettingsRepository(data_dir_accessor)
+    config_accessor = lambda: ConfigRegistry.instance().cloud_user_config_database
+    store = (
+        PostgresUserConfigStore(config_accessor, sqlite_engine=sqlite_engine)
+        if sqlite_engine is not None
+        else PostgresUserConfigStore(config_accessor)
+    )
+    repo = PostgresLlmClientSettingsRepository(lambda: store)
     set_current_llm_client_settings_repository(repo)
     return repo

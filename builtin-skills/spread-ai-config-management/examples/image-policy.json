@@ -1,0 +1,16 @@
+{
+  "name": "OpenAI 图片生成主策略",
+  "description": "仅使用 OpenAI Images 或 OpenAI Responses 内置生图工具的有序候选策略。",
+  "group": "image_generation",
+  "enabled": true,
+  "unsupported_input_modality_strategy": "skip_candidate",
+  "candidates": [
+    {
+      "id": "openai-images-primary",
+      "provider_id": "openai-images",
+      "model_binding_id": "gpt-image-2.6-flare-images",
+      "enabled": true
+    }
+  ],
+  "enable_openai_responses_compact": false
+}

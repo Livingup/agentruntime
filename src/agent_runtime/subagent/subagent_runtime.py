@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 from uuid import uuid4
 
 from agent_runtime.agent.agent_instance import AGENT_INSTANCE_STATUS_RUNNING, PendingUserMessageAttachment
@@ -15,7 +15,10 @@ from agent_runtime.agent.file_input_policy import (
     default_file_input_limits,
     validate_file_input_candidates,
 )
-from agent_runtime.agent.north_gateway.agent_runtime_contracts import CreateChildAgentInstanceRequest
+from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
+    CreateChildAgentInstanceRequest,
+    call_runtime_gateway_async,
+)
 from agent_runtime.communication.runtime_event_publisher import RuntimeCommunicationContext
 from agent_runtime.conversation_message.message.models import (
     AgentDefinitionMessage, SystemMessage,
@@ -25,8 +28,9 @@ from agent_runtime.conversation_message.message.models import (
     Message,
 )
 from agent_runtime.conversation_message.message.operations import create_conversation
+from agent_runtime.file_resource.north_gateway.resource_access_contracts import call_file_resource_async
 from agent_runtime.file_resource.north_gateway.resource_create_contracts import RemoteUrlCreateRequest
-from agent_runtime.file_resource.shared_service import get_file_resource_service
+from agent_runtime.file_resource.shared_service import get_file_resource_service, resolve_file_resource_service
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.input_modality import INPUT_MODALITY_IMAGE, INPUT_MODALITY_PDF
 
@@ -65,6 +69,7 @@ class SubagentRuntime:
         execution_engine: "AgentExecutionEngine",
         event_publisher: "RuntimeEventPublisher",
         conversation_repository: "ConversationRepository",
+        file_resource_service_getter: Callable[[], Any] | None = None,
     ) -> None:
         self._runtime_gateway = runtime_gateway
         self._agent_definition_gateway = agent_definition_gateway
@@ -72,6 +77,19 @@ class SubagentRuntime:
         self._execution_engine = execution_engine
         self._event_publisher = event_publisher
         self._conversation_repository = conversation_repository
+        self._file_resource_service_getter = file_resource_service_getter
+
+    async def _read_catalog(self, func, /, *args):
+        return await monitored_to_thread(func, *args, caller='subagent', operation='subagent.read_catalog',
+                                         pool=BlockingPool.DB_CORE)
+
+    async def _definition(self, definition_id: str):
+        return await self._read_catalog(self._agent_definition_gateway.get_agent_definition, definition_id)
+
+    async def _file_resources(self):
+        return await resolve_file_resource_service(
+            self._file_resource_service_getter, caller='subagent', standalone=get_file_resource_service,
+        )
 
     async def create_subagent(
         self,
@@ -84,22 +102,32 @@ class SubagentRuntime:
         parent_conversation_id: str | None = None,
         conversation_history_copy_message_count: int | None = None,
     ) -> dict[str, Any]:
-        parent = self._runtime_gateway.get_agent_instance(parent_instance_id)
-        task = self._runtime_gateway.get_task(parent.task_id)
+        parent = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_agent_instance",
+            "get_agent_instance",
+            parent_instance_id,
+        )
+        task = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_task",
+            "get_task",
+            parent.task_id,
+        )
         if task.is_terminal:
             raise ValueError(f"当前任务已结束，不能创建子 Agent: {task.task_id}")
-        parent_definition = self._agent_definition_gateway.get_agent_definition(parent.agent_definition_id)
+        parent_definition = await self._definition(parent.agent_definition_id)
         if agent_definition_id not in parent_definition.available_sub_agent_ids:
             raise PermissionError(
                 f"父 Agent 定义未授权创建该子 Agent: {parent.agent_definition_id}/{agent_definition_id}"
             )
-        child_definition = self._agent_definition_gateway.get_agent_definition(agent_definition_id)
+        child_definition = await self._definition(agent_definition_id)
         if child_definition.disabled:
             raise ValueError(f"子 Agent 定义已禁用: {agent_definition_id}")
         initial_attachments = await self._resolve_url_attachments(initial_message_attachments or [])
         if initial_attachments:
             validate_file_input_candidates(_file_input_candidates(initial_attachments))
-        selection = self._resolve_child_llm_selection(
+        selection = await self._resolve_child_llm_selection(
             parent_llm_provider_id=parent.llm_provider_id,
             parent_llm_model_binding_id=parent.llm_model_binding_id,
             parent_llm_policy_group_id=parent.llm_policy_group_id,
@@ -125,12 +153,17 @@ class SubagentRuntime:
             initial_message=initial_message,
         )
         fork_message_id = getattr(seeded_conversation_id, "fork_message_id", None)
+        creation_submitted = False
         try:
-            latest_parent = self._agent_definition_gateway.get_agent_definition(parent.agent_definition_id)
-            latest_child = self._agent_definition_gateway.get_agent_definition(agent_definition_id)
+            latest_parent = await self._definition(parent.agent_definition_id)
+            latest_child = await self._definition(agent_definition_id)
             if latest_parent.disabled or latest_child.disabled or agent_definition_id not in latest_parent.available_sub_agent_ids:
                 raise PermissionError("Child creation authorization changed before execution")
-            _updated_task, child, relation = self._runtime_gateway.create_child_agent_instance(
+            creation_submitted = True
+            _updated_task, child, relation = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "acreate_child_agent_instance",
+                "create_child_agent_instance",
                 CreateChildAgentInstanceRequest(
                     task_id=task.task_id,
                     parent_instance_id=parent.instance_id,
@@ -144,7 +177,10 @@ class SubagentRuntime:
                     conversation_id=seeded_conversation_id,
                 )
             )
-        except Exception:
+        except (Exception, asyncio.CancelledError) as exc:
+            if creation_submitted and isinstance(exc, asyncio.CancelledError):
+                # The write may already have committed; never delete a possibly owned seed.
+                raise
             if seeded_conversation_id is not None:
                 try:
                     await self._conversation_repository.delete(seeded_conversation_id)
@@ -223,16 +259,31 @@ class SubagentRuntime:
         content = content.strip()
         if not content and not attachments:
             raise ValueError("content 和 attachments 必须至少提供一个。")
-        source = self._runtime_gateway.get_agent_instance(from_instance_id)
-        target = self._runtime_gateway.get_agent_instance(to_instance_id)
-        task = self._runtime_gateway.get_task(source.task_id)
+        source = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_agent_instance",
+            "get_agent_instance",
+            from_instance_id,
+        )
+        target = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_agent_instance",
+            "get_agent_instance",
+            to_instance_id,
+        )
         if source.task_id != target.task_id:
             raise PermissionError("只能在同一任务内向父/子 Agent 发送消息。")
+        source_definition = await self._definition(source.agent_definition_id)
+        task = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_task",
+            "get_task",
+            source.task_id,
+        )
         if task.is_terminal:
             raise ValueError(f"当前任务已结束，不能发送子 Agent 消息: {task.task_id}")
-        if not self._can_message(task_id=task.task_id, from_instance_id=source.instance_id, to_instance_id=target.instance_id):
+        if not self._task_allows_message(task, from_instance_id=source.instance_id, to_instance_id=target.instance_id):
             raise PermissionError("只能在未释放的直接父子 Agent 之间发送消息。")
-        source_definition = self._agent_definition_gateway.get_agent_definition(source.agent_definition_id)
         source_name = source_definition.name or source_definition.agent_id
         user_text = content
         metadata = {
@@ -290,31 +341,13 @@ class SubagentRuntime:
             )
             expected_kinds.append(kind)
             names.append(_normalize_optional_text(attachment.get("name")))
-        service = get_file_resource_service()
-        created = await monitored_to_thread(
-            service.create_resources_from_remote_urls,
-            requests,
-            operation="subagent.resolve_url_attachments.create_resources",
-            caller="SubagentRuntime._resolve_url_attachments",
-            pool=BlockingPool.FILE_RESOURCE,
-            log=logger,
-            diagnostic_context={
-                "attachment_count": len(attachments),
-                "request_count": len(requests),
-            },
+        service = await self._file_resources()
+        created = await call_file_resource_async(service, 'create_resources_from_remote_urls', requests, caller='subagent')
+        resources = await call_file_resource_async(
+            service, 'get_resource_metadata_batch', [item.resource_id for item in created], caller='subagent',
         )
-        resources = await monitored_to_thread(
-            service.get_resources,
-            [item.resource_id for item in created],
-            operation="subagent.resolve_url_attachments.get_resources",
-            caller="SubagentRuntime._resolve_url_attachments",
-            pool=BlockingPool.FILE_RESOURCE,
-            log=logger,
-            diagnostic_context={
-                "attachment_count": len(attachments),
-                "resource_count": len(created),
-            },
-        )
+        if len(resources) != len(requests):
+            raise ValueError('URL 文件资源建档结果数量与请求不一致。')
         resolved: list[PendingUserMessageAttachment] = []
         for index, resource in enumerate(resources):
             if resource is None:
@@ -408,7 +441,7 @@ class SubagentRuntime:
         task_id: str | None = None
         eligibility_by_child: dict[str, tuple[bool, str | None]] = {}
         for child_instance_id in normalized_child_ids:
-            is_releasable, error_message, child_task_id = self._validate_end_subagent_target(
+            is_releasable, error_message, child_task_id = await self._validate_end_subagent_target(
                 parent_instance_id=parent_instance_id,
                 child_instance_id=child_instance_id,
             )
@@ -429,7 +462,10 @@ class SubagentRuntime:
                 )
                 continue
             try:
-                updated_task, released_instances = self._runtime_gateway.release_child_agent_instance(
+                updated_task, released_instances = await call_runtime_gateway_async(
+                    self._runtime_gateway,
+                    "arelease_child_agent_instance",
+                    "release_child_agent_instance",
                     parent_instance_id,
                     child_instance_id,
                     reason=reason,
@@ -451,13 +487,6 @@ class SubagentRuntime:
             task_id = updated_task.task_id
             all_released_ids.extend(released_ids)
             success_count += 1
-        if released_conversation_ids:
-            try:
-                from agent_runtime.file_resource.shared_service import get_shared_file_resource_service
-                file_resource_service = get_shared_file_resource_service()
-                await asyncio.to_thread(file_resource_service.release_conversations_resources, released_conversation_ids)
-            except Exception:
-                logger.warning("释放子 Agent 会话关联的 OSS 资源失败: conversation_ids=%s", released_conversation_ids, exc_info=True)
             result_lines.append(_end_subagent_result_line(child_instance_id, succeeded=True))
             await self._publish_subagent_released(
                 parent_instance_id=parent_instance_id,
@@ -466,6 +495,12 @@ class SubagentRuntime:
                 task=updated_task,
                 reason=reason,
             )
+        if released_conversation_ids:
+            try:
+                await call_file_resource_async(await self._file_resources(), 'release_conversations_resources',
+                                               released_conversation_ids, caller='subagent')
+            except Exception:
+                logger.warning("释放子 Agent 会话关联的 OSS 资源失败: conversation_ids=%s", released_conversation_ids, exc_info=True)
         return {
             "result_text": _end_subagent_result_text(
                 success_count=success_count,
@@ -480,24 +515,39 @@ class SubagentRuntime:
             "reason": reason,
         }
 
-    def _validate_end_subagent_target(
+    async def _validate_end_subagent_target(
         self,
         *,
         parent_instance_id: str,
         child_instance_id: str,
     ) -> tuple[bool, str | None, str | None]:
         try:
-            parent = self._runtime_gateway.get_agent_instance(parent_instance_id)
+            parent = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                parent_instance_id,
+            )
         except (KeyError, ValueError) as exc:
             return False, str(exc), None
         try:
-            child = self._runtime_gateway.get_agent_instance(child_instance_id)
+            child = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                child_instance_id,
+            )
         except (KeyError, ValueError) as exc:
             return False, str(exc), parent.task_id
         if parent.task_id != child.task_id:
             return False, "父 Agent 与子 Agent 不属于同一任务。", parent.task_id
         try:
-            task = self._runtime_gateway.get_task(parent.task_id)
+            task = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_task",
+                "get_task",
+                parent.task_id,
+            )
         except KeyError as exc:
             return False, str(exc), parent.task_id
         relation = task.child_relation_of(child_instance_id)
@@ -507,12 +557,15 @@ class SubagentRuntime:
             return False, "只能结束当前 Agent 直接创建且尚未释放的子 Agent", task.task_id
         if relation.is_released:
             return False, f"子 Agent 已释放: {child_instance_id}", task.task_id
-        running_instance_id = self._find_running_instance_in_release_subtree(task, child_instance_id)
+        running_instance_id = await self._find_running_instance_in_release_subtree(
+            task,
+            child_instance_id,
+        )
         if running_instance_id is not None:
             return False, _running_subagent_error_message(child_instance_id, running_instance_id), task.task_id
         return True, None, task.task_id
 
-    def _find_running_instance_in_release_subtree(
+    async def _find_running_instance_in_release_subtree(
         self,
         task: AgentTask,
         child_instance_id: str,
@@ -525,7 +578,12 @@ class SubagentRuntime:
                 continue
             visited.add(current_id)
             try:
-                instance = self._runtime_gateway.get_agent_instance(current_id)
+                instance = await call_runtime_gateway_async(
+                    self._runtime_gateway,
+                    "aget_agent_instance",
+                    "get_agent_instance",
+                    current_id,
+                )
             except KeyError:
                 return None
             if instance.status == AGENT_INSTANCE_STATUS_RUNNING:
@@ -603,10 +661,13 @@ class SubagentRuntime:
                 raise ValueError("A child model selection is required for native compaction history")
             policy_id = child_llm_selection.get("llm_policy_group_id")
             if policy_id:
-                models = tuple(candidate.resolved_model for candidate in self._llm_registry_gateway.resolve_execution_policy(policy_id).candidates)
+                policy = await self._read_catalog(self._llm_registry_gateway.resolve_execution_policy, policy_id)
+                models = tuple(candidate.resolved_model for candidate in policy.candidates)
             else:
-                models = (self._llm_registry_gateway.resolve_provider_model(
-                    child_llm_selection["llm_provider_id"], child_llm_selection["llm_model_binding_id"]),)
+                model = await self._read_catalog(self._llm_registry_gateway.resolve_provider_model,
+                                                 child_llm_selection["llm_provider_id"],
+                                                 child_llm_selection["llm_model_binding_id"])
+                models = (model,)
             if not any(model.api_format == bound for model in models):
                 raise ValueError(f"Child policy cannot replay native compaction protocol: {bound}")
         boundary_message = _build_parent_history_boundary_message(
@@ -685,15 +746,13 @@ class SubagentRuntime:
             return None
         parent_policy_id = getattr(parent, "llm_policy_group_id", None)
         if parent_policy_id:
-            policy = self._llm_registry_gateway.resolve_execution_policy(parent_policy_id)
+            policy = await self._read_catalog(self._llm_registry_gateway.resolve_execution_policy, parent_policy_id)
             if not policy.candidates:
                 return None
             resolved_model = policy.candidates[0].resolved_model
         else:
-            resolved_model = self._llm_registry_gateway.resolve_provider_model(
-                parent.llm_provider_id,
-                parent.llm_model_binding_id,
-            )
+            resolved_model = await self._read_catalog(self._llm_registry_gateway.resolve_provider_model,
+                                                      parent.llm_provider_id, parent.llm_model_binding_id)
         return await run_t0_parent_context_extractor(
             parent_messages=copied_messages,
             parent_tool_ids=parent_conversation.tool_ids,
@@ -710,7 +769,7 @@ class SubagentRuntime:
             subagent_instance_id=child_instance_id,
         )
 
-    def _resolve_child_llm_selection(
+    async def _resolve_child_llm_selection(
         self,
         *,
         parent_llm_provider_id: str,
@@ -727,7 +786,7 @@ class SubagentRuntime:
                 f"子 Agent 定义不允许使用该 LLM 执行策略组: {child_agent_definition_id}/{policy_group_id}"
             )
         if policy_group_id:
-            policy = self._llm_registry_gateway.resolve_execution_policy(policy_group_id)
+            policy = await self._read_catalog(self._llm_registry_gateway.resolve_execution_policy, policy_group_id)
             first = policy.candidates[0]
             return {
                 "llm_provider_id": first.provider_id,
@@ -748,8 +807,8 @@ class SubagentRuntime:
         second_relation = task.child_relation_of(second_instance_id)
         return bool(second_relation is not None and second_relation.parent_instance_id == first_instance_id)
 
-    def _can_message(self, *, task_id: str, from_instance_id: str, to_instance_id: str) -> bool:
-        task = self._runtime_gateway.get_task(task_id)
+    @staticmethod
+    def _task_allows_message(task: AgentTask, *, from_instance_id: str, to_instance_id: str) -> bool:
         relation = task.child_relation_of(to_instance_id)
         if relation is not None and not relation.is_released and relation.parent_instance_id == from_instance_id:
             return True
@@ -758,6 +817,14 @@ class SubagentRuntime:
             reverse_relation is not None
             and not reverse_relation.is_released
             and reverse_relation.parent_instance_id == to_instance_id
+        )
+
+    def _can_message(self, *, task_id: str, from_instance_id: str, to_instance_id: str) -> bool:
+        task = self._runtime_gateway.get_task(task_id)
+        return self._task_allows_message(
+            task,
+            from_instance_id=from_instance_id,
+            to_instance_id=to_instance_id,
         )
 
     async def _publish_subagent_released(
@@ -801,8 +868,18 @@ class SubagentRuntime:
         child_instance_id: str,
         relation: AgentParentChildRelation,
     ) -> None:
-        child = self._runtime_gateway.get_agent_instance(child_instance_id)
-        task = self._runtime_gateway.get_task(child.task_id)
+        child = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_agent_instance",
+            "get_agent_instance",
+            child_instance_id,
+        )
+        task = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_task",
+            "get_task",
+            child.task_id,
+        )
         context = RuntimeCommunicationContext(
             stream_id=_default_stream_id_for_task(task.scene_id, task.task_id),
             actor_type="agent_instance",
@@ -862,6 +939,7 @@ def configure_subagent_runtime(
     execution_engine: "AgentExecutionEngine",
     event_publisher: "RuntimeEventPublisher",
     conversation_repository: "ConversationRepository",
+    file_resource_service_getter: Callable[[], Any] | None = None,
 ) -> SubagentRuntime:
     global _runtime
     _runtime = SubagentRuntime(
@@ -871,6 +949,7 @@ def configure_subagent_runtime(
         execution_engine=execution_engine,
         event_publisher=event_publisher,
         conversation_repository=conversation_repository,
+        file_resource_service_getter=file_resource_service_getter,
     )
     return _runtime
 

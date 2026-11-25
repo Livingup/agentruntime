@@ -8,6 +8,34 @@ from agent_runtime.agent.agent_instance import AgentInstance
 from agent_runtime.agent.agent_task import AgentTask
 
 
+class AgentRuntimeTx(Protocol):
+    """Agent 运行时单次写事务同步操作句柄。"""
+
+    def get_task(self, task_id: str) -> AgentTask | None:
+        """在当前事务内按 task_id 获取任务运行态。"""
+
+    def save_task(self, task: AgentTask) -> None:
+        """在当前事务内保存或覆盖任务运行态。"""
+
+    def get_agent_instance(self, instance_id: str) -> AgentInstance | None:
+        """在当前事务内按 instance_id 获取 Agent 实例运行态。"""
+
+    def save_agent_instance(self, instance: AgentInstance) -> None:
+        """在当前事务内保存或覆盖 Agent 实例运行态。"""
+
+    def delete_agent_instance(self, instance_id: str) -> None:
+        """在当前事务内删除一次性 Agent 实例。"""
+
+    def contains_task(self, task_id: str) -> bool:
+        """在当前事务内判断任务是否存在。"""
+
+    def contains_agent_instance(self, instance_id: str) -> bool:
+        """在当前事务内判断 Agent 实例是否存在。"""
+
+    def list_tasks_by_scene_id(self, scene_id: str) -> list[AgentTask]:
+        """在当前事务内列出指定 scene 下的全部任务，按 created_at 倒序。"""
+
+
 class AgentRuntimeRepository(Protocol):
     """Agent 运行时仓储接口。
 

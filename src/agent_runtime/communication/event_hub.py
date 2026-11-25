@@ -105,6 +105,7 @@ class _StreamEventState:
     next_seq: int = 1
     buffer: _StreamRingBuffer = field(default_factory=_StreamRingBuffer)
     buffer_bytes: int = 0
+    entry_bytes: dict[int, int] = field(default_factory=dict)
     main_count: int = 0
     term_count: int = 0
     subscribers: set[asyncio.Queue[CommunicationMessage | None]] = field(default_factory=set)
@@ -356,6 +357,9 @@ class InMemoryCommunicationEventHub:
         try:
             for message in replay_messages:
                 yield message
+                del message
+            replay_messages.clear()
+            del replay_messages
             while True:
                 message = await queue.get()
                 if message is None:
@@ -363,6 +367,7 @@ class InMemoryCommunicationEventHub:
                 if message.published_mono is not None and message.seq > 0:
                     self.record_yield_latency(stream_id, (time.perf_counter() - message.published_mono) * 1000.0)
                 yield message
+                del message
         finally:
             with state.lock:
                 state.subscribers.discard(queue)
@@ -383,6 +388,7 @@ class InMemoryCommunicationEventHub:
         with state.lock:
             self._global_bytes = max(0, self._global_bytes - state.buffer_bytes)
             state.buffer.clear()
+            state.entry_bytes.clear()
             state.buffer_bytes = 0
             state.main_count = 0
             state.term_count = 0
@@ -452,6 +458,7 @@ class InMemoryCommunicationEventHub:
 
     def _append_locked(self, state: _StreamEventState, message: CommunicationMessage) -> None:
         size = _approx_message_bytes(message)
+        state.entry_bytes[id(message)] = size
         state.buffer.append(message)
         state.buffer_bytes += size
         self._global_bytes += size
@@ -461,7 +468,7 @@ class InMemoryCommunicationEventHub:
             state.main_count += 1
 
     def _remove_message_locked(self, state: _StreamEventState, message: CommunicationMessage) -> None:
-        size = _approx_message_bytes(message)
+        size = state.entry_bytes.pop(id(message))
         state.buffer_bytes = max(0, state.buffer_bytes - size)
         self._global_bytes = max(0, self._global_bytes - size)
         if _is_term_event(message):

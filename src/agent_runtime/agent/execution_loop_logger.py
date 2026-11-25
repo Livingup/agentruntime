@@ -13,7 +13,12 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, Callable
 
-from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+from agent_runtime.file_io import (
+    CallContext,
+    Durability,
+    FileIoFactory,
+    FileIoService,
+)
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 
 logger = logging.getLogger(__name__)
@@ -121,12 +126,15 @@ class AgentExecutionLoopLogger:
         queue_max_size: int = _DEFAULT_QUEUE_MAX_SIZE,
         retained_instance_count: int = _DEFAULT_RETAINED_INSTANCE_COUNT,
         persist_to_disk: bool = False,
+        file_io_service: FileIoService | None = None,
     ) -> None:
         self._trace_dir_accessor = trace_dir_accessor
         self._retained_frame_count = max(int(retained_frame_count), 1)
         self._queue_max_size = max(int(queue_max_size), 1)
         self._retained_instance_count = max(int(retained_instance_count), 1)
         self._persist_to_disk = bool(persist_to_disk)
+        self._file_io_service = file_io_service
+        self._owned_file_io_service: FileIoService | None = None
         self._states: OrderedDict[str, _ExecutionLogInstanceState] = OrderedDict()
         self._lock = RLock()
         self._sequence = 0
@@ -177,6 +185,13 @@ class AgentExecutionLoopLogger:
                 logger.exception("Agent 执行循环诊断日志后台任务停止失败。")
         if self._persist_to_disk:
             await self.flush_all()
+        owned_service = self._owned_file_io_service
+        self._owned_file_io_service = None
+        if owned_service is not None:
+            try:
+                await owned_service.aclose()
+            except Exception:
+                logger.exception("Agent 执行循环诊断日志清理自建 FileIoService 失败。")
 
     async def flush_all(self) -> None:
         """当显式启用磁盘快照时，把所有实例的最新滚动日志写入文件。"""
@@ -560,18 +575,21 @@ class AgentExecutionLoopLogger:
                     return
                 snapshot = self._snapshot_locked(state)
             path = self.log_file_path_for_instance(instance_id)
-            await monitored_to_thread(
-                _write_snapshot_file,
+            payload = json.dumps(snapshot, ensure_ascii=False, indent=2, sort_keys=False).encode("utf-8")
+            service = self._file_io_service
+            if service is None:
+                service = self._owned_file_io_service
+                if service is None or service.is_closed:
+                    service = FileIoFactory.create()
+                    self._owned_file_io_service = service
+            await service.atomic_write(
                 path,
-                snapshot,
-                operation="agent.execution_loop_logger.write_snapshot",
-                caller="AgentExecutionLoopLogger._write_instance_snapshot",
-                pool=BlockingPool.DIAGNOSTIC,
-                log=logger,
-                diagnostic_context={
-                    "instance_id": instance_id,
-                    "path": str(path),
-                },
+                payload,
+                durability=Durability.BUFFERED,
+                create_parents=True,
+                ctx=CallContext(
+                    caller_id=f"execution_loop_logger:{instance_id}",
+                ),
             )
         except Exception as exc:  # noqa: BLE001 - 日志写失败不能影响业务执行
             with self._lock:
@@ -697,16 +715,6 @@ def _llm_attempt_metadata(payload: dict[str, Any]) -> dict[str, Any]:
         "api_key_count": payload.get("api_key_count"),
         "tool_count": payload.get("tool_count"),
     }
-
-
-def _write_snapshot_file(path: Path, snapshot: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(path.suffix + ".tmp")
-    temp_path.write_text(
-        json.dumps(snapshot, ensure_ascii=False, indent=2, sort_keys=False),
-        encoding="utf-8",
-    )
-    temp_path.replace(path)
 
 
 def _sanitize_for_log(value: Any, *, _depth: int = 0) -> Any:

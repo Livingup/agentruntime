@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """Agent 执行循环引擎工厂。"""
 from __future__ import annotations
-import asyncio
+from collections.abc import Callable
+from typing import Any
 
 from agent_runtime.focus_context.focus_context_factory import create_focus_context_service
 from agent_runtime.agent.agent_execution_engine import AgentExecutionEngine
@@ -22,7 +23,9 @@ from agent_runtime.conversation_message.south_gateway.resource_resolver.contract
     ResolvedResource,
     ResourceMeta,
 )
-from agent_runtime.file_resource.shared_service import get_file_resource_service
+from agent_runtime.conversation_message.south_gateway.resource_resolver.media_ingestion import FileResourceMediaIngestion
+from agent_runtime.file_resource.north_gateway.resource_access_contracts import call_file_resource_async
+from agent_runtime.file_resource.shared_service import get_file_resource_service, resolve_file_resource_service
 from agent_runtime.llm_client import LlmClientFactory
 from agent_runtime.llm_model_registry.llm_model_registry_factory import (
     LlmModelRegistryFactory,
@@ -32,6 +35,7 @@ from agent_runtime.mcp.mcp_client.north_gateway.mcp_client_contracts import (
     McpClientGateway,
 )
 from agent_runtime.prompt_template import PromptTemplateFactory
+from agent_runtime.skill.north_gateway.skill_contracts import SkillGateway
 from agent_runtime.skill.skill_factory import SkillFactory
 from agent_runtime.tool.local_tool_factory import LocalToolFactory
 
@@ -44,19 +48,19 @@ class _LazyFileResourceResolver:
     才读取 ConfigRegistry.file_resource_service 并创建 FileResourceService。
     """
 
-    def __init__(self) -> None:
-        pass
+    def __init__(self, current: Callable[[], Any] | None = None) -> None:
+        self._current = current
 
     async def get_base64(self, resource_id: str) -> str:
         """按资源标识获取 Base64 编码内容。"""
         return (await self.resolve_resource(resource_id)).base64_content or ""
 
     async def get_public_url(self, resource_id: str) -> str | None:
-        return (await self.resolve_resource(resource_id)).object_storage_url
+        return (await self._resolve(resource_id, contents=False)).object_storage_url
 
     async def get_resource_meta(self, resource_id: str) -> ResourceMeta:
         """按资源标识获取 MIME 类型和资源类别。"""
-        resource = await self.resolve_resource(resource_id)
+        resource = await self._resolve(resource_id, contents=False)
         return ResourceMeta(
             mime_type=resource.mime_type,
             resource_category=resource.resource_category,
@@ -68,7 +72,12 @@ class _LazyFileResourceResolver:
         )
 
     async def resolve_resource(self, resource_id: str) -> ResolvedResource:
-        results = await asyncio.to_thread(self._service().get_resources, [resource_id])
+        return await self._resolve(resource_id, contents=True)
+
+    async def _resolve(self, resource_id: str, *, contents: bool) -> ResolvedResource:
+        service = await resolve_file_resource_service(self._current, caller='agent_resolver', standalone=get_file_resource_service)
+        operation = 'get_resources' if contents else 'get_resource_metadata_batch'
+        results = await call_file_resource_async(service, operation, [resource_id], caller='agent_resolver')
         result = results[0]
         if result is None:
             raise ValueError(f"资源不存在: {resource_id}")
@@ -87,11 +96,6 @@ class _LazyFileResourceResolver:
             duration_seconds=getattr(metadata, "duration_seconds", None),
         )
 
-    def _service(self):
-        """懒创建统一文件资源服务。"""
-        return get_file_resource_service()
-
-
 class AgentExecutionFactory:
     """Agent 执行循环引擎工厂。
 
@@ -103,7 +107,15 @@ class AgentExecutionFactory:
     def create(
         *,
         mcp_client_gateway: McpClientGateway | None = None,
+        skill_gateway: SkillGateway | None = None,
         execution_loop_logger: AgentExecutionLoopLogger | NoopAgentExecutionLoopLogger | None = None,
+        file_io_service: Any | None = None,
+        sqlite_engine: Any | None = None,
+        runtime_gateway: Any | None = None,
+        conversation_repository: Any | None = None,
+        communication_gateway: Any | None = None,
+        file_resource_service_getter: Callable[[], Any] | None = None,
+        install_templates: bool = True,
     ) -> AgentExecutionEngine:
         """创建 Agent 执行循环引擎。"""
         from agent_runtime.config import ConfigRegistry
@@ -116,32 +128,49 @@ class AgentExecutionFactory:
         config = ConfigRegistry.instance()
         execution_loop_logger = execution_loop_logger or AgentExecutionLoopLogger(
             trace_dir_accessor=lambda: ConfigRegistry.instance().agent_runtime.trace_dir,
+            file_io_service=file_io_service,
         )
-        conversation_repository = SqliteConversationRepository(
+        conversation_repository = conversation_repository or SqliteConversationRepository(
             config.conversation_repository.data_dir,
+            file_resource_service_getter=file_resource_service_getter,
+            sqlite_engine=sqlite_engine,
+            file_io_service=file_io_service,
         )
-        communication_gateway = CommunicationFactory.create()
+        communication_gateway = communication_gateway or CommunicationFactory.create(
+            sqlite_engine=sqlite_engine,
+        )
         communication_event_publisher = CommunicationRuntimeEventPublisher(communication_gateway)
-        lacp_client = LacpFactory.create_client()
+        lacp_client = LacpFactory.create_client(
+            sqlite_engine=sqlite_engine,
+            file_io_service=file_io_service,
+        )
         event_publisher = CompositeRuntimeEventPublisher(
             communication_event_publisher,
             LacpFilteringRuntimeEventPublisher(
                 lacp_client=lacp_client,
-                registration_registry=LacpFactory.create_registry(),
+                registration_registry=LacpFactory.create_registry(file_io_service=file_io_service),
             ),
         )
         local_tool_gateway = LocalToolFactory.create(
-            execution_loop_logger=execution_loop_logger,
+            execution_loop_logger=execution_loop_logger, file_io_service=file_io_service,
+            file_resource_service_getter=file_resource_service_getter,
         )
-        mcp_gateway = mcp_client_gateway or McpClientFactory.create()
+        mcp_gateway = mcp_client_gateway or McpClientFactory.create(
+            sqlite_engine=sqlite_engine,
+            file_io_service=file_io_service,
+        )
         from agent_runtime.mcp.mcp_meta_tools import mcp_meta_tools
 
         mcp_meta_tools.configure(mcp_gateway)
-        runtime_gateway = AgentRuntimeFactory.create()
-        resource_resolver = _LazyFileResourceResolver()
+        runtime_gateway = runtime_gateway or AgentRuntimeFactory.create(
+            sqlite_engine=sqlite_engine, file_resource_service_getter=file_resource_service_getter,
+        )
+        resource_resolver = _LazyFileResourceResolver(file_resource_service_getter)
+        media_ingestion = FileResourceMediaIngestion(current_service=file_resource_service_getter)
         llm_request_service = LlmClientFactory.create(
             resource_resolver,
             event_publisher=event_publisher,
+            media_ingestion=media_ingestion,
         )
 
         tool_dispatcher = AgentToolDispatcher(
@@ -149,18 +178,27 @@ class AgentExecutionFactory:
             mcp_client_gateway=mcp_gateway,
             event_publisher=event_publisher,
             execution_loop_logger=execution_loop_logger,
+            media_ingestion=media_ingestion,
         )
         trace_recorder = AgentTraceRecorder(
             trace_dir_accessor=lambda: ConfigRegistry.instance().agent_runtime.trace_dir,
+            file_io_service=file_io_service,
         )
-        agent_definition_gateway = AgentDefinitionFactory.create()
+        agent_definition_gateway = AgentDefinitionFactory.create(
+            sqlite_engine=sqlite_engine,
+            file_io_service=file_io_service,
+        )
         LacpFactory.create_bridge(
             runtime_gateway=runtime_gateway,
             agent_definition_gateway=agent_definition_gateway,
+            file_resource_service_getter=file_resource_service_getter,
+            sqlite_engine=sqlite_engine,
+            file_io_service=file_io_service,
         )
-        llm_registry_gateway = LlmModelRegistryFactory.create()
+        llm_registry_gateway = LlmModelRegistryFactory.create(sqlite_engine=sqlite_engine)
         context_compression_settings_repository = create_context_compression_settings_repository(
             lambda: config.conversation_repository.data_dir,
+            sqlite_engine=sqlite_engine,
         )
         focus_service = create_focus_context_service(
             data_dir=config.conversation_repository.data_dir,
@@ -171,10 +209,15 @@ class AgentExecutionFactory:
             runtime_gateway=runtime_gateway,
             settings_repository=context_compression_settings_repository,
             event_publisher=event_publisher,
+            sqlite_engine=sqlite_engine,
         )
-        prompt_snippet_gateway = PromptTemplateFactory.create()
-        from agent_runtime.prompt_template.runtime_templates import install_initial_templates
-        install_initial_templates(prompt_snippet_gateway)
+        prompt_snippet_gateway = PromptTemplateFactory.create(
+            sqlite_engine=sqlite_engine,
+            file_io_service=file_io_service,
+        )
+        if install_templates:
+            from agent_runtime.prompt_template.runtime_templates import install_initial_templates
+            install_initial_templates(prompt_snippet_gateway)
         engine = AgentExecutionEngine(
             runtime_gateway=runtime_gateway,
             agent_definition_gateway=agent_definition_gateway,
@@ -183,7 +226,9 @@ class AgentExecutionFactory:
             prompt_snippet_gateway=prompt_snippet_gateway,
             local_tool_gateway=local_tool_gateway,
             mcp_client_gateway=mcp_gateway,
-            skill_gateway=SkillFactory.create(),
+            skill_gateway=skill_gateway if skill_gateway is not None else SkillFactory.create(
+                sqlite_engine=sqlite_engine, file_io_service=file_io_service,
+            ),
             llm_request_service=llm_request_service,
             tool_dispatcher=tool_dispatcher,
             trace_recorder=trace_recorder,
@@ -191,13 +236,17 @@ class AgentExecutionFactory:
             event_publisher=event_publisher,
             focus_service=focus_service,
             execution_loop_logger=execution_loop_logger,
-            file_resource_service_getter=get_file_resource_service,
+            file_io_service=file_io_service,
+            file_resource_service_getter=file_resource_service_getter,
             context_compression_settings_repository=context_compression_settings_repository,
         )
         LacpFactory.create_bridge(
             runtime_gateway=runtime_gateway,
             agent_definition_gateway=agent_definition_gateway,
             execution_engine=engine,
+            file_resource_service_getter=file_resource_service_getter,
+            sqlite_engine=sqlite_engine,
+            file_io_service=file_io_service,
         )
         from agent_runtime.subagent.subagent_runtime import configure_subagent_runtime
 
@@ -208,5 +257,6 @@ class AgentExecutionFactory:
             execution_engine=engine,
             event_publisher=event_publisher,
             conversation_repository=conversation_repository,
+            file_resource_service_getter=file_resource_service_getter,
         )
         return engine

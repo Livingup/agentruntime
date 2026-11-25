@@ -1,0 +1,177 @@
+"""Application-owned optional performance instrumentation; never a startup dependency."""
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from agent_runtime.infrastructure.runtime_resource_stages import ResourceStageSubscription
+    from agent_runtime.perf_monitor import PerfHub
+    from agent_runtime.infrastructure.runtime_task_registry import RuntimeTaskRegistry
+
+
+class _Attachment(Protocol):
+    def detach(self) -> None: ...
+
+
+class RuntimePerfMonitor:
+    """Owns only diagnostic attachments and their hub, not the services being observed."""
+
+    def __init__(self) -> None:
+        self.hub: PerfHub | None = None
+        self.failures: dict[str, str] = {}  # Fixed stage keys; never log exceptions recursively.
+        self._attachments: list[tuple[str, _Attachment]] = []
+        self._resource_sub: ResourceStageSubscription | None = None
+        self._capacity_source: Callable[[], Mapping[str, int]] | None = None
+        self._resource_probe_mounted = False
+
+    def health_snapshot(self) -> dict[str, Any]:
+        """Report cached health; a failed reader cannot hide the other readers' data."""
+        hub = self.hub
+        failures = dict(self.failures)
+        if hub is None:
+            return {"mounted": False, "running": False, "failures": failures}
+
+        summary: dict[str, Any] = {
+            "mounted": True, "running": False, "health_state": "unknown",
+            "primary_bottleneck": None, "health_reasons": [],
+            "probe_count": 0, "probes": [], "writer": None, "failures": failures,
+        }
+        read_errors: dict[str, str] = {}
+        try:
+            summary["running"] = bool(hub.is_running)
+        except Exception as exc:
+            read_errors["is_running"] = type(exc).__name__
+        try:
+            state, bottleneck, reasons = hub.cached_health_summary()
+            summary.update(
+                health_state=state.value,
+                primary_bottleneck=bottleneck[:160] if bottleneck is not None else None,
+                health_reasons=[reason[:160] for reason in reasons[:10]],
+            )
+        except Exception as exc:
+            read_errors["cached_health"] = type(exc).__name__
+        try:
+            names = hub.list_probes()
+            summary.update(probe_count=len(names), probes=[name[:160] for name in names[:20]])
+        except Exception as exc:
+            read_errors["list_probes"] = type(exc).__name__
+        try:
+            writer = hub.writer_health_snapshot()
+            if writer is None:
+                read_errors["writer_health"] = "unavailable"
+            else:
+                summary["writer"] = {
+                    "enabled": writer.enabled,
+                    "queue_depth": writer.queue_depth,
+                    "max_queue_size": writer.max_queue_size,
+                    "written_records_total": writer.written_records_total,
+                    "dropped_records_total": writer.dropped_records_total,
+                    "write_failures_total": writer.write_failures_total,
+                    "closed": writer.closed,
+                }
+        except Exception as exc:
+            read_errors["writer_health"] = type(exc).__name__
+        if read_errors:
+            summary["available"] = False
+            failures.update(read_errors)  # Request-local only; no logging or alert writes.
+        return summary
+
+    def resource_snapshot(self) -> dict[str, Any]:
+        try:
+            data = self._resource_sub.snapshot() if self._resource_sub is not None else {'available': False}
+        except Exception:
+            data = {'available': False}
+        try:
+            source = self._capacity_source
+            if source is not None:
+                raw = source()
+                fields = ('reserved', 'peak_reserved', 'limit', 'per_agent_limit', 'rejected_global', 'rejected_agent')
+                data['terminal_capacity'] = {k: int(raw[k]) for k in fields}
+        except Exception:
+            data['terminal_capacity'] = None  # unavailable, never pretend zero
+        return data
+
+    @classmethod
+    def mount(cls, *, file_io: Any, sqlite_engine: Any, event_hub_snapshot: Callable[[], Mapping[str, Any]],
+              runtime_config: Callable[[], Any], task_registry: RuntimeTaskRegistry,
+              terminal_capacity: Callable[[], Mapping[str, int]] | None = None) -> RuntimePerfMonitor:
+        binding = cls()
+        binding._capacity_source = terminal_capacity
+        try:
+            from agent_runtime.perf_monitor import PerfMonitorFactory, PerfMonitorConfig, PerfWriterConfig, resolve_perf_log_path
+
+            cfg = runtime_config()
+            release = cfg.agent_runtime_service.service_environment
+            explicit = os.getenv('SPREAD_AI_BACKEND_PERF_LOG', '').strip()
+            if explicit:
+                path = Path(explicit).expanduser().resolve()
+            elif release == 'test':
+                path = Path(cfg.agent_runtime.data_dir).expanduser().resolve().parent / 'logs' / 'backend-performance.jsonl'
+            else:
+                path = resolve_perf_log_path()
+            hub = PerfMonitorFactory.create(
+                PerfMonitorConfig(release=release, mode='runtime', enable_event_loop_probe=True,
+                                  writer=PerfWriterConfig(log_path=path)),
+                auto_start=False, task_registry=task_registry,
+            )
+        except Exception as exc:
+            binding.failures['create'] = type(exc).__name__
+            return binding
+        binding.hub = hub
+
+        try:
+            from agent_runtime.infrastructure.runtime_perf_probes import BlockingPoolPerfProbe, EventHubPerfProbe
+        except Exception as exc:
+            binding.failures['runtime_probes'] = type(exc).__name__
+        else:
+            for stage, build in (('blocking_pool', BlockingPoolPerfProbe),
+                                 ('event_hub', lambda: EventHubPerfProbe(snapshot_provider=event_hub_snapshot))):
+                try:
+                    hub.register_probe(build())
+                except Exception as exc:
+                    binding.failures[stage] = type(exc).__name__
+        try:
+            from agent_runtime.infrastructure.runtime_perf_probes import ResourceStagesPerfProbe
+            hub.register_probe(ResourceStagesPerfProbe(binding.resource_snapshot))
+            binding._resource_probe_mounted = True
+        except Exception as exc:
+            binding.failures['resource_stages'] = type(exc).__name__
+        for stage, attach, service in (('file_io', PerfMonitorFactory.attach_file_io, file_io),
+                                       ('sqlite', PerfMonitorFactory.attach_sqlite, sqlite_engine)):
+            try:
+                binding._attachments.append((stage, attach(hub, service)))
+            except Exception as exc:
+                binding.failures[stage] = type(exc).__name__
+        return binding
+
+    async def start(self) -> None:
+        if self._resource_probe_mounted and self._resource_sub is None:
+            try:
+                from agent_runtime.infrastructure.runtime_resource_stages import ResourceStageSubscription
+                self._resource_sub = ResourceStageSubscription()
+                self._attachments.append(('resource_stages', self._resource_sub))
+            except Exception as exc:
+                self.failures['resource_stage_start'] = type(exc).__name__
+        if self.hub is not None:
+            try:
+                await self.hub.start_async()
+            except Exception as exc:
+                self.failures['start'] = type(exc).__name__
+
+    async def aclose(self) -> None:
+        attachments, self._attachments = self._attachments, []
+        self._resource_sub = self._capacity_source = None
+        self._resource_probe_mounted = False
+        for stage, adapter in attachments:
+            try:
+                adapter.detach()
+            except Exception as exc:
+                self.failures['detach_' + stage] = type(exc).__name__
+        if self.hub is not None:
+            try:
+                await self.hub.aclose()
+            except Exception as exc:
+                self.failures['close'] = type(exc).__name__

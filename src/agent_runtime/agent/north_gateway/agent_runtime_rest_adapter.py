@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 import time
 from dataclasses import dataclass
@@ -35,11 +37,15 @@ from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
     AttachSceneRequest,
     CreateTaskWithRootAgentInstanceRequest,
     DetachSceneRequest,
+    call_runtime_gateway_async,
 )
 from agent_runtime.agent_definition.north_gateway.agent_definition_contracts import (
     AgentDefinitionNorthGateway,
 )
 from agent_runtime.conversation_message.conversation_repository import ConversationRepository
+from agent_runtime.file_resource.north_gateway.resource_access_contracts import call_file_resource_async
+from agent_runtime.file_resource.shared_service import resolve_file_resource_service
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.llm_model_registry.north_gateway.llm_model_registry_contracts import (
     LlmModelRegistryGateway,
 )
@@ -53,7 +59,7 @@ from agent_runtime.chat_bubble.chat_bubble_message import (
     ChatBubbleTextFormat,
 )
 from agent_runtime.chat_bubble.chat_bubble_service import ChatBubbleService
-from agent_runtime.scene.north_gateway.scene_contracts import SceneGateway
+from agent_runtime.scene.north_gateway.scene_contracts import SceneGateway, read_scene_async
 from agent_runtime.scene.scene_session_registry import SceneSessionRegistry
 
 class CreateRootAgentInstanceBody(BaseModel):
@@ -384,7 +390,10 @@ def create_agent_runtime_router(
         except (KeyError, ValueError) as e:
             raise HTTPException(status_code=400, detail=str(e))
         try:
-            task, instance = gateway.create_task_with_root_agent_instance(
+            task, instance = await call_runtime_gateway_async(
+                gateway,
+                "acreate_task_with_root_agent_instance",
+                "create_task_with_root_agent_instance",
                 CreateTaskWithRootAgentInstanceRequest(
                     thread_id=body.thread_id,
                     current_working_directory=body.current_working_directory,
@@ -407,9 +416,9 @@ def create_agent_runtime_router(
         )
 
     @router.get("/tasks/{task_id}", response_model=AgentRuntimeTaskResponse)
-    def get_task(task_id: str) -> AgentRuntimeTaskResponse:
+    async def get_task(task_id: str) -> AgentRuntimeTaskResponse:
         try:
-            task = gateway.get_task(task_id)
+            task = await call_runtime_gateway_async(gateway, "aget_task", "get_task", task_id)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Agent 任务不存在: {task_id}")
         return _task_response(task)
@@ -418,7 +427,12 @@ def create_agent_runtime_router(
     @router.get("/instances/{instance_id}", response_model=AgentInstanceResponse)
     async def get_agent_instance(instance_id: str) -> AgentInstanceResponse:
         try:
-            instance = gateway.get_agent_instance(instance_id)
+            instance = await call_runtime_gateway_async(
+                gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                instance_id,
+            )
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Agent 实例不存在: {instance_id}")
         return await _instance_response(instance, conversation_repository, llm_registry_gateway)
@@ -431,7 +445,12 @@ def create_agent_runtime_router(
         instance_id: str,
     ) -> AgentFileInputStateResponse:
         try:
-            instance = gateway.get_agent_instance(instance_id)
+            instance = await call_runtime_gateway_async(
+                gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                instance_id,
+            )
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Agent 实例不存在: {instance_id}")
         return AgentFileInputStateResponse(
@@ -451,22 +470,34 @@ def create_agent_runtime_router(
         if llm_registry_gateway is None:
             raise HTTPException(status_code=501, detail="LLM 注册网关未启用。")
         try:
-            instance = gateway.get_agent_instance(instance_id)
-            _ensure_agent_allows_policy_group(
+            instance = await call_runtime_gateway_async(
+                gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                instance_id,
+            )
+            await monitored_to_thread(
+                _ensure_agent_allows_policy_group,
                 instance.agent_definition_id,
                 body.llm_policy_group_id,
                 agent_definition_gateway,
+                operation="agent_runtime.switch_policy.check_agent_definition",
+                caller="agent_runtime_rest_adapter.switch_agent_instance_llm_policy",
+                pool=BlockingPool.DB_CORE,
             )
             is_task_terminal = False
             try:
-                task = gateway.get_task(instance.task_id)
+                task = await call_runtime_gateway_async(gateway, "aget_task", "get_task", instance.task_id)
                 is_task_terminal = getattr(task, "is_terminal", False)
             except KeyError:
                 pass
 
             if is_task_terminal and instance.conversation_id is not None:
                 try:
-                    instance = gateway.reset_scene_root_agent_instance_for_next_task(
+                    instance = await call_runtime_gateway_async(
+                        gateway,
+                        "areset_scene_root_agent_instance_for_next_task",
+                        "reset_scene_root_agent_instance_for_next_task",
                         instance.task_id,
                         instance.instance_id,
                     )
@@ -477,9 +508,21 @@ def create_agent_runtime_router(
                 # AGENT_EXECUTION-12: 会话已有消息且当前策略开启云端压缩时，禁止切换至未开启云端压缩的策略组
                 if instance.llm_policy_group_id:
                     try:
-                        current_policy = llm_registry_gateway.resolve_execution_policy(instance.llm_policy_group_id)
+                        current_policy = await monitored_to_thread(
+                            llm_registry_gateway.resolve_execution_policy,
+                            instance.llm_policy_group_id,
+                            operation="agent_runtime.switch_policy.resolve_current",
+                            caller="agent_runtime_rest_adapter.switch_agent_instance_llm_policy",
+                            pool=BlockingPool.DB_CORE,
+                        )
                         if current_policy and getattr(current_policy, "enable_openai_responses_compact", False):
-                            target_policy = llm_registry_gateway.resolve_execution_policy(body.llm_policy_group_id)
+                            target_policy = await monitored_to_thread(
+                                llm_registry_gateway.resolve_execution_policy,
+                                body.llm_policy_group_id,
+                                operation="agent_runtime.switch_policy.resolve_target",
+                                caller="agent_runtime_rest_adapter.switch_agent_instance_llm_policy",
+                                pool=BlockingPool.DB_CORE,
+                            )
                             if target_policy and not getattr(target_policy, "enable_openai_responses_compact", False):
                                 if instance.conversation_id and conversation_repository is not None:
                                     try:
@@ -499,16 +542,29 @@ def create_agent_runtime_router(
                         conversation = await conversation_repository.get(instance.conversation_id)
                         bound = conversation.get_bound_provider()
                         if bound:
-                            policy = llm_registry_gateway.resolve_execution_policy(body.llm_policy_group_id)
+                            policy = await monitored_to_thread(
+                                llm_registry_gateway.resolve_execution_policy,
+                                body.llm_policy_group_id,
+                                operation="agent_runtime.switch_policy.resolve_bound",
+                                caller="agent_runtime_rest_adapter.switch_agent_instance_llm_policy",
+                                pool=BlockingPool.DB_CORE,
+                            )
                             if not any(candidate.resolved_model.api_format == bound for candidate in policy.candidates):
                                 raise ValueError(f"Conversation is bound to native compaction protocol: {bound}")
                     except KeyError:
                         pass
-            llm_selection = _resolve_llm_policy_group(
+            llm_selection = await monitored_to_thread(
+                _resolve_llm_policy_group,
                 body.llm_policy_group_id,
                 llm_registry_gateway,
+                operation="agent_runtime.switch_policy.resolve_selection",
+                caller="agent_runtime_rest_adapter.switch_agent_instance_llm_policy",
+                pool=BlockingPool.DB_CORE,
             )
-            updated = gateway.switch_agent_instance_llm_policy(
+            updated = await call_runtime_gateway_async(
+                gateway,
+                "aswitch_agent_instance_llm_policy",
+                "switch_agent_instance_llm_policy",
                 instance_id,
                 llm_policy_group_id=llm_selection.llm_policy_group_id or body.llm_policy_group_id,
                 llm_provider_id=llm_selection.llm_provider_id,
@@ -566,10 +622,12 @@ def create_agent_runtime_router(
         if execution_engine is None:
             raise HTTPException(status_code=501, detail="Agent 执行引擎未启用。")
         try:
-            result = execution_engine.interrupt_agent_instance(
-                instance_id,
-                reason=(body.reason if body is not None else "user_requested"),
-            )
+            reason = body.reason if body is not None else "user_requested"
+            ainterrupt_fn = getattr(execution_engine, "ainterrupt_agent_instance", None)
+            if inspect.iscoroutinefunction(ainterrupt_fn):
+                result = await ainterrupt_fn(instance_id, reason=reason)
+            else:
+                result = execution_engine.interrupt_agent_instance(instance_id, reason=reason)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Agent 实例不存在: {instance_id}")
         return _interrupt_response(result)
@@ -584,7 +642,10 @@ def create_agent_runtime_router(
         pending_message_id: str,
     ) -> RemovePendingUserMessageResponse:
         try:
-            updated, removed_message = gateway.remove_agent_instance_user_message(
+            updated, removed_message = await call_runtime_gateway_async(
+                gateway,
+                "aremove_agent_instance_user_message",
+                "remove_agent_instance_user_message",
                 instance_id,
                 pending_message_id,
             )
@@ -599,12 +660,11 @@ def create_agent_runtime_router(
             )
         if removed_message.attachments:
             try:
-                from agent_runtime.file_resource.shared_service import get_shared_file_resource_service
-                file_resource_service = get_shared_file_resource_service()
+                service = file_resource_service if file_resource_service is not None else await resolve_file_resource_service(caller='agent_rest')
                 for attachment in removed_message.attachments:
                     rid = getattr(attachment, "resource_id", None)
                     if isinstance(rid, str) and rid.strip():
-                        await asyncio.to_thread(file_resource_service.release_unreferenced_resource_object_storage, rid.strip())
+                        await call_file_resource_async(service, 'release_unreferenced_resource_object_storage', rid.strip(), caller='agent_rest')
             except Exception:
                 logger.warning("撤回待发送消息时清理未关联附件 OSS 失败: pending_message_id=%s", pending_message_id, exc_info=True)
         return RemovePendingUserMessageResponse(
@@ -638,7 +698,7 @@ def create_agent_runtime_router(
                 detail="Scene 网关未启用，attach 不可用。",
             )
         try:
-            scene = scene_gateway.get_scene(body.workspace_path, scene_id)
+            scene = await read_scene_async(scene_gateway, body.workspace_path, scene_id)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Scene 不存在: {scene_id}")
         except ValueError as e:
@@ -663,7 +723,13 @@ def create_agent_runtime_router(
             fallback_llm_policy_group_id=fallback.llm_policy_group_id if fallback else None,
         )
         try:
-            response = gateway.attach_scene(scene_id, attach_request)
+            response = await call_runtime_gateway_async(
+                gateway,
+                "aattach_scene",
+                "attach_scene",
+                scene_id,
+                attach_request,
+            )
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
         except RuntimeError as e:
@@ -687,7 +753,12 @@ def create_agent_runtime_router(
             )
             active_client_count = session_registry.active_client_count(scene_id)
 
-        parent_child_relations = gateway.list_task_parent_child_relations(response.task.task_id)
+        parent_child_relations = await call_runtime_gateway_async(
+            gateway,
+            "alist_task_parent_child_relations",
+            "list_task_parent_child_relations",
+            response.task.task_id,
+        )
         active_parent_child_relations = [
             relation
             for relation in parent_child_relations
@@ -697,9 +768,15 @@ def create_agent_runtime_router(
             relation.child_instance_id
             for relation in active_parent_child_relations
         }
+        task_instances = await call_runtime_gateway_async(
+            gateway,
+            "alist_task_agent_instances",
+            "list_task_agent_instances",
+            response.task.task_id,
+        )
         agent_instances = [
             instance
-            for instance in gateway.list_task_agent_instances(response.task.task_id)
+            for instance in task_instances
             if instance.instance_id in active_instance_ids
         ]
         return AttachSceneResponseModel(
@@ -764,7 +841,7 @@ def create_agent_runtime_router(
         )
 
     @router.post("/scenes/{scene_id}/stop", status_code=200)
-    def stop_scene(
+    async def stop_scene(
         scene_id: str,
         body: DetachSceneBody,
     ) -> DetachSceneResponseModel:
@@ -773,7 +850,13 @@ def create_agent_runtime_router(
         该接口保留原 detach 的任务取消语义，用于用户明确执行“停止任务/关闭运行”。
         """
         request = DetachSceneRequest(workspace_path=body.workspace_path)
-        response = gateway.detach_scene(scene_id, request)
+        response = await call_runtime_gateway_async(
+            gateway,
+            "adetach_scene",
+            "detach_scene",
+            scene_id,
+            request,
+        )
         return DetachSceneResponseModel(
             cancelled_task_count=response.cancelled_task_count,
             cancelled_instance_count=response.cancelled_instance_count,
@@ -795,7 +878,7 @@ def create_agent_runtime_router(
         if scene_gateway is None:
             raise HTTPException(status_code=501, detail="Scene 网关未启用，Task 完成入口不可用。")
         try:
-            scene_gateway.get_scene(body.workspace_path, scene_id)
+            await read_scene_async(scene_gateway, body.workspace_path, scene_id)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Scene 不存在: {scene_id}")
         except ValueError as exc:
@@ -812,7 +895,7 @@ def create_agent_runtime_router(
         return response
 
     @router.get("/scenes/{scene_id}/chat-bubbles", response_model=ListChatBubbleMessagesResponse)
-    def list_scene_chat_bubbles(
+    async def list_scene_chat_bubbles(
         scene_id: str,
         limit: int = Query(default=100, ge=1, le=500),
         before_sort_order: int | None = Query(default=None, ge=0),
@@ -826,12 +909,21 @@ def create_agent_runtime_router(
         if chat_bubble_service is None:
             raise HTTPException(status_code=501, detail="Chat Bubble 服务未启用。")
         try:
-            messages = chat_bubble_service.list_scene_messages(
-                scene_id,
-                limit=limit,
-                before_sort_order=before_sort_order,
-                agent_instance_id=agent_instance_id,
-            )
+            alist_fn = getattr(chat_bubble_service, "alist_scene_messages", None)
+            if inspect.iscoroutinefunction(alist_fn):
+                messages = await alist_fn(
+                    scene_id,
+                    limit=limit,
+                    before_sort_order=before_sort_order,
+                    agent_instance_id=agent_instance_id,
+                )
+            else:
+                messages = chat_bubble_service.list_scene_messages(
+                    scene_id,
+                    limit=limit,
+                    before_sort_order=before_sort_order,
+                    agent_instance_id=agent_instance_id,
+                )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         return ListChatBubbleMessagesResponse(
@@ -845,7 +937,7 @@ def create_agent_runtime_router(
         response_model=ChatBubbleMessageResponse,
         status_code=201,
     )
-    def create_scene_chat_bubble(
+    async def create_scene_chat_bubble(
         scene_id: str,
         body: CreateChatBubbleMessageBody,
     ) -> ChatBubbleMessageResponse:
@@ -857,26 +949,49 @@ def create_agent_runtime_router(
         if chat_bubble_service is None:
             raise HTTPException(status_code=501, detail="Chat Bubble 服务未启用。")
         try:
-            message = chat_bubble_service.create_message(
-                scene_id=scene_id,
-                bubble_id=body.bubble_id,
-                agent_instance_id=body.agent_instance_id,
-                task_id=body.task_id,
-                conversation_id=body.conversation_id,
-                role=body.role,
-                status=body.status,
-                text=body.text,
-                text_format=body.text_format,
-                channel=body.channel,
-                client_message_id=body.client_message_id,
-                backend_message_id=body.backend_message_id,
-                pending_message_id=body.pending_message_id,
-                interaction_options=_interaction_options_tuple(body.interaction_options),
-                interaction_state=body.interaction_state,
-                selected_option_id=body.selected_option_id,
-                sort_order=body.sort_order,
-                metadata=body.metadata,
-            )
+            acreate_fn = getattr(chat_bubble_service, "acreate_message", None)
+            if inspect.iscoroutinefunction(acreate_fn):
+                message = await acreate_fn(
+                    scene_id=scene_id,
+                    bubble_id=body.bubble_id,
+                    agent_instance_id=body.agent_instance_id,
+                    task_id=body.task_id,
+                    conversation_id=body.conversation_id,
+                    role=body.role,
+                    status=body.status,
+                    text=body.text,
+                    text_format=body.text_format,
+                    channel=body.channel,
+                    client_message_id=body.client_message_id,
+                    backend_message_id=body.backend_message_id,
+                    pending_message_id=body.pending_message_id,
+                    interaction_options=_interaction_options_tuple(body.interaction_options),
+                    interaction_state=body.interaction_state,
+                    selected_option_id=body.selected_option_id,
+                    sort_order=body.sort_order,
+                    metadata=body.metadata,
+                )
+            else:
+                message = chat_bubble_service.create_message(
+                    scene_id=scene_id,
+                    bubble_id=body.bubble_id,
+                    agent_instance_id=body.agent_instance_id,
+                    task_id=body.task_id,
+                    conversation_id=body.conversation_id,
+                    role=body.role,
+                    status=body.status,
+                    text=body.text,
+                    text_format=body.text_format,
+                    channel=body.channel,
+                    client_message_id=body.client_message_id,
+                    backend_message_id=body.backend_message_id,
+                    pending_message_id=body.pending_message_id,
+                    interaction_options=_interaction_options_tuple(body.interaction_options),
+                    interaction_state=body.interaction_state,
+                    selected_option_id=body.selected_option_id,
+                    sort_order=body.sort_order,
+                    metadata=body.metadata,
+                )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         return _chat_bubble_response(message)
@@ -885,7 +1000,7 @@ def create_agent_runtime_router(
         "/scenes/{scene_id}/chat-bubbles/{bubble_id}",
         response_model=ChatBubbleMessageResponse,
     )
-    def patch_scene_chat_bubble(
+    async def patch_scene_chat_bubble(
         scene_id: str,
         bubble_id: str,
         body: PatchChatBubbleMessageBody,
@@ -894,24 +1009,45 @@ def create_agent_runtime_router(
         if chat_bubble_service is None:
             raise HTTPException(status_code=501, detail="Chat Bubble 服务未启用。")
         try:
-            message = chat_bubble_service.patch_message(
-                scene_id=scene_id,
-                bubble_id=bubble_id,
-                status=body.status,
-                text=body.text,
-                text_format=body.text_format,
-                channel=body.channel,
-                backend_message_id=body.backend_message_id,
-                pending_message_id=body.pending_message_id,
-                interaction_options=(
-                    _interaction_options_tuple(body.interaction_options)
-                    if body.interaction_options is not None
-                    else None
-                ),
-                interaction_state=body.interaction_state,
-                selected_option_id=body.selected_option_id,
-                metadata=body.metadata,
-            )
+            apatch_fn = getattr(chat_bubble_service, "apatch_message", None)
+            if inspect.iscoroutinefunction(apatch_fn):
+                message = await apatch_fn(
+                    scene_id=scene_id,
+                    bubble_id=bubble_id,
+                    status=body.status,
+                    text=body.text,
+                    text_format=body.text_format,
+                    channel=body.channel,
+                    backend_message_id=body.backend_message_id,
+                    pending_message_id=body.pending_message_id,
+                    interaction_options=(
+                        _interaction_options_tuple(body.interaction_options)
+                        if body.interaction_options is not None
+                        else None
+                    ),
+                    interaction_state=body.interaction_state,
+                    selected_option_id=body.selected_option_id,
+                    metadata=body.metadata,
+                )
+            else:
+                message = chat_bubble_service.patch_message(
+                    scene_id=scene_id,
+                    bubble_id=bubble_id,
+                    status=body.status,
+                    text=body.text,
+                    text_format=body.text_format,
+                    channel=body.channel,
+                    backend_message_id=body.backend_message_id,
+                    pending_message_id=body.pending_message_id,
+                    interaction_options=(
+                        _interaction_options_tuple(body.interaction_options)
+                        if body.interaction_options is not None
+                        else None
+                    ),
+                    interaction_state=body.interaction_state,
+                    selected_option_id=body.selected_option_id,
+                    metadata=body.metadata,
+                )
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
         except ValueError as e:
@@ -919,12 +1055,16 @@ def create_agent_runtime_router(
         return _chat_bubble_response(message)
 
     @router.delete("/scenes/{scene_id}/chat-bubbles/{bubble_id}", status_code=204)
-    def delete_scene_chat_bubble(scene_id: str, bubble_id: str) -> None:
+    async def delete_scene_chat_bubble(scene_id: str, bubble_id: str) -> None:
         """删除一条前端消息气泡。"""
         if chat_bubble_service is None:
             raise HTTPException(status_code=501, detail="Chat Bubble 服务未启用。")
         try:
-            chat_bubble_service.delete_message(scene_id=scene_id, bubble_id=bubble_id)
+            adelete_fn = getattr(chat_bubble_service, "adelete_message", None)
+            if inspect.iscoroutinefunction(adelete_fn):
+                await adelete_fn(scene_id=scene_id, bubble_id=bubble_id)
+            else:
+                chat_bubble_service.delete_message(scene_id=scene_id, bubble_id=bubble_id)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -1154,7 +1294,14 @@ async def _instance_context_usage(
     conversation_repository: ConversationRepository | None,
     llm_registry_gateway: LlmModelRegistryGateway | None,
 ) -> dict[str, Any] | None:
-    fallback = _fallback_context_usage(instance, llm_registry_gateway)
+    fallback = await monitored_to_thread(
+        _fallback_context_usage,
+        instance,
+        llm_registry_gateway,
+        operation="agent_runtime.instance_context_usage",
+        caller="agent_runtime_rest_adapter._instance_context_usage",
+        pool=BlockingPool.DB_CORE,
+    )
     usage = None
     if conversation_repository is not None and instance.conversation_id:
         try:

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from contextlib import suppress
 from threading import RLock
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from agent_runtime.config import ConfigRegistry
 from agent_runtime.lacp.client import LacpClient
@@ -22,6 +23,8 @@ class LacpFactory:
     _lock = RLock()
     _registry: LacpRegistrationRegistry | None = None
     _settings_repository: LacpSettingsRepository | None = None
+    _settings_sqlite_engine: Any | None = None
+    _shared_file_io_service: Any | None = None
     _client: LacpClient | None = None
     _bridge: 'AgentRuntimeLacpBridge' | None = None
 
@@ -29,24 +32,39 @@ class LacpFactory:
     def reset_for_runtime_mode_change(cls) -> None:
         """清理依赖当前共享配置模式的缓存实例。"""
         with cls._lock:
+            cls._registry = None
             cls._settings_repository = None
+            cls._settings_sqlite_engine = None
+            cls._shared_file_io_service = None
             cls._client = None
             cls._bridge = None
 
     @classmethod
-    def create_settings_repository(cls) -> LacpSettingsRepository:
+    def create_settings_repository(cls, *, sqlite_engine: Any | None = None) -> LacpSettingsRepository:
         with cls._lock:
-            if cls._settings_repository is None:
+            if cls._settings_repository is None or (
+                sqlite_engine is not None and cls._settings_sqlite_engine is not sqlite_engine
+            ):
                 cls._settings_repository = create_lacp_settings_repository(
                     lambda: ConfigRegistry.instance().lacp.data_dir,
+                    sqlite_engine=sqlite_engine,
                 )
+                cls._settings_sqlite_engine = sqlite_engine
             return cls._settings_repository
 
     @classmethod
-    def create_registry(cls) -> LacpRegistrationRegistry:
+    def create_registry(cls, *, file_io_service: Any | None = None) -> LacpRegistrationRegistry:
         with cls._lock:
-            if cls._registry is None:
-                cls._registry = LacpRegistrationRegistry(lambda: ConfigRegistry.instance().lacp.data_dir)
+            effective_fio = file_io_service if file_io_service is not None else cls._shared_file_io_service
+            if file_io_service is not None:
+                cls._shared_file_io_service = file_io_service
+            if cls._registry is None or (
+                effective_fio is not None and cls._registry._file_io_service is not effective_fio
+            ):
+                cls._registry = LacpRegistrationRegistry(
+                    lambda: ConfigRegistry.instance().lacp.data_dir,
+                    file_io_service=effective_fio,
+                )
                 cls._registry.set_change_listener(cls._emit_lacp_updated)
             return cls._registry
 
@@ -66,12 +84,22 @@ class LacpFactory:
         )
 
     @classmethod
-    def create_client(cls) -> LacpClient:
+    def create_client(
+        cls,
+        *,
+        sqlite_engine: Any | None = None,
+        file_io_service: Any | None = None,
+    ) -> LacpClient:
         with cls._lock:
+            if sqlite_engine is not None:
+                cls.create_settings_repository(sqlite_engine=sqlite_engine)
+            if file_io_service is not None:
+                cls._shared_file_io_service = file_io_service
+            registry = cls.create_registry(file_io_service=file_io_service)
             if cls._client is None:
                 cls._client = LacpClient(
                     config_accessor=cls.current_config,
-                    registration_registry=cls.create_registry(),
+                    registration_registry=registry,
                 )
                 cls._client.set_status_listener(lambda: cls._emit_lacp_updated(None))
             return cls._client
@@ -120,6 +148,9 @@ class LacpFactory:
         runtime_gateway: 'AgentRuntimeGateway',
         agent_definition_gateway: 'AgentDefinitionNorthGateway',
         execution_engine: 'AgentExecutionEngine' | None = None,
+        file_resource_service_getter: Callable[[], Any] | None = None,
+        sqlite_engine: Any | None = None,
+        file_io_service: Any | None = None,
     ) -> 'AgentRuntimeLacpBridge':
         from agent_runtime.agent.north_gateway.agent_runtime_gateway_impl import (
             AgentRuntimeGatewayImpl,
@@ -130,25 +161,35 @@ class LacpFactory:
         )
 
         with cls._lock:
+            if file_io_service is not None:
+                cls._shared_file_io_service = file_io_service
+            client = cls.create_client(sqlite_engine=sqlite_engine, file_io_service=file_io_service)
+            registry = cls.create_registry(file_io_service=file_io_service)
             if cls._bridge is None:
                 cls._bridge = AgentRuntimeLacpBridge(
-                    lacp_client=cls.create_client(),
-                    registration_registry=cls.create_registry(),
+                    lacp_client=client,
+                    registration_registry=registry,
                     runtime_gateway=runtime_gateway,
                     agent_definition_gateway=agent_definition_gateway,
                     execution_engine=execution_engine,
+                    file_resource_service_getter=file_resource_service_getter,
                 )
                 lifecycle_observer = LacpAgentInstanceLifecycleObserver(
-                    lacp_client=cls.create_client(),
-                    registration_registry=cls.create_registry(),
+                    lacp_client=client,
+                    registration_registry=registry,
                     runtime_gateway=runtime_gateway,
                     agent_definition_gateway=agent_definition_gateway,
-                    settings_repository=cls.create_settings_repository(),
+                    settings_repository=cls.create_settings_repository(sqlite_engine=sqlite_engine),
                 )
                 if isinstance(runtime_gateway, AgentRuntimeGatewayImpl):
                     runtime_gateway.set_agent_instance_lifecycle_observer(lifecycle_observer)
-            elif execution_engine is not None:
-                cls._bridge.set_execution_engine(execution_engine)
+            else:
+                if sqlite_engine is not None:
+                    cls.create_settings_repository(sqlite_engine=sqlite_engine)
+                if execution_engine is not None:
+                    cls._bridge.set_execution_engine(execution_engine)
+                if file_resource_service_getter is not None:
+                    cls._bridge.set_file_resource_service_getter(file_resource_service_getter)
             return cls._bridge
 
     @staticmethod

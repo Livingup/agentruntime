@@ -76,8 +76,10 @@ class _FakeLlmRequestService:
         tools,
         request_params,
         api_key=None,
+        api_key_index=0,
         input_configuration_capability=True,
     ):
+        assert api_key_index == 0  # Single-key fixtures; multi-key tests exercise the real service.
         return await self._handler(
             resolved_model=resolved_model,
             conversation_id=conversation_id,
@@ -420,3 +422,35 @@ class GptImageAgentGenerationTests(unittest.TestCase):
         self.assertIn("base_url=https://api.openai.test/v1", warning_text)
         self.assertIn("http_status=502", warning_text)
         self.assertIn("upstream unavailable", warning_text)
+
+    def test_image_rounds_use_selected_slot_while_first_slot_cools(self) -> None:
+        from types import SimpleNamespace
+        from agent_runtime.llm_client.llm_request_service import LlmRequestService
+        from agent_runtime.llm_client.provider_admission import ProviderAdmissionController, ProviderAdmissionScope
+
+        async def run_case():
+            resolved = replace(_resolved_responses_model(), api_keys=(LlmApiKey('fixture-first'), LlmApiKey('fixture-second')))
+            controller = ProviderAdmissionController(max_inflight=1, max_waiters=0)
+            await controller.report_retry_after(ProviderAdmissionScope(resolved.provider_id, resolved.binding_id, '0'), 120)
+            slots = []
+
+            async def wire(*, api_key, **kwargs):
+                slots.append((api_key, [(s['key_slot'], s['inflight']) for s in controller.snapshot()['scopes']]))
+                if len(slots) == 1:
+                    return {'output': [{'type': 'message', 'role': 'assistant', 'content': []}]}
+                return {'output': [{'type': 'image_generation_call', 'result': 'base64-image-result'}]}
+
+            llm = LlmRequestService((SimpleNamespace(api_format='openai_responses', request=wire),),
+                                    None, provider_admission=controller)
+            service = ImageGenerationService(settings_repository=_SettingsRepository(),
+                                             llm_registry_gateway=_RegistryGateway(resolved),
+                                             file_resource_service=_FileResourceService(), llm_request_service=llm)
+            result = await service.generate_image(ImageGenerationRequest(prompt='offline test', output_format='png'))
+            self.assertEqual((result.api_key_index, result.images[0].resource_id), (1, 'resource-gpt-image-agent'))
+            self.assertEqual([(key, sorted(scopes)) for key, scopes in slots],
+                             [('fixture-second', [('0', 0), ('1', 1)])] * 2)
+            state = controller.snapshot()
+            self.assertEqual((state['inflight'], state['waiting'], state['scope_count']), (0, 0, 1))
+            self.assertGreater(state['scopes'][0]['cooldown_remaining_ms'], 0)
+
+        asyncio.run(run_case())

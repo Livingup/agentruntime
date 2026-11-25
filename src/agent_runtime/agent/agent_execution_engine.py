@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
-import os
 import platform
 import logging
 import math
@@ -15,6 +15,7 @@ from copy import deepcopy
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Sequence, Any, Awaitable, Callable, TypeVar
 
@@ -34,6 +35,8 @@ from agent_runtime.agent.task_completion import (
     TaskOperationGate,
 )
 from agent_runtime.agent.file_input_policy import validate_agent_instance_file_input_allowed
+from agent_runtime.file_resource.north_gateway.resource_access_contracts import call_file_resource_async
+from agent_runtime.file_resource.shared_service import resolve_file_resource_service
 from agent_runtime.agent.execution_loop_logger import (
     AgentExecutionLoopLogger,
     NoopAgentExecutionLoopLogger,
@@ -41,6 +44,7 @@ from agent_runtime.agent.execution_loop_logger import (
 from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
     AgentRuntimeGateway,
     CreateTaskWithRootAgentInstanceRequest,
+    call_runtime_gateway_async,
 )
 from agent_runtime.agent.tool_dispatch.tool_dispatcher import AgentToolDispatcher, ToolDispatchResult
 from agent_runtime.agent_definition.agent_definition import AgentDefinition
@@ -50,13 +54,17 @@ from agent_runtime.agent_definition.north_gateway.agent_definition_contracts imp
 from agent_runtime.communication.north_gateway.communication_contracts import (
     CommunicationGateway,
     CreateCommunicationStreamRequest,
+    call_communication_gateway_async,
 )
 from agent_runtime.communication.runtime_event_publisher import (
     NoopRuntimeEventPublisher,
     RuntimeCommunicationContext,
     RuntimeEventPublisher,
 )
+from agent_runtime.file_io import CallContext, FileIoClosedError, FileIoService
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.prompt_template.prompt_variables import (
+    GIT_SCAN_PRUNE_DIRS,
     PromptVariableContext,
     build_prompt_variable_values,
     render_prompt_variables,
@@ -87,7 +95,7 @@ from agent_runtime.conversation_message.message.operations import create_convers
 from agent_runtime.conversation_message.message.json_value import thaw_json
 from agent_runtime.prompt_template.runtime_templates import GENERAL_TEMPLATE_ID
 from agent_runtime.llm_client.request_definitions import RequestDefinitionResolver
-from agent_runtime.conversation_message.message.context_token_estimator import estimate_full_context_tokens
+from agent_runtime.conversation_message.message.context_token_estimator import estimate_history_tokens
 from agent_runtime.focus_context.inner_brain_tools import COMPACTION_HELPER_TOOL_NAMES, INNER_BRAIN_TOOL_NAMES
 from agent_runtime.focus_context.retention_policy import normalize_assistant_message_for_enqueue
 from agent_runtime.focus_context.file_modify_cache import clear_conversation_file_modify_cache
@@ -118,12 +126,14 @@ from agent_runtime.mcp.mcp_client.north_gateway.mcp_client_contracts import McpC
 from agent_runtime.prompt_template.north_gateway.prompt_snippet_contracts import (
     PromptSnippetNorthGateway,
 )
-from agent_runtime.skill.north_gateway.skill_contracts import SkillGateway
+from agent_runtime.skill.north_gateway.skill_contracts import SkillCatalogSnapshot, SkillGateway
 from agent_runtime.tool.local_tool_definition import is_tool_default_enabled_category
 from agent_runtime.tool.north_gateway.local_tool_contracts import LocalToolGateway
 from agent_runtime.tool.tool_execution_models import BaseToolResult, LoopDecision, build_tool_error_result
 
 
+_PROMPT_GIT_ROOTS_TTL_SECONDS = 30.0
+_PROMPT_GIT_ROOTS_MAX_WORKSPACES = 64
 _PLAIN_TEXT_FALLBACK_PAUSE_THRESHOLD = 5
 _NORMAL_COMPLETION_FINISH_REASONS = frozenset({
     "stop",
@@ -168,6 +178,53 @@ def _extract_llm_finish_reason(raw_response: Any) -> str | None:
 _AGENT_STAGE_PROGRESS_LOG_INTERVAL_SECONDS = 30.0
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
+
+
+def _execution_entry(method):
+    """Account for this call, not its caller task (which can outlive the engine). No mutual exclusion."""
+    @wraps(method)
+    async def admitted(self, *args, **kwargs):
+        if self._stopping:
+            raise RuntimeError('Agent execution engine is stopping')
+        done = asyncio.get_running_loop().create_future()
+        self._open_entries.add(done)
+        try:
+            return await method(self, *args, **kwargs)
+        finally:
+            self._open_entries.remove(done)
+            done.set_result(None)
+    return admitted
+
+
+async def _read_catalog(func: Callable[..., _T], /, *args, operation: str, **kwargs) -> _T:
+    """Bridge existing synchronous configuration ports; do not run them on the owner loop."""
+    return await monitored_to_thread(func, *args, operation=operation, caller='agent_execution',
+                                     pool=BlockingPool.DB_CORE, **kwargs)
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedAgentPrompt:
+    text: str
+    context: PromptVariableContext
+    needs_git_roots: bool
+    needs_parent_id: bool
+
+    def render(self, roots: Sequence[str] | None = None) -> str | None:
+        variables = build_prompt_variable_values(
+            self.context, discover_repositories=self.needs_git_roots and roots is None,
+        )
+        if roots is not None:
+            variables['git_repo_roots'] = '\n'.join(f'- `{root}`' for root in sorted(roots))
+        return render_prompt_variables(self.text, variables) or None
+
+
+def _render_unbound_definition(definition: AgentDefinition, allowed: tuple[str, ...]) -> str:
+    return render_prompt_variables(
+        '\n\n'.join(segment.text for segment in definition.system_prompt),
+        {'agent_name': definition.name or definition.agent_id,
+         'available_tools': json.dumps(allowed, ensure_ascii=False)},
+    )
+
 
 def _safe_runtime_task_label(value: str | None, *, max_length: int = 80) -> str:
     raw = (value or "unknown").strip()
@@ -400,6 +457,7 @@ class AgentExecutionEngine:
         focus_service: Any = None,
         execution_loop_logger: AgentExecutionLoopLogger | NoopAgentExecutionLoopLogger | None = None,
         file_resource_service_getter: Callable[[], Any] | None = None,
+        file_io_service: FileIoService | None = None,
         context_compression_settings_repository: Any = None,
     ) -> None:
         # Agent 运行态网关，负责 task/instance 创建和状态流转。
@@ -415,6 +473,9 @@ class AgentExecutionEngine:
         self._local_tool_gateway = local_tool_gateway
         self._mcp_client_gateway = mcp_client_gateway
         self._skill_gateway = skill_gateway
+        self._file_io_service = file_io_service
+        self._prompt_git_cache: dict[Path, tuple[float, tuple[str, ...]]] = {}
+        self._prompt_git_flights: dict[Path, asyncio.Task[tuple[str, ...]]] = {}
         # 通用 LLM 请求服务，负责真实请求和响应归一化。
         self._llm_request_service = llm_request_service
         if isinstance(llm_request_service, LlmRequestService):
@@ -436,7 +497,10 @@ class AgentExecutionEngine:
         self._file_resource_service_getter = file_resource_service_getter
         self._focus_service = focus_service
         self._context_compression_settings_repository = context_compression_settings_repository
-        self._background_tasks: set[asyncio.Task[AgentExecutionResult]] = set()
+        self._stopping = False
+        self._open_entries: set[asyncio.Future[None]] = set()
+        self._pause_workers: set[asyncio.Task[None]] = set()
+        self._background_tasks: set[asyncio.Task[Any]] = set()
         self._active_instance_ids: set[str] = set()
         self._active_execution_handles: dict[str, _AgentExecutionHandle] = {}
         self._pause_timeout_handles: dict[str, _PauseTimeoutHandle] = {}
@@ -459,10 +523,61 @@ class AgentExecutionEngine:
         )
 
 
+    async def aclose(self) -> None:
+        """Seal this engine on its owning loop; join producers before the host closes their dependencies."""
+        if not self._stopping:
+            self._stopping = True
+            self._prompt_git_cache.clear()
+            for flight in tuple(self._prompt_git_flights.values()):
+                self._cancel_execution_on_shutdown(flight)
+            for instance_id in tuple(self._pause_timeout_handles):
+                self._release_pause_timeout_handle(instance_id, reason='runtime_shutdown')
+            for handle in tuple(self._active_execution_handles.values()):
+                self._cancel_execution_on_shutdown(handle.task)
+
+        interrupted = False
+        # A completion callback can register DB recovery, and an already accepted submission
+        # or elapsed timer can finish its launch handoff. Do not cancel recovery or the caller.
+        while owned := self._open_entries | self._pause_workers | self._background_tasks:
+            try:
+                await asyncio.wait(owned)
+            except asyncio.CancelledError:
+                interrupted = True
+        if interrupted:
+            raise asyncio.CancelledError
+
+    @staticmethod
+    def _cancel_execution_on_shutdown(task: asyncio.Task) -> None:
+        if not task.done() and not task.cancelling():
+            get_runtime_task_registry().cancel(
+                task, message='runtime shutdown',
+                diagnostic_context={'component': 'agent_execution_engine', 'phase': 'shutdown'},
+            )
+
     def _resolve_parent_instance_id(self, instance: AgentInstance) -> str | None:
         """查询指定实例的父实例 ID；根实例返回 None。"""
         try:
             task = self._runtime_gateway.get_task(instance.task_id)
+            if task is None or not hasattr(task, "parent_of"):
+                return None
+            return task.parent_of(instance.instance_id)
+        except KeyError:
+            logger.warning(
+                "解析父实例失败，按根实例处理: task=%s instance=%s",
+                instance.task_id,
+                instance.instance_id,
+            )
+            return None
+
+    async def _aresolve_parent_instance_id(self, instance: AgentInstance) -> str | None:
+        """异步查询指定实例的父实例 ID；根实例返回 None。"""
+        try:
+            task = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_task",
+                "get_task",
+                instance.task_id,
+            )
             if task is None or not hasattr(task, "parent_of"):
                 return None
             return task.parent_of(instance.instance_id)
@@ -555,11 +670,7 @@ class AgentExecutionEngine:
     ) -> None:
         if not attachments:
             return
-        file_resource_service = (
-            self._file_resource_service_getter()
-            if self._file_resource_service_getter is not None
-            else None
-        )
+        file_resource_service = await resolve_file_resource_service(self._file_resource_service_getter, caller='agent_execution')
         await validate_agent_instance_file_input_allowed(
             instance=instance,
             new_attachments=attachments,
@@ -604,7 +715,15 @@ class AgentExecutionEngine:
             return None
         self._pause_timeout_handles.pop(instance_id, None)
         if cancel_task and not handle.task.done():
-            handle.task.cancel()
+            if isinstance(handle.task, asyncio.Task):
+                if not get_runtime_task_registry().cancel(
+                    handle.task,
+                    message=f"pause_timeout_release:{reason}",
+                    diagnostic_context={"reason": reason, "task_id": handle.task_id},
+                ):
+                    handle.task.cancel()
+            else:
+                handle.task.cancel()
         self._record_execution_instance_event(
             instance_id=instance_id,
             stage="pause_timeout.release",
@@ -633,7 +752,7 @@ class AgentExecutionEngine:
         communication_context: RuntimeCommunicationContext,
     ) -> _PauseTimeoutHandle | None:
         """为一次 pause 周期注册进程内超时唤醒。"""
-        if timeout_seconds <= 0:
+        if self._stopping or timeout_seconds <= 0:
             return None
         if conversation_id is None:
             self._record_execution_instance_event(
@@ -662,12 +781,23 @@ class AgentExecutionEngine:
             conversation_id=conversation_id,
             communication_stream_id=communication_context.stream_id,
         )
-        timeout_task = asyncio.create_task(
+        timeout_task = get_runtime_task_registry().create_task(
             self._pause_timeout_worker(
                 instance_id=instance_id,
                 token=token,
                 timeout_seconds=timeout_seconds,
-            )
+            ),
+            task_name=f"agent-pause-timeout-{_safe_runtime_task_label(instance_id)}",
+            owner_type="agent_execution_engine",
+            owner_id=instance_id,
+            task_class="pause_timeout",
+            diagnostic_context={
+                "task_id": task_id,
+                "instance_id": instance_id,
+                "conversation_id": conversation_id,
+                "communication_stream_id": communication_context.stream_id,
+                "timeout_seconds": timeout_seconds,
+            },
         )
         handle = _PauseTimeoutHandle(
             token=token,
@@ -681,6 +811,8 @@ class AgentExecutionEngine:
             request=resume_request,
         )
         self._pause_timeout_handles[instance_id] = handle
+        # Expiry releases the token before async DB work; retain the worker until it actually exits.
+        self._pause_workers.add(timeout_task)
         timeout_task.add_done_callback(
             lambda done_task, instance_id=instance_id, token=token: self._on_pause_timeout_task_done(
                 done_task,
@@ -727,6 +859,7 @@ class AgentExecutionEngine:
         instance_id: str,
         token: str,
     ) -> None:
+        self._pause_workers.discard(task)
         if task.cancelled():
             return
         exc = task.exception()
@@ -778,7 +911,12 @@ class AgentExecutionEngine:
             )
             return
         try:
-            task = self._runtime_gateway.get_task(handle.task_id)
+            task = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_task",
+                "get_task",
+                handle.task_id,
+            )
         except Exception:
             # 缺失 task 时仍进入既有校验路径，由其释放 handle 并记录精确诊断。
             await self._resume_agent_instance_from_pause_timeout_within_gate(
@@ -815,7 +953,12 @@ class AgentExecutionEngine:
             )
             return
         try:
-            current_instance = self._runtime_gateway.get_agent_instance(handle.instance_id)
+            current_instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                handle.instance_id,
+            )
         except Exception as exc:
             self._record_pause_timeout_skip(
                 instance_id=handle.instance_id,
@@ -836,7 +979,12 @@ class AgentExecutionEngine:
             )
             return
         try:
-            current_task = self._runtime_gateway.get_task(handle.task_id)
+            current_task = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_task",
+                "get_task",
+                handle.task_id,
+            )
         except Exception as exc:
             self._record_pause_timeout_skip(
                 instance_id=handle.instance_id,
@@ -903,11 +1051,21 @@ class AgentExecutionEngine:
             conversation_id=current_instance.conversation_id,
             communication_stream_id=handle.communication_stream_id,
         )
-        communication_context = self._build_communication_context(resume_request, current_task, current_instance)
+        communication_context = await self._build_communication_context(resume_request, current_task, current_instance)
         if resume_request.communication_stream_id != communication_context.stream_id:
             resume_request = replace(resume_request, communication_stream_id=communication_context.stream_id)
-        self._runtime_gateway.resume_task(current_task.task_id)
-        current_instance = self._runtime_gateway.resume_agent_instance(current_instance.instance_id)
+        await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aresume_task",
+            "resume_task",
+            current_task.task_id,
+        )
+        current_instance = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aresume_agent_instance",
+            "resume_agent_instance",
+            current_instance.instance_id,
+        )
         interrupt_state = _AgentExecutionInterruptState()
         task_handle = self._launch_tracked_execution(
             task=current_task,
@@ -996,11 +1154,19 @@ class AgentExecutionEngine:
                 active_instance_id,
             )
         )
+        if self._stopping:
+            # Its submission may already have committed running. Keep the handle/done recovery;
+            # never throw away the claim or start new model work after shutdown.
+            self._cancel_execution_on_shutdown(task_handle)
         return task_handle
 
+    @_execution_entry
     async def run_root_agent(self, request: AgentExecutionRequest) -> AgentExecutionResult:
         """创建 task + root Agent 实例，并在 Task gate 内原子登记执行启动。"""
-        task, instance = self._runtime_gateway.create_task_with_root_agent_instance(
+        task, instance = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "acreate_task_with_root_agent_instance",
+            "create_task_with_root_agent_instance",
             CreateTaskWithRootAgentInstanceRequest(
                 thread_id=request.thread_id,
                 current_working_directory=request.current_working_directory,
@@ -1010,26 +1176,39 @@ class AgentExecutionEngine:
                 task_id=request.task_id,
                 root_instance_id=request.root_instance_id,
                 conversation_id=request.conversation_id,
-            )
+            ),
         )
         attachments = _request_user_attachments(request)
         await self._validate_file_input_before_enqueue(instance, attachments)
         async with self._task_operation_gate.hold_key(
             self._task_operation_gate.key_for_task(task),
         ):
-            task = self._runtime_gateway.get_task(task.task_id)
-            instance = self._runtime_gateway.get_agent_instance(instance.instance_id)
+            task = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_task",
+                "get_task",
+                task.task_id,
+            )
+            instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                instance.instance_id,
+            )
             if task.is_terminal:
                 raise ValueError(f"Agent 任务已结束，不能启动执行: {task.task_id}")
             if instance.task_id != task.task_id:
                 raise ValueError(f"Agent 实例与任务绑定不一致，不能启动执行: {instance.instance_id}")
-            self._runtime_gateway.enqueue_agent_instance_user_message(
+            # The enqueue transaction returns the committed carrier, just as for follow-up messages.
+            instance, _pending = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aenqueue_agent_instance_user_message",
+                "enqueue_agent_instance_user_message",
                 instance.instance_id,
                 user_text=_request_user_text(request),
                 attachments=attachments,
                 client_message_id=request.client_message_id,
             )
-            instance = self._runtime_gateway.get_agent_instance(instance.instance_id)
             task_handle = self._launch_tracked_execution(
                 task=task,
                 instance=instance,
@@ -1037,6 +1216,7 @@ class AgentExecutionEngine:
             )
         return await task_handle
 
+    @_execution_entry
     async def run_agent_instance_message(
         self,
         *,
@@ -1047,18 +1227,41 @@ class AgentExecutionEngine:
         request_overrides: dict[str, Any] | None = None,
         communication_stream_id: str | None = None,
     ) -> AgentExecutionResult:
-        initial_instance = self._runtime_gateway.get_agent_instance(agent_instance_id)
-        initial_task = self._runtime_gateway.get_task(initial_instance.task_id)
+        initial_instance = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_agent_instance",
+            "get_agent_instance",
+            agent_instance_id,
+        )
+        initial_task = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_task",
+            "get_task",
+            initial_instance.task_id,
+        )
         await self._validate_file_input_before_enqueue(initial_instance, attachments)
         async with self._task_operation_gate.hold_key(
             self._task_operation_gate.key_for_task(initial_task),
         ):
-            instance = self._runtime_gateway.get_agent_instance(agent_instance_id)
-            task = self._runtime_gateway.get_task(instance.task_id)
+            instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                agent_instance_id,
+            )
+            task = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_task",
+                "get_task",
+                instance.task_id,
+            )
             if task.is_terminal:
                 if task.scene_id is None:
                     raise ValueError(f"Agent 任务已结束，不能继续对话: {task.task_id}")
-                task, instance = self._runtime_gateway.prepare_scene_root_agent_instance_for_new_task(
+                task, instance = await call_runtime_gateway_async(
+                    self._runtime_gateway,
+                    "aprepare_scene_root_agent_instance_for_new_task",
+                    "prepare_scene_root_agent_instance_for_new_task",
                     instance.instance_id,
                 )
             active_in_memory = (
@@ -1067,7 +1270,10 @@ class AgentExecutionEngine:
             )
             if instance.status == AGENT_INSTANCE_STATUS_RUNNING and not active_in_memory:
                 failure_message = "检测到 Agent 实例持久态为 running，但当前进程没有对应执行任务，已恢复为 ready。"
-                instance = self._runtime_gateway.interrupt_agent_instance(
+                instance = await call_runtime_gateway_async(
+                    self._runtime_gateway,
+                    "ainterrupt_agent_instance",
+                    "interrupt_agent_instance",
                     instance.instance_id,
                     failure_message,
                 )
@@ -1077,7 +1283,10 @@ class AgentExecutionEngine:
                 instance.instance_id,
                 reason="external_user_message",
             )
-            instance, _pending_message = self._runtime_gateway.enqueue_agent_instance_user_message(
+            instance, _pending_message = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aenqueue_agent_instance_user_message",
+                "enqueue_agent_instance_user_message",
                 instance.instance_id,
                 user_text=user_text,
                 attachments=attachments,
@@ -1103,6 +1312,7 @@ class AgentExecutionEngine:
             )
         return await task_handle
 
+    @_execution_entry
     async def submit_agent_instance_message(
         self,
         *,
@@ -1116,18 +1326,41 @@ class AgentExecutionEngine:
         message_metadata: dict[str, Any] | None = None,
     ) -> AgentMessageSubmissionResult:
         while True:
-            initial_instance = self._runtime_gateway.get_agent_instance(agent_instance_id)
-            initial_task = self._runtime_gateway.get_task(initial_instance.task_id)
+            initial_instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                agent_instance_id,
+            )
+            initial_task = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_task",
+                "get_task",
+                initial_instance.task_id,
+            )
             if initial_task.is_terminal:
                 if initial_task.scene_id is None:
                     raise ValueError(f"Agent 任务已结束，不能继续对话: {initial_task.task_id}")
                 async with self._task_operation_gate.hold_key(
                     self._task_operation_gate.key_for_task(initial_task),
                 ):
-                    current_instance = self._runtime_gateway.get_agent_instance(agent_instance_id)
-                    current_task = self._runtime_gateway.get_task(current_instance.task_id)
+                    current_instance = await call_runtime_gateway_async(
+                        self._runtime_gateway,
+                        "aget_agent_instance",
+                        "get_agent_instance",
+                        agent_instance_id,
+                    )
+                    current_task = await call_runtime_gateway_async(
+                        self._runtime_gateway,
+                        "aget_task",
+                        "get_task",
+                        current_instance.task_id,
+                    )
                     if current_task.is_terminal:
-                        self._runtime_gateway.prepare_scene_root_agent_instance_for_new_task(
+                        await call_runtime_gateway_async(
+                            self._runtime_gateway,
+                            "aprepare_scene_root_agent_instance_for_new_task",
+                            "prepare_scene_root_agent_instance_for_new_task",
                             current_instance.instance_id,
                         )
                 continue
@@ -1136,11 +1369,21 @@ class AgentExecutionEngine:
             async with self._task_operation_gate.hold_key(
                 self._task_operation_gate.key_for_task(initial_task),
             ):
-                current_instance = self._runtime_gateway.get_agent_instance(agent_instance_id)
-                current_task = self._runtime_gateway.get_task(current_instance.task_id)
+                current_instance = await call_runtime_gateway_async(
+                    self._runtime_gateway,
+                    "aget_agent_instance",
+                    "get_agent_instance",
+                    agent_instance_id,
+                )
+                current_task = await call_runtime_gateway_async(
+                    self._runtime_gateway,
+                    "aget_task",
+                    "get_task",
+                    current_instance.task_id,
+                )
                 if current_instance != initial_instance or current_task != initial_task:
                     continue
-                return self._submit_agent_instance_message_within_gate(
+                return await self._submit_agent_instance_message_within_gate(
                     agent_instance_id=agent_instance_id,
                     user_text=user_text,
                     render_options=render_options,
@@ -1151,7 +1394,7 @@ class AgentExecutionEngine:
                     message_metadata=message_metadata,
                 )
 
-    def _submit_agent_instance_message_within_gate(
+    async def _submit_agent_instance_message_within_gate(
         self,
         *,
         agent_instance_id: str,
@@ -1163,19 +1406,35 @@ class AgentExecutionEngine:
         attachments: tuple[PendingUserMessageAttachment, ...] = (),
         message_metadata: dict[str, Any] | None = None,
     ) -> AgentMessageSubmissionResult:
-        instance = self._runtime_gateway.get_agent_instance(agent_instance_id)
-        task = self._runtime_gateway.get_task(instance.task_id)
+        instance = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_agent_instance",
+            "get_agent_instance",
+            agent_instance_id,
+        )
+        task = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_task",
+            "get_task",
+            instance.task_id,
+        )
         if task.is_terminal:
             if task.scene_id is None:
                 raise ValueError(f"Agent 任务已结束，不能继续对话: {task.task_id}")
-            task, instance = self._runtime_gateway.prepare_scene_root_agent_instance_for_new_task(
+            task, instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aprepare_scene_root_agent_instance_for_new_task",
+                "prepare_scene_root_agent_instance_for_new_task",
                 instance.instance_id,
             )
         released_pause_timeout_handle = self._release_pause_timeout_handle(
             instance.instance_id,
             reason="external_user_message",
         )
-        instance, pending_message = self._runtime_gateway.enqueue_agent_instance_user_message(
+        instance, pending_message = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aenqueue_agent_instance_user_message",
+            "enqueue_agent_instance_user_message",
             instance.instance_id,
             user_text=user_text,
             attachments=attachments,
@@ -1218,7 +1477,7 @@ class AgentExecutionEngine:
             communication_stream_id=communication_stream_id,
             client_message_id=client_message_id,
         )
-        communication_context = self._build_communication_context(request, task, instance)
+        communication_context = await self._build_communication_context(request, task, instance)
         if request.communication_stream_id != communication_context.stream_id:
             request = replace(request, communication_stream_id=communication_context.stream_id)
         active_in_memory = (
@@ -1232,7 +1491,13 @@ class AgentExecutionEngine:
                 instance.instance_id,
                 task.task_id,
             )
-            instance = self._runtime_gateway.interrupt_agent_instance(instance.instance_id, failure_message)
+            instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "ainterrupt_agent_instance",
+                "interrupt_agent_instance",
+                instance.instance_id,
+                failure_message,
+            )
             self._record_execution_instance_event(
                 instance_id=instance.instance_id,
                 stage="orphan_running.repair",
@@ -1291,11 +1556,27 @@ class AgentExecutionEngine:
             task.task_id,
             pending_message.message_id,
         )
-        self._runtime_gateway.start_task(task.task_id)
+        await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "astart_task",
+            "start_task",
+            task.task_id,
+        )
         if instance.execution_substate == EXECUTION_SUBSTATE_NOTE_UPDATE:
-            self._runtime_gateway.update_agent_instance_execution_substate(instance.instance_id, None)
+            await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aupdate_agent_instance_execution_substate",
+                "update_agent_instance_execution_substate",
+                instance.instance_id,
+                None,
+            )
             instance = instance.exit_note_update()
-        instance = self._runtime_gateway.start_agent_instance(instance.instance_id)
+        instance = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "astart_agent_instance",
+            "start_agent_instance",
+            instance.instance_id,
+        )
         interrupt_state = _AgentExecutionInterruptState()
         task_handle = self._launch_tracked_execution(
             task=task,
@@ -1334,10 +1615,14 @@ class AgentExecutionEngine:
         """处理用户从 Scene root Agent 面板主动结束当前 Task 会话。"""
         return await self._task_completion_coordinator.complete_current_scene_task(scene_id)
 
-    def interrupt_agent_instance(self, instance_id: str, *, reason: str = "user_requested") -> AgentInterruptResult:
-        instance = self._runtime_gateway.get_agent_instance(instance_id)
-        task = self._runtime_gateway.get_task(instance.task_id)
-        handle = self._active_execution_handles.get(instance_id)
+    def _build_interrupt_result(
+        self,
+        *,
+        instance: AgentInstance,
+        task: AgentTask,
+        reason: str,
+    ) -> AgentInterruptResult:
+        handle = self._active_execution_handles.get(instance.instance_id)
         if handle is None:
             self._record_execution_instance_event(
                 instance_id=instance.instance_id,
@@ -1385,6 +1670,31 @@ class AgentExecutionEngine:
             reason=reason,
         )
 
+    def interrupt_agent_instance(self, instance_id: str, *, reason: str = "user_requested") -> AgentInterruptResult:
+        instance = self._runtime_gateway.get_agent_instance(instance_id)
+        task = self._runtime_gateway.get_task(instance.task_id)
+        return self._build_interrupt_result(instance=instance, task=task, reason=reason)
+
+    async def ainterrupt_agent_instance(
+        self,
+        instance_id: str,
+        *,
+        reason: str = "user_requested",
+    ) -> AgentInterruptResult:
+        instance = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_agent_instance",
+            "get_agent_instance",
+            instance_id,
+        )
+        task = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_task",
+            "get_task",
+            instance.task_id,
+        )
+        return self._build_interrupt_result(instance=instance, task=task, reason=reason)
+
     def _on_background_task_done(self, task: asyncio.Task[AgentExecutionResult], instance_id: str) -> None:
         self._background_tasks.discard(task)
         self._active_instance_ids.discard(instance_id)
@@ -1409,7 +1719,7 @@ class AgentExecutionEngine:
                 conversation_id=None,
                 phase="execution_cancelled",
             )
-            self._recover_agent_instance_after_background_exit(
+            self._schedule_background_exit_recovery(
                 instance_id,
                 "Agent 后台执行任务被取消。",
                 error_type="CancelledError",
@@ -1442,7 +1752,7 @@ class AgentExecutionEngine:
                     },
                 )
                 logger.error("Agent 后台执行失败。", exc_info=(type(exc), exc, exc.__traceback__))
-                self._recover_agent_instance_after_background_exit(
+                self._schedule_background_exit_recovery(
                     instance_id,
                     failure_message,
                     error_type=exc.__class__.__name__,
@@ -1458,6 +1768,54 @@ class AgentExecutionEngine:
                 details={},
             )
             logger.info("Agent 后台执行结束: instance_id=%s", instance_id)
+
+    def _schedule_background_exit_recovery(
+        self,
+        instance_id: str,
+        failure_message: str,
+        *,
+        error_type: str,
+    ) -> None:
+        can_run_async = (
+            inspect.iscoroutinefunction(getattr(self._runtime_gateway, "aget_agent_instance", None))
+            and inspect.iscoroutinefunction(getattr(self._runtime_gateway, "ainterrupt_agent_instance", None))
+        )
+        if can_run_async:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                recovery_coro = self._arecover_agent_instance_after_background_exit(
+                    instance_id,
+                    failure_message,
+                    error_type=error_type,
+                )
+                try:
+                    recovery_task = get_runtime_task_registry().create_task(
+                        recovery_coro,
+                        task_name=f"agent-execution-recover-{_safe_runtime_task_label(instance_id)}",
+                        owner_type="agent_execution_engine",
+                        owner_id=instance_id,
+                        task_class="agent_background_exit_recovery",
+                        diagnostic_context={
+                            "phase": "background_exit.recovery",
+                            "instance_id": instance_id,
+                            "error_type": error_type,
+                        },
+                    )
+                except BaseException:
+                    recovery_coro.close()
+                else:
+                    if hasattr(self, "_background_tasks"):
+                        self._background_tasks.add(recovery_task)
+                        recovery_task.add_done_callback(self._background_tasks.discard)
+                    return
+        self._recover_agent_instance_after_background_exit(
+            instance_id,
+            failure_message,
+            error_type=error_type,
+        )
 
     def _recover_agent_instance_after_background_exit(
         self,
@@ -1476,6 +1834,41 @@ class AgentExecutionEngine:
         cleaned_failure_message = (failure_message or "").strip() or error_type
         try:
             self._runtime_gateway.interrupt_agent_instance(instance_id, cleaned_failure_message)
+        except Exception:
+            logger.exception(
+                "恢复异常结束的 Agent 实例状态失败: instance_id=%s, error_type=%s",
+                instance_id,
+                error_type,
+            )
+
+    async def _arecover_agent_instance_after_background_exit(
+        self,
+        instance_id: str,
+        failure_message: str,
+        *,
+        error_type: str,
+    ) -> None:
+        try:
+            instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                instance_id,
+            )
+        except Exception:
+            logger.exception("读取异常结束的 Agent 实例失败: instance_id=%s", instance_id)
+            return
+        if instance.status != AGENT_INSTANCE_STATUS_RUNNING:
+            return
+        cleaned_failure_message = (failure_message or "").strip() or error_type
+        try:
+            await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "ainterrupt_agent_instance",
+                "interrupt_agent_instance",
+                instance_id,
+                cleaned_failure_message,
+            )
         except Exception:
             logger.exception(
                 "恢复异常结束的 Agent 实例状态失败: instance_id=%s, error_type=%s",
@@ -1685,7 +2078,7 @@ class AgentExecutionEngine:
         interrupt_state: _AgentExecutionInterruptState | None = None,
     ) -> AgentExecutionResult:
         interrupt_state = interrupt_state or _AgentExecutionInterruptState()
-        communication_context = self._build_communication_context(request, task, instance)
+        communication_context = await self._build_communication_context(request, task, instance)
         trace_path = self._trace_recorder.start_trace(_trace_identity(instance))
         conversation: Any | None = None
         loop_index = 0
@@ -1704,11 +2097,27 @@ class AgentExecutionEngine:
             communication_context.stream_id,
         )
         try:
-            self._runtime_gateway.start_task(task.task_id)
+            await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "astart_task",
+                "start_task",
+                task.task_id,
+            )
             if instance.execution_substate == EXECUTION_SUBSTATE_NOTE_UPDATE:
-                self._runtime_gateway.update_agent_instance_execution_substate(instance.instance_id, None)
+                await call_runtime_gateway_async(
+                    self._runtime_gateway,
+                    "aupdate_agent_instance_execution_substate",
+                    "update_agent_instance_execution_substate",
+                    instance.instance_id,
+                    None,
+                )
                 instance = instance.exit_note_update()
-            self._runtime_gateway.start_agent_instance(instance.instance_id)
+            await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "astart_agent_instance",
+                "start_agent_instance",
+                instance.instance_id,
+            )
             await self._publish_task_status(
                 communication_context,
                 "agent.task.started",
@@ -1762,7 +2171,6 @@ class AgentExecutionEngine:
             plain_text_fallback_count = 0
             while True:
                 loop_index += 1
-                instance = self._runtime_gateway.get_agent_instance(instance.instance_id)
                 self._set_execution_phase(
                     task_id=task.task_id,
                     instance_id=instance.instance_id,
@@ -1770,15 +2178,6 @@ class AgentExecutionEngine:
                     conversation_id=conversation.id,
                     phase="loop_start",
                     loop_index=loop_index,
-                    metadata={"pending_user_messages": len(instance.pending_user_messages)},
-                )
-                logger.info(
-                    "Agent 循环轮次开始: task_id=%s, instance_id=%s, loop_index=%s, status=%s, pending_user_messages=%s",
-                    task.task_id,
-                    instance.instance_id,
-                    loop_index,
-                    instance.status,
-                    len(instance.pending_user_messages),
                 )
                 self._set_execution_phase(
                     task_id=task.task_id,
@@ -1788,7 +2187,12 @@ class AgentExecutionEngine:
                     phase="drain_user_messages",
                     loop_index=loop_index,
                 )
-                pending_user_message_count = len(instance.pending_user_messages)
+                instance, drained_messages = await self._drain_instance_inbox(instance.instance_id)
+                pending_user_message_count = len(drained_messages) + len(instance.pending_user_messages)
+                logger.info(
+                    "Agent 循环轮次开始: task_id=%s, instance_id=%s, loop_index=%s, status=%s, pending_user_messages=%s",
+                    task.task_id, instance.instance_id, loop_index, instance.status, pending_user_message_count,
+                )
                 if pending_user_message_count:
                     communication_context = communication_context.with_metadata(
                         conversation_history_copy_message_count=len(conversation.messages),
@@ -1798,10 +2202,11 @@ class AgentExecutionEngine:
                     conversation=conversation,
                     communication_context=communication_context,
                     trace_path=trace_path,
-                    predicate=None,
+                    pending_messages=drained_messages,
                 )
-                self._touch_execution_progress(instance.instance_id, metadata={"drained_user_message_count": drained_count})
-                current_instance_after_drain = self._runtime_gateway.get_agent_instance(instance.instance_id)
+                self._touch_execution_progress(instance.instance_id, metadata={
+                    "pending_user_messages": pending_user_message_count, "drained_user_message_count": drained_count,
+                })
                 self._record_execution_instance_event(
                     instance_id=instance.instance_id,
                     stage="pending_user_messages.drain",
@@ -1812,13 +2217,13 @@ class AgentExecutionEngine:
                         "conversation_id": conversation.id,
                         "loop_index": loop_index,
                         "drained_count": drained_count,
-                        "retained_count": len(current_instance_after_drain.pending_user_messages),
+                        "retained_count": len(instance.pending_user_messages),
                         "execution_substate": instance.execution_substate,
                         "message_count_after_drain": len(conversation.messages),
                     },
                     expected_next="llm_frame_start",
                 )
-                is_openai_compact_enabled = self._is_openai_responses_compact_enabled(instance)
+                is_openai_compact_enabled = await self._is_openai_responses_compact_enabled(instance)
                 if self._focus_service is not None:
                     self._focus_service.reconcile(conversation)
                     if not is_openai_compact_enabled:
@@ -1826,8 +2231,7 @@ class AgentExecutionEngine:
                         if self._focus_service.check_and_append_active_segment_bloat_reminder(conversation):
                             await self.refresh_conversation_statistics(conversation)
                             await self._conversation_repository.save(conversation)
-                instance = current_instance_after_drain
-                resolved_candidates, unsupported_modality_strategy = self._resolve_instance_llm_policy(instance)
+                resolved_candidates, unsupported_modality_strategy = await self._resolve_instance_llm_policy(instance)
                 if not is_openai_compact_enabled and self._focus_service is not None and resolved_candidates:
                     first_model = getattr(resolved_candidates[0], "resolved_model", resolved_candidates[0])
                     hw_tokens = getattr(first_model, "compression_threshold", None) or 350_000
@@ -1845,7 +2249,7 @@ class AgentExecutionEngine:
                         communication_context=communication_context,
                         task_id=task.task_id,
                     )
-                agent_definition = self._load_agent_definition(instance.agent_definition_id)
+                agent_definition = await self._load_agent_definition(instance.agent_definition_id)
                 current_frame_id = self._begin_execution_loop_frame(
                     task=task,
                     instance=instance,
@@ -2018,7 +2422,7 @@ class AgentExecutionEngine:
                     },
                     expected_next="assistant_message.persisted",
                 )
-                _record_last_context_usage(conversation, llm_response)
+                await _record_last_context_usage(conversation, llm_response)
                 self._set_execution_phase(
                     task_id=task.task_id,
                     instance_id=instance.instance_id,
@@ -2125,8 +2529,18 @@ class AgentExecutionEngine:
                         or finish_reason is None
                     )
                     if is_normal_completion:
-                        self._runtime_gateway.pause_agent_instance(instance.instance_id)
-                        self._runtime_gateway.pause_task(task.task_id)
+                        await call_runtime_gateway_async(
+                            self._runtime_gateway,
+                            "apause_agent_instance",
+                            "pause_agent_instance",
+                            instance.instance_id,
+                        )
+                        await call_runtime_gateway_async(
+                            self._runtime_gateway,
+                            "apause_task",
+                            "pause_task",
+                            task.task_id,
+                        )
                         self._trace_recorder.record_event(
                             trace_path,
                             "instance_paused",
@@ -2203,8 +2617,18 @@ class AgentExecutionEngine:
                         expected_next="pause_task" if plain_text_fallback_count >= _PLAIN_TEXT_FALLBACK_PAUSE_THRESHOLD else "next_llm_request",
                     )
                     if plain_text_fallback_count >= _PLAIN_TEXT_FALLBACK_PAUSE_THRESHOLD:
-                        self._runtime_gateway.pause_agent_instance(instance.instance_id)
-                        self._runtime_gateway.pause_task(task.task_id)
+                        await call_runtime_gateway_async(
+                            self._runtime_gateway,
+                            "apause_agent_instance",
+                            "pause_agent_instance",
+                            instance.instance_id,
+                        )
+                        await call_runtime_gateway_async(
+                            self._runtime_gateway,
+                            "apause_task",
+                            "pause_task",
+                            task.task_id,
+                        )
                         self._trace_recorder.record_event(
                             trace_path,
                             "instance_paused",
@@ -2409,7 +2833,7 @@ class AgentExecutionEngine:
                     await self._focus_service.on_batch_saved(
                         conversation,
                         communication_context,
-                        skip_inner_brain_jobs=self._is_openai_responses_compact_enabled(instance),
+                        skip_inner_brain_jobs=await self._is_openai_responses_compact_enabled(instance),
                     )
                 self._record_execution_loop_step(
                     instance_id=instance.instance_id,
@@ -2567,7 +2991,13 @@ class AgentExecutionEngine:
                 exc.__class__.__name__,
                 failure_message,
             )
-            self._runtime_gateway.interrupt_agent_instance(instance.instance_id, failure_message)
+            await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "ainterrupt_agent_instance",
+                "interrupt_agent_instance",
+                instance.instance_id,
+                failure_message,
+            )
             self._trace_recorder.record_failure(trace_path, failure_message)
             await self._event_publisher.publish(
                 communication_context,
@@ -2582,9 +3012,19 @@ class AgentExecutionEngine:
                 },
                 source="agent_execution_engine",
             )
-            current_instance = self._runtime_gateway.get_agent_instance(instance.instance_id)
+            current_instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                instance.instance_id,
+            )
             if conversation is not None and current_instance.pending_user_messages:
-                current_task = self._runtime_gateway.get_task(current_instance.task_id)
+                current_task = await call_runtime_gateway_async(
+                    self._runtime_gateway,
+                    "aget_task",
+                    "get_task",
+                    current_instance.task_id,
+                )
                 next_execution = await self._resume_from_pending_user_messages(
                     task=current_task,
                     instance=current_instance,
@@ -2731,17 +3171,37 @@ class AgentExecutionEngine:
         当前轮次的 loop_decision 或 interruption 语义必须先完整落地；之后如果 AgentInstance
         队列中还有用户消息，才根据当前 task 生命周期决定继续同 task，或 Scene root 创建新 task。
         """
-        initial_instance = self._runtime_gateway.get_agent_instance(instance.instance_id)
+        initial_instance = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_agent_instance",
+            "get_agent_instance",
+            instance.instance_id,
+        )
         if not initial_instance.pending_user_messages:
             return None
-        initial_task = self._runtime_gateway.get_task(initial_instance.task_id)
+        initial_task = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_task",
+            "get_task",
+            initial_instance.task_id,
+        )
         async with self._task_operation_gate.hold_key(
             self._task_operation_gate.key_for_task(initial_task),
         ):
-            current_instance = self._runtime_gateway.get_agent_instance(instance.instance_id)
+            current_instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                instance.instance_id,
+            )
             if not current_instance.pending_user_messages:
                 return None
-            current_task = self._runtime_gateway.get_task(current_instance.task_id)
+            current_task = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_task",
+                "get_task",
+                current_instance.task_id,
+            )
             blocked_non_scene_terminal = current_task.is_terminal and current_task.scene_id is None
             if blocked_non_scene_terminal:
                 next_request = None
@@ -2749,7 +3209,10 @@ class AgentExecutionEngine:
                 next_trace_path = trace_path
             else:
                 if current_task.is_terminal:
-                    current_task, current_instance = self._runtime_gateway.prepare_scene_root_agent_instance_for_new_task(
+                    current_task, current_instance = await call_runtime_gateway_async(
+                        self._runtime_gateway,
+                        "aprepare_scene_root_agent_instance_for_new_task",
+                        "prepare_scene_root_agent_instance_for_new_task",
                         current_instance.instance_id,
                     )
                 next_request = replace(
@@ -2764,12 +3227,22 @@ class AgentExecutionEngine:
                     conversation_id=current_instance.conversation_id,
                     communication_stream_id=communication_context.stream_id,
                 )
-                next_context = self._build_communication_context(next_request, current_task, current_instance)
+                next_context = await self._build_communication_context(next_request, current_task, current_instance)
                 if next_request.communication_stream_id != next_context.stream_id:
                     next_request = replace(next_request, communication_stream_id=next_context.stream_id)
                 next_trace_path = self._trace_recorder.start_trace(_trace_identity(current_instance))
-                self._runtime_gateway.start_task(current_task.task_id)
-                self._runtime_gateway.start_agent_instance(current_instance.instance_id)
+                await call_runtime_gateway_async(
+                    self._runtime_gateway,
+                    "astart_task",
+                    "start_task",
+                    current_task.task_id,
+                )
+                await call_runtime_gateway_async(
+                    self._runtime_gateway,
+                    "astart_agent_instance",
+                    "start_agent_instance",
+                    current_instance.instance_id,
+                )
         if blocked_non_scene_terminal:
             await self._event_publisher.publish(
                 communication_context,
@@ -2798,7 +3271,7 @@ class AgentExecutionEngine:
         )
         return current_task, current_instance, next_request, next_conversation, next_context, next_trace_path
 
-    def _build_communication_context(
+    async def _build_communication_context(
         self,
         request: AgentExecutionRequest,
         task: AgentTask,
@@ -2817,7 +3290,7 @@ class AgentExecutionEngine:
             stream_id = self._default_stream_id_for_task(task)
             if self._communication_gateway is not None:
                 try:
-                    stream_id = self._ensure_communication_stream(
+                    stream_id = await self._ensure_communication_stream(
                         stream_id=stream_id,
                         task=task,
                         instance=instance,
@@ -2826,7 +3299,7 @@ class AgentExecutionEngine:
                     logger.exception("创建 Agent 通信流失败，执行流程将继续: stream_id=%s", stream_id)
         elif self._communication_gateway is not None:
             try:
-                stream_id = self._ensure_communication_stream(
+                stream_id = await self._ensure_communication_stream(
                     stream_id=stream_id,
                     task=task,
                     instance=instance,
@@ -2858,7 +3331,7 @@ class AgentExecutionEngine:
             return f"stream-scene-{task.scene_id}"
         return f"stream-agent-task-{task.task_id}"
 
-    def _ensure_communication_stream(
+    async def _ensure_communication_stream(
         self,
         *,
         stream_id: str,
@@ -2869,11 +3342,19 @@ class AgentExecutionEngine:
         if self._communication_gateway is None:
             return stream_id
         try:
-            stream = self._communication_gateway.get_stream(stream_id)
+            stream = await call_communication_gateway_async(
+                self._communication_gateway,
+                "aget_stream",
+                "get_stream",
+                stream_id,
+            )
         except KeyError:
             try:
                 topic = "agent.scene" if task.scene_id else "agent.task"
-                stream = self._communication_gateway.create_stream(
+                stream = await call_communication_gateway_async(
+                    self._communication_gateway,
+                    "acreate_stream",
+                    "create_stream",
                     CreateCommunicationStreamRequest(
                         stream_id=stream_id,
                         topic=topic,
@@ -2886,10 +3367,15 @@ class AgentExecutionEngine:
                             "agent_definition_id": instance.agent_definition_id,
                             "trace_id": instance.trace_id,
                         },
-                    )
+                    ),
                 )
             except ValueError:
-                stream = self._communication_gateway.get_stream(stream_id)
+                stream = await call_communication_gateway_async(
+                    self._communication_gateway,
+                    "aget_stream",
+                    "get_stream",
+                    stream_id,
+                )
         return stream.stream_id
 
     async def _publish_task_status(
@@ -2922,8 +3408,18 @@ class AgentExecutionEngine:
         interrupt_state: _AgentExecutionInterruptState,
         assistant_message: Message | None,
     ) -> AgentExecutionResult:
-        self._runtime_gateway.pause_agent_instance(instance.instance_id)
-        self._runtime_gateway.pause_task(task.task_id)
+        await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "apause_agent_instance",
+            "pause_agent_instance",
+            instance.instance_id,
+        )
+        await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "apause_task",
+            "pause_task",
+            task.task_id,
+        )
         self._trace_recorder.record_event(
             trace_path,
             "instance_paused_by_user_interrupt",
@@ -2953,11 +3449,12 @@ class AgentExecutionEngine:
             communication_stream_id=communication_context.stream_id,
         )
 
-    def _is_openai_responses_compact_enabled(self, instance: AgentInstance) -> bool:
+    async def _is_openai_responses_compact_enabled(self, instance: AgentInstance) -> bool:
         if not instance.llm_policy_group_id:
             return False
         try:
-            policy = self._llm_registry_gateway.resolve_execution_policy(instance.llm_policy_group_id)
+            policy = await _read_catalog(self._llm_registry_gateway.resolve_execution_policy,
+                                         instance.llm_policy_group_id, operation='agent.compact_policy')
             return bool(getattr(policy, "enable_openai_responses_compact", False))
         except Exception:
             return False
@@ -2987,10 +3484,18 @@ class AgentExecutionEngine:
             current_tokens = int(real_tokens)
             recorded_count = last_usage.get("recorded_message_count")
             if isinstance(recorded_count, int) and recorded_count < len(conversation.messages):
-                from agent_runtime.conversation_message.message.context_token_estimator import _estimate_message_tokens
-                current_tokens += sum(_estimate_message_tokens(m) for m in conversation.messages[recorded_count:])
+                # The baseline includes earlier media; only add the uncounted message parts.
+                tail = tuple(conversation.messages[recorded_count:])
+                current_tokens += await monitored_to_thread(
+                    estimate_history_tokens, tail, 0, 0, pool=BlockingPool.CPU_RENDER,
+                    operation="agent.cloud_threshold.tail", caller="_maybe_trigger_openai_responses_compact",
+                )
         else:
-            current_tokens = estimate_full_context_tokens(conversation)
+            current_tokens = await monitored_to_thread(
+                estimate_history_tokens, tuple(conversation.messages), conversation.state.audio_duration_seconds,
+                conversation.state.video_duration_seconds, pool=BlockingPool.CPU_RENDER,
+                operation="agent.cloud_threshold.full", caller="_maybe_trigger_openai_responses_compact",
+            )
 
         if current_tokens < threshold:
             return
@@ -3000,7 +3505,11 @@ class AgentExecutionEngine:
             execute_openai_responses_compaction,
         )
 
-        to_compress, preserved = split_messages_for_openai_responses_compaction(conversation.messages)
+        to_compress, preserved = await monitored_to_thread(
+            split_messages_for_openai_responses_compaction, tuple(conversation.messages),
+            pool=BlockingPool.CPU_RENDER, operation="agent.cloud_compaction.split",
+            caller="_maybe_trigger_openai_responses_compact",
+        )
         if not to_compress:
             return
 
@@ -3020,10 +3529,12 @@ class AgentExecutionEngine:
         candidates_to_use = list(resolved_candidates) if resolved_candidates else ([resolved_model] if resolved_model else [])
         if getattr(self, "_context_compression_settings_repository", None) is not None and getattr(self, "_llm_registry_gateway", None) is not None:
             try:
-                settings = self._context_compression_settings_repository.get_settings()
+                settings = await _read_catalog(self._context_compression_settings_repository.get_settings,
+                                               operation='agent.compact_settings')
                 custom_policy_id = settings.openai_responses_compaction_policy_group_id
                 if custom_policy_id:
-                    resolved_policy = self._llm_registry_gateway.resolve_execution_policy(custom_policy_id)
+                    resolved_policy = await _read_catalog(self._llm_registry_gateway.resolve_execution_policy,
+                                                          custom_policy_id, operation='agent.custom_compact_policy')
                     custom_candidates = tuple(candidate.resolved_model for candidate in resolved_policy.candidates)
                     if custom_candidates:
                         candidates_to_use = list(custom_candidates)
@@ -3058,7 +3569,7 @@ class AgentExecutionEngine:
             )
             return
 
-        self._conversation_repository.save(conversation)
+        await self._conversation_repository.save(conversation)
 
         self._record_execution_instance_event(
             instance_id=instance.instance_id,
@@ -3085,19 +3596,21 @@ class AgentExecutionEngine:
         except Exception as e:
             logger.warning("发布 context.compacted 事件失败: %s", e)
 
-    def _load_agent_definition(self, agent_definition_id: str) -> AgentDefinition:
-        """加载并校验 Agent 静态定义。"""
-        definition = self._agent_definition_gateway.get_agent_definition(agent_definition_id)
+    async def _load_agent_definition(self, agent_definition_id: str) -> AgentDefinition:
+        """加载并校验当前定义；不复用上一轮的授权。"""
+        definition = await _read_catalog(self._agent_definition_gateway.get_agent_definition, agent_definition_id,
+                                         operation='agent.current_definition')
         if definition.disabled:
             raise ValueError(f"Agent 定义已禁用，不能执行: {agent_definition_id}")
         return definition
 
-    def _resolve_instance_llm_policy(
+    async def _resolve_instance_llm_policy(
         self,
         instance: AgentInstance,
     ) -> tuple[tuple[ResolvedLlmProviderModel, ...], str]:
         if instance.llm_policy_group_id:
-            policy = self._llm_registry_gateway.resolve_execution_policy(instance.llm_policy_group_id)
+            policy = await _read_catalog(self._llm_registry_gateway.resolve_execution_policy,
+                                         instance.llm_policy_group_id, operation='agent.execution_policy')
             candidates = tuple(candidate.resolved_model for candidate in policy.candidates)
             if not candidates:
                 raise ValueError(f"LLM 执行策略组没有可用候选项: {instance.llm_policy_group_id}")
@@ -3106,9 +3619,9 @@ class AgentExecutionEngine:
             )
         return (
             (
-                self._llm_registry_gateway.resolve_provider_model(
-                    instance.llm_provider_id,
-                    instance.llm_model_binding_id,
+                await _read_catalog(
+                    self._llm_registry_gateway.resolve_provider_model, instance.llm_provider_id,
+                    instance.llm_model_binding_id, operation='agent.provider_model',
                 ),
             ),
             UNSUPPORTED_INPUT_MODALITY_STRATEGY_DEGRADE,
@@ -3224,11 +3737,18 @@ class AgentExecutionEngine:
                 )
 
             if instance.execution_substate == EXECUTION_SUBSTATE_NOTE_UPDATE:
-                self._runtime_gateway.update_agent_instance_execution_substate(instance.instance_id, None)
+                await call_runtime_gateway_async(
+                    self._runtime_gateway,
+                    "aupdate_agent_instance_execution_substate",
+                    "update_agent_instance_execution_substate",
+                    instance.instance_id,
+                    None,
+                )
                 instance = instance.exit_note_update()
 
-            agent_definition = self._load_agent_definition(instance.agent_definition_id)
-            current_ids = tuple(dict.fromkeys((*conversation.tool_ids, *self._conversation_tool_ids())))
+            agent_definition = await self._load_agent_definition(instance.agent_definition_id)
+            available_ids = await self._conversation_tool_ids()
+            current_ids = tuple(dict.fromkeys((*conversation.tool_ids, *available_ids)))
             if current_ids != conversation.tool_ids:
                 conversation.tool_ids = current_ids
                 await self._conversation_repository.save(conversation)
@@ -3385,7 +3905,7 @@ class AgentExecutionEngine:
         """加载已有会话或为当前 Agent 实例创建新会话。"""
         if request.conversation_id:
             return await self._conversation_repository.get(request.conversation_id)
-        conversation = create_conversation(GENERAL_TEMPLATE_ID, self._conversation_tool_ids())
+        conversation = create_conversation(GENERAL_TEMPLATE_ID, await self._conversation_tool_ids())
         conversation.append_message(AgentDefinitionMessage(agent_definition_id=instance.agent_definition_id))
         await self._conversation_repository.create(
             conversation,
@@ -3394,11 +3914,22 @@ class AgentExecutionEngine:
             agent_id=instance.agent_definition_id,
             agent_instance_id=instance.instance_id,
         )
-        self._runtime_gateway.bind_agent_instance_conversation(
+        await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "abind_agent_instance_conversation",
+            "bind_agent_instance_conversation",
             instance.instance_id,
             conversation.id,
         )
         return conversation
+
+    async def _drain_instance_inbox(
+        self, instance_id: str, predicate: Callable[[PendingAgentUserMessage], bool] | None = None,
+    ) -> tuple[AgentInstance, tuple[PendingAgentUserMessage, ...]]:
+        return await call_runtime_gateway_async(
+            self._runtime_gateway, "adrain_agent_instance_user_messages",
+            "drain_agent_instance_user_messages", instance_id, predicate=predicate,
+        )
 
     async def _drain_pending_user_messages_to_conversation(
         self,
@@ -3408,6 +3939,7 @@ class AgentExecutionEngine:
         communication_context: RuntimeCommunicationContext,
         trace_path: Any,
         predicate: Callable[[PendingAgentUserMessage], bool] | None = None,
+        pending_messages: tuple[PendingAgentUserMessage, ...] | None = None,
     ) -> int:
         """在完整执行轮次边界消费 AgentInstance 待处理用户消息队列。
 
@@ -3415,10 +3947,8 @@ class AgentExecutionEngine:
         执行循环只在下一次 LLM 请求前按 FIFO 顺序追加到 conversation 末尾。
         若提供 predicate，仅取出满足条件的消息，其余消息保留在原队列中。
         """
-        _updated_instance, pending_messages = self._runtime_gateway.drain_agent_instance_user_messages(
-            instance_id,
-            predicate=predicate,
-        )
+        if pending_messages is None:
+            _, pending_messages = await self._drain_instance_inbox(instance_id, predicate)
         if not pending_messages:
             return 0
         for pending_message in pending_messages:
@@ -3450,30 +3980,132 @@ class AgentExecutionEngine:
     async def refresh_conversation_statistics(self, conversation):
         if isinstance(self._llm_request_service, LlmRequestService):
             await self._llm_request_service.refresh_conversation_statistics(conversation)
-    def _conversation_tool_ids(self) -> tuple[str, ...]:
-        return tuple(item.tool_name for item in self._local_tool_gateway.list_tools(public_only=False, group_by=False))
+
+    async def _conversation_tool_ids(self) -> tuple[str, ...]:
+        items = await _read_catalog(self._local_tool_gateway.list_tools, public_only=False, group_by=False,
+                                    operation='agent.conversation_tools')
+        return tuple(item.tool_name for item in items)
+
     async def _render_request_agent_definition(self, definition, allowed, request, resolved):
         metadata = request.communication_context.metadata if request.communication_context else {}
         instance_id = metadata.get("agent_instance_id")
-        instance = self._runtime_gateway.get_agent_instance(instance_id) if instance_id else None
+        instance = (
+            await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                instance_id,
+            )
+            if instance_id
+            else None
+        )
         while instance is not None and instance.agent_definition_id != definition.agent_id:
-            parent_id = self._resolve_parent_instance_id(instance)
-            instance = self._runtime_gateway.get_agent_instance(parent_id) if parent_id else None
+            parent_id = await self._aresolve_parent_instance_id(instance)
+            instance = (
+                await call_runtime_gateway_async(
+                    self._runtime_gateway,
+                    "aget_agent_instance",
+                    "get_agent_instance",
+                    parent_id,
+                )
+                if parent_id
+                else None
+            )
         if instance is None:
-            return render_prompt_variables(
-                "\n\n".join(segment.text for segment in definition.system_prompt),
-                {"agent_name": definition.name or definition.agent_id,
-                 "available_tools": json.dumps(allowed, ensure_ascii=False)},
+            return await monitored_to_thread(
+                _render_unbound_definition, definition, allowed, operation='agent.render_unbound_definition',
+                caller='agent_execution', pool=BlockingPool.CPU_RENDER,
             )
         tools = tuple(LlmToolDefinition(name=name, schema={}) for name in allowed)
         options = dict(request.render_options)
-        if instance is not None:
-            options["parent_agent_instance_id"] = self._resolve_parent_instance_id(instance) or ""
-        return self._render_system_prompt(
-            definition, instance.instance_id if instance else "", instance.current_working_directory if instance else "",
-            options, tools, mcp_services_prompt=await self._load_mcp_services_prompt(definition),
+        options.pop('parent_agent_instance_id', None)  # Only runtime topology may supply this value.
+        mcp_prompt = await self._load_mcp_services_prompt(definition)
+        skill_catalog = None  # sync-only/standalone ports are consumed in _read_catalog below
+        load_catalog = getattr(getattr(self, '_skill_gateway', None), 'acatalog_snapshot', None)
+        if callable(load_catalog):
+            try:
+                skill_catalog = await load_catalog(include_skills=bool(definition.skill_ids))
+            except Exception as exc:
+                if definition.skill_ids:
+                    raise  # a requested metadata lookup is not an empty catalog
+                self._warn_skill_root_unavailable(exc)
+                skill_catalog = SkillCatalogSnapshot('')
+        prepared = await _read_catalog(
+            self._prepare_system_prompt, definition, instance.instance_id, instance.current_working_directory,
+            options, tools, mcp_services_prompt=mcp_prompt, skill_catalog=skill_catalog, operation='agent.prepare_system_prompt',
         )
-    def _render_system_prompt(
+        if prepared.needs_parent_id:
+            parent_id = await self._aresolve_parent_instance_id(instance)
+            prepared = replace(prepared, context=replace(prepared.context, parent_agent_instance_id=parent_id or ''))
+        roots = None
+        pool = BlockingPool.CPU_RENDER
+        if prepared.needs_git_roots:
+            if self._file_io_service is not None:
+                roots = await self._prompt_git_roots(self._file_io_service, prepared.context.current_working_directory,
+                                                     instance.instance_id)
+            else:
+                # Standalone callers without a borrowed SDK still never walk on the event loop.
+                pool = BlockingPool.FILE_RESOURCE
+        return await monitored_to_thread(prepared.render, roots, operation='agent.render_system_prompt',
+                                         caller='agent_execution', pool=pool)
+
+    async def _prompt_git_roots(self, files: FileIoService, cwd: str, trace_id: str) -> tuple[str, ...]:
+        # _prepare_system_prompt resolved cwd off-loop. Path equality also folds case on Windows.
+        key = Path(cwd)
+        if self._stopping:
+            raise RuntimeError('Agent execution engine is stopping')
+        if files.is_closed:
+            raise FileIoClosedError('FileIoService is closed.')
+        cached = self._prompt_git_cache.get(key)
+        if cached is not None:
+            if time.monotonic() < cached[0]:
+                return cached[1]
+            del self._prompt_git_cache[key]
+
+        flight = self._prompt_git_flights.get(key)
+        if flight is None:
+            scan = self._scan_prompt_git_roots(files, cwd, trace_id)
+            try:
+                flight = get_runtime_task_registry().create_task(scan, task_name='agent-prompt-git-roots',
+                    owner_type='agent_execution_engine', owner_id=trace_id, task_class='prompt_git_roots')
+            except BaseException:
+                scan.close()
+                raise
+            self._prompt_git_flights[key] = flight
+            self._background_tasks.add(flight)
+
+            def finished(done: asyncio.Task[tuple[str, ...]]) -> None:
+                self._background_tasks.discard(done)
+                del self._prompt_git_flights[key]
+                if done.cancelled() or done.exception() is not None or self._stopping:
+                    return
+                self._prompt_git_cache[key] = (time.monotonic() + _PROMPT_GIT_ROOTS_TTL_SECONDS, done.result())
+                if len(self._prompt_git_cache) > _PROMPT_GIT_ROOTS_MAX_WORKSPACES:
+                    del self._prompt_git_cache[next(iter(self._prompt_git_cache))]
+
+            flight.add_done_callback(finished)
+        return await asyncio.shield(flight)
+
+    @staticmethod
+    async def _scan_prompt_git_roots(files: FileIoService, cwd: str, trace_id: str) -> tuple[str, ...]:
+        roots: list[str] = []
+        async for batch in files.iter_dir(cwd, predicate=_is_git_directory, prune_dir_names=GIT_SCAN_PRUNE_DIRS,
+                                          ctx=CallContext(caller_id='agent.prompt', trace_id=trace_id)):
+            roots.extend(str(Path(entry.path).parent) for entry in batch)
+        return tuple(roots)
+
+    def _render_system_prompt(self, *args, prompt_step_recorder=None, **kwargs) -> str | None:
+        """Synchronous rendering entry point. Async turns use the staged path above."""
+        prepared = self._prepare_system_prompt(*args, prompt_step_recorder=prompt_step_recorder, **kwargs)
+        result = prepared.render()
+        if prompt_step_recorder is not None:
+            prompt_step_recorder('llm.prompt.assemble.complete', 'completed',
+                                 '系统提示词各片段拼接与占位符变量替换完成。',
+                                 {'system_prompt_present': result is not None, 'system_prompt_length': len(result or '')},
+                                 'llm.prompt.render.complete')
+        return result
+
+    def _prepare_system_prompt(
         self,
         definition: AgentDefinition,
         agent_instance_id: str,
@@ -3483,9 +4115,10 @@ class AgentExecutionEngine:
         *,
         conversation: Conversation | None = None,
         mcp_services_prompt: str | None = None,
+        skill_catalog: SkillCatalogSnapshot | None = None,
         prompt_step_recorder: Callable[[str, str, str, dict[str, Any] | None, str | None], None] | None = None,
-    ) -> str | None:
-        """Render current Agent-specific segments and runtime variables; never snapshot configuration."""
+    ) -> _PreparedAgentPrompt:
+        """Assemble this request's text and variable context without recursively scanning the workspace."""
         def _record_prompt_step(
             stage: str,
             status: str,
@@ -3509,7 +4142,8 @@ class AgentExecutionEngine:
             },
             "llm.prompt.mcp_services.complete",
         )
-        rendered_mcp_services_prompt = mcp_services_prompt or self._build_mcp_services_prompt(definition)
+        rendered_mcp_services_prompt = (self._build_mcp_services_prompt(definition)
+                                        if mcp_services_prompt is None else mcp_services_prompt)
         _record_prompt_step(
             "llm.prompt.mcp_services.complete",
             "completed",
@@ -3528,7 +4162,7 @@ class AgentExecutionEngine:
             {"skill_id_count": len(definition.skill_ids)},
             "llm.prompt.skills.complete",
         )
-        skills_prompt = self._build_skills_prompt(definition)
+        skills_prompt = self._build_skills_prompt(definition, skill_catalog)
         _record_prompt_step(
             "llm.prompt.skills.complete",
             "completed",
@@ -3561,19 +4195,17 @@ class AgentExecutionEngine:
 
         agent_id = getattr(definition, "agent_id", "") or "default"
         agent_name = getattr(definition, "name", None) or agent_id
-        skill_root_directory = self._resolve_skill_root_directory()
+        skill_root_directory = skill_catalog.skills_dir.strip() if skill_catalog is not None else self._resolve_skill_root_directory()
         skill_root_path = Path(skill_root_directory).expanduser().resolve(strict=False) if skill_root_directory else Path("")
         dedicated_skill_file = skill_root_path / agent_id / "SKILL.md" if skill_root_directory else Path("")
         working_directory = Path(current_working_directory).expanduser()
         resolved_working_directory = working_directory.resolve(strict=False)
         project_memory_file = resolved_working_directory / ".spread-ai" / "memory" / agent_id / "memory.md"
-        git_roots = _discover_git_roots_under(resolved_working_directory)
-        git_roots_prompt = "\n".join(f"- `{git_root}`" for git_root in git_roots)
 
         var_context = PromptVariableContext(
             agent_instance_id=agent_instance_id,
             agent_name=agent_name,
-            current_working_directory=current_working_directory,
+            current_working_directory=str(resolved_working_directory),
             parent_agent_instance_id=str(render_options.get("parent_agent_instance_id") or ""),
             skill_root_directory=skill_root_directory,
             dedicated_skill_file=str(dedicated_skill_file) if skill_root_directory else "",
@@ -3582,7 +4214,6 @@ class AgentExecutionEngine:
             available_mcp_services=rendered_mcp_services_prompt,
             available_subagents=available_subagents_prompt,
             available_skills=skills_prompt,
-            git_repo_roots=git_roots_prompt,
             frontend_channel=str(
                 render_options.get("channel")
                 or render_options.get("frontend_channel")
@@ -3599,7 +4230,6 @@ class AgentExecutionEngine:
                 or "html"
             ),
         )
-        variable_values = build_prompt_variable_values(var_context)
 
         system_prompt_segments = definition.system_prompt
         template_ids = tuple(
@@ -3667,30 +4297,21 @@ class AgentExecutionEngine:
             assembled_parts.append(tool_usage_notice)
 
         raw_system_prompt = "\n\n".join(item for item in assembled_parts if item.strip())
-        system_prompt = render_prompt_variables(raw_system_prompt, variable_values) or None
-        _record_prompt_step(
-            "llm.prompt.assemble.complete",
-            "completed",
-            "系统提示词各片段拼接与占位符变量替换完成。",
-            {
-                "system_prompt_present": system_prompt is not None,
-                "system_prompt_length": len(system_prompt or ""),
-            },
-            "llm.prompt.render.complete",
+        return _PreparedAgentPrompt(
+            raw_system_prompt, var_context, needs_git_roots='{{git_repo_roots}}' in raw_system_prompt,
+            needs_parent_id='{{parent_agent_instance_id}}' in raw_system_prompt,
         )
-        return system_prompt
 
     async def _load_mcp_services_prompt(self, definition: AgentDefinition) -> str:
         """按 AgentDefinition 的 MCP 绑定加载服务与工具摘要提示词。"""
         if not definition.mcp_tools or self._mcp_client_gateway is None:
             return ""
         service_ids = _mcp_service_ids(definition)
-        services = {
-            item.service_id: item
-            for item in self._mcp_client_gateway.list_services()
-        }
-        available_services = [services[sid] for sid in service_ids if sid in services]
-        if not available_services:
+        list_async = getattr(self._mcp_client_gateway, 'alist_services', None)
+        items = (await list_async() if callable(list_async) else
+                 await _read_catalog(self._mcp_client_gateway.list_services, operation='agent.mcp_services_compat'))
+        services = {item.service_id: item for item in items}
+        if not any(sid in services for sid in service_ids):
             return ""
 
         tools_by_service: dict[str, list[tuple[str, str | None]]] = {sid: [] for sid in service_ids}
@@ -3713,21 +4334,23 @@ class AgentExecutionEngine:
                     tool_id,
                     summary.description if summary is not None else None,
                 ))
-        return self._build_mcp_services_prompt(definition, tools_by_service=tools_by_service)
+        return await monitored_to_thread(
+            self._build_mcp_services_prompt, definition, services=services, tools_by_service=tools_by_service,
+            operation='agent.render_mcp_summary', caller='agent_execution', pool=BlockingPool.CPU_RENDER,
+        )
 
     def _build_mcp_services_prompt(
         self,
         definition: AgentDefinition,
         *,
         tools_by_service: dict[str, list[tuple[str, str | None]]] | None = None,
+        services: dict | None = None,
     ) -> str:
         if not definition.mcp_tools or self._mcp_client_gateway is None:
             return ""
         service_ids = _mcp_service_ids(definition)
-        services = {
-            item.service_id: item
-            for item in self._mcp_client_gateway.list_services()
-        }
+        if services is None:
+            services = {item.service_id: item for item in self._mcp_client_gateway.list_services()}
         available_services = [services[sid] for sid in service_ids if sid in services]
         if not available_services:
             return ""
@@ -3808,21 +4431,20 @@ class AgentExecutionEngine:
         try:
             settings = skill_gateway.get_settings()
         except Exception as exc:  # noqa: BLE001 - Skill 设置不可用不应阻断 Agent 执行
-            logger.warning(
-                "Skill 根目录读取失败，专属 Skill 路径提示将使用空根目录: error_type=%s, error=%s",
-                exc.__class__.__name__,
-                exc,
-            )
+            self._warn_skill_root_unavailable(exc)
             return ""
         return str(getattr(settings, "skills_dir", "") or "").strip()
 
-    def _build_skills_prompt(self, definition: AgentDefinition) -> str:
+    @staticmethod
+    def _warn_skill_root_unavailable(exc: Exception) -> None:
+        logger.warning('Skill 根目录读取失败，专属 Skill 路径提示将使用空根目录: error_type=%s, error=%s',
+                       type(exc).__name__, exc)
+
+    def _build_skills_prompt(self, definition: AgentDefinition, catalog: SkillCatalogSnapshot | None = None) -> str:
         if not definition.skill_ids or self._skill_gateway is None:
             return ""
-        skills = {
-            item.skill_id: item
-            for item in self._skill_gateway.list_skills()
-        }
+        items = catalog.skills if catalog is not None else self._skill_gateway.list_skills()
+        skills = {item.skill_id: item for item in items}
         available_skills = [skills[sid] for sid in definition.skill_ids if sid in skills]
         if not available_skills:
             return ""
@@ -3879,7 +4501,7 @@ class AgentExecutionEngine:
         try:
             if tool_use.name in INNER_BRAIN_TOOL_NAMES or tool_use.name in COMPACTION_HELPER_TOOL_NAMES:
                 raise PermissionError(f"Inner-brain tools are not business tools: {tool_use.name}")
-            effective_definition = self._load_agent_definition(definition.agent_id)
+            effective_definition = await self._load_agent_definition(definition.agent_id)
 
             return await self._tool_dispatcher.dispatch_tool_call(
                 agent_definition=effective_definition,
@@ -3920,11 +4542,48 @@ class AgentExecutionEngine:
             )
 
     async def _execute_tool_uses(
+        self, definition: AgentDefinition, tool_uses: list[ToolUsePart],
+        communication_context: RuntimeCommunicationContext, **options,
+    ) -> tuple[Message, list[BaseToolResult]]:
+        # Ownership starts at the first dispatch, not after the last permission check.
+        tasks: list[tuple[ToolUsePart, asyncio.Task[ToolDispatchResult]]] = []
+        try:
+            return await self._run_tool_batch(definition, tool_uses, communication_context, tasks=tasks, **options)
+        finally:
+            children = {task for _, task in tasks}
+            pending = {task for task in children if not task.done()}
+            for task in pending:
+                if not task.cancelling():
+                    task.cancel()
+            interrupted = False
+            while pending:
+                try:
+                    _, pending = await asyncio.wait(pending)
+                except asyncio.CancelledError:
+                    interrupted = True
+            for task in children:
+                if not task.cancelled():
+                    task.exception()  # retrieve even when another result/permission check aborted the batch
+            instance_id = str(communication_context.metadata.get('agent_instance_id') or '')
+            if children and instance_id:
+                self._set_execution_running_tools(instance_id, [])
+                self._record_execution_loop_step(
+                    instance_id=instance_id, stage='tool_batch.running_tools.cleared', status='cleared',
+                    summary='工具批已接回所有启动的工具，清空运行中快照。',
+                    details={'conversation_id': options.get('conversation_id'),
+                             'assistant_message_index': options.get('assistant_message_index'),
+                             'task_count': len(children)},
+                )
+            if interrupted:
+                raise asyncio.CancelledError
+
+    async def _run_tool_batch(
         self,
         definition: AgentDefinition,
         tool_uses: list[ToolUsePart],
         communication_context: RuntimeCommunicationContext,
         *,
+        tasks: list[tuple[ToolUsePart, asyncio.Task[ToolDispatchResult]]],
         conversation_id: str | None = None,
         conversation: Conversation | None = None,
         assistant_message_index: int | None = None,
@@ -3942,7 +4601,6 @@ class AgentExecutionEngine:
         )
         result_parts = []
         results_by_ref: dict[str, ToolDispatchResult] = {}
-        tasks: list[tuple[ToolUsePart, asyncio.Task[ToolDispatchResult]]] = []
         instance_id = str(communication_context.metadata.get("agent_instance_id") or "")
         if instance_id:
             self._record_execution_loop_step(
@@ -3994,8 +4652,9 @@ class AgentExecutionEngine:
                 continue
             direct_result = None
             try:
-                current_definition = self._load_agent_definition(definition.agent_id)
-                detail = self._local_tool_gateway.get_tool(tool_use.name)
+                current_definition = await self._load_agent_definition(definition.agent_id)
+                detail = await _read_catalog(self._local_tool_gateway.get_tool, tool_use.name,
+                                             operation='agent.tool_authorization')
                 if tool_use.name in INNER_BRAIN_TOOL_NAMES or tool_use.name in COMPACTION_HELPER_TOOL_NAMES or not (tool_use.name in current_definition.tool_ids or is_tool_default_enabled_category(detail.category)):
                     raise PermissionError(f"Tool not authorized by current Agent definition: {tool_use.name}")
                 if conversation is not None:
@@ -4017,7 +4676,7 @@ class AgentExecutionEngine:
                     direct_result = focus_service.handle_lifecycle_call(
                         conversation,
                         tool_use,
-                        is_cloud_compact=self._is_openai_responses_compact_enabled(instance),
+                        is_cloud_compact=await self._is_openai_responses_compact_enabled(instance),
                     )
             elif direct_result is None and focus_service is not None and conversation is not None:
                 # problem_id 必须指向进行中的问题，否则按参数校验失败跳过执行。
@@ -4071,79 +4730,38 @@ class AgentExecutionEngine:
                 llm_request_id=llm_request_id,
             ))
             tasks.append((tool_use, tool_task))
-        if tasks:
-            try:
-                task_by_asyncio_task = {
-                    task: tool_use
-                    for tool_use, task in tasks
-                }
-                pending_tasks = set(task_by_asyncio_task)
-                while pending_tasks:
-                    done_tasks, pending_tasks = await asyncio.wait(
-                        pending_tasks,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for task in done_tasks:
-                        tool_use = task_by_asyncio_task[task]
-                        try:
-                            result = task.result()
-                        except asyncio.CancelledError:
-                            raise
-                        except BaseException as exc:
-                            if _is_process_control_exception(exc):
-                                raise
-                            result = self._build_exception_tool_dispatch_result(tool_use, exc)
-                        results_by_ref[result.result_part.tool_use_id] = result
-                        await self._persist_pending_tool_result(
-                            conversation_id,
-                            assistant_message_index,
-                            result.result_part,
-                        )
-                        if instance_id:
-                            self._record_execution_loop_step(
-                                instance_id=instance_id,
-                                stage="tool.pending_result.saved",
-                                status="saved",
-                                summary="单个工具调用完成后，其 ToolResultPart 已先作为 pending tool result 持久化。",
-                                details={
-                                    "conversation_id": conversation_id,
-                                    "assistant_message_index": assistant_message_index,
-                                    "tool_call_id": result.result_part.tool_use_id,
-                                    "tool_name": result.tool_name,
-                                    "source": result.source,
-                                    "success": result.tool_result.success,
-                                    "execution_status": result.tool_result.execution_status,
-                                    "loop_decision": result.tool_result.loop_decision,
-                                    "is_error": result.result_part.is_error,
-                                },
-                                expected_next="tool_batch.await_remaining_or_aggregate",
-                            )
-                        if instance_id:
-                            tool_use_ref = _tool_use_ref(tool_use)
-                            running_tools = [
-                                item
-                                for item in running_tools
-                                if item.get("tool_call_id") != tool_use_ref
-                            ]
-                            self._set_execution_running_tools(instance_id, running_tools)
-            finally:
-                for _tool_use, task in tasks:
-                    if not task.done():
-                        task.cancel()
+        task_by_asyncio_task = {task: tool_use for tool_use, task in tasks}
+        pending_tasks = set(task_by_asyncio_task)
+        while pending_tasks:
+            done_tasks, pending_tasks = await asyncio.wait(pending_tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done_tasks:
+                tool_use = task_by_asyncio_task[task]
+                try:
+                    result = task.result()
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as exc:
+                    if _is_process_control_exception(exc):
+                        raise
+                    result = self._build_exception_tool_dispatch_result(tool_use, exc)
+                results_by_ref[result.result_part.tool_use_id] = result
+                await self._persist_pending_tool_result(conversation_id, assistant_message_index, result.result_part)
                 if instance_id:
-                    self._set_execution_running_tools(instance_id, [])
                     self._record_execution_loop_step(
-                        instance_id=instance_id,
-                        stage="tool_batch.running_tools.cleared",
-                        status="cleared",
-                        summary="工具批执行 finally 已清空运行中工具快照。",
+                        instance_id=instance_id, stage='tool.pending_result.saved', status='saved',
+                        summary='单个工具调用完成后，其 ToolResultPart 已先作为 pending tool result 持久化。',
                         details={
-                            "conversation_id": conversation_id,
-                            "assistant_message_index": assistant_message_index,
-                            "task_count": len(tasks),
+                            'conversation_id': conversation_id, 'assistant_message_index': assistant_message_index,
+                            'tool_call_id': result.result_part.tool_use_id, 'tool_name': result.tool_name,
+                            'source': result.source, 'success': result.tool_result.success,
+                            'execution_status': result.tool_result.execution_status,
+                            'loop_decision': result.tool_result.loop_decision, 'is_error': result.result_part.is_error,
                         },
-                        expected_next="tool_results.aggregate",
+                        expected_next='tool_batch.await_remaining_or_aggregate',
                     )
+                    tool_use_ref = _tool_use_ref(tool_use)
+                    running_tools = [item for item in running_tools if item.get('tool_call_id') != tool_use_ref]
+                    self._set_execution_running_tools(instance_id, running_tools)
         results = [results_by_ref[_tool_use_ref(tool_use)] for tool_use in tool_uses]
         tool_results = []
         for result in results:
@@ -4360,8 +4978,18 @@ class AgentExecutionEngine:
         details = [result.to_serializable_dict() for result in tool_results]
         if loop_decision == "pause":
             timeout_seconds, wake_mode = self._pause_wake_metadata_from_tool_results(tool_results)
-            current_instance = self._runtime_gateway.pause_agent_instance(instance_id)
-            self._runtime_gateway.pause_task(task_id)
+            current_instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "apause_agent_instance",
+                "pause_agent_instance",
+                instance_id,
+            )
+            await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "apause_task",
+                "pause_task",
+                task_id,
+            )
             conversation_id = (
                 current_instance.conversation_id if current_instance is not None else None
             ) or communication_context.metadata.get("conversation_id")
@@ -4405,19 +5033,32 @@ class AgentExecutionEngine:
                 clear_conversation_file_modify_cache(str(conv_id_for_cleanup))
                 if getattr(self, "_focus_service", None) is not None and getattr(self._focus_service, "scheduler", None) is not None:
                     await self._focus_service.scheduler.cancel_conversation_jobs(str(conv_id_for_cleanup))
-            task = self._runtime_gateway.get_task(task_id)
+            task = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_task",
+                "get_task",
+                task_id,
+            )
             if task.root_agent_instance_id != instance_id:
                 relation = task.child_relation_of(instance_id)
                 released_agent_instance_ids: list[str] = []
                 if relation is not None and not relation.is_released:
-                    _updated_task, released_instances = self._runtime_gateway.release_child_agent_instance(
+                    _updated_task, released_instances = await call_runtime_gateway_async(
+                        self._runtime_gateway,
+                        "arelease_child_agent_instance",
+                        "release_child_agent_instance",
                         relation.parent_instance_id,
                         instance_id,
                         reason="child_agent_completed",
                     )
                     released_agent_instance_ids = [instance.instance_id for instance in released_instances]
                 else:
-                    self._runtime_gateway.pause_agent_instance(instance_id)
+                    await call_runtime_gateway_async(
+                        self._runtime_gateway,
+                        "apause_agent_instance",
+                        "pause_agent_instance",
+                        instance_id,
+                    )
                 self._trace_recorder.record_completed(trace_path)
                 await self._publish_loop_decision_event(
                     communication_context,
@@ -4440,13 +5081,21 @@ class AgentExecutionEngine:
             return
         if loop_decision == "fail":
             failure_message = _failure_message_from_tool_results(tool_results)
-            task = self._runtime_gateway.get_task(task_id)
+            task = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_task",
+                "get_task",
+                task_id,
+            )
             if task.root_agent_instance_id != instance_id:
                 relation = task.child_relation_of(instance_id)
                 released_agent_instance_ids: list[str] = []
                 released_conversation_ids: list[str] = []
                 if relation is not None and not relation.is_released:
-                    _updated_task, released_instances = self._runtime_gateway.release_child_agent_instance(
+                    _updated_task, released_instances = await call_runtime_gateway_async(
+                        self._runtime_gateway,
+                        "arelease_child_agent_instance",
+                        "release_child_agent_instance",
                         relation.parent_instance_id,
                         instance_id,
                         reason=failure_message,
@@ -4456,7 +5105,13 @@ class AgentExecutionEngine:
                         instance.conversation_id for instance in released_instances if instance.conversation_id
                     ]
                 else:
-                    self._runtime_gateway.fail_agent_instance(instance_id, failure_message)
+                    await call_runtime_gateway_async(
+                        self._runtime_gateway,
+                        "afail_agent_instance",
+                        "fail_agent_instance",
+                        instance_id,
+                        failure_message,
+                    )
                 if released_conversation_ids:
                     await self._release_conversations_file_resources(released_conversation_ids)
                 self._trace_recorder.record_failure(trace_path, failure_message)
@@ -4472,8 +5127,20 @@ class AgentExecutionEngine:
                 )
                 return
             await self._delete_task_terminals(task_id)
-            self._runtime_gateway.fail_agent_instance(instance_id, failure_message)
-            self._runtime_gateway.fail_task(task_id, failure_message)
+            await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "afail_agent_instance",
+                "fail_agent_instance",
+                instance_id,
+                failure_message,
+            )
+            await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "afail_task",
+                "fail_task",
+                task_id,
+                failure_message,
+            )
             self._trace_recorder.record_failure(trace_path, failure_message)
             await self._publish_loop_decision_event(
                 communication_context,
@@ -4511,19 +5178,10 @@ class AgentExecutionEngine:
         if not valid_cids:
             return
         try:
-            getter = self._file_resource_service_getter
-            if getter is None:
-                from agent_runtime.file_resource.shared_service import get_shared_file_resource_service
-                getter = get_shared_file_resource_service
-            service = getter() if getter is not None else None
-            if service is not None and hasattr(service, "release_conversations_resources"):
-                evicted = await asyncio.to_thread(service.release_conversations_resources, valid_cids)
-                if evicted:
-                    logger.info(
-                        "会话终态释放 OSS 文件资源完成: conversation_count=%s evicted_resource_count=%s",
-                        len(valid_cids),
-                        len(evicted),
-                    )
+            service = await resolve_file_resource_service(self._file_resource_service_getter, caller='agent_execution')
+            evicted = await call_file_resource_async(service, 'release_conversations_resources', valid_cids, caller='agent_execution')
+            if evicted:
+                logger.info('会话终态释放 OSS 文件资源完成: conversation_count=%s evicted_resource_count=%s', len(valid_cids), len(evicted))
         except Exception:
             logger.warning("会话终态释放 OSS 文件资源失败: conversation_ids=%s", valid_cids, exc_info=True)
 
@@ -4637,12 +5295,18 @@ def _pending_user_message_attachments_payload(
     ]
 
 
-def _record_last_context_usage(conversation: Any, llm_response: LlmPromptResponse) -> None:
+async def _record_last_context_usage(conversation: Conversation, llm_response: LlmPromptResponse) -> None:
     token_usage = dict(llm_response.token_usage or {})
     used_tokens = _int_or_none_usage(token_usage.get("total_tokens"))
+    recorded_count = len(conversation.messages)
     if used_tokens is None or used_tokens <= 0:
-        # 响应不带 usage 时用全量估算作基线（R3）
-        used_tokens = estimate_full_context_tokens(conversation)
+        # Workers receive frozen message nodes and scalar durations, never the live conversation.
+        messages = tuple(conversation.messages)
+        used_tokens = await monitored_to_thread(
+            estimate_history_tokens, messages, conversation.state.audio_duration_seconds,
+            conversation.state.video_duration_seconds, pool=BlockingPool.CPU_RENDER,
+            operation="agent.response_usage.estimate", caller="_record_last_context_usage",
+        )
     conversation.state.last_context_usage = {
         "token_usage": token_usage,
         "context_window_used_tokens": int(used_tokens),
@@ -4651,7 +5315,7 @@ def _record_last_context_usage(conversation: Any, llm_response: LlmPromptRespons
         "binding_id": llm_response.binding_id,
         "model_id": llm_response.model_id,
         "model_alias": llm_response.model_alias,
-        "recorded_message_count": len(getattr(conversation, "messages", [])),
+        "recorded_message_count": recorded_count,
     }
 
 
@@ -4714,32 +5378,10 @@ def _mcp_service_ids(definition: AgentDefinition) -> list[str]:
     return service_ids
 
 
-def _discover_git_roots_under(root: Path) -> list[str]:
-    if not root.exists() or not root.is_dir():
-        return []
-    discovered: list[str] = []
-    for current_root, dir_names, _file_names in os.walk(root):
-        current_path = Path(current_root)
-        if ".git" in dir_names:
-            discovered.append(str(current_path))
-            dir_names.remove(".git")
-        excluded = {
-            ".hg",
-            ".svn",
-            "__pycache__",
-            ".mypy_cache",
-            ".pytest_cache",
-            ".ruff_cache",
-            "node_modules",
-            ".venv",
-            "venv",
-        }
-        dir_names[:] = [
-            name
-            for name in dir_names
-            if name not in excluded
-        ]
-    return sorted(discovered)
+def _is_git_directory(entry) -> bool:
+    # Called by the scanner on its worker. Like os.walk(followlinks=False), recognise a
+    # .git directory link as a marker without descending into its target or counting worktree files.
+    return entry.name == '.git' and (entry.is_dir or (entry.is_symlink and Path(entry.path).is_dir()))
 
 
 def _format_render_option_values(value: Any) -> str:

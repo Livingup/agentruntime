@@ -10,8 +10,13 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
+from contextlib import AsyncExitStack
+from weakref import WeakValueDictionary
+
 from agent_runtime.file_resource.models import SUPPORTED_MIME_TYPES
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 import hashlib
 import logging
 import mimetypes
@@ -20,7 +25,8 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Callable
+from threading import Event
+from typing import Any, Callable, Coroutine, TypeVar
 
 from agent_runtime.file_resource.local_storage import LocalResourceStorage
 from agent_runtime.file_resource.metadata_parser import FileResourceMetadataParser
@@ -53,6 +59,53 @@ class FileResourceCancelledError(RuntimeError):
     pass
 
 
+_T = TypeVar('_T')
+
+
+async def _finish_effect(operation: Coroutine[Any, Any, _T], on_cancel: Callable[[], None] | None = None) -> _T:
+    """Request-local child: never release a resource gate while its worker can still mutate storage."""
+    child = asyncio.create_task(operation, name='file-resource-effect')
+    try:
+        return await asyncio.shield(child)
+    except asyncio.CancelledError:
+        if on_cancel is not None:
+            on_cancel()
+        # Cancelling an executor await does not stop the thread. Keep the child and
+        # its late error owned here, including during a second shutdown/cancel request.
+        while not child.done():
+            try:
+                await asyncio.shield(child)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not child.cancelled():
+            error = child.exception()
+            if error is not None and not isinstance(error, FileResourceCancelledError):
+                logger.warning('资源操作取消收尾失败: error_type=%s', type(error).__name__)
+        raise
+
+
+class ResourceOperationGates:
+    """Loop-local mutual exclusion for an application's old and new resource-service targets."""
+
+    def __init__(self) -> None:
+        self._gates: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def get(self, kind: str, key: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            if self._loop is not None and not self._loop.is_closed():
+                raise RuntimeError('Resource mutations must run on the owning application loop.')
+            self._loop = loop
+        gate = self._gates.get((kind, key))
+        if gate is None:
+            gate = asyncio.Lock()
+            self._gates[kind, key] = gate
+        return gate
+
+
 class FileResourceService:
     """统一文件资源管理服务。
 
@@ -70,6 +123,8 @@ class FileResourceService:
         object_storage_gateway: ObjectStorageGateway,
         metadata_parser: FileResourceMetadataParser | None = None,
         batch_limit: int = 20,
+        *,
+        operation_gates: ResourceOperationGates | None = None,
     ) -> None:
         # 资源档案仓储。该仓储负责资源主档记录的持久化与查询，
         # 是资源去重判断和资源检索的数据基础。
@@ -90,6 +145,240 @@ class FileResourceService:
         # 单次批量处理上限。统一文件资源服务对所有批量操作施加的数量上限，
         # 防止单次请求处理过多资源导致内存或 I/O 压力过大。
         self._batch_limit = batch_limit
+        self._operation_gates = operation_gates if operation_gates is not None else ResourceOperationGates()
+
+    def _gate(self, kind: str, key: str) -> asyncio.Lock:
+        return self._operation_gates.get(kind, key)
+
+    async def _archive(self, name: str, *args):
+        native = getattr(self._archive_repository, 'a' + name, None)
+        if native is not None:
+            return await native(*args)
+        return await monitored_to_thread(getattr(self._archive_repository, name), *args,
+                                         caller='file_resource', operation='archive.' + name, pool=BlockingPool.DB_CORE)
+
+    async def aget_resource_metadata_batch(self, resource_ids: list[str]) -> list[FileResourceAccessResult | None]:
+        self._assert_valid_batch_size(len(resource_ids))
+        rows = [await self._archive('get_archive_by_id', rid) for rid in resource_ids]
+        return [self._to_access_result(row, base64_content='') if row else None for row in rows]
+
+    async def _aget_content(self, lookup: str, keys: list[str]) -> list[FileResourceAccessResult | None]:
+        self._assert_valid_batch_size(len(keys))
+        results = []
+        for key in keys:
+            row = await self._archive(lookup, key)
+            if row is None:
+                results.append(None)
+            else:
+                content = await self._local_storage.aread_resource_content(row.local_storage_path)
+                encoded = await monitored_to_thread(_encode_resource, content, caller='file_resource',
+                                                    operation='resource.encode', pool=BlockingPool.CPU_RENDER)
+                results.append(self._to_access_result(row, base64_content=encoded))
+        return results
+
+    async def aget_resource_content(self, resource_id: str) -> tuple[bytes, str] | None:
+        row = await self._archive('get_archive_by_id', resource_id)
+        if row is None:
+            return None
+        return await self._local_storage.aread_resource_content(row.local_storage_path), row.resource_mime_type
+
+    async def aget_resources(self, resource_ids: list[str]) -> list[FileResourceAccessResult | None]:
+        return await self._aget_content('get_archive_by_id', resource_ids)
+
+    async def alocate_by_object_storage_url(self, url: str) -> FileResourceAccessResult | None:
+        """Look up one archived location without reading, encoding or authorizing its contents.
+
+        Only an absent row is a miss. Callers must authorize the subsequent file read;
+        archive failures and access errors are not permission to fetch the URL instead.
+        """
+        row = await self._archive('get_archive_by_object_storage_url', url)
+        return self._to_access_result(row, base64_content='') if row is not None else None
+
+    async def aget_resources_by_object_storage_urls(self, urls: list[str]) -> list[FileResourceAccessResult | None]:
+        return await self._aget_content('get_archive_by_object_storage_url', urls)
+
+    async def abind_conversation_resources(self, conversation_id: str, resource_ids: list[str] | set[str]) -> None:
+        ids = sorted({v.strip() for v in resource_ids if isinstance(v, str) and v.strip()})
+        if not ids or not (conversation_id or '').strip():
+            return
+        # Order gates consistently when two conversations share more than one resource.
+        async with AsyncExitStack() as stack:
+            for rid in ids:
+                await stack.enter_async_context(self._gate('resource', rid))
+            await _finish_effect(self._archive('bind_conversation_resources', conversation_id, ids))
+
+    async def arelease_conversation_resources(self, conversation_id: str) -> list[str]:
+        return await self.arelease_conversations_resources([conversation_id])
+
+    async def arelease_conversations_resources(self, conversation_ids: list[str] | set[str]) -> list[str]:
+        async def release() -> list[str]:
+            candidates: dict[str, None] = {}
+            for cid in conversation_ids:
+                if cid and cid.strip():
+                    candidates.update(dict.fromkeys(await self._archive('unbind_conversation', cid)))
+            return [rid for rid in candidates if await self.arelease_unreferenced_resource_object_storage(rid)]
+
+        return await _finish_effect(release())
+
+    async def arelease_unreferenced_resource_object_storage(self, resource_id: str) -> bool:
+        rid = (resource_id or '').strip()
+        if not rid:
+            return False
+        async with self._gate('resource', rid):
+            if await self._archive('has_conversation_bindings', rid):
+                return False
+            row = await self._archive('get_archive_by_id', rid)
+            if row is None or not row.object_storage_url:
+                return False
+            return await _finish_effect(self._evict_object(row))
+
+    async def _evict_object(self, row: FileResourceArchive) -> bool:
+        rid = row.resource_id
+        try:
+            await monitored_to_thread(self._object_storage_gateway.delete_resource_content, rid,
+                                      caller='file_resource', operation='resource.evict_object', pool=BlockingPool.NETWORK)
+        except Exception:
+            logger.warning('清理无关联会话资源的 OSS 对象失败: resource_id=%s', rid, exc_info=True)
+            return False
+        if await self._archive('has_conversation_bindings', rid):
+            return False
+        try:
+            await self._archive('save_archive', row.with_object_storage_url(''))
+        except Exception:
+            logger.warning('清空资源档案 object_storage_url 失败: resource_id=%s', rid, exc_info=True)
+            return False
+        return True
+
+    async def _aingest(self, content: bytes, mime: str, progress, cancelled) -> FileResourceCreateResult:
+        self._ensure_not_cancelled(cancelled)
+        validated, digest = await monitored_to_thread(self._identify_content, content, mime, caller='file_resource',
+                                                      operation='resource.identify', pool=BlockingPool.CPU_RENDER)
+        async with self._gate('content', digest):
+            existing = await self._archive('get_archive_by_content_hash', digest)
+            # Restoration and last-reference eviction of a known object use the same resource gate.
+            async with AsyncExitStack() as stack:
+                if existing is not None:
+                    await stack.enter_async_context(self._gate('resource', existing.resource_id))
+                    existing = await self._archive('get_archive_by_content_hash', digest)
+                self._ensure_not_cancelled(cancelled)
+                if existing is not None and existing.object_storage_url:
+                    self._emit_progress(progress, 'completed', '资源已存在，复用已有档案。', 100)
+                    return self._to_create_result(existing)
+                stop = Event()
+
+                def should_stop() -> bool:
+                    return stop.is_set() or (cancelled is not None and cancelled())
+
+                row = await _finish_effect(self._astore_and_archive(
+                    content, validated, digest, existing, progress, should_stop,
+                ), on_cancel=stop.set)
+                self._ingest_completed(progress, restored=existing is not None)
+                return self._to_create_result(row)
+
+    async def _astore_and_archive(self, content: bytes, mime: str, digest: str, existing: FileResourceArchive | None,
+                                  progress: FileResourceProgressCallback | None, cancelled: FileResourceCancelChecker) -> FileResourceArchive:
+        rid = existing.resource_id if existing is not None else str(uuid.uuid4())
+        self._ensure_not_cancelled(cancelled)
+        if existing is None:
+            self._emit_progress(progress, 'processing', '正在解析文件元数据。', 12)
+            metadata = await monitored_to_thread(self._metadata_parser.parse_metadata, content, mime, caller='file_resource',
+                                                 operation='resource.parse_metadata', pool=BlockingPool.CPU_RENDER)
+            category = self._metadata_parser.determine_resource_category(mime)
+        else:
+            metadata, category = existing.resource_metadata, existing.resource_category
+        self._ensure_not_cancelled(cancelled)
+        self._emit_progress(progress, 'local_storing', '正在写入本地缓存。', 18)
+        local = await self._local_storage.astore_resource_content(category, digest, mime, content)
+        upload_started = save_started = False
+        try:
+            self._ensure_not_cancelled(cancelled)
+            self._emit_progress(progress, 'local_stored', '本地缓存写入完成。', 25)
+            self._emit_progress(progress, 'oss_uploading', '正在上传到 OSS。', 30, 0, len(content))
+            def uploaded(done: int, total: int) -> None:
+                self._emit_progress(progress, 'oss_uploading', f'正在上传到 OSS: {done}/{total} bytes。',
+                                    30 + int(done / total * 60) if total > 0 else 30, done, total)
+
+            upload_started = True
+            result = await monitored_to_thread(self._object_storage_gateway.upload_resource_content, rid, content, mime,
+                                               progress_callback=uploaded, cancel_checker=cancelled, caller='file_resource',
+                                               operation='resource.upload', pool=BlockingPool.NETWORK)
+            self._emit_progress(progress, 'archiving', '正在创建资源档案。', 95)
+            self._ensure_not_cancelled(cancelled)
+            row = (existing.with_object_storage_url(result.object_storage_url) if existing is not None
+                   else FileResourceArchive.create_new(rid, digest, category, mime, len(content), local.local_storage_path,
+                                                       result.object_storage_url, metadata))
+            # Once admitted, let the transaction settle. Cancellation never races a pending COMMIT.
+            save_started = True
+            await self._archive('save_archive', row)
+            return row
+        except Exception as exc:
+            remove_local = local.created and existing is None
+            remove_object = upload_started
+            if save_started:
+                # A failure can be reported after COMMIT. Never destroy another archive's preview,
+                # or the newly authoritative object, when commit outcome is unknown.
+                try:
+                    durable = await self._archive('get_archive_by_content_hash', digest)
+                except Exception:
+                    logger.warning('未能确认建档结果，保留存储内容: resource_id=%s', rid)
+                    remove_object = remove_local = False
+                else:
+                    if durable is not None:
+                        remove_local = remove_local and durable.local_storage_path != local.local_storage_path
+                        remove_object = remove_object and not (durable.resource_id == rid and durable.object_storage_url)
+            if remove_local:
+                try:
+                    await self._local_storage.adelete_resource_content(local.local_storage_path)
+                except Exception:
+                    logger.warning('回滚本地资源失败: resource_id=%s', rid, exc_info=True)
+            if remove_object:
+                try:
+                    await monitored_to_thread(self._object_storage_gateway.delete_resource_content, rid, caller='file_resource',
+                                              operation='resource.rollback_object', pool=BlockingPool.NETWORK)
+                except Exception:
+                    logger.warning('回滚对象存储失败: resource_id=%s', rid, exc_info=True)
+            if isinstance(exc, ObjectStorageUploadCancelledError):
+                raise FileResourceCancelledError('文件上传已取消。') from exc
+            raise
+
+    async def acreate_resources_from_base64_contents(self, create_requests: list[Base64CreateRequest], *,
+                                                     progress_callback=None, cancel_checker=None) -> list[FileResourceCreateResult]:
+        self._assert_valid_batch_size(len(create_requests))
+        results = []
+        for req in create_requests:
+            self._ensure_not_cancelled(cancel_checker)
+            self._emit_progress(progress_callback, 'decoding', '正在解码文件内容。', 5)
+            content = await monitored_to_thread(_decode_resource, req.resource_base64_content, caller='file_resource',
+                                                operation='resource.decode', pool=BlockingPool.CPU_RENDER)
+            results.append(await self._aingest(content, req.resource_mime_type, progress_callback, cancel_checker))
+        return results
+
+    async def acreate_resources_from_local_files(self, create_requests: list[LocalFileCreateRequest]) -> list[FileResourceCreateResult]:
+        self._assert_valid_batch_size(len(create_requests))
+        results = []
+        for req in create_requests:
+            content = await self._local_storage.aread_resource_content(req.local_file_path)
+            results.append(await self._aingest(content, req.resource_mime_type, None, None))
+        return results
+
+    async def acreate_resources_from_remote_urls(self, create_requests: list[RemoteUrlCreateRequest], *,
+                                                 progress_callback=None, cancel_checker=None) -> list[FileResourceCreateResult]:
+        self._assert_valid_batch_size(len(create_requests))
+        results = []
+        for req in create_requests:
+            self._ensure_not_cancelled(cancel_checker)
+            url = _normalize_remote_resource_url(req.resource_url)
+            row = await self._archive('get_archive_by_object_storage_url', url)
+            if row is not None:
+                self._emit_progress(progress_callback, 'completed', 'URL 已命中现有资源，复用已有档案。', 100)
+                results.append(self._to_create_result(row))
+                continue
+            self._emit_progress(progress_callback, 'downloading', '正在下载远程文件内容。', 5)
+            content, mime = await monitored_to_thread(_download_remote_resource, url, declared_mime_type=req.resource_mime_type,
+                                                      max_bytes=req.max_bytes, caller='file_resource',
+                                                      operation='resource.download', pool=BlockingPool.NETWORK)
+            results.append(await self._aingest(content, mime, progress_callback, cancel_checker))
+        return results
 
     # ── 北向能力：资源创建 ─────────────────────────────────────
 
@@ -179,6 +468,15 @@ class FileResourceService:
         self._assert_valid_batch_size(len(resource_ids))
         return [self._get_single_resource(rid) for rid in resource_ids]
 
+    def get_resource_metadata_batch(
+        self,
+        resource_ids: list[str],
+    ) -> list[FileResourceAccessResult | None]:
+        """按资源标识批量获取资源档案元数据（不读盘、不编码 Base64）。"""
+
+        self._assert_valid_batch_size(len(resource_ids))
+        return [self._get_single_resource_metadata(rid) for rid in resource_ids]
+
     def get_resources_by_object_storage_urls(
         self,
         object_storage_urls: list[str],
@@ -254,7 +552,11 @@ class FileResourceService:
         交由 _ingest_content 执行统一的资源接入与建档流程。
         """
 
-        content = Path(request.local_file_path).read_bytes()
+        read_local = getattr(self._local_storage, "read_local_file", None)
+        if read_local is not None:
+            content = read_local(request.local_file_path)
+        else:
+            content = Path(request.local_file_path).read_bytes()
         archive = self._ingest_content(content, request.resource_mime_type)
         return self._to_create_result(archive)
 
@@ -274,12 +576,7 @@ class FileResourceService:
 
         self._ensure_not_cancelled(cancel_checker)
         self._emit_progress(progress_callback, "decoding", "正在解码文件内容。", 5)
-        try:
-            content = base64.b64decode(request.resource_base64_content)
-        except Exception as e:
-            raise ValueError(
-                f"Base64 内容解码失败: {e}"
-            ) from e
+        content = _decode_resource(request.resource_base64_content)
         self._ensure_not_cancelled(cancel_checker)
         archive = self._ingest_content(
             content,
@@ -342,23 +639,32 @@ class FileResourceService:
         """
 
         self._ensure_not_cancelled(cancel_checker)
-        validated_mime = self._metadata_parser.assert_supported_mime_type(mime_type)
-        content_hash = hashlib.sha256(content).hexdigest()
-
-        # 去重（若历史档案已回收 OSS URL，则重新上传 OSS 并回填 URL）
+        validated_mime, content_hash = self._identify_content(content, mime_type)
         existing = self._archive_repository.get_archive_by_content_hash(content_hash)
-        if existing is not None:
-            if existing.object_storage_url:
-                self._emit_progress(progress_callback, "completed", "资源已存在，复用已有档案。", 100)
-                return existing
-            return self._restore_existing_archive_object_storage(
-                existing=existing,
-                content=content,
-                validated_mime=validated_mime,
-                progress_callback=progress_callback,
-                cancel_checker=cancel_checker,
-            )
+        if existing is not None and existing.object_storage_url:
+            self._emit_progress(progress_callback, 'completed', '资源已存在，复用已有档案。', 100)
+            return existing
+        archive = self._stage_content(content, validated_mime, content_hash, existing, progress_callback, cancel_checker)
+        self._archive_repository.save_archive(archive)
+        self._ingest_completed(progress_callback, restored=existing is not None)
+        return archive
 
+    def _identify_content(self, content: bytes, mime_type: str) -> tuple[str, str]:
+        return self._metadata_parser.assert_supported_mime_type(mime_type), hashlib.sha256(content).hexdigest()
+
+    def _ingest_completed(self, progress: FileResourceProgressCallback | None, *, restored: bool) -> None:
+        self._emit_progress(progress, 'completed', '资源已重新同步到 OSS。' if restored else '资源建档完成。', 100)
+
+    def _stage_content(
+        self, content: bytes, validated_mime: str, content_hash: str, existing: FileResourceArchive | None,
+        progress_callback: FileResourceProgressCallback | None, cancel_checker: FileResourceCancelChecker | None,
+    ) -> FileResourceArchive:
+        """Stage local content and its object, without opening or waiting on the archive database."""
+        if existing is not None:
+            return self._stage_existing_archive_object_storage(
+                existing=existing, content=content, validated_mime=validated_mime,
+                progress_callback=progress_callback, cancel_checker=cancel_checker,
+            )
         self._ensure_not_cancelled(cancel_checker)
         self._emit_progress(progress_callback, "processing", "正在解析文件元数据。", 12)
         category = self._metadata_parser.determine_resource_category(validated_mime)
@@ -424,11 +730,33 @@ class FileResourceService:
             object_storage_url=oss_result.object_storage_url,
             resource_metadata=metadata,
         )
-        self._archive_repository.save_archive(archive)
-        self._emit_progress(progress_callback, "completed", "资源建档完成。", 100)
         return archive
 
     # ── 内部：资源访问 ─────────────────────────────────────────
+
+    def _to_access_result(
+        self,
+        archive: FileResourceArchive,
+        *,
+        base64_content: str,
+    ) -> FileResourceAccessResult:
+        return FileResourceAccessResult(
+            resource_id=archive.resource_id,
+            local_storage_path=archive.local_storage_path,
+            resource_base64_content=base64_content,
+            resource_mime_type=archive.resource_mime_type,
+            resource_size_in_bytes=archive.resource_size_in_bytes,
+            object_storage_url=archive.object_storage_url,
+            resource_metadata=archive.resource_metadata,
+        )
+
+    def _get_single_resource_metadata(self, resource_id: str) -> FileResourceAccessResult | None:
+        """获取单个资源的档案元数据访问结果（不读盘、不编码 Base64）。"""
+
+        archive = self._archive_repository.get_archive_by_id(resource_id)
+        if archive is None:
+            return None
+        return self._to_access_result(archive, base64_content="")
 
     def _get_single_resource(self, resource_id: str) -> FileResourceAccessResult | None:
         """获取单个资源的完整访问结果。
@@ -442,17 +770,12 @@ class FileResourceService:
         if archive is None:
             return None
 
+        return self._read_access_result(archive)
+
+    def _read_access_result(self, archive: FileResourceArchive) -> FileResourceAccessResult:
         content = self._local_storage.read_resource_content(archive.local_storage_path)
         b64_content = base64.b64encode(content).decode("utf-8")
-        return FileResourceAccessResult(
-            resource_id=archive.resource_id,
-            local_storage_path=archive.local_storage_path,
-            resource_base64_content=b64_content,
-            resource_mime_type=archive.resource_mime_type,
-            resource_size_in_bytes=archive.resource_size_in_bytes,
-            object_storage_url=archive.object_storage_url,
-            resource_metadata=archive.resource_metadata,
-        )
+        return self._to_access_result(archive, base64_content=b64_content)
 
     def _get_single_resource_by_object_storage_url(self, object_storage_url: str) -> FileResourceAccessResult | None:
         archive = self._archive_repository.get_archive_by_object_storage_url(object_storage_url)
@@ -493,7 +816,7 @@ class FileResourceService:
         except Exception:
             logger.warning("删除 OSS 对象失败: resource_id=%s", resource_id, exc_info=True)
 
-    def _restore_existing_archive_object_storage(
+    def _stage_existing_archive_object_storage(
         self,
         *,
         existing: FileResourceArchive,
@@ -534,10 +857,7 @@ class FileResourceService:
         except FileResourceCancelledError:
             self._object_storage_gateway.delete_resource_content(existing.resource_id)
             raise
-        restored = existing.with_object_storage_url(oss_result.object_storage_url)
-        self._archive_repository.save_archive(restored)
-        self._emit_progress(progress_callback, "completed", "资源已重新同步到 OSS。", 100)
-        return restored
+        return existing.with_object_storage_url(oss_result.object_storage_url)
 
     def _evict_single_resource_object_storage(self, resource_id: str) -> bool:
         """仅删除单个资源的 OSS 对象并清空档案中的 object_storage_url，保留本地缓存与档案供历史预览。"""
@@ -602,6 +922,17 @@ class FileResourceService:
     ) -> None:
         if progress_callback is not None:
             progress_callback(phase, message, progress_percent, uploaded_bytes, total_bytes)
+
+
+def _encode_resource(content: bytes) -> str:
+    return base64.b64encode(content).decode('ascii')
+
+
+def _decode_resource(value: str) -> bytes:
+    try:
+        return base64.b64decode(value)
+    except Exception as exc:
+        raise ValueError(f'Base64 内容解码失败: {exc}') from exc
 
 
 def _normalize_remote_resource_url(resource_url: str) -> str:

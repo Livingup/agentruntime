@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+from agent_runtime.file_io import FileIoService
 from agent_runtime.scene.infrastructure.file_project_manifest_repository import (
     FileProjectManifestRepository,
 )
@@ -22,25 +23,30 @@ from agent_runtime.scene.infrastructure.sqlite_scene_repository import (
 )
 from agent_runtime.scene.north_gateway.scene_gateway_impl import SceneGatewayImpl
 from agent_runtime.scene.scene_service import SceneService
+from agent_runtime.sqlite_engine import SqliteEngineService
 
 
 class SceneFactory:
     """Scene 模块工厂。"""
 
     @staticmethod
-    def create() -> SceneGatewayImpl:
+    def create(*, sqlite_engine: SqliteEngineService | None = None,
+               file_io_service: FileIoService | None = None) -> SceneGatewayImpl:
         """创建 Scene 北向网关实例。
 
-        配置通过访问器从 ConfigRegistry 实时读取，不存储配置副本。
+        工厂不读取配置或创建数据库；仓储在首次真实操作时绑定数据库路径。
+        新配置使用新仓储实例，注入的引擎仍由调用方管理。
         """
         from agent_runtime.config import ConfigRegistry
 
-        manifest_repo = FileProjectManifestRepository()
+        manifest_repo = FileProjectManifestRepository(file_io_service=file_io_service)
         recent_index = FileRecentWorkspacesIndex(
             index_path_accessor=lambda: ConfigRegistry.instance().scene.recent_workspaces_path,
+            file_io_service=file_io_service,
         )
         scene_repo = SqliteSceneRepository(
             db_path_accessor=lambda: ConfigRegistry.instance().scene.scenes_db_path,
+            sqlite_engine=sqlite_engine,
         )
         service = SceneService(
             manifest_repo=manifest_repo,

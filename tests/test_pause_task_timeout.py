@@ -630,11 +630,20 @@ def test_timeout_resume_waits_for_task_gate_and_revalidates_terminal_task() -> N
 def test_direct_run_root_agent_reserves_active_handle_until_awaited_execution_finishes() -> None:
     async def run_case() -> None:
         service = AgentRuntimeService(InMemoryAgentRuntimeRepository())
-        engine = _engine(runtime_gateway=AgentRuntimeGatewayImpl(service))
+        reads = []
+
+        class Gateway(AgentRuntimeGatewayImpl):
+            async def aget_agent_instance(self, instance_id):
+                reads.append(instance_id)
+                return await super().aget_agent_instance(instance_id)
+
+        engine = _engine(runtime_gateway=Gateway(service))
         started = asyncio.Event()
         release = asyncio.Event()
 
         async def fake_run(task, instance, request, *, interrupt_state=None):
+            assert reads == [instance.instance_id]  # gate validation, no post-commit reread
+            assert [m.user_text for m in instance.pending_user_messages] == ['root direct input']
             started.set()
             await release.wait()
             return SimpleNamespace(task_id=task.task_id, instance_id=instance.instance_id)
@@ -654,6 +663,23 @@ def test_direct_run_root_agent_reserves_active_handle_until_awaited_execution_fi
         assert "agent-instance-timeout" not in engine._active_instance_ids
         assert "agent-instance-timeout" not in engine._active_execution_handles
         assert not engine._background_tasks
+
+    asyncio.run(run_case())
+
+
+def test_direct_root_rechecks_terminal_state_after_input_validation_before_enqueue() -> None:
+    async def run_case():
+        service = AgentRuntimeService(InMemoryAgentRuntimeRepository())
+        engine = _engine(runtime_gateway=AgentRuntimeGatewayImpl(service))
+
+        async def finish_before_gate(instance, _attachments):
+            await service.acomplete_task(instance.task_id)
+
+        engine._validate_file_input_before_enqueue = finish_before_gate
+        with pytest.raises(ValueError, match='任务已结束，不能启动执行'):
+            await engine.run_root_agent(_request(user_text='must not be enqueued'))
+        assert not service.get_agent_instance('agent-instance-timeout').pending_user_messages
+        assert not engine._active_instance_ids and not engine._background_tasks
 
     asyncio.run(run_case())
 

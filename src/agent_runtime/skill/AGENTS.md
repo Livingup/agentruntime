@@ -11,7 +11,8 @@ Skill 遵循 Agent Skills Open Standard；每个 Skill 是文件系统上的一�
 - 本模块不再提供 OS/system CLI；不要恢复 `spread-ai skill ...` 或 `skill_cli_adapter.py`。
 - Runtime 随 release 携带内置 `spread-ai-config-management` Skill，后端通过 `BuiltinSkillInstaller` 幂等安装/跳过到用户配置的 Skill 仓库目录。
 - 内置 Skill 目录若不存在则安装；同名目录已存在时直接跳过，不读取、写入或复制 `manifest.json`，不自动更新、不覆盖用户目录；目标路径存在但不是目录时只返回冲突诊断。
-- 安装触发点：SkillFactory 创建时、Skill settings 保存后、Skill list/get 兜底读路径。首次安装导致内容变化时必须刷新仓库缓存。
+- 安装触发点：无注入的 SkillFactory 在创建时安装；宿主组合根只组装网关，在 lifespan 中 `await aopen()` 完成首次安装和扫描后才服务请求。设置提交后以及 list/get 兜底读路径仍检查安装，首次安装或保存设置后必须刷新索引。
+- 根目录设置用 `sqlite_engine` 读取本机 `skill_settings.db`。Runtime 查询 Skill 索引时，`file_io.iter_dir` 枚举所选根下的一级目录，`stat` 查询候选文件状态，`read_decoded` 读取 `SKILL.md`；Skill 只筛选、解析和索引结果。按 ID 查索引不访问文件。切换设置库目录不搬库；无绑定的业务定义只取根路径。旧同步索引和内置安装仍有直接文件操作，不能据此认定 Skill 已全部迁完。
 - `POST /api/skills/refresh` 只保留内部/诊断兜底；公共配置管理脚本不依赖它。
 - Skill 元数据对公共管理脚本只读：允许 list/get，不提供 refresh/settings/group/content 写入入口。
 
@@ -38,6 +39,10 @@ Skill 遵循 Agent Skills Open Standard；每个 Skill 是文件系统上的一�
 2. PyInstaller `_MEIPASS/builtin-skills`。
 3. 源码仓库根 `builtin-skills`。
 4. 包内 `agent_runtime/builtin_skills` 兜底。
+
+**维护顺序：仓库发布源 → 验证 → 用户指定的本地安装副本。** `builtin-skills/spread-ai-config-management/` 是手册、参考、脚本、示例和 schema 的唯一发布源，不是草稿。不要只改 `skills_dir` 下的副本。若两边已分叉，先逐文件比对，把应发布的本地改进与仓库已有变更合回发布源，再在仓库修改并验证；严禁拿旧包直接盖新版。
+
+验证 frontmatter、文档链接、示例和 CLI 契约，以及从空目录安装/已有目录跳过。只在用户明确指定目标并授权时，按发布源文件清单同步安装副本；保留目标私有文件和安装元数据，逐文件核对内容哈希。此维护操作不是运行时自动升级，不改变已存在目录不覆盖的规则。
 
 内置 Skill 脚本只作为本机 Runtime REST client，不直接写 PG/YAML/SQLite，不绕过 Runtime auth/cache/reconcile/领域校验。
 

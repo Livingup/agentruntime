@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
@@ -410,3 +411,17 @@ class AgentRuntimeGateway(Protocol):
         llm_model_binding_id: str,
     ) -> AgentInstance:
         ...
+
+
+async def call_runtime_gateway_async(
+    gateway: Any,
+    async_method: str,
+    sync_method: str,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Prefer coroutine ``async_method`` on gateway; fall back to ``sync_method`` for test stubs."""
+    fn = getattr(gateway, async_method, None)
+    if inspect.iscoroutinefunction(fn):
+        return await fn(*args, **kwargs)
+    return getattr(gateway, sync_method)(*args, **kwargs)

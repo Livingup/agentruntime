@@ -4,6 +4,7 @@ from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
     AgentRuntimeGateway,
     CreateChildAgentInstanceRequest,
     CreateTaskWithRootAgentInstanceRequest,
+    call_runtime_gateway_async,
 )
 from agent_runtime.agent.north_gateway.agent_runtime_gateway_impl import (
     AgentRuntimeGatewayImpl,
@@ -14,4 +15,5 @@ __all__ = [
     "CreateTaskWithRootAgentInstanceRequest",
     "CreateChildAgentInstanceRequest",
     "AgentRuntimeGatewayImpl",
+    "call_runtime_gateway_async",
 ]

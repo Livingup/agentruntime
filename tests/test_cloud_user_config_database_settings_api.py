@@ -179,6 +179,8 @@ def database_settings_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     existing = _seed_existing_bootstrap(bootstrap_dir)
 
     ConfigRegistry.load(str(config_path), watch=False)
+    registry = ConfigRegistry.instance()
+    registry.activate_cloud_database(registry.cloud_user_config_database)
     PostgresUserConfigStore.reset_process_cache_for_tests()
     _RecordingSnapshotStore.process_cache_mutations = 0
 
@@ -281,6 +283,48 @@ def test_put_database_settings_atomic_success_keeps_process_cache_and_matches_sn
     assert CloudUserConfigLocalStateRepository(lambda: str(bootstrap_dir)).get_state().object_storage_decision == (
         "configured"
     )
+
+
+def test_staged_target_survives_status_active_poll_and_cold_restart(database_settings_client, monkeypatch):
+    from agent_runtime.cloud_user_config.north_gateway import bootstrap_rest_adapter as router
+    client, directory, _, existing, old_key = database_settings_client
+    registry = ConfigRegistry.instance()
+    active_store = PostgresUserConfigStore(lambda: registry.cloud_user_config_database)
+    item = ('legacy.namespace', 'legacy-item')
+    assert active_store.get_payload(*item) == {'keep': True}
+    new_db = 'next-start'
+    new_key = (*old_key[:2], new_db, *old_key[3:])
+    payload = dict(host=existing.host, port=existing.port, database=new_db, username=existing.username)
+    response = client.put('/api/runtime-bootstrap/database-settings', json=payload)
+    assert response.status_code == 200 and response.json()['restart_required']
+
+    # Use real bootstrap/OSS status and business readers; mock only the old server's revision and rows.
+    monkeypatch.setattr(router, 'PostgresUserConfigStore', PostgresUserConfigStore)
+    status = client.get('/api/runtime-bootstrap/status')
+    assert status.status_code == 200 and status.json()['object_storage']['configured']
+    assert active_store.get_payload(*item) == {'keep': True}
+    assert PostgresUserConfigStore._cache_config_key == old_key
+    def poll_snapshot():
+        assert active_store._config_accessor().database == existing.database
+        return CloudUserConfigCacheSnapshot(12, {item: {'keep': 'new value on original'}}, old_key)
+    monkeypatch.setattr(active_store, '_read_database_revision', lambda: 12)
+    monkeypatch.setattr(active_store, '_read_cache_snapshot_from_database', poll_snapshot)
+    assert active_store.refresh_cache_if_revision_changed().revision == 12
+    assert active_store.get_payload(*item) == {'keep': 'new value on original'}
+    local = CloudUserConfigLocalStateRepository(lambda: str(directory))
+    staged = local.get_snapshot(expected_config_key=new_key)
+    assert staged is not None and staged.revision == 11 and item not in staged.items
+
+    # Fresh process state, same files: the staged connection and its matching rows are now selected.
+    ConfigRegistry.reset()
+    PostgresUserConfigStore.reset_process_cache_for_tests()
+    ConfigRegistry.load(str(directory.parent.parent / 'agent_runtime.yaml'), watch=False)
+    new_registry = ConfigRegistry.instance()
+    assert new_registry.active_cloud_database is None
+    new_registry.activate_cloud_database(new_registry.cloud_user_config_database)
+    assert new_registry.active_cloud_database.database == new_db
+    fresh = PostgresUserConfigStore(lambda: new_registry.cloud_user_config_database)
+    assert fresh.ensure_cache_loaded().items == staged.items and fresh.get_payload(*item) is None
 
 
 def test_put_database_settings_connection_failure_keeps_old_durable_state(

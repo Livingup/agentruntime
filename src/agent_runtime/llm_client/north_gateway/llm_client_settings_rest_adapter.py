@@ -6,10 +6,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from agent_runtime.llm_client.settings_repository import (
-    DEFAULT_RESPONSE_HEADER_TIMEOUT_MINUTES,
-    LlmClientSettingsRepository,
-)
+from agent_runtime.cloud_user_config.postgres_store import CloudUserConfigWriteUnavailableError
 
 
 class LlmClientSettingsResponse(BaseModel):
@@ -57,6 +54,10 @@ def create_llm_client_settings_router(
             settings = repo.save_settings(
                 response_header_timeout_minutes=body.response_header_timeout_minutes,
             )
+        except CloudUserConfigWriteUnavailableError:
+            raise HTTPException(
+                status_code=503, detail="暂时无法确认 LLM 客户端设置的保存结果，请在共享配置恢复后重新读取。",
+            ) from None
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return LlmClientSettingsResponse(

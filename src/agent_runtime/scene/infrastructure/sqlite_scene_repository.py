@@ -2,7 +2,7 @@
 """Scene 模块 SQLite 仓储实现 — 全局统一数据库模式。
 
 所有 workspace 共享一份位于 ``SceneConfig.scenes_db_path`` 的全局 SQLite 数据库
-（默认 ``~/.spread-ai/scene/scene.db``）；仓储进程内只维护一条长连接。
+（默认 ``~/.spread-ai/scene/scene.db``）；组合根注入冷库引擎，只有 standalone 使用本地连接。
 数据库内不存 projects 表 — 项目身份由
 :class:`agent_runtime.scene.infrastructure.file_project_manifest_repository.FileProjectManifestRepository`
 管理；scenes 表通过 ``project_id`` 列与 manifest 中的项目身份关联。
@@ -17,13 +17,15 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, Callable
 
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
+from agent_runtime.infrastructure.sqlite_repository_binding import LazyDatabaseBinding
 from agent_runtime.scene.scene import Scene
+from agent_runtime.sqlite_engine import CallContext, DatabaseTier, ReadLane, SqliteEngineService
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA = """\
-CREATE TABLE IF NOT EXISTS scenes (
+_CREATE_TABLE = """CREATE TABLE IF NOT EXISTS scenes (
     scene_id                       TEXT PRIMARY KEY,
     project_id                     TEXT NOT NULL,
     name                           TEXT NOT NULL,
@@ -34,11 +36,17 @@ CREATE TABLE IF NOT EXISTS scenes (
     bound_agent_definition_id      TEXT NOT NULL,
     bound_root_conversation_id     TEXT,
     metadata_json                  TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_scenes_project_id ON scenes(project_id);
-CREATE INDEX IF NOT EXISTS idx_scenes_last_active_at ON scenes(last_active_at);
-CREATE INDEX IF NOT EXISTS idx_scenes_status ON scenes(status);
-"""
+)"""
+_COLUMNS = (
+    'scene_id, project_id, name, description, status, created_at, last_active_at, '
+    'bound_agent_definition_id, bound_root_conversation_id, metadata_json'
+)
+_INSERT = f"INSERT INTO scenes ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+_UPSERT = _INSERT + " ON CONFLICT(scene_id) DO UPDATE SET " + ", ".join(
+    f'{col}=excluded.{col}' for col in _COLUMNS.split(', ')[1:]
+)
+_GET = f'SELECT {_COLUMNS} FROM scenes WHERE scene_id = ?'
+_LIST = f'SELECT {_COLUMNS} FROM scenes WHERE project_id = ? ORDER BY last_active_at DESC'
 
 # 历史遗留：旧 schema 的 default_agent_definition_id 列在迁移时若为 NULL 回填的哨兵值。
 _LEGACY_AGENT_DEFINITION_ID = "__legacy_unknown__"
@@ -64,7 +72,7 @@ def _migrate_scenes_table(conn: sqlite3.Connection) -> None:
     if "default_agent_definition_id" not in columns:
         return
     conn.execute("ALTER TABLE scenes RENAME TO scenes_legacy_v1")
-    conn.executescript(_SCHEMA)
+    conn.execute(_CREATE_TABLE)
     conn.execute(
         f"""
         INSERT INTO scenes (
@@ -83,25 +91,39 @@ def _migrate_scenes_table(conn: sqlite3.Connection) -> None:
         """
     )
     conn.execute("DROP TABLE scenes_legacy_v1")
-    conn.commit()
+
+
+def _init_scene_schema(conn: sqlite3.Connection) -> None:
+    _migrate_scenes_table(conn)
+    conn.execute(_CREATE_TABLE)
+    for column in ('project_id', 'last_active_at', 'status'):
+        conn.execute(f'CREATE INDEX IF NOT EXISTS idx_scenes_{column} ON scenes({column})')
+
+
+def _mutate(conn: sqlite3.Connection, scene_id: str, change: Callable[[Scene], Scene]) -> Scene | None:
+    row = conn.execute(_GET, (scene_id,)).fetchone()
+    if row is None:
+        return None
+    original = _row_to_scene(row)
+    updated = change(original)
+    if updated is not original:
+        conn.execute(_UPSERT, _scene_to_row(updated))
+    return updated
 
 
 class SqliteSceneRepository:
     """Scene 模块 SQLite 仓储 — 全局统一数据库实现。
 
-    所有 workspace 共享同一物理数据库，进程内仅维护一条长连接；CRUD 通过 ``project_id``
-    或 ``scene_id`` 直接定位行，不再按 workspace 路由。线程安全：使用 ``RLock`` 保护连接
-    创建与每条 SQL 写入；SQLite 启 WAL 以支持本机多进程并发读写。
-
-    连接策略：
-    - DB 路径来自 ``db_path_accessor`` 回调（典型实现读取 ``ConfigRegistry.scene.scenes_db_path``），
-      支持配置热更新场景下 lazy 解析；
-    - 进程生命周期内仅打开一次，并复用；首次访问触发建目录 + schema + 迁移；
-    - ``close()`` 关闭连接（进程退出时由组合根调用），下次访问自动重建。
+    运行态 a* 接口：冷库写事务、FAST 点查、HEAVY 项目列表。引擎由调用方拥有。
+    未注入时保留同步 standalone 仓储；异步调用其兼容实现时必须卸载到工作线程。
+    两种路径均在首次操作时才初始化文件、迁移旧表。
     """
 
-    def __init__(self, db_path_accessor: Callable[[], str]) -> None:
+    def __init__(self, db_path_accessor: Callable[[], str], *, sqlite_engine: SqliteEngineService | None = None) -> None:
         self._db_path_accessor = db_path_accessor
+        self._binding = None if sqlite_engine is None else LazyDatabaseBinding(
+            sqlite_engine, name='scene', path=db_path_accessor, tier=DatabaseTier.COLD, schema=_init_scene_schema,
+        )
         self._lock = RLock()
         self._conn: sqlite3.Connection | None = None
 
@@ -126,17 +148,7 @@ class SqliteSceneRepository:
         with self._lock:
             conn = self._connection()
             try:
-                conn.execute(
-                    """
-                    INSERT INTO scenes (
-                        scene_id, project_id, name, description, status,
-                        created_at, last_active_at,
-                        bound_agent_definition_id, bound_root_conversation_id,
-                        metadata_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    _scene_to_row(scene),
-                )
+                conn.execute(_INSERT, _scene_to_row(scene))
                 conn.commit()
             except sqlite3.IntegrityError as exc:
                 conn.rollback()
@@ -147,60 +159,20 @@ class SqliteSceneRepository:
         """upsert 保存场景当前状态。"""
         with self._lock:
             conn = self._connection()
-            conn.execute(
-                """
-                INSERT INTO scenes (
-                    scene_id, project_id, name, description, status,
-                    created_at, last_active_at,
-                    bound_agent_definition_id, bound_root_conversation_id,
-                    metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(scene_id) DO UPDATE SET
-                    project_id = excluded.project_id,
-                    name = excluded.name,
-                    description = excluded.description,
-                    status = excluded.status,
-                    created_at = excluded.created_at,
-                    last_active_at = excluded.last_active_at,
-                    bound_agent_definition_id = excluded.bound_agent_definition_id,
-                    bound_root_conversation_id = excluded.bound_root_conversation_id,
-                    metadata_json = excluded.metadata_json
-                """,
-                _scene_to_row(scene),
-            )
+            conn.execute(_UPSERT, _scene_to_row(scene))
             conn.commit()
             return scene
 
     def get_scene(self, scene_id: str) -> Scene | None:
         """按 scene_id 获取场景。"""
         with self._lock:
-            row = self._connection().execute(
-                """
-                SELECT scene_id, project_id, name, description, status,
-                       created_at, last_active_at,
-                       bound_agent_definition_id, bound_root_conversation_id,
-                       metadata_json
-                FROM scenes WHERE scene_id = ?
-                """,
-                (scene_id,),
-            ).fetchone()
+            row = self._connection().execute(_GET, (scene_id,)).fetchone()
             return _row_to_scene(row) if row else None
 
     def list_scenes_by_project(self, project_id: str) -> list[Scene]:
         """列出属于该项目的全部场景，按 last_active_at 倒序。"""
         with self._lock:
-            rows = self._connection().execute(
-                """
-                SELECT scene_id, project_id, name, description, status,
-                       created_at, last_active_at,
-                       bound_agent_definition_id, bound_root_conversation_id,
-                       metadata_json
-                FROM scenes
-                WHERE project_id = ?
-                ORDER BY last_active_at DESC
-                """,
-                (project_id,),
-            ).fetchall()
+            rows = self._connection().execute(_LIST, (project_id,)).fetchall()
             return [_row_to_scene(row) for row in rows]
 
     def delete_scene(self, scene_id: str) -> bool:
@@ -211,6 +183,63 @@ class SqliteSceneRepository:
             conn.commit()
             return cursor.rowcount > 0
 
+    def mutate_scene(self, scene_id: str, change: Callable[[Scene], Scene]) -> Scene | None:
+        with self._lock:
+            conn = self._connection()
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                return _mutate(conn, scene_id, change)
+
+    async def aensure_initialized(self) -> None:
+        if self._binding is None:
+            await self._standalone(self.ensure_initialized)
+        else:
+            db = await self._binding.get()
+            await db.ensure_initialized()
+
+    async def acreate_scene(self, scene: Scene) -> Scene:
+        if self._binding is None:
+            return await self._standalone(self.create_scene, scene)
+        db = await self._binding.get()
+        def insert(conn: sqlite3.Connection) -> None:
+            conn.execute(_INSERT, _scene_to_row(scene))
+        try:
+            await db.write_transaction(insert, ctx=CallContext(scene.project_id, 'scene.create'))
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"创建场景失败：scene_id 已存在: {scene.scene_id}") from exc
+        return scene
+
+    async def aget_scene(self, scene_id: str) -> Scene | None:
+        if self._binding is None:
+            return await self._standalone(self.get_scene, scene_id)
+        db = await self._binding.get()
+        result = await db.query_one(_GET, (scene_id,), lane=ReadLane.FAST, ctx=CallContext(scene_id, 'scene.get'))
+        if not result.rows:
+            return None
+        return await monitored_to_thread(_row_to_scene, result.rows[0], caller='scene',
+                                         operation='scene.decode', pool=BlockingPool.CPU_RENDER)
+
+    async def alist_scenes_by_project(self, project_id: str) -> list[Scene]:
+        if self._binding is None:
+            return await self._standalone(self.list_scenes_by_project, project_id)
+        db = await self._binding.get()
+        result = await db.query_all(_LIST, (project_id,), lane=ReadLane.HEAVY, ctx=CallContext(project_id, 'scene.list'))
+        return await monitored_to_thread(lambda: [_row_to_scene(row) for row in result.rows],
+                                         caller='scene', operation='scene.decode_list', pool=BlockingPool.CPU_RENDER)
+
+    async def amutate_scene(self, scene_id: str, change: Callable[[Scene], Scene]) -> Scene | None:
+        if self._binding is None:
+            return await self._standalone(self.mutate_scene, scene_id, change)
+        db = await self._binding.get()
+        updated, _ = await db.write_transaction(lambda conn: _mutate(conn, scene_id, change),
+                                                ctx=CallContext(scene_id, 'scene.mutate'))
+        return updated
+
+    @staticmethod
+    async def _standalone(fn, *args):
+        return await monitored_to_thread(fn, *args, caller='scene', operation=f'scene.{fn.__name__}',
+                                         pool=BlockingPool.DB_CORE)
+
     # ── 内部连接管理 ─────────────────────────────────────────────────
 
     def _connection(self) -> sqlite3.Connection:
@@ -220,16 +249,22 @@ class SqliteSceneRepository:
         初始化与历史迁移；后续访问直接复用连接。
         """
         with self._lock:
+            if self._binding is not None:
+                raise RuntimeError('Use the async scene API with an injected SQLite engine.')
             if self._conn is not None:
                 return self._conn
             db_path = Path(self._db_path_accessor()).expanduser()
             db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False)
-            configure_sqlite_connection(conn)
-            conn.execute("PRAGMA foreign_keys=ON")
-            _migrate_scenes_table(conn)
-            conn.executescript(_SCHEMA)
-            conn.commit()
+            try:
+                configure_sqlite_connection(conn)
+                conn.execute("PRAGMA foreign_keys=ON")
+                with conn:
+                    conn.execute('BEGIN IMMEDIATE')
+                    _init_scene_schema(conn)
+            except BaseException:
+                conn.close()
+                raise
             self._conn = conn
             logger.info("已打开全局 scene 数据库 path=%s", db_path)
             return conn

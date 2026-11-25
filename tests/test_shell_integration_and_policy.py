@@ -843,11 +843,13 @@ def test_since_multi_waiter_cancel_one_still_wakes_on_output() -> None:
     asyncio.run(run_case())
 
 
-def test_execute_failure_cleans_wait_registry() -> None:
+def test_execute_failure_cleans_wait_registry(tmp_path) -> None:
+    from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPoolOverloadedError
+    from agent_runtime.sqlite_engine import SqliteEngineFactory
+    from agent_runtime.terminal.infrastructure.sqlite_terminal_repository import SqliteTerminalRepository
+
     class _BoomPM(_FakeProcessManager):
         async def start_command(self, request, *, on_output, on_exit):
-            from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPoolOverloadedError
-
             raise BlockingPoolOverloadedError(
                 pool_name="terminal_control",
                 operation="terminal.command.write",
@@ -855,34 +857,27 @@ def test_execute_failure_cleans_wait_registry() -> None:
                 max_pending=4,
             )
 
-    repo = _MemoryRepo()
-    pm = _BoomPM()
-    service = TerminalService(
-        repository=repo,
-        process_manager=pm,
-        scope_resolver=TerminalRuntimeScopeResolver(),
-        default_shell=platform_supported_shell(),
-        max_output_chars_per_read=50000,
-        output_coalesce_interval_ms=0,
-    )
-    scope = TerminalRuntimeScope(
-        owner_type="task",
-        owner_id="task-1",
-        default_cwd="D:/workspace",
-        agent_instance_id="agent-1",
-        task_id="task-1",
-    )
-
     async def run_case() -> None:
-        terminal = await service.create_terminal(scope, cwd="D:/workspace", shell=platform_supported_shell())
-        with pytest.raises(Exception):
-            await service.execute_command(scope, command_line="boom", terminal_id=terminal.terminal_id)
-        commands = [c for c in repo.commands.values() if c.terminal_id == terminal.terminal_id]
-        assert commands and commands[-1].status == "failed"
-        command_id = commands[-1].command_id
-        assert command_id not in service._command_finish_events
-        assert command_id not in service._terminal_wait_commands.get(terminal.terminal_id, set())
-        assert repo.get_terminal(terminal.terminal_id).status == "idle"
+        sql = SqliteEngineFactory.create()
+        repo = SqliteTerminalRepository(lambda: str(tmp_path), sqlite_engine=sql)
+        service = TerminalService(repository=repo, process_manager=_BoomPM(),
+                                  scope_resolver=TerminalRuntimeScopeResolver(), output_coalesce_interval_ms=0)
+        scope = TerminalRuntimeScope(owner_type="task", owner_id="task-1", default_cwd=str(tmp_path),
+                                     agent_instance_id="agent-1", task_id="task-1")
+        try:
+            terminal = await service.create_terminal(scope, cwd=str(tmp_path), shell=platform_supported_shell())
+            with pytest.raises(BlockingPoolOverloadedError):
+                await service.execute_command(scope, command_line="boom", terminal_id=terminal.terminal_id)
+            command, = await repo.alist_commands_by_terminal(terminal.terminal_id)
+            assert command.status == "failed"
+            assert command.command_id not in service._command_finish_events
+            assert command.command_id not in service._terminal_wait_commands.get(terminal.terminal_id, set())
+            assert (await repo.aget_terminal(terminal.terminal_id)).status == "idle"
+        finally:
+            try:
+                await service.shutdown()
+            finally:
+                await sql.aclose()
 
     asyncio.run(run_case())
 

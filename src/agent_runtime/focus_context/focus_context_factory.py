@@ -16,8 +16,9 @@ def create_focus_context_service(
     runtime_gateway,
     settings_repository=None,
     event_publisher,
+    sqlite_engine=None,
 ):
-    repository = SqliteFocusContextRepository(data_dir)
+    repository = SqliteFocusContextRepository(data_dir, sqlite_engine=sqlite_engine)
     t2_runner = T2CompactorRunner(
         llm_request_service=llm_request_service,
         local_tool_gateway=local_tool_gateway,

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+import os
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from threading import RLock
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI
@@ -15,8 +18,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread, shutdown_blocking_executors
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry, shutdown_runtime_tasks
 from agent_runtime.infrastructure.sqlite_maintenance import (
-    SqliteWalCheckpointService,
     acquire_runtime_presence_leases,
+    get_sqlite_maintenance_coordinator,
 )
 from agent_runtime.logs_management.service import (
     controlled_log_database_paths,
@@ -47,9 +50,11 @@ def _runtime_auth_failure_body(reason: RuntimeAuthFailureReason) -> dict[str, st
 
 
 async def _run_runtime_auth_operation(request, operation: str, func, *args, **kwargs):
-    """Run synchronous authentication I/O in DB_CORE, never on the ASGI event loop."""
+    """Time the native auth operation; isolate synchronous compatibility callables."""
     started_at = time.perf_counter()
     try:
+        if inspect.iscoroutinefunction(func):
+            return await func(*args, **kwargs)
         return await monitored_to_thread(
             func, *args,
             operation=operation,
@@ -103,6 +108,34 @@ class _SwitchableRuntimeComponent:
         return getattr(self.target, name)
 
 
+class _ApplicationFileResources:
+    """One application's resource routing; the storage engines outlive this scope's jobs."""
+
+    def __init__(self, config_accessor, *, sqlite_engine, file_io_service) -> None:
+        from agent_runtime.file_resource.factory import FileResourceServiceFactory
+        from agent_runtime.file_resource.service import ResourceOperationGates
+        from agent_runtime.file_resource.upload_task_service import FileResourceUploadTaskService
+
+        gates = ResourceOperationGates()
+
+        def build():
+            return FileResourceServiceFactory.create_from_config(
+                config_accessor(), sqlite_engine=sqlite_engine, file_io_service=file_io_service,
+                operation_gates=gates,
+            )
+
+        self._build = build
+        self.service = _SwitchableRuntimeComponent(build())
+        self.uploads = FileResourceUploadTaskService(service_getter=self.current)
+
+    def current(self):
+        return self.service.target
+
+    def refresh(self) -> None:
+        # Build first. A settings/factory error must not displace the previous target.
+        self.service.set_target(self._build())
+
+
 def load_runtime_config(
     config_file_path: str | Path,
     env_file_path: str | Path | None = None,
@@ -120,6 +153,8 @@ def create_app(
     frontend_dist_dir: str | Path | None = None,
     *,
     runtime_bind_host: str | None = None,
+    file_io_service: Any | None = None,
+    sqlite_engine: Any | None = None,
 ) -> FastAPI:
     from agent_runtime.prompt_template.prompt_template_factory import PromptTemplateFactory
     from agent_runtime.prompt_template.north_gateway.prompt_snippet_rest_adapter import (
@@ -143,11 +178,15 @@ def create_app(
         create_agent_definition_router,
     )
     from agent_runtime.agent.agent_runtime_factory import AgentRuntimeFactory
+    from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
+        call_runtime_gateway_async,
+    )
     from agent_runtime.agent.north_gateway.agent_runtime_rest_adapter import (
         create_agent_runtime_router,
     )
     from agent_runtime.agent.agent_execution_factory import AgentExecutionFactory
     from agent_runtime.agent.execution_loop_logger import AgentExecutionLoopLogger
+    from agent_runtime.file_io import FileIoFactory
     from agent_runtime.llm_model_registry.llm_model_registry_factory import (
         LlmModelRegistryFactory,
     )
@@ -186,10 +225,8 @@ def create_app(
     )
     from agent_runtime.web_tools.service import WebToolsService
     from agent_runtime.web_tools.settings_repository import create_web_tools_settings_repository
-    from agent_runtime.file_resource.shared_service import (
-        get_file_resource_service,
-        reset_file_resource_services_for_runtime_mode_change,
-    )
+    from agent_runtime.conversation_message.south_gateway.resource_resolver.media_ingestion import FileResourceMediaIngestion
+    from agent_runtime.file_resource.shared_service import reset_file_resource_services_for_runtime_mode_change
     from agent_runtime.system_settings.system_settings_factory import (
         SystemSettingsFactory,
     )
@@ -239,7 +276,7 @@ def create_app(
         create_runtime_bootstrap_router,
     )
     from agent_runtime.cloud_user_config.postgres_store import PostgresUserConfigStore
-    from agent_runtime.logs_management.service import LogsManagementService
+    from agent_runtime.logs_management.service import LogsManagementService, log_store_paths_from_config
     from agent_runtime.logs_management.north_gateway.logs_management_rest_adapter import (
         create_logs_management_router,
     )
@@ -247,14 +284,21 @@ def create_app(
         EventLoopLagMonitor,
         runtime_concurrency_health_snapshot,
         runtime_concurrency_limit,
+        runtime_file_io_health_summary,
+        runtime_sqlite_engine_health_summary,
         runtime_task_health_summary,
     )
     from agent_runtime.runtime_network_monitor import (
         new_network_trace_id,
         runtime_network_monitor,
     )
+    from agent_runtime.infrastructure.runtime_perf_monitor import RuntimePerfMonitor
+    from agent_runtime.sqlite_engine import SqliteEngineFactory
+    from agent_runtime.cloud_user_config.bootstrap_readiness import BootstrapReadinessReader
+    from agent_runtime.cloud_user_config.local_state import BootstrapDatabaseBinding
 
-    controlled_paths = controlled_log_database_paths()
+    startup_log_paths = log_store_paths_from_config()
+    controlled_paths = controlled_log_database_paths(startup_log_paths)
     try:
         startup_compaction_results = run_pending_log_compactions_at_startup(
             controlled_paths=controlled_paths,
@@ -272,27 +316,11 @@ def create_app(
             "无法取得受控日志数据库 Runtime presence leases；为避免未协调的离线替换，Runtime 未启动。"
         )
 
-    def _high_frequency_sqlite_db_paths() -> list[Path]:
-        config = ConfigRegistry.instance()
-        return [
-            Path(config.llm_http_trace.data_dir).expanduser() / "llm_http_traces.db",
-            Path(config.terminal.data_dir).expanduser() / "terminal.db",
-            Path(config.agent_runtime.data_dir).expanduser() / "chat_bubbles.db",
-            Path(config.agent_runtime.data_dir).expanduser() / "agent_runtime.db",
-            Path(config.conversation_repository.data_dir).expanduser() / "focus_context.db",
-            Path(config.conversation_repository.data_dir).expanduser() / "conversations.db",
-            Path(config.communication.data_dir).expanduser() / "communication.db",
-        ]
-
-    wal_checkpoint_service = SqliteWalCheckpointService(
-        db_paths_provider=_high_frequency_sqlite_db_paths,
-    )
-    wal_checkpoint_task: asyncio.Task[None] | None = None
-
-    startup_cloud_user_config_database = ConfigRegistry.instance().cloud_user_config_database
-    cloud_user_config_database_active_at_start = (
-        startup_cloud_user_config_database.is_postgresql_enabled
-    )
+    registry = ConfigRegistry.instance()
+    startup_cloud_user_config_database = registry.cloud_user_config_database
+    cloud_user_config_database_active_at_start = startup_cloud_user_config_database.is_postgresql_enabled
+    if cloud_user_config_database_active_at_start:
+        registry.activate_cloud_database(startup_cloud_user_config_database)
     active_database_config_key_at_start = (
         (
             startup_cloud_user_config_database.host,
@@ -305,91 +333,167 @@ def create_app(
         else None
     )
     runtime_full_mode_active = cloud_user_config_database_active_at_start
-    runtime_full_mode_lock = RLock()
+    owns_file_io_service = file_io_service is None
+    if file_io_service is None:
+        file_io_service = FileIoFactory.create(push_task_registry=get_runtime_task_registry())
+    owns_sqlite_engine = sqlite_engine is None
+    if sqlite_engine is None:
+        sqlite_engine = SqliteEngineFactory.create(
+            maintenance_lease=get_sqlite_maintenance_coordinator(),
+            push_task_registry=get_runtime_task_registry(),
+        )
+    bootstrap_readiness = BootstrapReadinessReader(sqlite_engine)
     execution_loop_logger = AgentExecutionLoopLogger(
         trace_dir_accessor=lambda: ConfigRegistry.instance().agent_runtime.trace_dir,
+        file_io_service=file_io_service,
     )
 
-    prompt_gateway = _SwitchableRuntimeComponent(PromptTemplateFactory.create())
-    tool_gateway = LocalToolFactory.create(execution_loop_logger=execution_loop_logger)
-    skill_gateway = SkillFactory.create()
-    mcp_gateway = _SwitchableRuntimeComponent(McpClientFactory.create())
+    prompt_gateway = _SwitchableRuntimeComponent(
+        PromptTemplateFactory.create(sqlite_engine=sqlite_engine, file_io_service=file_io_service)
+    )
+    skill_gateway = SkillFactory.create(sqlite_engine=sqlite_engine, file_io_service=file_io_service)
+    mcp_gateway = _SwitchableRuntimeComponent(
+        McpClientFactory.create(
+            sqlite_engine=sqlite_engine,
+            file_io_service=file_io_service,
+            hydrate_metadata=False,
+        )
+    )
     from agent_runtime.mcp.mcp_meta_tools.mcp_meta_tools import (
         configure as configure_mcp_meta_tools,
     )
     configure_mcp_meta_tools(mcp_gateway)
-    agent_definition_gateway = _SwitchableRuntimeComponent(AgentDefinitionFactory.create())
-    communication_gateway = CommunicationFactory.create()
-    chat_bubble_service = ChatBubbleFactory.create()
+    agent_definition_gateway = _SwitchableRuntimeComponent(
+        AgentDefinitionFactory.create(sqlite_engine=sqlite_engine, file_io_service=file_io_service)
+    )
+    communication_gateway = CommunicationFactory.create(sqlite_engine=sqlite_engine)
+    chat_bubble_service = ChatBubbleFactory.create(sqlite_engine=sqlite_engine)
+    app_resources = _ApplicationFileResources(
+        lambda: ConfigRegistry.instance().file_resource_service, sqlite_engine=sqlite_engine, file_io_service=file_io_service,
+    )
+    file_resource_service = app_resources.service
+    current_resources = app_resources.current
+    tool_gateway = LocalToolFactory.create(
+        execution_loop_logger=execution_loop_logger, file_io_service=file_io_service,
+        file_resource_service_getter=current_resources,
+    )
+    upload_task_service = app_resources.uploads
+    media_ingestion = FileResourceMediaIngestion(current_service=current_resources)
     conversation_repository = SqliteConversationRepository(
         ConfigRegistry.instance().conversation_repository.data_dir,
+        file_resource_service_getter=current_resources,
+        sqlite_engine=sqlite_engine,
+        file_io_service=file_io_service,
     )
     context_compression_prompt_repository = create_context_compression_worker_prompt_repository(
         lambda: ConfigRegistry.instance().legacy_context_archive_dir,
+        sqlite_engine=sqlite_engine,
     )
     context_compression_settings_repository = create_context_compression_settings_repository(
         lambda: ConfigRegistry.instance().legacy_context_archive_dir,
+        sqlite_engine=sqlite_engine,
     )
-    scene_gateway = SceneFactory.create()
+    scene_gateway = SceneFactory.create(sqlite_engine=sqlite_engine, file_io_service=file_io_service)
     agent_runtime_gateway = AgentRuntimeFactory.create(
         scene_gateway=scene_gateway,
         communication_gateway=communication_gateway,
+        sqlite_engine=sqlite_engine,
+        file_resource_service_getter=current_resources,
     )
-    llm_model_registry_gateway = _SwitchableRuntimeComponent(LlmModelRegistryFactory.create())
+    llm_model_registry_gateway = _SwitchableRuntimeComponent(LlmModelRegistryFactory.create(sqlite_engine=sqlite_engine))
     image_generation_registry_gateway = _SwitchableRuntimeComponent(
-        LlmModelRegistryFactory.create_image_generation_registry()
+        LlmModelRegistryFactory.create_image_generation_registry(sqlite_engine=sqlite_engine)
     )
-    file_resource_service = _SwitchableRuntimeComponent(get_file_resource_service())
     codex_oauth_service = CodexOAuthFactory.create_service(llm_model_registry_gateway)
+    llm_http_trace_service = LlmHttpTraceFactory.create(sqlite_engine=sqlite_engine)
     image_generation_settings_repository = create_image_generation_settings_repository(
         lambda: ConfigRegistry.instance().llm_model_registry.registry_dir,
+        sqlite_engine=sqlite_engine,
     )
     image_generation_service = _SwitchableRuntimeComponent(
         ImageGenerationService(
             settings_repository=image_generation_settings_repository,
             llm_registry_gateway=image_generation_registry_gateway,
-            file_resource_service=file_resource_service,
-            llm_request_service=LlmClientFactory.create(),
+            file_resource_service=current_resources(),
+            llm_request_service=LlmClientFactory.create(media_ingestion=media_ingestion),
+            file_io_service=file_io_service,
         )
     )
     web_tools_service = _SwitchableRuntimeComponent(
         WebToolsService(
             settings_repository=create_web_tools_settings_repository(
                 lambda: ConfigRegistry.instance().llm_model_registry.registry_dir,
+                sqlite_engine=sqlite_engine,
             ),
             llm_registry_gateway=llm_model_registry_gateway,
-            llm_request_service=LlmClientFactory.create(),
+            llm_request_service=LlmClientFactory.create(media_ingestion=media_ingestion),
         )
     )
     llm_client_settings_repository = _SwitchableRuntimeComponent(
         create_llm_client_settings_repository(
             lambda: ConfigRegistry.instance().llm_model_registry.registry_dir,
+            sqlite_engine=sqlite_engine,
         )
     )
     if not cloud_user_config_database_active_at_start:
         logger.info("Runtime 处于 bootstrap 限制模式，跳过内置 Codex Provider 写入以避免本地 LLM Registry 成为共享配置权威。")
-    runtime_auth_service = RuntimeAuthFactory.create_service()
-    llm_http_trace_service = LlmHttpTraceFactory.create()
-    agent_execution_engine = _SwitchableRuntimeComponent(
-        AgentExecutionFactory.create(
+    runtime_auth_service = RuntimeAuthFactory.create_service(sqlite_engine=sqlite_engine)
+    # Bootstrap can be promoted once. Routing changes target; already accepted work still
+    # belongs to the original engine. Both use this application's storage lifetime.
+    owned_execution_engines = []
+
+    def _new_execution_engine(*, install_templates: bool = True):
+        engine = AgentExecutionFactory.create(
             mcp_client_gateway=mcp_gateway,
+            skill_gateway=skill_gateway,
             execution_loop_logger=execution_loop_logger,
+            file_io_service=file_io_service,
+            sqlite_engine=sqlite_engine,
+            runtime_gateway=agent_runtime_gateway,
+            conversation_repository=conversation_repository,
+            communication_gateway=communication_gateway,
+            file_resource_service_getter=current_resources,
+            install_templates=install_templates,
         )
-    )
+        owned_execution_engines.append(engine)
+        return engine
+
+    agent_execution_engine = _SwitchableRuntimeComponent(_new_execution_engine(install_templates=False))
     lacp_bridge = _SwitchableRuntimeComponent(
         LacpFactory.create_bridge(
             runtime_gateway=agent_runtime_gateway,
             agent_definition_gateway=agent_definition_gateway,
             execution_engine=agent_execution_engine,
+            file_resource_service_getter=current_resources,
+            sqlite_engine=sqlite_engine,
+            file_io_service=file_io_service,
         )
     )
-    lacp_client = LacpFactory.create_client()
-    lacp_settings_repository = _SwitchableRuntimeComponent(LacpFactory.create_settings_repository())
-    terminal_gateway = TerminalFactory.create()
-    logs_management_service = LogsManagementService()
+    lacp_client = LacpFactory.create_client(sqlite_engine=sqlite_engine, file_io_service=file_io_service)
+    lacp_settings_repository = _SwitchableRuntimeComponent(
+        LacpFactory.create_settings_repository(sqlite_engine=sqlite_engine)
+    )
+    terminal_gateway = TerminalFactory.create(
+        agent_runtime_gateway=agent_runtime_gateway,
+        sqlite_engine=sqlite_engine,
+        host_data_dir=str(startup_log_paths.terminal_db.parent),
+    )
+    logs_management_service = LogsManagementService(
+        paths_accessor=lambda: log_store_paths_from_config(terminal_db=startup_log_paths.terminal_db),
+        file_io_service=file_io_service,
+    )
     system_settings_gateway = SystemSettingsFactory.create()
     event_loop_monitor = EventLoopLagMonitor()
+    perf_monitor = RuntimePerfMonitor.mount(
+        file_io=file_io_service, sqlite_engine=sqlite_engine,
+        event_hub_snapshot=lambda: communication_gateway.event_hub_snapshot(),
+        terminal_capacity=lambda: terminal_gateway.capacity_snapshot(),
+        runtime_config=ConfigRegistry.instance, task_registry=get_runtime_task_registry(),
+    )
     runtime_loop: asyncio.AbstractEventLoop | None = None
+    activation_check: asyncio.Task[bool] | None = None
+    bootstrap_commit_generation = 0
+    runtime_stopping = False
     detach_tasks: set[asyncio.Task[None]] = set()
     auto_connect_task: asyncio.Task | None = None
     mcp_metadata_start_task: asyncio.Task | None = None
@@ -453,88 +557,155 @@ def create_app(
         reset_file_resource_services_for_runtime_mode_change()
         LacpFactory.reset_for_runtime_mode_change()
 
-        prompt_gateway.set_target(PromptTemplateFactory.create())
-        mcp_gateway.set_target(McpClientFactory.create())
-        configure_mcp_meta_tools(mcp_gateway)
-        agent_definition_gateway.set_target(AgentDefinitionFactory.create())
-        llm_model_registry_gateway.set_target(LlmModelRegistryFactory.create())
-        image_generation_registry_gateway.set_target(
-            LlmModelRegistryFactory.create_image_generation_registry()
+        prompt_gateway.set_target(
+            PromptTemplateFactory.create(sqlite_engine=sqlite_engine, file_io_service=file_io_service)
         )
-        file_resource_service.set_target(get_file_resource_service())
+        mcp_gateway.set_target(
+            McpClientFactory.create(sqlite_engine=sqlite_engine, file_io_service=file_io_service)
+        )
+        configure_mcp_meta_tools(mcp_gateway)
+        agent_definition_gateway.set_target(
+            AgentDefinitionFactory.create(sqlite_engine=sqlite_engine, file_io_service=file_io_service)
+        )
+        llm_model_registry_gateway.set_target(LlmModelRegistryFactory.create(sqlite_engine=sqlite_engine))
+        image_generation_registry_gateway.set_target(
+            LlmModelRegistryFactory.create_image_generation_registry(sqlite_engine=sqlite_engine)
+        )
+        app_resources.refresh()
         image_generation_service.set_target(
             ImageGenerationService(
                 settings_repository=create_image_generation_settings_repository(
                     lambda: ConfigRegistry.instance().llm_model_registry.registry_dir,
+                    sqlite_engine=sqlite_engine,
                 ),
                 llm_registry_gateway=image_generation_registry_gateway,
-                file_resource_service=file_resource_service,
-                llm_request_service=LlmClientFactory.create(),
+                file_resource_service=current_resources(),
+                llm_request_service=LlmClientFactory.create(media_ingestion=media_ingestion),
+                file_io_service=file_io_service,
             )
         )
         web_tools_service.set_target(
             WebToolsService(
                 settings_repository=create_web_tools_settings_repository(
                     lambda: ConfigRegistry.instance().llm_model_registry.registry_dir,
+                    sqlite_engine=sqlite_engine,
                 ),
                 llm_registry_gateway=llm_model_registry_gateway,
-                llm_request_service=LlmClientFactory.create(),
+                llm_request_service=LlmClientFactory.create(media_ingestion=media_ingestion),
             )
         )
-        agent_execution_engine.set_target(
-            AgentExecutionFactory.create(
-                mcp_client_gateway=mcp_gateway,
-                execution_loop_logger=execution_loop_logger,
-            )
-        )
-        lacp_client = LacpFactory.create_client()
+        agent_execution_engine.set_target(_new_execution_engine())
+        lacp_client = LacpFactory.create_client(sqlite_engine=sqlite_engine, file_io_service=file_io_service)
         lacp_bridge.set_target(
             LacpFactory.create_bridge(
                 runtime_gateway=agent_runtime_gateway,
                 agent_definition_gateway=agent_definition_gateway,
                 execution_engine=agent_execution_engine,
+                file_resource_service_getter=current_resources,
+                sqlite_engine=sqlite_engine,
+                file_io_service=file_io_service,
             )
         )
-        lacp_settings_repository.set_target(LacpFactory.create_settings_repository())
+        lacp_settings_repository.set_target(LacpFactory.create_settings_repository(sqlite_engine=sqlite_engine))
         llm_client_settings_repository.set_target(
             create_llm_client_settings_repository(
                 lambda: ConfigRegistry.instance().llm_model_registry.registry_dir,
+                sqlite_engine=sqlite_engine,
             )
         )
         mcp_metadata_management_started = False
         codex_provider_ready = False
 
-    def _activate_runtime_full_mode_if_ready() -> bool:
+    async def _activate_from_local_snapshot(generation: int) -> bool:
         nonlocal runtime_full_mode_active
-
-        if runtime_full_mode_active:
-            return True
-        if not ConfigRegistry.instance().cloud_user_config_database.is_postgresql_enabled:
+        try:
+            registry = ConfigRegistry.instance()
+            base = registry.cloud_user_config_database_base
+            verified = await bootstrap_readiness.read_config(base)
+        except Exception as exc:
+            logger.warning("本机 bootstrap 就绪探测失败: error_type=%s", type(exc).__name__)
             return False
-        with runtime_full_mode_lock:
-            if runtime_full_mode_active:
-                return True
-            if not ConfigRegistry.instance().cloud_user_config_database.is_postgresql_enabled:
-                return False
-            _rebuild_full_mode_components()
-            runtime_full_mode_active = True
-        _schedule_full_mode_background_services()
+
+        def still_current() -> bool:
+            # A ready POST can supersede this snapshot; a YAML reload can move its file.
+            return (
+                not runtime_stopping and generation == bootstrap_commit_generation
+                and ConfigRegistry.instance() is registry and registry.cloud_user_config_database_base == base
+            )
+
+        if verified is None or not still_current():
+            return False
+
+        def rebuild() -> None:
+            try:
+                with registry.bootstrap_component_build(verified):
+                    _rebuild_full_mode_components()
+            except Exception as exc:
+                # Worker diagnostics may retain the exception text, not any configuration values.
+                raise RuntimeError(f"bootstrap activation: {type(exc).__name__}") from None
+
+        await monitored_to_thread(
+            rebuild, pool=BlockingPool.DB_CORE, caller="runtime_bootstrap_guard", operation="bootstrap.activate",
+        )
+        if not still_current():
+            return False
+        registry.activate_cloud_database(verified)
+        runtime_full_mode_active = True
+        if runtime_loop is not None:
+            runtime_loop.call_soon(_start_full_mode_background_services_on_loop)
         logger.info("Runtime bootstrap durable readiness 已完成，已在当前进程切换到完整共享配置模式。")
         return True
 
-    def _schedule_full_mode_background_services() -> None:
-        loop = runtime_loop
-        if loop is None or loop.is_closed():
-            return
-        try:
-            loop.call_soon_threadsafe(_start_full_mode_background_services_on_loop)
-        except RuntimeError:
-            logger.exception("Runtime 完整模式后台服务调度失败。")
+    async def _probe_full_mode() -> bool:
+        # Retry only for a real completion notification received during this check, never poll.
+        while not runtime_stopping:
+            generation = bootstrap_commit_generation
+            try:
+                ready = await _activate_from_local_snapshot(generation)
+            except Exception as exc:
+                if generation == bootstrap_commit_generation:
+                    raise RuntimeError(f"bootstrap activation: {type(exc).__name__}") from None
+            else:
+                if generation == bootstrap_commit_generation:
+                    return ready
+        return False
+
+    def _forget_activation(done: asyncio.Task[bool]) -> None:
+        nonlocal activation_check
+        if not done.cancelled():
+            done.exception()
+        if activation_check is done:
+            activation_check = None
+
+    async def _await_full_mode_ready() -> bool:
+        nonlocal activation_check
+        if runtime_stopping:
+            return False
+        if runtime_full_mode_active:
+            return True
+
+        # Guard requests and the first-run completion callback both enter on the ASGI loop.
+        if activation_check is None or activation_check.done():
+            activation_check = get_runtime_task_registry().create_task(
+                _probe_full_mode(),
+                task_name="bootstrap-readiness", owner_type="server",
+                owner_id="runtime_lifespan", task_class="bootstrap_readiness",
+            )
+            activation_check.add_done_callback(_forget_activation)
+        return await asyncio.shield(activation_check)
+
+    async def _activate_after_bootstrap_commit() -> None:
+        nonlocal bootstrap_commit_generation
+        bootstrap_commit_generation += 1
+        if not await _await_full_mode_ready():
+            raise RuntimeError("本机引导状态尚不可用于完整模式。")
 
     def _start_full_mode_background_services_on_loop() -> None:
         nonlocal auto_connect_task, mcp_metadata_start_task, lacp_start_task, config_cache_poll_task
         nonlocal codex_provider_task, focus_recovery_task, focus_recovery_engine
 
+        if runtime_stopping:
+            return
         service = agent_execution_engine.focus_context_service
         if service is not focus_recovery_engine:
             focus_recovery_engine = service
@@ -557,7 +728,7 @@ def create_app(
             )
         if config_cache_poll_task is None or config_cache_poll_task.done():
             config_cache_poll_task = PostgresUserConfigStore.start_background_revision_polling(
-                lambda: ConfigRegistry.instance().cloud_user_config_database,
+                lambda: ConfigRegistry.instance().cloud_user_config_database, sqlite_engine,
             )
         if not codex_provider_ready and (codex_provider_task is None or codex_provider_task.done()):
             codex_provider_task = get_runtime_task_registry().create_task(
@@ -653,18 +824,12 @@ def create_app(
 
     async def _detach_expired_scene(session) -> None:
         try:
-            await monitored_to_thread(
-                agent_runtime_gateway.detach_scene,
+            await call_runtime_gateway_async(
+                agent_runtime_gateway,
+                "adetach_scene",
+                "detach_scene",
                 session.scene_id,
                 DetachSceneRequest(workspace_path=session.workspace_path),
-                operation="server.scene.detach_expired",
-                caller="create_app._detach_expired_scene",
-                pool=BlockingPool.MAINTENANCE,
-                log=logger,
-                diagnostic_context={
-                    "scene_id": session.scene_id,
-                    "workspace_path": session.workspace_path,
-                },
             )
         except Exception:
             logger.exception(
@@ -710,11 +875,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        nonlocal runtime_loop, wal_checkpoint_task
+        nonlocal runtime_loop, runtime_stopping
 
         from anyio.to_thread import current_default_thread_limiter
 
         runtime_loop = asyncio.get_running_loop()
+        file_io_service.bind_loop(runtime_loop)
+        sqlite_engine.bind_loop(runtime_loop)
         application.state.anyio_thread_limiter = current_default_thread_limiter()
         lifespan_started_at = time.perf_counter()
         logger.info(
@@ -733,17 +900,19 @@ def create_app(
         try:
             execution_loop_logger.start()
             event_loop_monitor.start()
+            await perf_monitor.start()
             runtime_network_monitor.start()
             scene_session_registry.start()
             await codex_oauth_service.open()
-            if wal_checkpoint_task is None or wal_checkpoint_task.done():
-                wal_checkpoint_task = get_runtime_task_registry().create_task(
-                    wal_checkpoint_service.run_forever(),
-                    task_name="sqlite-wal-checkpoint-service",
-                    owner_type="server",
-                    owner_id="runtime_lifespan",
-                    task_class="sqlite_maintenance",
-                )
+            await skill_gateway.aopen()
+            from agent_runtime.prompt_template.runtime_templates import install_initial_templates
+            await monitored_to_thread(
+                install_initial_templates,
+                prompt_gateway,
+                pool=BlockingPool.DB_CORE,
+                caller="runtime_lifespan",
+                operation="prompt_template.install_initial_templates",
+            )
             if runtime_full_mode_active:
                 await ensure_codex_builtin_provider()
                 await start_mcp_metadata_management()
@@ -769,7 +938,11 @@ def create_app(
             )
             yield
         finally:
+            runtime_stopping = True
             shutdown_started_at = time.perf_counter()
+            if activation_check is not None:
+                with suppress(Exception, asyncio.CancelledError):
+                    await asyncio.shield(activation_check)
             logger.info(
                 "Runtime lifespan diagnostic: trace_id=%s stream_id=%s event_type=%s service_id=%s "
                 "operation=%s phase=%s task_name=%s duration_ms=%s timeout_seconds=%s event_loop_status=%s",
@@ -785,20 +958,18 @@ def create_app(
                 event_loop_monitor.snapshot().get("status"),
             )
             scene_session_registry.stop()
-            if wal_checkpoint_task is not None and not wal_checkpoint_task.done():
-                get_runtime_task_registry().cancel(
-                    wal_checkpoint_task,
-                    message="runtime lifespan shutdown",
-                    diagnostic_context={"component": "sqlite_maintenance", "phase": "shutdown"},
-                )
-                with suppress(Exception, asyncio.CancelledError):
-                    await wal_checkpoint_task
             if focus_recovery_task is not None and not focus_recovery_task.done():
                 focus_recovery_task.cancel()
                 with suppress(Exception, asyncio.CancelledError):
                     await focus_recovery_task
-            with suppress(Exception, asyncio.CancelledError):
-                await agent_execution_engine.focus_context_service.scheduler.close()
+            # ASGI drained its requests, not the detached turns they launched. Recover
+            # instances while their focus, transports, logging and stores are still usable.
+            for engine in owned_execution_engines:
+                with suppress(asyncio.CancelledError):
+                    await engine.aclose()
+            for engine in owned_execution_engines:
+                with suppress(Exception, asyncio.CancelledError):
+                    await engine.focus_context_service.scheduler.close()
             for task in tuple(detach_tasks):
                 get_runtime_task_registry().cancel(
                     task,
@@ -867,10 +1038,33 @@ def create_app(
                     exc.__class__.__name__,
                     getattr(exc, "code", None),
                 )
+            await upload_task_service.aclose()
+            await agent_runtime_gateway.adrain_scene_cleanup()
             await event_loop_monitor.stop()
             runtime_network_monitor.stop()
             with suppress(Exception, asyncio.CancelledError):
                 await execution_loop_logger.stop()
+            await perf_monitor.aclose()
+            with suppress(Exception, asyncio.CancelledError):
+                await terminal_gateway.shutdown()
+            with suppress(Exception, asyncio.CancelledError):
+                await llm_http_trace_service.aclose()
+            with suppress(Exception, asyncio.CancelledError):
+                await conversation_repository.aclose()
+            with suppress(Exception, asyncio.CancelledError):
+                await monitored_to_thread(
+                    logs_management_service.close,
+                    wait=True,
+                    pool=BlockingPool.DIAGNOSTIC,
+                    caller="runtime_lifespan",
+                    operation="logs_management.close",
+                )
+            if owns_sqlite_engine:
+                with suppress(Exception, asyncio.CancelledError):
+                    await sqlite_engine.aclose()
+            if owns_file_io_service:
+                with suppress(Exception, asyncio.CancelledError):
+                    await file_io_service.aclose()
             with suppress(Exception, asyncio.CancelledError):
                 await shutdown_runtime_tasks(
                     owner_type="server",
@@ -878,8 +1072,6 @@ def create_app(
                     cancel=True,
                     diagnostic_context={"component": "runtime_lifespan", "phase": "shutdown.final_registry_sweep"},
                 )
-            with suppress(Exception, asyncio.CancelledError):
-                logs_management_service.close(wait=True)
             try:
                 shutdown_blocking_executors(wait=False, cancel_futures=False)
             finally:
@@ -907,9 +1099,16 @@ def create_app(
     lan_access_service = MachineNetworkFactory.create_lan_access_service(
         active_bind_host=effective_runtime_bind_host,
         fallback_service_port=ConfigRegistry.instance().agent_runtime_service.service_port,
+        file_io_service=file_io_service,
     )
 
     app = FastAPI(title="spread-ai", description="通用 Agent 运行时环境服务", lifespan=lifespan)
+    app.state.perf_monitor_hub = perf_monitor.hub
+    app.state.perf_monitor_failures = perf_monitor.failures
+    app.state.file_io_service = file_io_service
+    app.state.sqlite_engine = sqlite_engine
+    app.state.file_resource_service = file_resource_service
+    app.state.file_resource_upload_tasks = upload_task_service
 
     @app.middleware("http")
     async def runtime_auth_middleware(request, call_next):
@@ -919,7 +1118,7 @@ def create_app(
         if path == "/api/health":
             return await call_next(request)
         has_accounts = await _run_runtime_auth_operation(
-            request, "runtime_auth.has_accounts", runtime_auth_service.has_accounts,
+            request, "runtime_auth.has_accounts", runtime_auth_service.ahas_accounts,
         )
         if not has_accounts:
             method = request.method.upper()
@@ -950,7 +1149,7 @@ def create_app(
         if _is_runtime_auth_exempt_path(path):
             return await call_next(request)
         auth_check = await _run_runtime_auth_operation(
-            request, "runtime_auth.check_token", runtime_auth_service.check_token,
+            request, "runtime_auth.check_token", runtime_auth_service.acheck_token,
             _runtime_auth_token_from_request(request), renew=True,
         )
         if auth_check.session is None:
@@ -971,18 +1170,18 @@ def create_app(
             # 必须把请求继续交给 runtime_auth_middleware，让 no-account 最小 API 表面
             # 和普通 401 登录态错误优先生效，避免用 bootstrap readiness 503 掩盖认证边界。
             has_accounts = await _run_runtime_auth_operation(
-                request, "runtime_auth.bootstrap.has_accounts", runtime_auth_service.has_accounts,
+                request, "runtime_auth.bootstrap.has_accounts", runtime_auth_service.ahas_accounts,
             )
             if not has_accounts:
                 return await call_next(request)
             auth_check = await _run_runtime_auth_operation(
-                request, "runtime_auth.bootstrap.check_token", runtime_auth_service.check_token,
+                request, "runtime_auth.bootstrap.check_token", runtime_auth_service.acheck_token,
                 _runtime_auth_token_from_request(request), renew=False,
             )
             if auth_check.session is None:
                 return await call_next(request)
             try:
-                full_mode_ready = _activate_runtime_full_mode_if_ready()
+                full_mode_ready = await _await_full_mode_ready()
             except Exception as exc:  # noqa: BLE001 - 请求守卫需要把同进程激活失败稳定暴露给前端
                 logger.error(
                     "Runtime bootstrap 已完成但完整模式激活失败: error_type=%s",
@@ -1200,6 +1399,12 @@ def create_app(
         allow_credentials=False,
     )
 
+    def _storage_health_snapshot() -> dict[str, object]:
+        return {
+            "file_io": runtime_file_io_health_summary(file_io_service, perf_monitor.hub),
+            "sqlite_engine": runtime_sqlite_engine_health_summary(sqlite_engine, perf_monitor.hub),
+        }
+
     @app.get("/api/health")
     def health_check() -> dict[str, object]:
         event_loop_snapshot = event_loop_monitor.snapshot()
@@ -1219,6 +1424,8 @@ def create_app(
                 runtime_task_summary=runtime_tasks,
                 provider_admission_snapshot=LlmClientFactory.provider_admission_snapshot(),
                 terminal_output_persistence_snapshot=terminal_gateway.output_persistence_snapshot(),
+                storage_snapshot=_storage_health_snapshot(),
+                perf_monitor_snapshot=perf_monitor.health_snapshot(),
                 anyio_thread_limiter=getattr(app.state, "anyio_thread_limiter", None),
             ),
         }
@@ -1247,8 +1454,12 @@ def create_app(
             include_blocking_operations=detail,
             provider_admission_snapshot=LlmClientFactory.provider_admission_snapshot(),
             terminal_output_persistence_snapshot=terminal_gateway.output_persistence_snapshot(),
+            storage_snapshot=_storage_health_snapshot(),
+            perf_monitor_snapshot=perf_monitor.health_snapshot(),
             anyio_thread_limiter=getattr(app.state, "anyio_thread_limiter", None),
         )
+        if detail:
+            concurrency_snapshot['resource_stages'] = perf_monitor.resource_snapshot()
         concurrency_snapshot["event_hub"] = communication_gateway.event_hub_snapshot()
         concurrency_snapshot["network"]["http"] = runtime_network_monitor.http_metrics_snapshot(
             include_routes=detail, limit=top_limit,
@@ -1264,7 +1475,9 @@ def create_app(
         create_runtime_bootstrap_router(
             cloud_user_config_database_active_at_start=cloud_user_config_database_active_at_start,
             active_database_config_key_at_start=active_database_config_key_at_start,
-            on_bootstrap_ready=_activate_runtime_full_mode_if_ready,
+            on_bootstrap_ready=_activate_after_bootstrap_commit,
+            bootstrap_reader=bootstrap_readiness,
+            first_run_database=BootstrapDatabaseBinding(sqlite_engine),
         ),
         prefix="/api/runtime-bootstrap",
         tags=["Runtime 初始化引导"],
@@ -1337,7 +1550,7 @@ def create_app(
     def _probe_image_generation_policy_references(policy_group_id: str) -> list[str]:
         """删除生图注册表执行策略组前，探测生图设置的持久化引用。"""
         references: list[str] = []
-        if image_generation_settings_repository.get_settings().llm_policy_group_id == policy_group_id:
+        if image_generation_service.get_settings().llm_policy_group_id == policy_group_id:
             references.append("图片生成设置: 生图策略组")
         return references
 
@@ -1408,15 +1621,15 @@ def create_app(
         tags=["本机网络设置"],
     )
     app.include_router(
-        create_workspace_router(),
+        create_workspace_router(file_io_service=file_io_service),
         prefix="/api/workspaces",
         tags=["工作目录"],
     )
-    def _communication_stream_access_check(request) -> tuple[str, str] | None:
-        if not runtime_auth_service.has_accounts():
-            return None
+    async def _communication_stream_access_check(request) -> tuple[str, str] | None:
+        # An established stream has a credential. Revalidate it against the current
+        # auth store; no account in that store is not a grant of access.
         token = _runtime_auth_token_from_request(request)
-        result = runtime_auth_service.check_token(token, renew=False)
+        result = await runtime_auth_service.acheck_token(token, renew=False)
         if result.session is None:
             failure_code = result.failure_reason.value if result.failure_reason is not None else "auth_token_invalid"
             return (failure_code, _RUNTIME_AUTH_FAILURE_DETAIL)
@@ -1431,7 +1644,12 @@ def create_app(
         tags=["通用通信"],
     )
     app.include_router(
-        create_file_resource_router(),
+        create_file_resource_router(
+            service_getter=current_resources,
+            upload_task_service=upload_task_service,
+            sqlite_engine=sqlite_engine,
+            file_io_service=file_io_service,
+        ),
         prefix="/api/file-resources",
         tags=["统一文件资源"],
     )
@@ -1586,16 +1804,35 @@ def run_server(
     watch: bool = True,
     frontend_dist_dir: str | Path | None = None,
 ) -> None:
+    from agent_runtime.file_io import FileIoFactory
     from agent_runtime.logging_setup import setup_runtime_logging
 
-    setup_runtime_logging()
-    load_runtime_config(config_file_path, env_file_path, watch=watch)
-    runtime_cfg = ConfigRegistry.instance().agent_runtime_service
-    effective_host = host or runtime_cfg.service_host
-    app = create_app(frontend_dist_dir=frontend_dist_dir, runtime_bind_host=effective_host)
-    uvicorn.run(
-        app,
-        host=effective_host,
-        port=port or runtime_cfg.service_port,
-        access_log=False,
-    )
+    file_io_service = FileIoFactory.create(push_task_registry=get_runtime_task_registry())
+    root_logger, error_handler = setup_runtime_logging(file_io_service=file_io_service)
+    try:
+        load_runtime_config(config_file_path, env_file_path, watch=watch)
+        runtime_cfg = ConfigRegistry.instance().agent_runtime_service
+        effective_host = host or runtime_cfg.service_host
+        app = create_app(
+            frontend_dist_dir=frontend_dist_dir,
+            runtime_bind_host=effective_host,
+            file_io_service=file_io_service,
+        )
+        uvicorn.run(
+            app,
+            host=effective_host,
+            port=port or runtime_cfg.service_port,
+            # The process already installed the stderr writer and FileIo ERROR channel.
+            # Uvicorn's default dictConfig closes them before serving the first request.
+            log_config=None,
+            access_log=False,
+        )
+    finally:
+        with suppress(Exception):
+            root_logger.removeHandler(error_handler)
+            error_handler.close()
+        for channel_id in file_io_service.list_append_channels():
+            with suppress(Exception):
+                file_io_service.close_append_channel_sync(channel_id)
+        with suppress(Exception):
+            asyncio.run(file_io_service.aclose())

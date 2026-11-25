@@ -184,11 +184,11 @@ def test_manual_cleanup_deletes_only_selected_lifecycle_and_categories(tmp_path:
     }
     preview = service.preview_cleanup(**request)
 
-    assert preview["total_matched_count"] == 8
+    assert preview["total_matched_count"] == 6
     assert {item["category"]: item["matched_count"] for item in preview["category_results"]} == {
         CATEGORY_COMMUNICATION_MESSAGES: 2,
         CATEGORY_CHAT_BUBBLES: 2,
-        CATEGORY_LLM_HTTP_TRACE: 2,
+        CATEGORY_LLM_HTTP_TRACE: 0,
         CATEGORY_CONTEXT_COMPRESSION_ARCHIVE: 1,
         CATEGORY_TERMINAL_HISTORY: 1,
     }
@@ -204,7 +204,7 @@ def test_manual_cleanup_deletes_only_selected_lifecycle_and_categories(tmp_path:
         assert remaining == {"bubble-active", "bubble-archived-scene"}
     with _connect(paths.llm_http_trace_db) as conn:
         remaining = {row[0] for row in conn.execute("SELECT llm_request_id FROM llm_http_traces").fetchall()}
-        assert remaining == {"trace-active", "trace-archived-scene", "trace-unlinked"}
+        assert remaining == {"trace-ended", "trace-cancelled", "trace-active", "trace-archived-scene", "trace-unlinked"}
     with _connect(paths.context_compression_db) as conn:
         remaining = {row[0] for row in conn.execute("SELECT job_id FROM context_compression_jobs").fetchall()}
         assert remaining == {"job-active"}
@@ -231,7 +231,7 @@ def test_archived_scene_cleanup_matches_scene_scope_and_derives_scene_tasks(tmp_
     assert {item["category"]: item["deleted_count"] for item in result["category_results"]} == {
         CATEGORY_COMMUNICATION_MESSAGES: 1,
         CATEGORY_CHAT_BUBBLES: 1,
-        CATEGORY_LLM_HTTP_TRACE: 1,
+        CATEGORY_LLM_HTTP_TRACE: 0,
         CATEGORY_TERMINAL_HISTORY: 1,
     }
     with _connect(paths.communication_db) as conn:
@@ -240,7 +240,7 @@ def test_archived_scene_cleanup_matches_scene_scope_and_derives_scene_tasks(tmp_
         assert "message-active" in remaining
     with _connect(paths.llm_http_trace_db) as conn:
         remaining = {row[0] for row in conn.execute("SELECT llm_request_id FROM llm_http_traces").fetchall()}
-        assert "trace-archived-scene" not in remaining
+        assert "trace-archived-scene" in remaining
         assert "trace-unlinked" in remaining
 
 
@@ -285,7 +285,7 @@ def test_cleanup_with_multiple_lifecycle_filters_uses_lifecycle_union(tmp_path: 
     assert {item["category"]: item["deleted_count"] for item in result["category_results"]} == {
         CATEGORY_COMMUNICATION_MESSAGES: 4,
         CATEGORY_CHAT_BUBBLES: 4,
-        CATEGORY_LLM_HTTP_TRACE: 4,
+        CATEGORY_LLM_HTTP_TRACE: 0,
         CATEGORY_TERMINAL_HISTORY: 3,
     }
     with _connect(paths.communication_db) as conn:
@@ -296,7 +296,8 @@ def test_cleanup_with_multiple_lifecycle_filters_uses_lifecycle_union(tmp_path: 
         assert remaining == {"bubble-active"}
     with _connect(paths.llm_http_trace_db) as conn:
         remaining = {row[0] for row in conn.execute("SELECT llm_request_id FROM llm_http_traces").fetchall()}
-        assert remaining == {"trace-active", "trace-unlinked"}
+        assert remaining == {"trace-active", "trace-unlinked", "trace-ended", "trace-cancelled",
+                             "trace-archived-scene", "trace-ended-archived-scene"}
     with _connect(paths.terminal_db) as conn:
         remaining = {row[0] for row in conn.execute("SELECT terminal_id FROM terminals").fetchall()}
         assert remaining == {"terminal-active"}
@@ -410,9 +411,9 @@ def test_logs_workspace_rest_contracts_preserve_trace_lookup_and_cleanup_flow(tm
     assert completed_execute_jobs.status_code == 200
     assert completed_execute_jobs.json()["items"] == []
     assert "未完成" in completed_execute_jobs.json()["retention_note"]
-    with _connect(paths.llm_http_trace_db) as conn:
-        remaining = {row[0] for row in conn.execute("SELECT llm_request_id FROM llm_http_traces").fetchall()}
-        assert "trace-contract" in remaining
+    kept_trace = client.get("/api/llm-http-traces/trace-contract")
+    assert kept_trace.status_code == 200
+    assert kept_trace.json() == trace.json()
 
 
 def _seed_agent_traces(paths: LogsStorePaths) -> None:

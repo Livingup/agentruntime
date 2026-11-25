@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
+from agent_runtime.infrastructure.sqlite_repository_binding import ColdDatabaseSyncBridge
+from agent_runtime.sqlite_engine import SqliteEngineService
 from agent_runtime.web_tools.models import WebToolPolicyCandidate, WebToolsRuntimeSettings
 
 
@@ -20,45 +22,84 @@ CREATE TABLE IF NOT EXISTS web_tools_settings (
 """
 
 
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(_SCHEMA)
+
+
+_SELECT_SQL = "SELECT candidates_json, updated_at FROM web_tools_settings WHERE id = 1"
+_UPSERT_SQL = (
+    "INSERT INTO web_tools_settings (id, candidates_json, updated_at) "
+    "VALUES (1, ?, ?) "
+    "ON CONFLICT(id) DO UPDATE SET "
+    "candidates_json = excluded.candidates_json, "
+    "updated_at = excluded.updated_at"
+)
+
+
+def _settings_from_row(row: tuple[Any, ...] | None) -> WebToolsRuntimeSettings:
+    if row is None:
+        return WebToolsRuntimeSettings()
+    return WebToolsRuntimeSettings(
+        candidates=_load_candidates(str(row[0] or "[]")),
+        updated_at=str(row[1]) if row[1] is not None else None,
+    )
+
+
 class WebToolsSettingsRepository:
     """Web Tools 运行时设置的本地 SQLite 仓储。"""
 
-    def __init__(self, data_dir_accessor: Callable[[], str]) -> None:
+    def __init__(
+        self,
+        data_dir_accessor: Callable[[], str],
+        *,
+        sqlite_engine: SqliteEngineService | None = None,
+    ) -> None:
         self._data_dir_accessor = data_dir_accessor
+        self._bridge = (
+            ColdDatabaseSyncBridge(
+                sqlite_engine,
+                name="web_tools_settings",
+                schema=_init_schema,
+            )
+            if sqlite_engine is not None
+            else None
+        )
 
     def get_settings(self) -> WebToolsRuntimeSettings:
+        if self._bridge is not None and self._bridge.is_available():
+            result = self._bridge.query_one(
+                self.db_path(),
+                _SELECT_SQL,
+                operation="web_tools.settings.get",
+            )
+            return _settings_from_row(result.rows[0] if result.rows else None)
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT candidates_json, updated_at FROM web_tools_settings WHERE id = 1"
-            ).fetchone()
+            row = conn.execute(_SELECT_SQL).fetchone()
         finally:
             conn.close()
-        if row is None:
-            return WebToolsRuntimeSettings()
-        return WebToolsRuntimeSettings(
-            candidates=_load_candidates(str(row[0] or "[]")),
-            updated_at=str(row[1]) if row[1] is not None else None,
-        )
+        return _settings_from_row(row)
 
     def save_settings(
         self,
         *,
         candidates: tuple[WebToolPolicyCandidate, ...],
     ) -> WebToolsRuntimeSettings:
-        settings = WebToolsRuntimeSettings(candidates=candidates)
         now = _utc_now_text()
+        settings = WebToolsRuntimeSettings(candidates=candidates, updated_at=now)
         payload = json.dumps([item.to_dict() for item in settings.candidates], ensure_ascii=False)
+        params = (payload, now)
+        if self._bridge is not None and self._bridge.is_available():
+            self._bridge.execute_write(
+                self.db_path(),
+                _UPSERT_SQL,
+                params,
+                operation="web_tools.settings.save",
+            )
+            return settings
         conn = self._connect()
         try:
-            conn.execute(
-                "INSERT INTO web_tools_settings (id, candidates_json, updated_at) "
-                "VALUES (1, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET "
-                "candidates_json = excluded.candidates_json, "
-                "updated_at = excluded.updated_at",
-                (payload, now),
-            )
+            conn.execute(_UPSERT_SQL, params)
             conn.commit()
         finally:
             conn.close()
@@ -132,7 +173,11 @@ class PostgresWebToolsSettingsRepository:
         return "postgresql:cloud_user_config_items/web_tools.runtime_settings/default"
 
 
-def create_web_tools_settings_repository(data_dir_accessor: Callable[[], str]):
+def create_web_tools_settings_repository(
+    data_dir_accessor: Callable[[], str],
+    *,
+    sqlite_engine: SqliteEngineService | None = None,
+):
     """按当前配置模式创建 Web Tools 设置仓储。
 
     PostgreSQL 云端用户配置启用时只装配云端仓储；未启用时只装配本地 SQLite 仓储。
@@ -142,11 +187,14 @@ def create_web_tools_settings_repository(data_dir_accessor: Callable[[], str]):
     from agent_runtime.config import ConfigRegistry
 
     if ConfigRegistry.instance().cloud_user_config_database.is_postgresql_enabled:
-        store = PostgresUserConfigStore(
-            lambda: ConfigRegistry.instance().cloud_user_config_database,
+        config_accessor = lambda: ConfigRegistry.instance().cloud_user_config_database
+        store = (
+            PostgresUserConfigStore(config_accessor, sqlite_engine=sqlite_engine)
+            if sqlite_engine is not None
+            else PostgresUserConfigStore(config_accessor)
         )
         return PostgresWebToolsSettingsRepository(lambda: store)
-    return WebToolsSettingsRepository(data_dir_accessor)
+    return WebToolsSettingsRepository(data_dir_accessor, sqlite_engine=sqlite_engine)
 
 
 def _load_candidates(raw: str) -> tuple[WebToolPolicyCandidate, ...]:

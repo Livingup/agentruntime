@@ -77,6 +77,12 @@ class _CacheOnlyService:
         self.definition = definition
         self.live_metadata_calls: list[str] = []
 
+    async def aget_service(self, service_id):
+        return self.get_service(service_id)
+
+    async def alist_services(self):
+        return self.list_services()
+
     def list_services(self):
         return [self.definition]
 
@@ -110,6 +116,9 @@ class _RefreshService:
     def __init__(self, *, hang_tools: bool = False) -> None:
         self.definition = _definition()
         self.hang_tools = hang_tools
+
+    async def alist_services(self):
+        return self.list_services()
 
     def list_services(self):
         return [self.definition]
@@ -247,7 +256,7 @@ class _BackingOffService(_RefreshService):
 
     defer_calls: list[str]
 
-    def get_metadata_refresh_defer_reason(self, service_id: str) -> str | None:
+    async def get_metadata_refresh_defer_reason(self, service_id: str) -> str | None:
         self.defer_calls.append(service_id)
         return "MCP 服务 'cache-rag' 处于重连退避冷却期（剩余 8.0s）"
 

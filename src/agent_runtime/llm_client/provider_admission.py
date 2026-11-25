@@ -7,10 +7,16 @@ import math
 import os
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable
+
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage
+
+_RegisterCanceller = Callable[[Callable[[], None]], Callable[[], None] | None]
+_FLAG_RECHECK_SECONDS = 0.25
 
 
 def parse_retry_after_seconds(value: str | None, *, now: Callable[[], float] = time.time) -> float | None:
@@ -101,6 +107,14 @@ class ProviderAdmissionController:
         *,
         deadline_at_epoch: float | None = None,
         cancellation_checker: Callable[[], bool] | None = None,
+        register_canceller: _RegisterCanceller | None = None,
+    ) -> ProviderAdmissionLease:
+        with observe_stage(ResourceStage.PROVIDER_ADMISSION):
+            return await self._acquire(scope, deadline_at_epoch, cancellation_checker, register_canceller)
+
+    async def _acquire(
+        self, scope: ProviderAdmissionScope, deadline_at_epoch: float | None,
+        cancellation_checker: Callable[[], bool] | None, register_canceller: _RegisterCanceller | None,
     ) -> ProviderAdmissionLease:
         started_at_epoch = time.time()
         state = self._state_for(scope)
@@ -139,18 +153,21 @@ class ProviderAdmissionController:
                         if deadline_at_epoch is not None:
                             deadline_timeout = max(0.0, deadline_at_epoch - now_epoch)
                             timeout = deadline_timeout if timeout is None else min(timeout, deadline_timeout)
+                    if register_canceller is None and cancellation_checker is not None:
+                        timeout = _FLAG_RECHECK_SECONDS if timeout is None else min(timeout, _FLAG_RECHECK_SECONDS)
+                    timer = asyncio.timeout(timeout)
                     try:
-                        await asyncio.wait_for(state.condition.wait(), timeout=timeout)
-                    except asyncio.TimeoutError:
-                        now_epoch = time.time()
-                        if deadline_at_epoch is not None and deadline_at_epoch <= now_epoch:
-                            raise ProviderAdmissionTimeoutError(max(0.0, now_epoch - started_at_epoch)) from None
-                        # 仅 cooldown 到期：回到循环重新检查容量。
+                        async with timer:
+                            await _wait_for_change(state.condition, register_canceller)
+                    except TimeoutError:
+                        if not timer.expired():
+                            raise
+                        # Recheck cancellation, deadline, cooldown and capacity in order.
             except BaseException:
                 if registered and not granted:
                     with self._state_lock:
                         state.waiting = max(0, state.waiting - 1)
-                    state.condition.notify_all()
+                    # Waiter admission is fail-fast. No inflight slot or cooldown changed.
                 self._prune_if_idle(scope, state)
                 raise
 
@@ -214,6 +231,27 @@ class ProviderAdmissionController:
             if state.inflight == 0 and state.waiting == 0 and state.cooldown_until <= time.monotonic():
                 if self._states.get(scope) is state:
                     self._states.pop(scope, None)
+
+
+async def _wait_for_change(condition: asyncio.Condition, register: _RegisterCanceller | None) -> None:
+    if register is None:
+        await condition.wait()
+        return
+    # Target the disposable wait, never the caller task: a late cross-thread signal
+    # must not cancel work performed after this admission or after a timeout.
+    loop = asyncio.get_running_loop()
+    wait = loop.create_task(condition.wait())
+    unregister = None
+    try:
+        unregister = register(lambda: loop.call_soon_threadsafe(wait.cancel))
+        await wait
+    finally:
+        if unregister is not None:
+            unregister()
+        if not wait.done():  # Registration itself failed before we could await the wait.
+            wait.cancel()
+            with suppress(asyncio.CancelledError):
+                await wait
 
 
 def _normalize_limit(value: int | None) -> int | None:

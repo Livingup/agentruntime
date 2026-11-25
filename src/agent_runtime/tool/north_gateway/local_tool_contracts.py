@@ -188,6 +188,14 @@ class LocalToolGateway(Protocol):
         """
         ...
 
+    def get_tool_summary(self, tool_name: str) -> ToolSummary:
+        """Return current metadata without rendering a schema."""
+        ...
+
+    def get_tool_schema(self, tool_name: str, platform: str) -> dict[str, Any]:
+        """Return a caller-owned schema for one protocol."""
+        ...
+
     def get_tool(self, tool_name: str) -> ToolDetail:
         """按名称查询工具完整信息（不受 public 限制）。
 

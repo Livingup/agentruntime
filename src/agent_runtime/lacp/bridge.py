@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 import logging
 from typing import TYPE_CHECKING, Any
 
 from agent_runtime.agent.agent_instance import PendingUserMessageAttachment
 from agent_runtime.agent.file_input_policy import default_file_input_limits
+from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
+    call_runtime_gateway_async,
+)
+from agent_runtime.file_resource.north_gateway.resource_access_contracts import call_file_resource_async
 from agent_runtime.file_resource.north_gateway.resource_create_contracts import RemoteUrlCreateRequest
-from agent_runtime.file_resource.shared_service import get_file_resource_service
+from agent_runtime.file_resource.shared_service import get_file_resource_service, resolve_file_resource_service
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 from agent_runtime.input_modality import INPUT_MODALITY_IMAGE, INPUT_MODALITY_PDF
@@ -43,20 +47,36 @@ class AgentRuntimeLacpBridge:
         runtime_gateway: 'AgentRuntimeGateway',
         agent_definition_gateway: 'AgentDefinitionNorthGateway',
         execution_engine: 'AgentExecutionEngine' | None = None,
+        file_resource_service_getter: Callable[[], Any] | None = None,
     ) -> None:
         self._lacp_client = lacp_client
         self._registration_registry = registration_registry
         self._runtime_gateway = runtime_gateway
         self._agent_definition_gateway = agent_definition_gateway
         self._execution_engine = execution_engine
+        self._file_resource_service_getter = file_resource_service_getter
         self._lacp_client.set_message_handler(self.handle_inbound_message)
+
+    def set_file_resource_service_getter(self, getter: Callable[[], Any]) -> None:
+        self._file_resource_service_getter = getter
 
     def set_execution_engine(self, execution_engine: 'AgentExecutionEngine') -> None:
         self._execution_engine = execution_engine
 
     async def enable_instance(self, instance_id: str) -> LacpInstanceRegistration:
-        instance = self._runtime_gateway.get_agent_instance(instance_id)
-        definition = self._agent_definition_gateway.get_agent_definition(instance.agent_definition_id)
+        instance = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_agent_instance",
+            "get_agent_instance",
+            instance_id,
+        )
+        definition = await monitored_to_thread(
+            self._agent_definition_gateway.get_agent_definition,
+            instance.agent_definition_id,
+            operation="lacp.bridge.get_agent_definition",
+            caller="AgentRuntimeLacpBridge.enable_instance",
+            pool=BlockingPool.DB_CORE,
+        )
         registration = LacpInstanceRegistration(
             instance_id=instance.instance_id,
             role_name=definition.name or definition.agent_id,
@@ -83,6 +103,35 @@ class AgentRuntimeLacpBridge:
             return registration
         instance = self._runtime_gateway.get_agent_instance(instance_id)
         definition = self._agent_definition_gateway.get_agent_definition(instance.agent_definition_id)
+        return LacpInstanceRegistration(
+            instance_id=instance.instance_id,
+            role_name=definition.name or definition.agent_id,
+            description=definition.description or f"AgentRuntime agent definition {definition.agent_id}",
+            workspace=instance.current_working_directory,
+            enabled=False,
+            status="disabled",
+        )
+
+    async def aget_registration_view(self, instance_id: str) -> LacpInstanceRegistration:
+        aensure = getattr(self._registration_registry, "aensure_loaded", None)
+        if callable(aensure):
+            await aensure()
+        registration = self._registration_registry.get_registration(instance_id)
+        if registration is not None:
+            return registration
+        instance = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_agent_instance",
+            "get_agent_instance",
+            instance_id,
+        )
+        definition = await monitored_to_thread(
+            self._agent_definition_gateway.get_agent_definition,
+            instance.agent_definition_id,
+            operation="lacp.bridge.get_agent_definition",
+            caller="AgentRuntimeLacpBridge.aget_registration_view",
+            pool=BlockingPool.DB_CORE,
+        )
         return LacpInstanceRegistration(
             instance_id=instance.instance_id,
             role_name=definition.name or definition.agent_id,
@@ -163,31 +212,15 @@ class AgentRuntimeLacpBridge:
             )
             expected_kinds.append(kind)
             names.append(_normalize_optional_text(attachment.name))
-        service = get_file_resource_service()
-        created = await monitored_to_thread(
-            service.create_resources_from_remote_urls,
-            requests,
-            operation="lacp.resolve_url_attachments.create_resources",
-            caller="AgentRuntimeLacpBridge._resolve_url_attachments",
-            pool=BlockingPool.FILE_RESOURCE,
-            log=logger,
-            diagnostic_context={
-                "attachment_count": len(attachments),
-                "request_count": len(requests),
-            },
+        service = await resolve_file_resource_service(
+            self._file_resource_service_getter, caller='lacp', standalone=get_file_resource_service,
         )
-        resources = await monitored_to_thread(
-            service.get_resources,
-            [item.resource_id for item in created],
-            operation="lacp.resolve_url_attachments.get_resources",
-            caller="AgentRuntimeLacpBridge._resolve_url_attachments",
-            pool=BlockingPool.FILE_RESOURCE,
-            log=logger,
-            diagnostic_context={
-                "attachment_count": len(attachments),
-                "resource_count": len(created),
-            },
+        created = await call_file_resource_async(service, 'create_resources_from_remote_urls', requests, caller='lacp')
+        resources = await call_file_resource_async(
+            service, 'get_resource_metadata_batch', [item.resource_id for item in created], caller='lacp',
         )
+        if len(resources) != len(requests):
+            raise ValueError('LACP URL 文件资源建档结果数量与请求不一致。')
         resolved: list[PendingUserMessageAttachment] = []
         for index, resource in enumerate(resources):
             if resource is None:
@@ -285,15 +318,32 @@ class LacpAgentInstanceLifecycleObserver:
 
     async def _register_instance_if_enabled(self, instance_id: str, agent_definition_id: str) -> None:
         try:
-            settings = self._settings_repository.get_settings()
+            settings = await monitored_to_thread(
+                self._settings_repository.get_settings,
+                operation="lacp.bridge.get_settings",
+                caller="AgentRuntimeLacpBridge._register_instance_if_enabled",
+                pool=BlockingPool.DB_CORE,
+            )
             if not settings.enabled:
                 return
+            aensure = getattr(self._registration_registry, "aensure_loaded", None)
+            if callable(aensure):
+                await aensure()
             current = self._registration_registry.get_registration(instance_id)
             if current is None or not current.enabled:
                 return
-            instance = self._runtime_gateway.get_agent_instance(instance_id)
-            definition = self._agent_definition_gateway.get_agent_definition(
-                instance.agent_definition_id
+            instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                instance_id,
+            )
+            definition = await monitored_to_thread(
+                self._agent_definition_gateway.get_agent_definition,
+                instance.agent_definition_id,
+                operation="lacp.bridge.get_agent_definition",
+                caller="AgentRuntimeLacpBridge._register_instance_if_enabled",
+                pool=BlockingPool.DB_CORE,
             )
             registration = LacpInstanceRegistration(
                 instance_id=instance.instance_id,

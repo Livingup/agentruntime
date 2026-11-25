@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 from pydantic import ConfigDict, Field
 
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
 from agent_runtime.tool import tool
 from agent_runtime.tool.tool_execution_models import BaseToolRequest
 
@@ -238,6 +239,9 @@ def submit_read_extraction(request: SubmitReadExtractionRequest) -> Any:
     group="context_compaction_internal",
     category="system",
     public=True,
+    execution_mode="blocking",
+    blocking_pool=BlockingPool.CPU_RENDER,
+    blocking_operation="tool.focus.t2.edit_work",
     allowed_loop_decisions=("continue",),
 )
 def edit_work(request: EditWorkRequest) -> Any:
@@ -258,6 +262,9 @@ def edit_work(request: EditWorkRequest) -> Any:
     group="context_compaction_internal",
     category="system",
     public=True,
+    execution_mode="blocking",
+    blocking_pool=BlockingPool.CPU_RENDER,
+    blocking_operation="tool.focus.t2.edit_communication",
     allowed_loop_decisions=("continue",),
 )
 def edit_communication(request: EditCommunicationRequest) -> Any:
@@ -277,6 +284,9 @@ def edit_communication(request: EditCommunicationRequest) -> Any:
     group="context_compaction_internal",
     category="system",
     public=True,
+    execution_mode="blocking",
+    blocking_pool=BlockingPool.CPU_RENDER,
+    blocking_operation="tool.focus.t2.finish_compaction",
     allowed_loop_decisions=("continue", "complete"),
 )
 def finish_compaction(request: FinishCompactionRequest) -> Any:

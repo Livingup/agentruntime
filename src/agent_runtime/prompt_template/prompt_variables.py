@@ -234,36 +234,32 @@ class PromptVariableContext:
     preferred_text_format: str = "html"
 
 
+GIT_SCAN_PRUNE_DIRS = frozenset({
+    ".git", ".hg", ".svn", "__pycache__", ".mypy_cache", ".pytest_cache",
+    ".ruff_cache", "node_modules", ".venv", "venv",
+})
+
+
 def discover_git_roots_under(root: Path) -> list[str]:
     """在指定目录下递归发现 Git 仓库根目录。"""
     if not root.exists() or not root.is_dir():
         return []
     discovered: list[str] = []
-    excluded = {
-        ".hg",
-        ".svn",
-        "__pycache__",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".ruff_cache",
-        "node_modules",
-        ".venv",
-        "venv",
-    }
     for current_root, dir_names, _file_names in os.walk(root):
         current_path = Path(current_root)
         if ".git" in dir_names:
             discovered.append(str(current_path))
-            dir_names.remove(".git")
-        dir_names[:] = [name for name in dir_names if name not in excluded]
+        dir_names[:] = [name for name in dir_names if name not in GIT_SCAN_PRUNE_DIRS]
     return sorted(discovered)
 
 
-def build_prompt_variable_values(context: PromptVariableContext) -> dict[str, str]:
-    """从上下文中提取全部 20 个内置变量的当前取值字典。"""
+def build_prompt_variable_values(
+    context: PromptVariableContext, *, discover_repositories: bool = True,
+) -> dict[str, str]:
+    """从上下文中求值；已从异步目录快照取得 Git 列表时不要回扫。"""
     resolved_cwd = Path(context.current_working_directory).expanduser().resolve(strict=False)
     git_roots_text = context.git_repo_roots
-    if not git_roots_text and resolved_cwd.exists():
+    if discover_repositories and not git_roots_text:
         roots = discover_git_roots_under(resolved_cwd)
         if roots:
             git_roots_text = "\n".join(f"- `{r}`" for r in roots)

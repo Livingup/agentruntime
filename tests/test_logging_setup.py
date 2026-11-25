@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import asyncio
+import gc
 import logging
 import os
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import threading
 import time
+import weakref
 
+from agent_runtime.file_io import FileIoFactory
 from agent_runtime.logging_setup import (
     _AsyncBufferedStreamHandler,
+    _FileIoAppendErrorHandler,
+    _StopSentinel,
     install_unhandled_exception_hooks,
     resolve_error_log_path,
     setup_runtime_logging,
@@ -105,6 +112,83 @@ def test_setup_runtime_logging_avoids_duplicate_handlers(tmp_path: Path) -> None
         handler2.close()
 
 
+def test_reconfiguring_logging_drains_errors_and_releases_retired_handlers(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "errors.log"
+    retired = []
+    original_threads = set(threading.enumerate())
+
+    def no_full_service(*args, **kwargs):
+        raise AssertionError("standalone logging must not acquire an asynchronous file I/O service")
+
+    monkeypatch.setattr(FileIoFactory, "create", staticmethod(no_full_service))
+
+    async def replace_and_close() -> None:
+        root = logging.getLogger()
+        try:
+            # No flush: basicConfig(force=True) closes the previous pair on each replacement.
+            for index in range(3):
+                root, error = setup_runtime_logging(error_log_path=path)
+                retired.extend(weakref.ref(h) for h in root.handlers if h is error or isinstance(h, _AsyncBufferedStreamHandler))
+                root.error("close-marker-%d", index)
+        finally:
+            for handler in list(root.handlers):
+                root.removeHandler(handler)
+                handler.close()
+                handler.close()
+
+    asyncio.run(replace_and_close())
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert [line.split("close-marker-")[-1] for line in lines] == ["0", "1", "2"]
+    gc.collect()
+    assert len(retired) == 6 and all(ref() is None for ref in retired)
+    assert not [t for t in set(threading.enumerate()) - original_threads
+                if t.name.startswith(("fio-append-runtime-error-log-", "runtime-stderr-log-writer"))]
+
+
+def test_closing_error_handler_on_running_loop_leaves_borrowed_host_usable(tmp_path: Path) -> None:
+    async def check() -> None:
+        files = FileIoFactory.create()
+        try:
+            other = files.open_append_channel_sync(tmp_path / 'other.log')
+            error = _FileIoAppendErrorHandler(tmp_path / 'errors.log', file_io_service=files)
+            logger = logging.Logger('borrowed')
+            logger.addHandler(error)
+            logger.error('before closing the sink')
+            error.close()
+            error.close()
+            assert error.handle(_make_record('after close')) is False
+            assert (tmp_path / 'errors.log').read_text(encoding='utf-8').splitlines() == ['before closing the sink']
+            assert not files.is_closed and files.list_append_channels() == (other.channel_id,)
+            assert other.try_append(b'sibling still works\n').accepted
+            await other.flush()
+            assert (tmp_path / 'other.log').read_bytes() == b'sibling still works\n'
+            await files.atomic_write(tmp_path / 'after.txt', b'host still works')
+            assert (tmp_path / 'after.txt').read_bytes() == b'host still works'
+        finally:
+            await files.aclose()
+
+    asyncio.run(check())
+
+
+def test_standalone_error_sink_accepts_last_records_before_interpreter_exit(tmp_path: Path) -> None:
+    path = tmp_path / "exit-errors.log"
+    root = Path(__file__).resolve().parents[1]
+    script = (
+        "import logging, sys\n"
+        "from agent_runtime.logging_setup import setup_runtime_logging\n"
+        "setup_runtime_logging(error_log_path=sys.argv[1])\n"
+        "for i in range(20): logging.error('exit-marker-%s', i)\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(root / "src") + os.pathsep + os.environ.get("PYTHONPATH", "")}
+    proc = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", script, str(path)],
+        env=env, cwd=tmp_path, capture_output=True, timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert [line.split("exit-marker-")[-1] for line in lines] == [str(i) for i in range(20)]
+
+
 class _FakeStream:
     """记录全部写入与刷新调用的假底层流。"""
 
@@ -133,6 +217,49 @@ def _make_record(message: str) -> logging.LogRecord:
         args=(),
         exc_info=None,
     )
+
+
+def test_close_retires_stderr_writer_even_if_full_queue_rejects_stop(monkeypatch) -> None:
+    in_write = threading.Event()
+    release = threading.Event()
+    stop_rejected = threading.Event()
+
+    class HeldStream(_FakeStream):
+        def write_batch(self, messages: list[str]) -> None:
+            in_write.set()
+            assert release.wait(8), "test did not release the stream"
+            super().write_batch(messages)
+
+    stream = HeldStream()
+    handler = _AsyncBufferedStreamHandler(stream, queue_max_size=256)
+    try:
+        handler.handle(_make_record("first"))
+        assert in_write.wait(3)
+        for i in range(256):
+            handler.handle(_make_record(str(i)))
+        # Resume the actual writer only *after* the shutdown control item was refused.
+        put = handler._queue.put_nowait
+
+        def put_or_resume(item):
+            try:
+                return put(item)
+            except queue.Full:
+                if isinstance(item, _StopSentinel):
+                    stop_rejected.set()
+                    release.set()
+                raise
+
+        monkeypatch.setattr(handler._queue, "put_nowait", put_or_resume)
+        handler.close()
+        assert stop_rejected.is_set()
+        assert not handler._writer_thread.is_alive()
+        assert stream.written == ["first\n", *(f"{i}\n" for i in range(256))]
+    finally:
+        release.set()
+        handler.close()
+        if handler._writer_thread.is_alive():
+            handler._queue.put(_StopSentinel(), timeout=3)
+            handler._writer_thread.join(timeout=3)
 
 
 def test_async_handler_registers_atexit_close(monkeypatch) -> None:

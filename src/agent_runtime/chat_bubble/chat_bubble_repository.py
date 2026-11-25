@@ -7,6 +7,22 @@ from typing import Protocol
 from agent_runtime.chat_bubble.chat_bubble_message import ChatBubbleMessage
 
 
+class ChatBubbleTx(Protocol):
+    """Atomic unit-of-work transaction handle exposed to ChatBubbleService."""
+
+    def save_message(self, message: ChatBubbleMessage) -> ChatBubbleMessage:
+        """保存一条消息气泡，已存在时覆盖当前展示状态。"""
+
+    def get_message(self, bubble_id: str) -> ChatBubbleMessage | None:
+        """按气泡 ID 查询消息气泡。"""
+
+    def delete_message(self, bubble_id: str) -> bool:
+        """删除一条消息气泡，返回是否实际删除。"""
+
+    def next_sort_order(self, scene_id: str) -> int:
+        """为指定 Scene 分配下一条消息气泡排序号。"""
+
+
 class ChatBubbleRepository(Protocol):
     """前端消息气泡仓储接口。
 

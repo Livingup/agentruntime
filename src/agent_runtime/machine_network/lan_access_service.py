@@ -42,14 +42,28 @@ class LanAccessService:
         self._repository = repository
 
     def get_settings(self) -> LanAccessSettings:
-        return self._build_settings(self._repository.read_entry())
+        return self._build_settings(
+            self._repository.read_entry(),
+            updated_at=read_updated_at(self._repository.config_path()),
+        )
+
+    async def aget_settings(self) -> LanAccessSettings:
+        entry = await self._repository.aread_entry()
+        updated_at = await self._repository.aread_updated_at()
+        return self._build_settings(entry, updated_at=updated_at)
 
     def set_enabled(self, enabled: bool) -> LanAccessSettings:
         target_host = LAN_ACCESS_ENABLED_HOST if enabled else LAN_ACCESS_DISABLED_HOST
         entry = self._repository.write_host(target_host)
-        return self._build_settings(entry)
+        return self._build_settings(entry, updated_at=read_updated_at(self._repository.config_path()))
 
-    def _build_settings(self, entry: RuntimeYamlHostEntry) -> LanAccessSettings:
+    async def aset_enabled(self, enabled: bool) -> LanAccessSettings:
+        target_host = LAN_ACCESS_ENABLED_HOST if enabled else LAN_ACCESS_DISABLED_HOST
+        entry = await self._repository.awrite_host(target_host)
+        updated_at = await self._repository.aread_updated_at()
+        return self._build_settings(entry, updated_at=updated_at)
+
+    def _build_settings(self, entry: RuntimeYamlHostEntry, *, updated_at: str | None) -> LanAccessSettings:
         config_path = self._repository.config_path()
         configured_host = resolve_service_host_token(entry.host_token) or self._active_bind_host
         service_port = resolve_service_port_token(entry.port_token) or self._fallback_service_port
@@ -63,7 +77,7 @@ class LanAccessService:
             service_port=service_port,
             config_path=str(config_path),
             restart_required=restart_required,
-            updated_at=read_updated_at(config_path),
+            updated_at=updated_at,
         )
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import shutil
@@ -14,6 +15,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from agent_runtime.config import ConfigRegistry
+from agent_runtime.file_io import CallContext, FileIoClosedError, FileIoError, FileIoService
+from agent_runtime.llm_http_trace.service import clean_trace_storage, trace_storage_overview
 from agent_runtime.infrastructure.sqlite_compaction import (
     pending_sqlite_compaction_summaries,
     run_pending_sqlite_compactions,
@@ -27,6 +30,7 @@ from agent_runtime.infrastructure.sqlite_maintenance import (
 
 
 logger = logging.getLogger(__name__)
+_LOGS_CTX = CallContext(caller_id="logs_management")
 
 
 LIFECYCLE_ENDED_TASKS = "ended_tasks"
@@ -186,13 +190,206 @@ class LogsManagementService:
         self,
         paths_accessor: Callable[[], LogsStorePaths] | None = None,
         maintenance_gateway: SqliteStoreMaintenanceGateway | None = None,
+        *,
+        file_io_service: FileIoService | None = None,
     ) -> None:
-        self._paths_accessor = paths_accessor or _paths_from_config
+        self._paths_accessor = paths_accessor or log_store_paths_from_config
         self._maintenance_gateway = maintenance_gateway or SafeSqliteStoreMaintenanceGateway()
+        self._file_io = file_io_service
         self._jobs_lock = threading.RLock()
         self._cleanup_lock = threading.Lock()
         self._cleanup_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="logs-cleanup-maintenance")
         self._jobs: dict[str, CleanupJobState] = {}
+
+    def _should_use_file_io(self) -> bool:
+        if self._file_io is None:
+            return False
+        if self._file_io.is_closed:
+            raise FileIoClosedError("FileIoService is closed.")
+        return bool(self._file_io.has_running_loop)
+
+    def _path_exists(self, path: Path) -> bool:
+        if not self._should_use_file_io():
+            return path.exists()
+        file_io = self._file_io
+        assert file_io is not None
+
+        async def _exists() -> bool:
+            try:
+                await file_io.stat(path, ctx=_LOGS_CTX)
+            except FileIoClosedError:
+                raise
+            except (FileNotFoundError, NotADirectoryError, OSError, FileIoError):
+                return False
+            return True
+
+        return file_io.run_on_loop_sync(_exists)
+
+    def _sqlite_store_size(self, db_path: Path) -> int:
+        if not self._should_use_file_io():
+            return _sqlite_store_size(db_path)
+        file_io = self._file_io
+        assert file_io is not None
+
+        async def _size() -> int:
+            targets = (db_path, Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm"))
+
+            async def _one(target: Path) -> int:
+                try:
+                    st = await file_io.stat(target, ctx=_LOGS_CTX)
+                except FileIoClosedError:
+                    raise
+                except (FileNotFoundError, NotADirectoryError, OSError, FileIoError):
+                    return 0
+                return int(st.size) if st.is_file else 0
+
+            return sum(await asyncio.gather(*(_one(target) for target in targets)))
+
+        return file_io.run_on_loop_sync(_size)
+
+    def _directory_metrics(self, path: Path) -> tuple[int, int]:
+        """返回目录下的 (总字节数, 普通文件数)。"""
+        if not self._should_use_file_io():
+            return _directory_size(path), _count_files(path)
+        file_io = self._file_io
+        assert file_io is not None
+
+        async def _metrics() -> tuple[int, int]:
+            try:
+                st = await file_io.stat(path, ctx=_LOGS_CTX)
+            except FileIoClosedError:
+                raise
+            except (FileNotFoundError, NotADirectoryError, OSError, FileIoError):
+                return 0, 0
+            if not st.is_dir:
+                return 0, 0
+            total_size = 0
+            total_files = 0
+            async for batch in file_io.iter_dir(
+                path,
+                predicate=lambda entry: entry.is_file,
+                ctx=_LOGS_CTX,
+            ):
+                for entry in batch:
+                    total_files += 1
+                    total_size += int(entry.size or 0)
+            return total_size, total_files
+
+        return file_io.run_on_loop_sync(_metrics)
+
+    def _file_mtime(self, path: Path) -> float:
+        if not self._should_use_file_io():
+            return _file_mtime(path)
+        file_io = self._file_io
+        assert file_io is not None
+
+        async def _mtime() -> float:
+            try:
+                st = await file_io.stat(path, ctx=_LOGS_CTX)
+            except FileIoClosedError:
+                raise
+            except (FileNotFoundError, NotADirectoryError, OSError, FileIoError):
+                return float("inf")
+            return st.mtime_ns / 1_000_000_000.0
+
+        return file_io.run_on_loop_sync(_mtime)
+
+    def _list_agent_trace_task_dirs(self, traces_dir: Path) -> list[Path]:
+        if not self._should_use_file_io():
+            return _agent_trace_task_dirs(traces_dir)
+        file_io = self._file_io
+        assert file_io is not None
+
+        async def _list_dirs() -> list[Path]:
+            try:
+                st = await file_io.stat(traces_dir, ctx=_LOGS_CTX)
+            except FileIoClosedError:
+                raise
+            except (FileNotFoundError, NotADirectoryError, OSError, FileIoError):
+                return []
+            if not st.is_dir:
+                return []
+            root = Path(st.path)
+            result: list[Path] = []
+            async for batch in file_io.iter_dir(root, max_depth=0, ctx=_LOGS_CTX):
+                for entry in batch:
+                    if entry.name == EXECUTION_LOOP_LOG_SUBDIR or entry.is_symlink or not entry.is_dir:
+                        continue
+                    candidate = Path(entry.path)
+                    try:
+                        candidate.resolve().relative_to(root)
+                    except (OSError, ValueError):
+                        continue
+                    result.append(candidate)
+            result.sort()
+            return result
+
+        return file_io.run_on_loop_sync(_list_dirs)
+
+    def _list_loop_log_files(self, loop_dir: Path) -> list[Path]:
+        if not self._should_use_file_io():
+            return _loop_log_files(loop_dir)
+        file_io = self._file_io
+        assert file_io is not None
+
+        async def _list_files() -> list[Path]:
+            try:
+                st = await file_io.stat(loop_dir, ctx=_LOGS_CTX)
+            except FileIoClosedError:
+                raise
+            except (FileNotFoundError, NotADirectoryError, OSError, FileIoError):
+                return []
+            if not st.is_dir:
+                return []
+            root = Path(st.path)
+            result: list[Path] = []
+            async for batch in file_io.iter_dir(
+                root,
+                max_depth=0,
+                predicate=lambda entry: entry.is_file and not entry.is_symlink and entry.name.endswith(".log"),
+                ctx=_LOGS_CTX,
+            ):
+                for entry in batch:
+                    candidate = Path(entry.path)
+                    try:
+                        candidate.resolve().relative_to(root)
+                    except (OSError, ValueError):
+                        continue
+                    result.append(candidate)
+            result.sort()
+            return result
+
+        return file_io.run_on_loop_sync(_list_files)
+
+    def _delete_archive_file(self, archive_dir: Path, raw_path: Any) -> bool:
+        if not raw_path:
+            return False
+        if not self._should_use_file_io():
+            return _unlink_archive_file(archive_dir, raw_path)
+        try:
+            path = Path(str(raw_path)).expanduser()
+            archive_root = archive_dir.expanduser().resolve()
+            resolved = path.resolve()
+            resolved.relative_to(archive_root)
+        except (OSError, ValueError):
+            return False
+
+        file_io = self._file_io
+        assert file_io is not None
+
+        async def _delete_one() -> bool:
+            try:
+                st = await file_io.stat(resolved, ctx=_LOGS_CTX)
+                if not st.is_file:
+                    return False
+                result = await file_io.atomic_delete(resolved, ctx=_LOGS_CTX)
+                return bool(result.deleted)
+            except FileIoClosedError:
+                raise
+            except (FileNotFoundError, OSError, FileIoError):
+                return False
+
+        return file_io.run_on_loop_sync(_delete_one)
 
     def create_cleanup_job(
         self,
@@ -368,12 +565,11 @@ class LogsManagementService:
                 db_path=paths.chat_bubbles_db,
                 table_name="chat_bubble_messages",
             ),
-            self._sqlite_store_overview(
-                store_id=CATEGORY_LLM_HTTP_TRACE,
-                title=CATEGORY_LABELS[CATEGORY_LLM_HTTP_TRACE],
-                db_path=paths.llm_http_trace_db,
-                table_name="llm_http_traces",
-            ),
+            {
+                "store_id": CATEGORY_LLM_HTTP_TRACE,
+                "title": CATEGORY_LABELS[CATEGORY_LLM_HTTP_TRACE],
+                **trace_storage_overview(paths.llm_http_trace_db.parent),
+            },
             self._context_compression_overview(paths.context_compression_dir, paths.context_compression_db),
             self._sqlite_store_overview(
                 store_id=CATEGORY_FOCUS_CONTEXT,
@@ -468,6 +664,10 @@ class LogsManagementService:
                 selected_categories,
                 progress_callback=progress_callback,
             )
+        if CATEGORY_LLM_HTTP_TRACE in selected_categories:
+            space_release["warnings"].append(
+                "HTTP Trace 仅整片回收；不对活动分片、历史分片或旧单库执行 VACUUM。"
+            )
         physical_release_deferred = bool(
             space_release is not None
             and (
@@ -516,11 +716,12 @@ class LogsManagementService:
             db_path = _category_db_path(paths, category)
             if db_path is None:
                 continue
+            db_exists = self._path_exists(db_path)
             measurement = measure_sqlite_store(db_path)
             stores.append({
                 "store_id": category,
-                "eligible": db_path.exists(),
-                "status": "preview_only" if db_path.exists() else "not_available",
+                "eligible": db_exists,
+                "status": "preview_only" if db_exists else "not_available",
                 "vacuum_started": False,
                 "compaction_pending": False,
                 "compact_copy_started": False,
@@ -545,10 +746,10 @@ class LogsManagementService:
                 "after_wal_size_bytes": None,
                 "before_shm_size_bytes": measurement.shm_size_bytes,
                 "after_shm_size_bytes": None,
-                "error_code": None if db_path.exists() else "database_not_available",
+                "error_code": None if db_exists else "database_not_available",
                 "message": (
                     "执行阶段将尝试安全 checkpoint + VACUUM；实际释放量以完成后测量为准。"
-                    if db_path.exists()
+                    if db_exists
                     else "数据库文件当前不存在。"
                 ),
             })
@@ -639,8 +840,9 @@ class LogsManagementService:
             matched = self._count_chat_bubbles(paths.chat_bubbles_db, scope)
             deleted = self._delete_chat_bubbles(paths.chat_bubbles_db, scope) if execute else 0
         elif category == CATEGORY_LLM_HTTP_TRACE:
-            matched = self._count_task_table(paths.llm_http_trace_db, "llm_http_traces", "task_id", scope)
-            deleted = self._delete_task_table(paths.llm_http_trace_db, "llm_http_traces", "task_id", scope) if execute else 0
+            # Archived scenes can contain live tasks: scope membership alone is insufficient.
+            ended_in_scope = scope.task_ids.intersection(_ended_task_ids(paths.agent_runtime_db))
+            matched, deleted = clean_trace_storage(paths.llm_http_trace_db.parent, ended_in_scope, execute=execute)
         elif category == CATEGORY_CONTEXT_COMPRESSION_ARCHIVE:
             matched = self._count_task_table(
                 paths.context_compression_db,
@@ -664,7 +866,7 @@ class LogsManagementService:
             deleted = self._delete_terminal_history(paths.terminal_db, scope) if execute else 0
         elif category == CATEGORY_AGENT_TRACE_MARKDOWN:
             matched_dirs = self._match_agent_trace_dirs(paths.agent_traces_dir, scope)
-            matched = sum(_count_files(item) for item in matched_dirs)
+            matched = sum(self._directory_metrics(item)[1] for item in matched_dirs)
             deleted = self._delete_agent_trace_dirs(matched_dirs) if execute else 0
         elif category == CATEGORY_AGENT_EXECUTION_LOOP_LOG:
             matched_files = self._match_execution_loop_logs(
@@ -693,36 +895,43 @@ class LogsManagementService:
         table_name: str,
     ) -> dict[str, Any]:
         record_count = _count_rows(db_path, table_name)
-        size_bytes = _sqlite_store_size(db_path)
+        size_bytes = self._sqlite_store_size(db_path)
         return {
             "store_id": store_id,
             "title": title,
             "size_bytes": size_bytes,
             "record_count": record_count,
             "path": str(db_path),
-            "available": db_path.exists(),
+            "available": self._path_exists(db_path),
         }
 
     def _agent_trace_markdown_overview(self, traces_dir: Path) -> dict[str, Any]:
-        task_dirs = _agent_trace_task_dirs(traces_dir)
+        task_dirs = self._list_agent_trace_task_dirs(traces_dir)
+        total_size = 0
+        total_records = 0
+        for item in task_dirs:
+            dir_size, dir_files = self._directory_metrics(item)
+            total_size += dir_size
+            total_records += dir_files
         return {
             "store_id": CATEGORY_AGENT_TRACE_MARKDOWN,
             "title": CATEGORY_LABELS[CATEGORY_AGENT_TRACE_MARKDOWN],
-            "size_bytes": sum(_directory_size(item) for item in task_dirs),
-            "record_count": sum(_count_files(item) for item in task_dirs),
+            "size_bytes": total_size,
+            "record_count": total_records,
             "path": str(traces_dir),
-            "available": traces_dir.exists(),
+            "available": self._path_exists(traces_dir),
         }
 
     def _agent_execution_loop_overview(self, traces_dir: Path) -> dict[str, Any]:
         loop_dir = traces_dir / EXECUTION_LOOP_LOG_SUBDIR
+        size_bytes, record_count = self._directory_metrics(loop_dir)
         return {
             "store_id": CATEGORY_AGENT_EXECUTION_LOOP_LOG,
             "title": CATEGORY_LABELS[CATEGORY_AGENT_EXECUTION_LOOP_LOG],
-            "size_bytes": _directory_size(loop_dir),
-            "record_count": _count_files(loop_dir),
+            "size_bytes": size_bytes,
+            "record_count": record_count,
             "path": str(loop_dir),
-            "available": loop_dir.exists(),
+            "available": self._path_exists(loop_dir),
         }
 
     def _context_compression_overview(self, archive_dir: Path, db_path: Path) -> dict[str, Any]:
@@ -730,14 +939,14 @@ class LogsManagementService:
             "store_id": CATEGORY_CONTEXT_COMPRESSION_ARCHIVE,
             "title": CATEGORY_LABELS[CATEGORY_CONTEXT_COMPRESSION_ARCHIVE],
             "size_bytes": (
-                _sqlite_store_size(db_path)
-                + _directory_size(archive_dir / "histories")
-                + _directory_size(archive_dir / "snapshots")
-                + _directory_size(archive_dir / "summaries")
+                self._sqlite_store_size(db_path)
+                + self._directory_metrics(archive_dir / "histories")[0]
+                + self._directory_metrics(archive_dir / "snapshots")[0]
+                + self._directory_metrics(archive_dir / "summaries")[0]
             ),
             "record_count": _count_rows(db_path, "context_compression_jobs"),
             "path": str(archive_dir),
-            "available": archive_dir.exists() or db_path.exists(),
+            "available": self._path_exists(archive_dir) or self._path_exists(db_path),
         }
 
     def _count_chat_bubbles(self, db_path: Path, scope: CleanupScope) -> int:
@@ -956,20 +1165,69 @@ class LogsManagementService:
             if deleted_count > 0:
                 for row in rows:
                     for value in row[1:]:
-                        archive_files_deleted_count += int(_unlink_archive_file(archive_dir, value))
+                        archive_files_deleted_count += int(self._delete_archive_file(archive_dir, value))
             return deleted_count, archive_files_deleted_count
 
     def _match_agent_trace_dirs(self, traces_dir: Path, scope: CleanupScope) -> list[Path]:
         if not scope.task_ids:
             return []
-        return [item for item in _agent_trace_task_dirs(traces_dir) if item.name in scope.task_ids]
+        return [item for item in self._list_agent_trace_task_dirs(traces_dir) if item.name in scope.task_ids]
 
     def _delete_agent_trace_dirs(self, matched: Iterable[Path]) -> int:
-        deleted_files = 0
-        for directory in matched:
-            before = _count_files(directory)
-            shutil.rmtree(directory, ignore_errors=True)
-            deleted_files += before - _count_files(directory)
+        if not self._should_use_file_io():
+            deleted_files = 0
+            for directory in matched:
+                before = _count_files(directory)
+                shutil.rmtree(directory, ignore_errors=True)
+                deleted_files += before - _count_files(directory)
+            return deleted_files
+
+        file_io = self._file_io
+        assert file_io is not None
+        matched_dirs = list(matched)
+
+        async def _delete_all() -> tuple[int, list[Path]]:
+            deleted = 0
+            dirs_to_remove: list[Path] = []
+            for directory in matched_dirs:
+                try:
+                    st = await file_io.stat(directory, ctx=_LOGS_CTX)
+                except FileIoClosedError:
+                    raise
+                except (FileNotFoundError, NotADirectoryError, OSError, FileIoError):
+                    continue
+                if not st.is_dir or st.is_symlink:
+                    continue
+                files_to_delete: list[Path] = []
+                subdirs: list[Path] = []
+                async for batch in file_io.iter_dir(directory, ctx=_LOGS_CTX):
+                    for entry in batch:
+                        if entry.is_symlink:
+                            continue
+                        if entry.is_file:
+                            files_to_delete.append(Path(entry.path))
+                        elif entry.is_dir:
+                            subdirs.append(Path(entry.path))
+                for file_path in files_to_delete:
+                    try:
+                        result = await file_io.atomic_delete(file_path, ctx=_LOGS_CTX)
+                        if result.deleted:
+                            deleted += 1
+                    except FileIoClosedError:
+                        raise
+                    except (OSError, FileIoError):
+                        continue
+                subdirs.sort(key=lambda item: len(item.parts), reverse=True)
+                dirs_to_remove.extend(subdirs)
+                dirs_to_remove.append(directory)
+            return deleted, dirs_to_remove
+
+        deleted_files, dirs_to_remove = file_io.run_on_loop_sync(_delete_all)
+        for dir_path in dirs_to_remove:
+            try:
+                dir_path.rmdir()
+            except OSError:
+                continue
         return deleted_files
 
     def _match_execution_loop_logs(
@@ -978,7 +1236,7 @@ class LogsManagementService:
         agent_runtime_db: Path,
         scope: CleanupScope,
     ) -> list[Path]:
-        files = _loop_log_files(traces_dir / EXECUTION_LOOP_LOG_SUBDIR)
+        files = self._list_loop_log_files(traces_dir / EXECUTION_LOOP_LOG_SUBDIR)
         if not files:
             return []
         in_scope_instance_ids = _instance_ids_for_tasks(agent_runtime_db, scope.task_ids)
@@ -993,29 +1251,48 @@ class LogsManagementService:
             # known_instance_ids 为 None 表示 agent_instances 不可读：此时禁止孤儿清扫，宁可漏删不可误删。
             if known_instance_ids is None or instance_id in known_instance_ids:
                 continue
-            if now - _file_mtime(item) >= ORPHAN_LOOP_LOG_GRACE_SECONDS:
+            if now - self._file_mtime(item) >= ORPHAN_LOOP_LOG_GRACE_SECONDS:
                 matched.append(item)
         return matched
 
     def _delete_execution_loop_logs(self, matched: Iterable[Path]) -> int:
-        deleted = 0
-        for item in matched:
-            try:
-                item.unlink()
-            except OSError:
-                continue
-            deleted += 1
-        return deleted
+        if not self._should_use_file_io():
+            deleted = 0
+            for item in matched:
+                try:
+                    item.unlink()
+                except OSError:
+                    continue
+                deleted += 1
+            return deleted
+
+        file_io = self._file_io
+        assert file_io is not None
+        targets = list(matched)
+
+        async def _delete_all() -> int:
+            deleted = 0
+            for item in targets:
+                try:
+                    result = await file_io.atomic_delete(item, ctx=_LOGS_CTX)
+                    if result.deleted:
+                        deleted += 1
+                except FileIoClosedError:
+                    raise
+                except (OSError, FileIoError):
+                    continue
+            return deleted
+
+        return file_io.run_on_loop_sync(_delete_all)
 
 
 def _category_db_path(paths: LogsStorePaths, category: str) -> Path | None:
     """纯文件类别返回 None：它们没有 SQLite 库，不参与 checkpoint / VACUUM 空间释放。"""
-    if category in FILE_ONLY_CATEGORIES:
+    if category in FILE_ONLY_CATEGORIES or category == CATEGORY_LLM_HTTP_TRACE:
         return None
     mapping = {
         CATEGORY_COMMUNICATION_MESSAGES: paths.communication_db,
         CATEGORY_CHAT_BUBBLES: paths.chat_bubbles_db,
-        CATEGORY_LLM_HTTP_TRACE: paths.llm_http_trace_db,
         CATEGORY_CONTEXT_COMPRESSION_ARCHIVE: paths.context_compression_db,
         CATEGORY_FOCUS_CONTEXT: paths.focus_context_db,
         CATEGORY_TERMINAL_HISTORY: paths.terminal_db,
@@ -1095,13 +1372,14 @@ def _aggregate_space_release_results(stores: list[dict[str, Any]]) -> dict[str, 
     }
 
 
-def _paths_from_config() -> LogsStorePaths:
+def log_store_paths_from_config(*, terminal_db: Path | None = None) -> LogsStorePaths:
     config = ConfigRegistry.instance()
     agent_runtime_dir = Path(config.agent_runtime.data_dir).expanduser()
     communication_dir = Path(config.communication.data_dir).expanduser()
     llm_http_trace_dir = Path(config.llm_http_trace.data_dir).expanduser()
     context_compression_dir = Path(config.legacy_context_archive_dir).expanduser()
-    terminal_dir = Path(config.terminal.data_dir).expanduser()
+    if terminal_db is None:
+        terminal_db = (Path(config.terminal.data_dir).expanduser() / "terminal.db").resolve()
     conversation_dir = Path(config.conversation_repository.data_dir).expanduser()
     return LogsStorePaths(
         agent_runtime_db=agent_runtime_dir / "agent_runtime.db",
@@ -1112,19 +1390,18 @@ def _paths_from_config() -> LogsStorePaths:
         context_compression_dir=context_compression_dir,
         context_compression_db=context_compression_dir / "context_compression.db",
         focus_context_db=conversation_dir / "focus_context.db",
-        terminal_db=terminal_dir / "terminal.db",
+        terminal_db=terminal_db,
         agent_traces_dir=Path(config.agent_runtime.trace_dir).expanduser(),
     )
 
 
 
 def controlled_log_database_paths(paths: LogsStorePaths | None = None) -> tuple[Path, ...]:
-    """Return only the six databases permitted for log maintenance."""
-    paths = paths or _paths_from_config()
+    """Single-file stores permitted for maintenance; HTTP traces use whole-shard retirement."""
+    paths = paths or log_store_paths_from_config()
     return (
         paths.communication_db,
         paths.chat_bubbles_db,
-        paths.llm_http_trace_db,
         paths.context_compression_db,
         paths.focus_context_db,
         paths.terminal_db,
@@ -1139,7 +1416,7 @@ def run_pending_log_compactions_at_startup(
  ) -> list[dict[str, Any]]:
     """Run pending compact-copy swaps before Runtime repositories are constructed."""
     if controlled_paths is None:
-        paths = paths or _paths_from_config()
+        paths = paths or log_store_paths_from_config()
         controlled_paths = controlled_log_database_paths(paths)
     results = run_pending_sqlite_compactions(controlled_paths)
     for result in results:

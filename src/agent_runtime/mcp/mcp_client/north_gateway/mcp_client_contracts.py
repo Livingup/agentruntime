@@ -180,7 +180,11 @@ class McpClientGateway(Protocol):
     # ── 配置管理 ──
 
     def list_services(self) -> list[McpServiceSummary]:
-        """列出所有已配置的 MCP 服务。"""
+        """列出所有已配置的 MCP 服务（同步调用方）。"""
+        ...
+
+    async def alist_services(self) -> list[McpServiceSummary]:
+        """在工作线程读取配置，在调用循环投影连接状态。"""
         ...
 
     def get_service(self, service_id: str) -> McpServiceInfo:

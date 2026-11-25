@@ -1,16 +1,12 @@
 from __future__ import annotations
 
+import inspect
 import uuid
 from dataclasses import asdict
 from typing import Literal
 
 from pydantic import Field
 
-from agent_runtime.file_tools.workspace_path_locks import (
-    wait_for_workspace_write_visibility,
-    workspace_write_visibility_snapshot,
-)
-from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.terminal.north_gateway.terminal_contracts import (
     CreateTerminalRequest,
     ExecuteTerminalCommandRequest,
@@ -47,8 +43,8 @@ class TerminalExecuteCommandToolRequest(ProblemScopedToolRequest):
 
 class TerminalReadOutputToolRequest(ReadProblemScopedToolRequest):
     terminal_id: str = Field(min_length=1, description="要观察的终端 ID，必须来自 terminal_create 或 terminal_list。")
-    command_id: str = Field(min_length=1, description="要观察的命令 ID，必须来自 terminal_execute_command 返回的 command_id；用于关联读取该命令产生的终端输出，不表示后端会判断 shell 命令是否完成。")
-    mode: Literal["tail", "page", "since", "search"] = Field(default="tail", description="读取方式；可选值仅限 tail、page、since、search。tail 读取终端最新可见输出，page 分页读取输出，since 配合 after_chunk_index 时还会在游标后的新输出持久化后提前返回。该参数不是命令执行超时。")
+    command_id: str = Field(min_length=1, description="要观察的命令 ID，必须来自 terminal_execute_command 返回的 command_id。四种读取模式都只使用该终端中归属于此命令的输出块。")
+    mode: Literal["tail", "page", "since", "search"] = Field(default="tail", description="tail 返回该命令输出投影的末尾行，page 分页读取输出块，since 按 after_chunk_index 增量读取，search 在该命令输出块中检索。读取不是命令执行超时。")
     tail_lines: int = Field(default=80, ge=1, le=1000, description="tail 模式最多返回最新多少行；取值范围为 1 到 1000。")
     offset: int = Field(default=0, ge=0, description="page 模式从第几个输出块开始读取；取值范围为 0 到 1000；该值不是文本行号。")
     limit_lines: int = Field(default=200, ge=1, le=2000, description="最多返回多少个输出块；取值范围为 1 到 2000；该值不是最终返回文本的行数。")
@@ -125,15 +121,6 @@ async def terminal_create(request: TerminalCreateToolRequest, ctx: ToolRuntimeCo
     category="business",
 )
 async def terminal_execute_command(request: TerminalExecuteCommandToolRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
-    visibility_epoch = workspace_write_visibility_snapshot()
-    if visibility_epoch is not None:
-        await monitored_to_thread(
-            wait_for_workspace_write_visibility,
-            visibility_epoch,
-            operation="workspace.write_visibility.wait",
-            caller="terminal_tool.execute_command",
-            pool=BlockingPool.FILE_RESOURCE,
-        )
     gateway = TerminalFactory.create()
     try:
         result = await gateway.execute_command(
@@ -260,15 +247,18 @@ async def terminal_write_input(request: TerminalWriteInputToolRequest, ctx: Tool
 )
 async def terminal_list(request: TerminalListToolRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
     gateway = TerminalFactory.create()
-    terminals = gateway.list_terminals(
-        ListTerminalsRequest(
-            task_id=ctx.task_id,
-            agent_instance_id=ctx.agent_instance_id,
-            communication_stream_id=ctx.communication_stream_id,
-            request_id=ctx.request_id,
-            trace_id=ctx.trace_id,
-        )
+    list_req = ListTerminalsRequest(
+        task_id=ctx.task_id,
+        agent_instance_id=ctx.agent_instance_id,
+        communication_stream_id=ctx.communication_stream_id,
+        request_id=ctx.request_id,
+        trace_id=ctx.trace_id,
     )
+    alist_terminals = getattr(gateway, "alist_terminals", None)
+    if inspect.iscoroutinefunction(alist_terminals):
+        terminals = await alist_terminals(list_req)
+    else:
+        terminals = gateway.list_terminals(list_req)
     return BaseToolResult(
         success=True,
         execution_status="success",

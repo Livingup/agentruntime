@@ -24,6 +24,9 @@ from .retention_policy import (
     is_lacp_send_message_call,
 )
 from .unit_slicer import arguments, output_text, unit_hash
+from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
+    call_runtime_gateway_async,
+)
 from agent_runtime.conversation_message.message.context_token_estimator import (
     estimate_message_tokens,
 )
@@ -1633,6 +1636,22 @@ class T2CompactorRunner:
             return agent_instance_id
         return getattr(instance, 'agent_definition_id', None) or agent_instance_id
 
+    async def _atarget_agent_name(self, agent_instance_id: str | None) -> str:
+        if not agent_instance_id or self.runtime is None:
+            return agent_instance_id or '(未知)'
+        try:
+            instance = await call_runtime_gateway_async(
+                self.runtime,
+                'aget_agent_instance',
+                'get_agent_instance',
+                agent_instance_id,
+            )
+        except Exception:
+            instance = None
+        if instance is None:
+            return agent_instance_id
+        return getattr(instance, 'agent_definition_id', None) or agent_instance_id
+
     def collaboration_snapshot(self, agent_instance_id: str | None) -> dict[str, Any]:
         """Read-only runtime facts; a live lease is not proof of an outstanding task."""
         facts: dict[str, Any] = {
@@ -1668,6 +1687,61 @@ class T2CompactorRunner:
         facts['unreleased_agents'].sort(key=lambda item: item['instance_id'])
         return facts
 
+    async def acollaboration_snapshot(self, agent_instance_id: str | None) -> dict[str, Any]:
+        """Async read-only runtime facts off synchronous SQLite."""
+        instance_override = self.__dict__.get('collaboration_snapshot')
+        if callable(instance_override):
+            return instance_override(agent_instance_id)
+        if type(self).collaboration_snapshot is not T2CompactorRunner.collaboration_snapshot:
+            return self.collaboration_snapshot(agent_instance_id)
+        facts: dict[str, Any] = {
+            'unreleased_agents': [],
+            'pending_results': 'not_tracked; infer obligations from communication history',
+            'availability': 'unknown',
+        }
+        if self.runtime is None or not agent_instance_id:
+            return facts
+        try:
+            children = await call_runtime_gateway_async(
+                self.runtime,
+                'alist_unreleased_child_agent_instances',
+                'list_unreleased_child_agent_instances',
+                agent_instance_id,
+            )
+            facts['unreleased_agents'] = [
+                {'instance_id': child.instance_id, 'definition_id': child.agent_definition_id,
+                 'runtime_status': child.status, 'relation': 'child'} for child in children
+            ]
+            facts['availability'] = 'available'
+        except Exception:
+            logger.debug('T2 child-lease snapshot unavailable', exc_info=True)
+        try:
+            parent = await call_runtime_gateway_async(
+                self.runtime,
+                'aget_parent_agent_instance',
+                'get_parent_agent_instance',
+                agent_instance_id,
+            )
+            if parent is not None:
+                facts['unreleased_agents'].append({
+                    'instance_id': parent.instance_id, 'definition_id': parent.agent_definition_id,
+                    'runtime_status': parent.status, 'relation': 'parent',
+                })
+        except Exception:
+            facts['parent_availability'] = 'unknown'
+        try:
+            instance = await call_runtime_gateway_async(
+                self.runtime,
+                'aget_agent_instance',
+                'get_agent_instance',
+                agent_instance_id,
+            )
+            facts['pending_incoming_count'] = len(instance.pending_user_messages)
+        except Exception:
+            facts['pending_incoming_count'] = None
+        facts['unreleased_agents'].sort(key=lambda item: item['instance_id'])
+        return facts
+
     def _render_system_prompt(
         self,
         editor: T2StagingEditor,
@@ -1680,6 +1754,23 @@ class T2CompactorRunner:
             select_context_compactor_prompt(developer_supported=developer_supported),
             {
                 'target_agent_name': self._target_agent_name(agent_instance_id),
+                'target_instance_id': agent_instance_id or '(未知)',
+                'pending_work_and_agents_table': json.dumps(editor.collaboration_context, ensure_ascii=False),
+                'history_index': render_t2_compactor_index(editor, developer_supported=developer_supported),
+            },
+        )
+
+    async def _arender_system_prompt(
+        self,
+        editor: T2StagingEditor,
+        *,
+        agent_instance_id: str | None,
+        developer_supported: bool,
+    ) -> str:
+        return render_prompt_template(
+            select_context_compactor_prompt(developer_supported=developer_supported),
+            {
+                'target_agent_name': await self._atarget_agent_name(agent_instance_id),
                 'target_instance_id': agent_instance_id or '(未知)',
                 'pending_work_and_agents_table': json.dumps(editor.collaboration_context, ensure_ascii=False),
                 'history_index': render_t2_compactor_index(editor, developer_supported=developer_supported),
@@ -1699,7 +1790,7 @@ class T2CompactorRunner:
         editor = T2StagingEditor(
             conversation,
             target_budget_tokens=target_budget_tokens,
-            collaboration_context=self.collaboration_snapshot(agent_instance_id),
+            collaboration_context=await self.acollaboration_snapshot(agent_instance_id),
             require_review=True,
         )
         developer_supported = supports_developer(
@@ -1707,7 +1798,7 @@ class T2CompactorRunner:
         )
         if self.repository is not None:
             # 审计链：T2 启动标记（含初始水位与预算，便于事后追溯触发条件）
-            self.repository.append_t2_edit_log(
+            await self.repository.aappend_t2_edit_log(
                 t2_id=editor.job_id,
                 conversation_id=conversation.id,
                 request_round=0,
@@ -1753,7 +1844,7 @@ class T2CompactorRunner:
                             'id': 'context_compactor',
                             'name': 'context_compactor',
                             'description': 'T2 全局上下文压缩器',
-                            'system_prompt': self._render_system_prompt(
+                            'system_prompt': await self._arender_system_prompt(
                                 editor,
                                 agent_instance_id=agent_instance_id,
                                 developer_supported=developer_supported,
@@ -1870,7 +1961,7 @@ class T2CompactorRunner:
                         )
                     if self.repository is not None:
                         # 审计链：逐轮记录 T2 编辑工具的请求与结果（含 created_messages 的来源 call_ids）
-                        self.repository.append_t2_edit_log(
+                        await self.repository.aappend_t2_edit_log(
                             t2_id=editor.job_id,
                             conversation_id=conversation.id,
                             request_round=request_round,
@@ -1890,7 +1981,7 @@ class T2CompactorRunner:
                     summary = editor.finish_compaction()
                     if self.repository is not None:
                         # 审计链：提交摘要（token 前后值、staging 版本、budget_met）
-                        self.repository.append_t2_edit_log(
+                        await self.repository.aappend_t2_edit_log(
                             t2_id=editor.job_id,
                             conversation_id=conversation.id,
                             request_round=request_round,
@@ -1903,7 +1994,7 @@ class T2CompactorRunner:
             # Safety exit, not a successful semantic review.
             summary = editor.finish_compaction(limit_reached=True)
             if self.repository is not None:
-                self.repository.append_t2_edit_log(
+                await self.repository.aappend_t2_edit_log(
                     t2_id=editor.job_id,
                     conversation_id=conversation.id,
                     request_round=T2_MAX_REQUEST_ROUNDS,

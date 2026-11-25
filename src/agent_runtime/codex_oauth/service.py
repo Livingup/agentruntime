@@ -23,6 +23,7 @@ from agent_runtime.codex_oauth.models import (
     CODEX_SESSION_HEADER_NAME,
     CODEX_SESSION_NAMESPACE,
  )
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.input_modality import INPUT_MODALITY_TEXT
 from agent_runtime.llm_api_protocol import API_FORMAT_CODEX_RESPONSES
 from agent_runtime.llm_model_registry.llm_model_metadata import LlmModelMetadata
@@ -158,7 +159,7 @@ class CodexOAuthService:
             int((time.perf_counter() - started_at) * 1000),
         )
 
-    async def ensure_builtin_provider(self) -> None:
+    def _ensure_builtin_provider_sync(self) -> None:
         gateway = self._llm_registry_gateway
         if gateway is None:
             return
@@ -210,6 +211,16 @@ class CodexOAuthService:
             "codex_sdk.provider.synced provider_id=%s model_count=%d api_key_count=0",
             CODEX_PROVIDER_ID,
             len(provider.models),
+        )
+
+    async def ensure_builtin_provider(self) -> None:
+        if self._llm_registry_gateway is None:
+            return
+        await monitored_to_thread(
+            self._ensure_builtin_provider_sync,
+            operation="codex_oauth.ensure_builtin_provider",
+            caller="CodexOAuthService.ensure_builtin_provider",
+            pool=BlockingPool.DB_CORE,
         )
 
     async def begin_browser_auth(self, proxy_url: str | None = None) -> Any:

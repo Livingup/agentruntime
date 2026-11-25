@@ -28,7 +28,7 @@ class FocusJobScheduler:
         if self.stopping:
             return
         async with self.lock:
-            for job in self.repository.get_runnable_jobs():
+            for job in await self.repository.aget_runnable_jobs():
                 if job.job_id in self.tasks:
                     continue
                 try:
@@ -45,7 +45,7 @@ class FocusJobScheduler:
                         and child.state == 'closed'
                         and positions.get(child.resolve_message_id, len(conv.messages)) < parent_end
                     ]
-                    jobs = {item.problem_id: item for item in self.repository.list_jobs(conv.id)}
+                    jobs = {item.problem_id: item for item in await self.repository.alist_jobs(conv.id)}
                     if any(
                         child.problem_id not in jobs or jobs[child.problem_id].status not in TERMINAL_JOB_STATUSES
                         for child in dependencies
@@ -62,12 +62,12 @@ class FocusJobScheduler:
                     self.tasks[job.job_id] = task
                     self.job_conversations[job.job_id] = job.conversation_id
                 except Exception as exc:
-                    self.repository.update_job(job.job_id, 'failed', str(exc))
+                    await self.repository.aupdate_job(job.job_id, 'failed', str(exc))
                     await self._publish(job, 'compaction_failed')
 
     async def _run(self, job, conversation):
         try:
-            snapshot = self.repository.load_snapshot(job.job_id) or build_snapshot(
+            snapshot = await self.repository.aload_snapshot(job.job_id) or build_snapshot(
                 conversation,
                 job.problem_id,
                 segment_id=job.segment_id or None,
@@ -77,25 +77,25 @@ class FocusJobScheduler:
                 snapshot.replaced_read_tool_use_ids or snapshot.replaced_hosted_call_ids
             )
             if has_candidate_reads:
-                model = self.runner.resolve_model(job)
+                model = await self.runner.aresolve_model(job)
                 model_ver = f'{model.provider_id}/{model.binding_id}/{model.model_id}'
             else:
                 model = None
                 model_ver = 'deterministic/write_only'
-            self.repository.save_snapshot(job.job_id, snapshot, model_ver)
+            await self.repository.asave_snapshot(job.job_id, snapshot, model_ver)
             await self._publish(job, 'compaction_started')
             patch = await self.runner.run(job, snapshot, model)
-            self.repository.save_patch(patch)
+            await self.repository.asave_patch(patch)
         except asyncio.CancelledError:
-            self.repository.update_job(job.job_id, 'aborted', 'Inner-brain job cancelled')
+            await self.repository.aupdate_job(job.job_id, 'aborted', 'Inner-brain job cancelled')
             await self._publish(job, 'compaction_failed')
             raise
         except InnerBrainAborted as exc:
-            self.repository.update_job(job.job_id, 'aborted', str(exc))
+            await self.repository.aupdate_job(job.job_id, 'aborted', str(exc))
             await self._publish(job, 'compaction_failed')
         except Exception as exc:
             logger.exception('Inner-brain job failed: %s', job.job_id)
-            self.repository.update_job(job.job_id, 'failed', str(exc))
+            await self.repository.aupdate_job(job.job_id, 'failed', str(exc))
             await self._publish(job, 'compaction_failed')
         finally:
             # No live business conversation is written in this worker.
@@ -115,7 +115,7 @@ class FocusJobScheduler:
             if not conv_tasks:
                 pending = [
                     j
-                    for j in self.repository.list_jobs(conversation_id)
+                    for j in await self.repository.alist_jobs(conversation_id)
                     if j.status in {'queued', 'running'}
                 ]
                 if not pending:
@@ -158,12 +158,12 @@ class FocusJobScheduler:
         )
 
     async def recover_on_startup(self):
-        self.repository.requeue_running_on_startup()
+        await self.repository.arequeue_running_on_startup()
         for metadata in await self.conversations.list_metadata():
             try:
                 conv = deepcopy(await self.conversations.get(metadata['id']))
                 conv.state.focus_state = reconcile_state(conv).to_dict()
-                self.service.ensure_jobs(
+                await self.service.aensure_jobs(
                     conv,
                     RuntimeCommunicationContext(
                         stream_id=f'stream-agent-task-{metadata["task_id"]}',
@@ -181,4 +181,4 @@ class FocusJobScheduler:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        self.repository.close()
+        await self.repository.aclose()

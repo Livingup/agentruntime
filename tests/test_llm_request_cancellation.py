@@ -569,6 +569,99 @@ class ProviderAdmissionControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["waiting"], 0)
         await first.release()
 
+    async def test_checker_only_waiter_can_leave_without_a_slot_change(self) -> None:
+        controller = ProviderAdmissionController(max_inflight=1)
+        owner = await controller.acquire(self.scope)
+        stop = asyncio.Event()
+        target = asyncio.create_task(controller.acquire(self.scope, cancellation_checker=stop.is_set))
+        try:
+            await asyncio.sleep(0)
+            self.assertEqual(controller.snapshot()['waiting'], 1)
+            stop.set()
+            done, _ = await asyncio.wait((target,), timeout=2)
+            self.assertIn(target, done)
+            self.assertTrue(target.cancelled())
+            self.assertEqual((controller.snapshot()['waiting'], controller.snapshot()['inflight']), (0, 1))
+        finally:
+            target.cancel()
+            await asyncio.gather(target, return_exceptions=True)
+            await owner.release()
+        self.assertEqual(controller.snapshot()['scope_count'], 0)
+
+    async def test_observer_stops_only_its_wait_during_shared_cooldown(self) -> None:
+        controller = ProviderAdmissionController(max_inflight=1)
+        await controller.report_retry_after(self.scope, 60)
+        signals, removals = [], []
+        both_registered = asyncio.Event()
+
+        def register(cancel):
+            signals.append(cancel)
+            if len(signals) == 2:
+                both_registered.set()
+            return lambda: removals.append(cancel)
+
+        # No checker, deadline, slot release or short cooldown to wake either request.
+        target, peer = [asyncio.create_task(controller.acquire(self.scope, register_canceller=register))
+                        for _ in range(2)]
+        try:
+            await asyncio.wait_for(both_registered.wait(), timeout=2)
+            self.assertEqual(controller.snapshot()['waiting'], 2)
+            await asyncio.to_thread(signals[0])
+            done, _ = await asyncio.wait((target,), timeout=2)
+            self.assertIn(target, done)
+            self.assertTrue(target.cancelled())
+            self.assertFalse(peer.done())
+            snap = controller.snapshot()
+            self.assertEqual((snap['inflight'], snap['waiting']), (0, 1))
+            self.assertGreater(snap['scopes'][0]['cooldown_remaining_ms'], 0)
+            self.assertEqual(len(signals), 2, 'peer was awakened and registered again')
+            self.assertEqual(removals, signals[:1])
+            other = await controller.acquire(ProviderAdmissionScope('other', 'other'))
+            await other.release()
+        finally:
+            target.cancel()
+            peer.cancel()
+            await asyncio.gather(target, peer, return_exceptions=True)
+        self.assertEqual(controller.snapshot()['waiting'], 0)
+        self.assertCountEqual(removals, signals)
+
+    async def test_stale_observer_does_not_cancel_work_after_grant(self) -> None:
+        controller = ProviderAdmissionController(max_inflight=1)
+        owner = await controller.acquire(self.scope)
+        granted, finish = asyncio.Event(), asyncio.Event()
+        callbacks, unregistered = [], []
+        def register(cancel):
+            callbacks.append(cancel)
+            return lambda: unregistered.append(cancel)
+
+        async def work():
+            lease = await controller.acquire(self.scope, register_canceller=register)
+            try:
+                granted.set()
+                await finish.wait()
+                return 'finished'
+            finally:
+                await lease.release()
+
+        task = asyncio.create_task(work())
+        try:
+            await asyncio.sleep(0)
+            self.assertEqual(len(callbacks), 1)
+            await owner.release()
+            await asyncio.wait_for(granted.wait(), timeout=2)
+            self.assertEqual(callbacks, unregistered)
+            # A caller may have copied a callback before unregistration.
+            await asyncio.to_thread(callbacks[0])
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            finish.set()
+            self.assertEqual(await task, 'finished')
+        finally:
+            finish.set()
+            await owner.release()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(controller.snapshot()['scope_count'], 0)
+
     async def test_wait_deadline_and_explicit_cooldown_are_bounded(self) -> None:
         controller = ProviderAdmissionController(max_inflight=1)
         first = await controller.acquire(self.scope)

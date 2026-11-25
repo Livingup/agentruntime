@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from agent_runtime.context_compression.settings_repository import (
     ContextCompressionSettingsRepository,
 )
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +73,12 @@ def create_context_compression_router(
         openai_compact_policy_id = None
         updated_at = None
         if settings_repository is not None:
-            settings = settings_repository.get_settings()
+            settings = await monitored_to_thread(
+                settings_repository.get_settings,
+                operation="context_compression.get_settings",
+                caller="context_compression_rest_adapter.get_settings",
+                pool=BlockingPool.DB_CORE,
+            )
             policy_id = settings.llm_policy_group_id
             openai_compact_policy_id = settings.openai_responses_compaction_policy_group_id
             updated_at = settings.updated_at
@@ -105,7 +111,12 @@ def create_context_compression_router(
         openai_compact_policy_id = None
         updated_at = None
         if settings_repository is not None:
-            saved = settings_repository.update_settings(**update_kwargs)
+            saved = await monitored_to_thread(
+                lambda: settings_repository.update_settings(**update_kwargs),
+                operation="context_compression.update_settings",
+                caller="context_compression_rest_adapter.update_settings",
+                pool=BlockingPool.DB_CORE,
+            )
             policy_id = saved.llm_policy_group_id
             openai_compact_policy_id = saved.openai_responses_compaction_policy_group_id
             updated_at = saved.updated_at

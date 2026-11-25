@@ -1,0 +1,28 @@
+{
+  "group": "openai",
+  "api_base_url": "https://api.openai.com/v1",
+  "custom_headers": {},
+  "api_keys": [{"name": "primary", "key": "${OPENAI_IMAGE_API_KEY}"}],
+  "support_openai_responses_compact": false,
+  "retry": {
+    "max_retries_per_key": 2,
+    "initial_delay_seconds": 1,
+    "max_delay_seconds": 10,
+    "retryable_status_codes": [429, 500, 502, 503, 504]
+  },
+  "models": [
+    {
+      "id": "gpt-image-2.6-flare-images",
+      "model_id": "gpt-image-2.6-flare",
+      "model_alias": "gpt-image-2.6-flare",
+      "api_format": "openai_images_generations",
+      "tool_choice": null,
+      "thinking": null,
+      "custom_request_params": null,
+      "api_base_url": null,
+      "custom_headers": {},
+      "api_keys": [],
+      "support_openai_responses_compact": false
+    }
+  ]
+}

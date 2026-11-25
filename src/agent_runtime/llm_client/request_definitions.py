@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any
 
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.conversation_message.message.models import AgentDefinitionMessage
 from agent_runtime.conversation_message.message.projection import supports_developer
 from agent_runtime.prompt_template.prompt_variables import render_prompt_variables
@@ -31,15 +32,38 @@ class RequestDefinitionResolver:
         self.agent_renderer = agent_renderer
 
     async def resolve(self, request, resolved_model) -> ResolvedRequestDefinitions:
+        # Freeze membership, not message bodies; never send the mutable Conversation to the catalog worker.
         conversation = request.conversation
-        target = resolved_model.api_format
-        options = request.render_options
+        renderer = self.agent_renderer
+        instructions, tools, definitions, pending = await monitored_to_thread(
+            self._prepare, conversation.general_system_prompt_template_id, tuple(conversation.tool_ids),
+            tuple(conversation.messages), resolved_model.api_format, dict(request.render_options), renderer is not None,
+            operation='llm.prepare_request_definitions', caller='request_definition_resolver', pool=BlockingPool.DB_CORE,
+        )
+        rendered = []
+        for agent_id, definition, allowed in pending:
+            if inspect.iscoroutinefunction(renderer) or inspect.iscoroutinefunction(getattr(renderer, '__call__', None)):
+                body = await renderer(definition, allowed, request, resolved_model)
+            else:
+                body = await monitored_to_thread(
+                    renderer, definition, allowed, request, resolved_model,
+                    operation='llm.render_agent_definition', caller='request_definition_resolver', pool=BlockingPool.CPU_RENDER,
+                )
+                if inspect.isawaitable(body):
+                    body = await body
+            rendered.append((agent_id, body, allowed))
+        return await monitored_to_thread(
+            _finish, instructions, tools, definitions, rendered, operation='llm.definition_fingerprint',
+            caller='request_definition_resolver', pool=BlockingPool.CPU_RENDER,
+        )
+
+    def _prepare(self, general_template_id, tool_ids, messages, target, options, has_renderer):
+        agent_ids = dict.fromkeys(m.agent_definition_id for m in messages if isinstance(m, AgentDefinitionMessage))
         templates = {}
         def template_text(template_id):
             if template_id not in templates:
                 templates[template_id] = self.prompt_gateway.get_snippet(template_id).text
             return templates[template_id]
-        general_template_id = conversation.general_system_prompt_template_id
         template = template_text(general_template_id)
         variables = {
             "frontend_channel": options.get("channel", options.get("frontend_channel", "unknown")),
@@ -49,7 +73,7 @@ class RequestDefinitionResolver:
         }
         instructions = render_prompt_variables(template, variables)
         tools_list = []
-        for name in conversation.tool_ids:
+        for name in tool_ids:
             if name == "runtime.web.native":
                 from agent_runtime.web_tools.adapters import WebNativeToolAdapterRegistry
                 native = WebNativeToolAdapterRegistry().get(target).build_request_overrides(
@@ -84,23 +108,20 @@ class RequestDefinitionResolver:
         }
         helper_defs = {**builtin_helpers, **(options.get("helper_agent_definitions") or {})}
         definitions = {}
-        for message in conversation.messages:
-            if not isinstance(message, AgentDefinitionMessage) or message.agent_definition_id in definitions:
-                continue
-            if message.agent_definition_id in helper_defs:
-                h_info = helper_defs[message.agent_definition_id]
+        pending = []
+        for agent_id in agent_ids:
+            if agent_id in helper_defs:
+                h_info = helper_defs[agent_id]
                 h_allowed = tuple(
                     name for name in h_info.get("allowed_tools", ())
-                    if not conversation.tool_ids or name in conversation.tool_ids
+                    if not tool_ids or name in tool_ids
                 )
                 h_body = str(h_info.get("system_prompt") or "")
-                definitions[message.agent_definition_id] = (
-                    h_body + "\n当前可用工具权限列表：" + json.dumps(h_allowed, ensure_ascii=False)
-                )
+                definitions[agent_id] = _with_permissions(h_body, h_allowed)
                 continue
-            definition = self.agent_gateway.get_agent_definition(message.agent_definition_id)
+            definition = self.agent_gateway.get_agent_definition(agent_id)
             allowed = tuple(name for name in dict.fromkeys((*definition.tool_ids, *defaults))
-                            if name in conversation.tool_ids) if not definition.disabled else ()
+                            if name in tool_ids) if not definition.disabled else ()
             from agent_runtime.agent_definition.agent_definition import SystemPromptSegment
             # 通用模板已由顶层 instructions 提供；同一模板引用不在 Agent 定义中重复渲染。
             rendered_definition = replace(definition, system_prompt=tuple(
@@ -108,24 +129,40 @@ class RequestDefinitionResolver:
                 for segment in definition.system_prompt
                 if segment.template_id != general_template_id
             ))
-            if self.agent_renderer is None:
+            if not has_renderer:
                 body = "\n\n".join(segment.text for segment in rendered_definition.system_prompt)
                 body = render_prompt_variables(body, {"available_tools": json.dumps(allowed, ensure_ascii=False)})
+                definitions[agent_id] = _with_permissions(body, allowed)
             else:
-                body = self.agent_renderer(rendered_definition, allowed, request, resolved_model)
-                if inspect.isawaitable(body):
-                    body = await body
-            definitions[message.agent_definition_id] = (body or "") + "\n当前可用工具权限列表：" + json.dumps(allowed, ensure_ascii=False)
-        payload = {"instructions": instructions, "tools": tools, "agent_definitions": definitions}
-        fingerprint = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        return ResolvedRequestDefinitions(instructions, tools, definitions, fingerprint)
+                definitions[agent_id] = ''  # Reserve insertion order across helper and business definitions.
+                pending.append((agent_id, rendered_definition, allowed))
+        return instructions, tools, definitions, pending
+
+
+def _with_permissions(body, allowed):
+    return (body or '') + "\n当前可用工具权限列表：" + json.dumps(allowed, ensure_ascii=False)
+
+
+def _finish(instructions, tools, definitions, rendered):
+    for agent_id, body, allowed in rendered:
+        definitions[agent_id] = _with_permissions(body, allowed)
+    payload = {"instructions": instructions, "tools": tools, "agent_definitions": definitions}
+    fingerprint = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return ResolvedRequestDefinitions(instructions, tools, definitions, fingerprint)
+
 
 class LazyRequestDefinitionResolver:
     async def resolve(self, request, resolved_model):
+        resolver = await monitored_to_thread(self._create, operation='llm.create_definition_gateways',
+                                             caller='request_definition_resolver', pool=BlockingPool.DB_CORE)
+        return await resolver.resolve(request, resolved_model)
+
+    @staticmethod
+    def _create():
         from agent_runtime.prompt_template import PromptTemplateFactory
         from agent_runtime.tool.local_tool_factory import LocalToolFactory
         from agent_runtime.agent_definition.agent_definition_factory import AgentDefinitionFactory
-        return await RequestDefinitionResolver(
+        return RequestDefinitionResolver(
             prompt_gateway=PromptTemplateFactory.create(), tool_gateway=LocalToolFactory.create(),
             agent_gateway=AgentDefinitionFactory.create(),
-        ).resolve(request, resolved_model)
+        )

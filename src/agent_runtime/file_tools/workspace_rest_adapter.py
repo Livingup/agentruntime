@@ -1,19 +1,25 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import subprocess
-import tempfile
 import threading
 import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
-from agent_runtime.file_tools.workspace_path_locks import workspace_path_locks
+from agent_runtime.file_io import AtomicWriteOptions, CallContext, ConcurrencyConflictError, FileIoError, FileIoGateway
+from agent_runtime.file_tools.workspace_path_locks import WorkspacePathLease, workspace_path_locks
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage
 from agent_runtime.subprocess_utils import hidden_subprocess_kwargs
 
 
@@ -116,16 +122,21 @@ _EXCLUDED_NAMES = {
 }
 
 
-def create_workspace_router() -> APIRouter:
+def create_workspace_router(*, file_io_service: FileIoGateway) -> APIRouter:
     router = APIRouter()
 
     @router.post("/tree", response_model=WorkspaceTreeResponse)
-    def get_workspace_tree(body: WorkspaceTreeRequest) -> WorkspaceTreeResponse:
-        root = _resolve_workspace_directory(body.directory_path)
+    async def get_workspace_tree(body: WorkspaceTreeRequest) -> WorkspaceTreeResponse:
+        root = await _resolve_workspace_directory_with_file_io(
+            file_io_service,
+            body.directory_path,
+            caller_id="workspace.tree",
+        )
         return WorkspaceTreeResponse(
             name=root.name or str(root),
             path=str(root),
-            children=_read_children(
+            children=await _read_children_with_file_io(
+                file_io_service,
                 root,
                 depth=0,
                 max_depth=body.max_depth,
@@ -134,24 +145,35 @@ def create_workspace_router() -> APIRouter:
         )
 
     @router.post("/git-status", response_model=WorkspaceGitStatusResponse)
-    def get_workspace_git_status(body: WorkspaceGitStatusRequest) -> WorkspaceGitStatusResponse:
-        root = _resolve_workspace_directory(body.workspace_path)
-        return _read_workspace_git_status(root)
+    async def get_workspace_git_status(body: WorkspaceGitStatusRequest) -> WorkspaceGitStatusResponse:
+        root = await _resolve_workspace_directory_with_file_io(
+            file_io_service,
+            body.workspace_path,
+            caller_id="workspace.git_status",
+        )
+        return await _read_workspace_git_status_with_file_io(file_io_service, root)
 
     @router.post("/memory/list", response_model=WorkspaceMemoryListResponse)
-    def list_workspace_memory(body: WorkspaceMemoryListRequest) -> WorkspaceMemoryListResponse:
-        root = _resolve_workspace_directory(body.workspace_path)
-        return _list_workspace_memory(root)
+    async def list_workspace_memory(body: WorkspaceMemoryListRequest) -> WorkspaceMemoryListResponse:
+        root = await _resolve_workspace_directory_with_file_io(
+            file_io_service,
+            body.workspace_path,
+            caller_id="workspace.memory.list",
+        )
+        return await _list_workspace_memory_with_file_io(file_io_service, root)
 
     @router.post("/memory/read", response_model=WorkspaceMemoryReadResponse)
-    def read_workspace_memory(body: WorkspaceMemoryReadRequest) -> WorkspaceMemoryReadResponse:
-        root = _resolve_workspace_directory(body.workspace_path)
-        return _read_workspace_memory(root, body.agent_id)
+    async def read_workspace_memory(body: WorkspaceMemoryReadRequest) -> WorkspaceMemoryReadResponse:
+        root = await _resolve_workspace_directory_with_file_io(
+            file_io_service,
+            body.workspace_path,
+            caller_id="workspace.memory.read",
+        )
+        return await _read_workspace_memory_with_file_io(file_io_service, root, body.agent_id)
 
     @router.post("/memory/save", response_model=WorkspaceMemorySaveResponse)
-    def save_workspace_memory(body: WorkspaceMemorySaveRequest) -> WorkspaceMemorySaveResponse:
-        root = _resolve_workspace_directory(body.workspace_path)
-        return _save_workspace_memory(root, body.agent_id, body.content, body.expected_sha256)
+    async def save_workspace_memory(body: WorkspaceMemorySaveRequest) -> WorkspaceMemorySaveResponse:
+        return await _save_memory_with_file_io(file_io_service, body)
 
     return router
 
@@ -167,6 +189,130 @@ def _resolve_workspace_directory(directory_path: str) -> Path:
     if not root.is_dir():
         raise HTTPException(status_code=400, detail=f"工作目录不是文件夹: {root}")
     return root
+
+
+async def _resolve_workspace_directory_with_file_io(
+    file_io: FileIoGateway,
+    directory_path: str,
+    *,
+    caller_id: str,
+) -> Path:
+    raw = Path(directory_path).expanduser()
+    try:
+        st = await file_io.stat(raw, ctx=CallContext(caller_id=caller_id))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"工作目录不存在: {raw}") from exc
+    except (OSError, FileIoError) as exc:
+        raise HTTPException(status_code=500, detail=f"访问工作目录失败: {exc}") from exc
+    root = Path(st.path)
+    if not st.is_dir:
+        raise HTTPException(status_code=400, detail=f"工作目录不是文件夹: {root}")
+    return root
+
+
+async def _list_workspace_memory_with_file_io(
+    file_io: FileIoGateway,
+    workspace_root: Path,
+) -> WorkspaceMemoryListResponse:
+    ctx = CallContext(caller_id="workspace.memory.list")
+
+    def _inspect_root(_resolved: Path, _chk) -> bool:
+        memory_root = _resolve_memory_root(workspace_root, require_exists=False)
+        if not memory_root.exists():
+            return False
+        _ensure_memory_root_directory(memory_root, workspace_root)
+        return True
+
+    memory_root = workspace_root / ".spread-ai" / "memory"
+    exists = await file_io.probe_path(memory_root, _inspect_root, ctx=ctx)
+    if not exists:
+        return WorkspaceMemoryListResponse(
+            workspace_path=str(workspace_root),
+            memory_root_exists=False,
+            entries=[],
+        )
+
+    directories = []
+    try:
+        async for batch in file_io.iter_dir(memory_root, max_depth=0, ctx=ctx):
+            for entry in batch:
+                if entry.is_dir and not entry.is_symlink:
+                    directories.append(entry)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"读取项目记忆目录失败: {exc}") from exc
+
+    directories.sort(key=lambda entry: entry.name.casefold())
+
+    async def _load_entry(agent_name: str) -> WorkspaceMemoryEntryResponse | None:
+        candidate = memory_root / agent_name / _MEMORY_FILE_NAME
+
+        def _validate_candidate(_resolved: Path, _chk) -> Path | None:
+            try:
+                return _resolve_agent_memory_file(workspace_root, agent_name, require_exists=True)
+            except HTTPException:
+                return None
+
+        target = await file_io.probe_path(candidate, _validate_candidate, ctx=ctx)
+        if target is None:
+            return None
+        try:
+            read_res = await file_io.read(target, use_cache=False, ctx=ctx)
+        except (OSError, FileIoError):
+            return None
+        return WorkspaceMemoryEntryResponse(
+            key=agent_name,
+            agent_id=agent_name,
+            relative_path=_relative_path_for_workspace(workspace_root, target),
+            size_bytes=read_res.stat.size,
+            modified_at=read_res.stat.mtime_ns / 1_000_000_000,
+            content_sha256=read_res.sha256,
+            summary=_memory_summary_from_bytes(read_res.data),
+        )
+
+    loaded = await asyncio.gather(*(_load_entry(entry.name) for entry in directories))
+    return WorkspaceMemoryListResponse(
+        workspace_path=str(workspace_root),
+        memory_root_exists=True,
+        entries=[entry for entry in loaded if entry is not None],
+    )
+
+
+async def _read_workspace_memory_with_file_io(
+    file_io: FileIoGateway,
+    workspace_root: Path,
+    agent_id: str,
+) -> WorkspaceMemoryReadResponse:
+    ctx = CallContext(caller_id="workspace.memory.read")
+    safe_agent_id = _validate_memory_agent_id(agent_id)
+    probe_target = workspace_root / ".spread-ai" / "memory" / safe_agent_id / _MEMORY_FILE_NAME
+    target = await file_io.probe_path(
+        probe_target,
+        lambda _resolved, _chk: _resolve_agent_memory_file(workspace_root, safe_agent_id, require_exists=True),
+        ctx=ctx,
+    )
+    try:
+        read_res = await file_io.read(target, use_cache=False, ctx=ctx)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Agent 记忆文件不存在: {safe_agent_id}/{_MEMORY_FILE_NAME}",
+        ) from exc
+    except (OSError, FileIoError) as exc:
+        raise HTTPException(status_code=500, detail=f"读取项目记忆失败: {exc}") from exc
+    try:
+        content = read_res.data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=415, detail="记忆文件不是 UTF-8 文本，无法在前端编辑。") from exc
+    return WorkspaceMemoryReadResponse(
+        key=safe_agent_id,
+        agent_id=safe_agent_id,
+        relative_path=_relative_path_for_workspace(workspace_root, target),
+        size_bytes=read_res.stat.size,
+        modified_at=read_res.stat.mtime_ns / 1_000_000_000,
+        content_sha256=read_res.sha256,
+        summary=_memory_summary_from_text(content),
+        content=content,
+    )
 
 
 def _list_workspace_memory(workspace_root: Path) -> WorkspaceMemoryListResponse:
@@ -208,49 +354,46 @@ def _read_workspace_memory(workspace_root: Path, agent_id: str) -> WorkspaceMemo
     return WorkspaceMemoryReadResponse(**entry.model_dump(), content=content)
 
 
-def _save_workspace_memory(
-    workspace_root: Path,
-    agent_id: str,
-    content: str,
-    expected_sha256: str,
-) -> WorkspaceMemorySaveResponse:
-    target = _resolve_agent_memory_file(workspace_root, agent_id, require_exists=True)
-    with workspace_path_locks(target):
-        return _save_workspace_memory_locked(workspace_root, agent_id, content, expected_sha256, target)
+@observe_stage(ResourceStage.REST_PREPARE)
+def _prepare_memory_save(body: WorkspaceMemorySaveRequest) -> tuple[Path, Path, WorkspacePathLease, bytes, str]:
+    root = _resolve_workspace_directory(body.workspace_path)
+    target = _resolve_agent_memory_file(root, body.agent_id, require_exists=True)
+    return root, target, workspace_path_locks(target), body.content.encode('utf-8'), _memory_summary_from_text(body.content)
 
 
-def _save_workspace_memory_locked(
-    workspace_root: Path,
-    agent_id: str,
-    content: str,
-    expected_sha256: str,
-    target: Path,
+async def _save_memory_with_file_io(
+    file_io: FileIoGateway, body: WorkspaceMemorySaveRequest,
 ) -> WorkspaceMemorySaveResponse:
-    current_bytes = _read_memory_bytes(target)
-    current_sha256 = _sha256_hex(current_bytes)
-    if expected_sha256 != current_sha256:
-        raise HTTPException(status_code=409, detail="记忆文件已被外部修改，请刷新后再保存。")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    next_bytes = content.encode("utf-8")
-    temp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile("wb", delete=False, dir=target.parent, prefix=".memory.", suffix=".tmp") as temp_file:
-            temp_path = temp_file.name
-            temp_file.write(next_bytes)
-            temp_file.flush()
-            os.fsync(temp_file.fileno())
-        os.replace(temp_path, target)
-        temp_path = None
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"保存项目记忆失败: {exc}") from exc
-    finally:
-        if temp_path:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
-    entry = _memory_entry_response(workspace_root, agent_id, raw_bytes=next_bytes)
-    return WorkspaceMemorySaveResponse(**entry.model_dump())
+    root, target, lease, data, summary = await run_in_threadpool(_prepare_memory_save, body)
+
+    async def submit(claim: Callable[[], AbstractContextManager[None]]) -> WorkspaceMemorySaveResponse:
+        @contextmanager
+        def scope(resolved: Path) -> Iterator[None]:
+            with claim():
+                # The path may have changed while the workspace/FIO queues were waiting.
+                # Validate the same resolved destination the SDK will actually replace.
+                if resolved != target:
+                    raise HTTPException(status_code=400, detail='项目记忆路径已改变，拒绝保存。')
+                _resolve_agent_memory_file(root, body.agent_id, require_exists=True)
+                yield
+
+        try:
+            result = await file_io.atomic_write(
+                target, data, expected_sha256=body.expected_sha256, create_parents=False,
+                options=AtomicWriteOptions(mode=0o600, worker_scope=scope),
+                ctx=CallContext(caller_id='workspace.memory.save'),
+            )
+        except ConcurrencyConflictError as exc:
+            raise HTTPException(status_code=409, detail='记忆文件已被外部修改，请刷新后再保存。') from exc
+        except (OSError, FileIoError) as exc:
+            raise HTTPException(status_code=500, detail='保存项目记忆失败。') from exc
+        return WorkspaceMemorySaveResponse(
+            key=body.agent_id, agent_id=body.agent_id, relative_path=_relative_path_for_workspace(root, target),
+            size_bytes=result.stat.size, modified_at=result.stat.mtime_ns / 1_000_000_000,
+            content_sha256=result.sha256, summary=summary,
+        )
+
+    return await lease.run_with_worker_claim(submit, work_stage=ResourceStage.REST_WRITE)
 
 
 def _resolve_memory_root(workspace_root: Path, *, require_exists: bool) -> Path:
@@ -394,6 +537,147 @@ _git_status_response_cache_lock = threading.Lock()
 _GIT_STATUS_MAX_IN_FLIGHT_WORKSPACES = 32
 _GIT_STATUS_SHARED_WAIT_SECONDS = 10.0
 _git_status_in_flight: dict[str, Future[WorkspaceGitStatusResponse]] = {}
+_git_status_async_in_flight: dict[tuple[int, str], asyncio.Future[WorkspaceGitStatusResponse]] = {}
+
+
+async def _read_workspace_git_status_with_file_io(
+    file_io: FileIoGateway,
+    root: Path,
+) -> WorkspaceGitStatusResponse:
+    """Async singleflight git-status collector routing directory scan via FileIoGateway."""
+    cache_key = _normalise_path_for_compare(root)
+    loop = asyncio.get_running_loop()
+    inflight_key = (id(loop), cache_key)
+    with _git_status_response_cache_lock:
+        cached_response = _git_status_response_cache.get(cache_key)
+        if cached_response is not None:
+            cached_at, response = cached_response
+            if time.monotonic() - cached_at <= _GIT_STATUS_RESPONSE_CACHE_TTL_SECONDS:
+                return response
+            _git_status_response_cache.pop(cache_key, None)
+        pending = _git_status_async_in_flight.get(inflight_key)
+        owns_refresh = pending is None
+        if pending is None:
+            if len(_git_status_async_in_flight) >= _GIT_STATUS_MAX_IN_FLIGHT_WORKSPACES:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Git 状态采集繁忙，请稍后重试。",
+                    headers={"Retry-After": "1"},
+                )
+            pending = loop.create_future()
+            _git_status_async_in_flight[inflight_key] = pending
+
+    if not owns_refresh:
+        try:
+            return await asyncio.wait_for(asyncio.shield(pending), timeout=_GIT_STATUS_SHARED_WAIT_SECONDS)
+        except TimeoutError as exc:
+            if pending.done():
+                return pending.result()
+            raise HTTPException(
+                status_code=503,
+                detail="等待 Git 状态采集超时，请稍后重试。",
+                headers={"Retry-After": "1"},
+            ) from exc
+
+    try:
+        result = await _collect_workspace_git_status_with_file_io(file_io, root)
+        with _git_status_response_cache_lock:
+            if (
+                cache_key not in _git_status_response_cache
+                and len(_git_status_response_cache) >= _GIT_REPOSITORY_DISCOVERY_CACHE_MAX_ENTRIES
+            ):
+                oldest_key = min(_git_status_response_cache, key=lambda key: _git_status_response_cache[key][0])
+                _git_status_response_cache.pop(oldest_key, None)
+            _git_status_response_cache[cache_key] = (time.monotonic(), result)
+        if not pending.done():
+            pending.set_result(result)
+        return result
+    except BaseException as exc:
+        if not pending.done():
+            pending.set_exception(exc)
+        raise
+    finally:
+        with _git_status_response_cache_lock:
+            _git_status_async_in_flight.pop(inflight_key, None)
+
+
+async def _collect_workspace_git_status_with_file_io(
+    file_io: FileIoGateway,
+    root: Path,
+) -> WorkspaceGitStatusResponse:
+    cache_key = _normalise_path_for_compare(root)
+    now = time.monotonic()
+    cached_repos: tuple[list[Path], bool] | None = None
+    with _git_repository_discovery_cache_lock:
+        cached = _git_repository_discovery_cache.get(cache_key)
+        if cached is not None:
+            cached_at, repository_path_texts, scan_truncated = cached
+            if now - cached_at <= _GIT_REPOSITORY_DISCOVERY_CACHE_TTL_SECONDS:
+                cached_repos = ([Path(text) for text in repository_path_texts], scan_truncated)
+            else:
+                _git_repository_discovery_cache.pop(cache_key, None)
+
+    if cached_repos is not None:
+        repository_paths, scan_truncated = cached_repos
+    else:
+        repository_paths, scan_truncated = await file_io.scan_path(
+            root,
+            lambda resolved, _chk: _discover_git_repositories(resolved),
+            ctx=CallContext(caller_id="workspace.git_status.discover"),
+        )
+        with _git_repository_discovery_cache_lock:
+            _remember_git_repository_discovery(cache_key, repository_paths, scan_truncated, time.monotonic())
+
+    sorted_repository_paths = _sort_repository_paths(root, repository_paths)
+    if not sorted_repository_paths:
+        repositories: list[WorkspaceGitRepositoryStatusResponse] = []
+    elif len(sorted_repository_paths) == 1:
+        repositories = [
+            await monitored_to_thread(
+                _read_git_repository_status,
+                root,
+                sorted_repository_paths[0],
+                pool=BlockingPool.DIAGNOSTIC,
+                caller="workspace_rest_adapter",
+                operation="workspace.git_status.repo",
+            )
+        ]
+    else:
+        sem = asyncio.Semaphore(_GIT_STATUS_MAX_CONCURRENT_REPOSITORIES)
+
+        async def _probe_repo(repo_path: Path) -> WorkspaceGitRepositoryStatusResponse:
+            async with sem:
+                return await monitored_to_thread(
+                    _read_git_repository_status,
+                    root,
+                    repo_path,
+                    pool=BlockingPool.DIAGNOSTIC,
+                    caller="workspace_rest_adapter",
+                    operation="workspace.git_status.repo",
+                )
+
+        repositories = list(await asyncio.gather(*(_probe_repo(path) for path in sorted_repository_paths)))
+
+    root_repository = next((repository for repository in repositories if repository.relative_path == "."), None)
+    if scan_truncated:
+        reason = "scan_truncated"
+    elif root_repository is not None:
+        reason = root_repository.reason
+    elif repositories:
+        reason = "workspace_root_not_git_repository"
+    else:
+        reason = "no_git_repositories"
+
+    return WorkspaceGitStatusResponse(
+        workspace_path=str(root),
+        repositories=repositories,
+        is_git_repository_root=root_repository is not None,
+        branch=root_repository.branch if root_repository is not None else None,
+        dirty=root_repository.dirty if root_repository is not None else False,
+        display_text=root_repository.display_text if root_repository is not None else None,
+        reason=reason,
+        scan_truncated=scan_truncated,
+    )
 
 
 def _read_workspace_git_status(root: Path) -> WorkspaceGitStatusResponse:
@@ -683,6 +967,65 @@ def _is_same_path(left: Path, right: Path) -> bool:
 
 def _normalise_path_for_compare(path: Path) -> str:
     return str(path).replace("\\", "/").rstrip("/").casefold()
+
+
+async def _read_children_with_file_io(
+    file_io: FileIoGateway,
+    directory: Path,
+    *,
+    depth: int,
+    max_depth: int,
+    max_entries_per_directory: int,
+) -> list[WorkspaceTreeNodeResponse]:
+    if depth > max_depth:
+        return []
+    raw_entries = []
+    ctx = CallContext(caller_id="workspace.tree")
+    try:
+        async for batch in file_io.iter_dir(directory, max_depth=0, ctx=ctx):
+            for entry in batch:
+                if entry.name not in _EXCLUDED_NAMES:
+                    raw_entries.append(entry)
+    except (OSError, FileIoError):
+        return []
+
+    raw_entries.sort(key=lambda entry: (entry.is_file, entry.name.lower()))
+    selected = raw_entries[:max_entries_per_directory]
+    should_load_children = depth < max_depth
+
+    dir_indices = [idx for idx, entry in enumerate(selected) if entry.is_dir]
+    child_lists: dict[int, list[WorkspaceTreeNodeResponse]] = {}
+    if should_load_children and dir_indices:
+        loaded = await asyncio.gather(
+            *(
+                _read_children_with_file_io(
+                    file_io,
+                    Path(selected[idx].path),
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    max_entries_per_directory=max_entries_per_directory,
+                )
+                for idx in dir_indices
+            )
+        )
+        for idx, children in zip(dir_indices, loaded):
+            child_lists[idx] = children
+
+    nodes: list[WorkspaceTreeNodeResponse] = []
+    for idx, entry in enumerate(selected):
+        if entry.is_dir:
+            nodes.append(
+                WorkspaceTreeNodeResponse(
+                    name=entry.name,
+                    path=entry.path,
+                    type="folder",
+                    children=child_lists.get(idx, []) if should_load_children else [],
+                    children_loaded=should_load_children,
+                )
+            )
+        elif entry.is_file:
+            nodes.append(WorkspaceTreeNodeResponse(name=entry.name, path=entry.path, type="file"))
+    return nodes
 
 
 def _read_children(

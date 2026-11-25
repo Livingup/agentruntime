@@ -295,6 +295,8 @@ def message_resource_ids(message: Message) -> list[str]:
 
 
 def conversation_resource_ids(conversation: Conversation) -> list[str]:
+    if isinstance(conversation.messages, MessageHistory):
+        return list(conversation.messages.indexed_values(message_resource_ids))
     resource_ids: list[str] = []
     seen: set[str] = set()
     for message in conversation.messages:
@@ -357,6 +359,85 @@ class ConversationState:
     focus_state: dict[str, Any] | None = None
 
 
+class MessageHistory(list[Message]):
+    """Mutable membership, immutable message bodies. A prefix token survives only tail growth."""
+
+    __slots__ = ('prefix_token', '_indexes', 'media_checkpoint', 'bloat_checkpoint', 'storage_base')
+
+    def __init__(self, messages=()):
+        self._invalidate()
+        super().__init__(messages)
+
+    def _invalidate(self):
+        self.prefix_token = object()
+        self._indexes = {}
+        self.media_checkpoint = None
+        self.bloat_checkpoint = None
+        self.storage_base = None
+
+    def __copy__(self):
+        return MessageHistory(self)
+
+    def __deepcopy__(self, memo):
+        # Messages and their nested JSON/parts are frozen. Never copy resolver/cursor state.
+        return MessageHistory(self)
+
+    def indexed_values(self, extractor):
+        """Read-only by convention: ordered key → first message position, extended by suffix."""
+        count, values = self._indexes.get(extractor, (0, {}))
+        stop = len(self)
+        if count != stop:
+            for i in range(count, stop):
+                for key in extractor(self[i]):
+                    values.setdefault(key, i)
+            self._indexes[extractor] = stop, values
+        return values
+
+    def __setitem__(self, key, value):
+        self._invalidate()
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key):
+        self._invalidate()
+        super().__delitem__(key)
+
+    def insert(self, index, value):
+        self._invalidate()
+        super().insert(index, value)
+
+    def pop(self, index=-1):
+        self._invalidate()
+        return super().pop(index)
+
+    def remove(self, value):
+        self._invalidate()
+        super().remove(value)
+
+    def clear(self):
+        self._invalidate()
+        super().clear()
+
+    def reverse(self):
+        self._invalidate()
+        super().reverse()
+
+    def sort(self, *, key=None, reverse=False):
+        self._invalidate()
+        super().sort(key=key, reverse=reverse)
+
+    def __imul__(self, count):
+        self._invalidate()
+        return super().__imul__(count)
+
+
+def _message_key(message):
+    return (message.message_id,)
+
+
+def _bound_provider(message):
+    return (message.source_provider,) if isinstance(message, CompactionMessage) and not message.content else ()
+
+
 @dataclass(slots=True)
 class Conversation:
     id: str
@@ -374,15 +455,21 @@ class Conversation:
             require_text(tool_id, "tool_id")
         if len(set(self.tool_ids)) != len(self.tool_ids):
             raise ValueError("Duplicate tool definition reference")
-        self.messages = list(self.messages)
         if any(type(message) not in MESSAGE_TYPES for message in self.messages):
             raise TypeError("Invalid message type")
-        if len({m.message_id for m in self.messages}) != len(self.messages):
+        if len(self.messages.indexed_values(_message_key)) != len(self.messages):
             raise ValueError("Duplicate message_id")
 
+    def __setattr__(self, name, value):
+        if name == 'messages' and (not isinstance(value, MessageHistory) or not hasattr(self, 'state')):
+            value = MessageHistory(value)
+        object.__setattr__(self, name, value)
+
+    def message_position(self, message_id: str) -> int:
+        return self.messages.indexed_values(_message_key).get(message_id, -1)
+
     def get_bound_provider(self) -> str | None:
-        providers = {m.source_provider for m in self.messages
-                     if isinstance(m, CompactionMessage) and not m.content}
+        providers = self.messages.indexed_values(_bound_provider)
         if len(providers) > 1:
             raise ValueError("Conflicting native compaction providers")
         return next(iter(providers), None)
@@ -390,7 +477,7 @@ class Conversation:
     def append_message(self, message: Message, parts_meta: Sequence[PartMeta] | None = None) -> None:
         if type(message) not in MESSAGE_TYPES:
             raise TypeError("Invalid message type")
-        if any(m.message_id == message.message_id for m in self.messages):
+        if self.message_position(message.message_id) != -1:
             raise ValueError(f"Duplicate message_id: {message.message_id}")
         self.messages.append(message)
         provider = getattr(message, "source_provider", None)

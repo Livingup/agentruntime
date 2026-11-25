@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from agent_runtime.file_io import CallContext, FileIoError
+from agent_runtime.file_resource.north_gateway.resource_access_contracts import call_file_resource_async
 from agent_runtime.file_resource.north_gateway.resource_create_contracts import (
     Base64CreateRequest,
     RemoteUrlCreateRequest,
@@ -24,6 +26,7 @@ from agent_runtime.image_generation.models import (
 )
 from agent_runtime.image_generation.openai_images_client import OpenAIImagesGenerationClient
 from agent_runtime.image_generation.settings_repository import ImageGenerationSettingsRepository
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.llm_api_protocol import (
     API_FORMAT_CODEX_RESPONSES,
     API_FORMAT_OPENAI_IMAGES_GENERATIONS,
@@ -31,7 +34,7 @@ from agent_runtime.llm_api_protocol import (
 )
 from agent_runtime.llm_client.llm_request_service import LlmRequestService
 from agent_runtime.llm_model_registry.north_gateway.llm_model_registry_contracts import LlmModelRegistryGateway
-from agent_runtime.llm_model_registry.llm_model_registry_service import ResolvedLlmProviderModel
+from agent_runtime.llm_model_registry.llm_model_registry_service import ResolvedLlmExecutionPolicy, ResolvedLlmProviderModel
 
 
 MODE_GENERATE = "generate"
@@ -78,12 +81,14 @@ class ImageGenerationService:
         file_resource_service: FileResourceService,
         llm_request_service: LlmRequestService,
         images_client: OpenAIImagesGenerationClient | None = None,
+        file_io_service: Any | None = None,
     ) -> None:
         self._settings_repository = settings_repository
         self._llm_registry_gateway = llm_registry_gateway
         self._file_resource_service = file_resource_service
         self._llm_request_service = llm_request_service
         self._images_client = images_client or OpenAIImagesGenerationClient()
+        self._file_io_service = file_io_service
 
     def get_settings(self):
         return self._settings_repository.get_settings()
@@ -112,11 +117,11 @@ class ImageGenerationService:
         if not request.prompt.strip():
             raise ValueError("prompt must not be empty.")
         mode = _resolve_mode(request)
-        settings = self._settings_repository.get_settings()
-        if not settings.llm_policy_group_id:
-            raise ImageGenerationConfigurationError("Image generation LLM policy is not configured.")
-        policy = self._llm_registry_gateway.resolve_execution_policy(settings.llm_policy_group_id)
-        request_body = self._build_request_body(request, mode=mode)
+        policy_group_id, policy = await monitored_to_thread(
+            self._load_configured_policy, pool=BlockingPool.DB_CORE,
+            operation="image_generation.resolve_policy", caller="image_generation",
+        )
+        request_body = await self._abuild_request_body(request, mode=mode)
         use_edit_endpoint = (mode == MODE_EDIT)
         last_error: Exception | None = None
         attempt_count = 0
@@ -141,6 +146,7 @@ class ImageGenerationService:
                             response = await self._run_gpt_image_agent(
                                 resolved_model=resolved,
                                 api_key=api_key,
+                                api_key_index=api_key_index,
                                 request=request,
                                 request_body=request_body,
                                 mode=mode,
@@ -157,7 +163,7 @@ class ImageGenerationService:
                                 api_key=api_key,
                                 body=request_body,
                             )
-                        images = self._ingest_images(
+                        images = await self._ingest_images(
                             response,
                             output_format=str(
                                 request_body.get("output_format") or _DEFAULT_OUTPUT_FORMAT
@@ -167,7 +173,7 @@ class ImageGenerationService:
                             raise RuntimeError("OpenAI Images API returned no image data.")
                         logger.info(
                             "Image generation attempt succeeded: policy=%s candidate_index=%s provider=%s binding=%s api_key_index=%s retry_index=%s attempt_count=%s elapsed_ms=%s mode=%s",
-                            settings.llm_policy_group_id,
+                            policy_group_id,
                             candidate_index,
                             resolved.provider_id,
                             resolved.binding_id,
@@ -199,7 +205,7 @@ class ImageGenerationService:
                             "Image generation attempt failed: policy=%s candidate_index=%s provider=%s binding=%s "
                             "api_format=%s model_alias=%s base_url=%s api_key_index=%s retry_index=%s max_retries=%s "
                             "attempt_count=%s elapsed_ms=%s http_status=%s provider_error_code=%s error=%s: %s",
-                            settings.llm_policy_group_id,
+                            policy_group_id,
                             candidate_index,
                             resolved.provider_id,
                             resolved.binding_id,
@@ -265,7 +271,93 @@ class ImageGenerationService:
                 body[key] = value
         return body
 
-    def _ingest_images(self, response: dict[str, Any], *, output_format: str) -> list[GeneratedImageResource]:
+    async def _abuild_request_body(
+        self,
+        request: ImageGenerationRequest,
+        *,
+        mode: str,
+    ) -> dict[str, Any]:
+        if mode != MODE_EDIT:
+            return self._build_request_body(request, mode=mode)
+        output_format = request.output_format or _DEFAULT_OUTPUT_FORMAT
+        if request.background == "transparent" and output_format not in {"png", "webp"}:
+            raise ValueError("background=transparent requires output_format to be png or webp.")
+        if request.output_compression is not None and output_format not in {"jpeg", "webp"}:
+            raise ValueError("output_compression is only supported for jpeg or webp output.")
+        body: dict[str, Any] = {
+            "prompt": request.prompt,
+            "n": _bounded_count(request.n),
+            "size": _normalize_size(request.size),
+            "quality": _DEFAULT_QUALITY,
+            "output_format": output_format,
+        }
+        references: list[dict[str, str]] = [
+            {"image_url": _normalize_image_url(url)} for url in request.image_urls if url.strip()
+        ]
+        local_paths = [path for path in request.image_paths if path.strip()]
+        if len(references) + len(local_paths) > 16:
+            raise ValueError("image edit supports at most 16 input images.")
+        if local_paths:
+            data_urls = await asyncio.gather(*(self._aimage_path_to_data_url(path) for path in local_paths))
+            references.extend({"image_url": item} for item in data_urls)
+        if not references:
+            raise ValueError("mode='edit' requires at least one source image in image_urls or image_paths.")
+        body["images"] = references
+
+        normalized_url = request.mask_url.strip() if isinstance(request.mask_url, str) else ""
+        normalized_path = request.mask_path.strip() if isinstance(request.mask_path, str) else ""
+        if normalized_url and normalized_path:
+            raise ValueError("mask_url and mask_path cannot both be provided.")
+        if normalized_url:
+            body["mask"] = {"image_url": _normalize_image_url(normalized_url)}
+        elif normalized_path:
+            body["mask"] = {"image_url": await self._aimage_path_to_data_url(normalized_path)}
+
+        if request.input_fidelity is not None:
+            body["input_fidelity"] = request.input_fidelity
+        for key, value in {
+            "background": request.background,
+            "output_compression": request.output_compression,
+        }.items():
+            if value is not None:
+                body[key] = value
+        return body
+
+    async def _aimage_path_to_data_url(self, path: str) -> str:
+        file_io = self._file_io_service
+        if file_io is None:
+            return await monitored_to_thread(
+                _image_path_to_data_url,
+                path,
+                pool=BlockingPool.FILE_RESOURCE,
+                caller="image_generation",
+                operation="image_generation.read_input_image",
+            )
+        file_path = Path(path).expanduser()
+        ctx = CallContext(caller_id="image_generation.read_input")
+        try:
+            st = await file_io.stat(file_path, ctx=ctx)
+        except (FileNotFoundError, OSError, FileIoError) as exc:
+            raise ValueError(f"image path does not exist or is not a file: {path}") from exc
+        if not st.is_file:
+            raise ValueError(f"image path does not exist or is not a file: {path}")
+        mime_type, _encoding = mimetypes.guess_type(st.path)
+        if not mime_type or not mime_type.startswith("image/"):
+            raise ValueError(f"image path must point to an image file: {path}")
+        try:
+            read_res = await file_io.read(st.path, use_cache=False, ctx=ctx)
+        except (FileNotFoundError, OSError, FileIoError) as exc:
+            raise ValueError(f"image path does not exist or is not a file: {path}") from exc
+        encoded = await monitored_to_thread(
+            lambda raw: base64.b64encode(raw).decode("ascii"),
+            read_res.data,
+            pool=BlockingPool.CPU_RENDER,
+            caller="image_generation",
+            operation="image_generation.encode_input_image",
+        )
+        return f"data:{mime_type};base64,{encoded}"
+
+    async def _ingest_images(self, response: dict[str, Any], *, output_format: str) -> list[GeneratedImageResource]:
         data = response.get("data")
         if not isinstance(data, list):
             raise RuntimeError("OpenAI Images API response data must be a list.")
@@ -293,8 +385,9 @@ class ImageGenerationService:
             return []
         indexed_results: list[tuple[int, GeneratedImageResource]] = []
         if b64_entries:
-            created_b64 = self._file_resource_service.create_resources_from_base64_contents(
-                [req for _, req, _ in b64_entries]
+            created_b64 = await call_file_resource_async(
+                self._file_resource_service, 'create_resources_from_base64_contents',
+                [req for _, req, _ in b64_entries], caller='image_generation',
             )
             for (orig_idx, _, prompt_val), res in zip(b64_entries, created_b64):
                 indexed_results.append((
@@ -308,8 +401,9 @@ class ImageGenerationService:
                     ),
                 ))
         if url_entries:
-            created_urls = self._file_resource_service.create_resources_from_remote_urls(
-                [req for _, req, _ in url_entries]
+            created_urls = await call_file_resource_async(
+                self._file_resource_service, 'create_resources_from_remote_urls',
+                [req for _, req, _ in url_entries], caller='image_generation',
             )
             for (orig_idx, _, prompt_val), res in zip(url_entries, created_urls):
                 indexed_results.append((
@@ -324,6 +418,12 @@ class ImageGenerationService:
                 ))
         indexed_results.sort(key=lambda x: x[0])
         return [res for _, res in indexed_results]
+
+    def _load_configured_policy(self) -> tuple[str, ResolvedLlmExecutionPolicy]:
+        policy_group_id = self._settings_repository.get_settings().llm_policy_group_id
+        if not policy_group_id:
+            raise ImageGenerationConfigurationError("Image generation LLM policy is not configured.")
+        return policy_group_id, self._llm_registry_gateway.resolve_execution_policy(policy_group_id)
 
     def _require_usable_policy(self, policy_group_id: str) -> None:
         policy = self._llm_registry_gateway.resolve_execution_policy(policy_group_id)
@@ -350,6 +450,7 @@ class ImageGenerationService:
         *,
         resolved_model: ResolvedLlmProviderModel,
         api_key: str | None,
+        api_key_index: int,
         request: ImageGenerationRequest,
         request_body: dict[str, Any],
         mode: str,
@@ -383,6 +484,7 @@ class ImageGenerationService:
                 tools=(image_tool,),
                 request_params=request_params,
                 api_key=api_key,
+                api_key_index=api_key_index,
             )
             if not isinstance(raw_response, dict):
                 raise RuntimeError("Standard Responses image agent response must be a JSON object.")

@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import uuid
+from typing import Any
 
 from .file_modify_cache import (
     freeze_segment_file_modify_cache,
@@ -17,7 +18,7 @@ from .file_modify_cache import (
 )
 from .focus_tools import FocusRequest, ResolveRequest
 from .models import FocusState, Problem, ProblemSegment
-from .patch_applier import apply
+from .patch_applier import ApplyResult, apply
 from .retention_policy import (
     SOLO_LIFECYCLE_TOOLS,
     get_part_call_id,
@@ -32,10 +33,12 @@ from agent_runtime.conversation_message.message.context_token_estimator import (
     _estimate_part_tokens,
     estimate_message_tokens,
 )
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.conversation_message.message.models import (
     AgentDefinitionMessage,
     AssistantMessage,
     HostedToolPart,
+    MessageHistory,
     SystemMessage,
     TextPart,
     ToolMessage,
@@ -81,16 +84,11 @@ def _shelved_pool_summary(shelved_problems: dict) -> str:
     return json.dumps(items, ensure_ascii=False)
 
 
-def context_usage_tokens(conversation) -> int | None:
-    """最近一次 LLM 请求返回的真实 usage（与前端上下文窗口显示一致）。
-
-    返回 `last_context_usage.context_window_used_tokens`，并叠加 usage 记录点
-    （recorded_message_count）之后新增消息的本地估算；无可用 usage 时返回 None。
-    真实 usage 含系统提示、工具 Schema 与协议渲染开销，本地估算器覆盖不到这些部分。
-    """
+def _usage_baseline(conversation) -> tuple[int | None, int]:
+    """Provider usage and the first message not covered by it (no tokenization)."""
     usage = getattr(getattr(conversation, 'state', None), 'last_context_usage', None)
     if not isinstance(usage, dict):
-        return None
+        return None, 0
     used = usage.get('context_window_used_tokens')
     if not isinstance(used, int) or used <= 0:
         token_usage = usage.get('token_usage') or {}
@@ -99,12 +97,65 @@ def context_usage_tokens(conversation) -> int | None:
             if isinstance(input_tokens, int) and input_tokens > 0:
                 used = input_tokens + int(token_usage.get('output_tokens') or 0)
     if not isinstance(used, int) or used <= 0:
-        return None
+        return None, 0
     recorded = usage.get('recorded_message_count')
-    messages = getattr(conversation, 'messages', ())
-    if isinstance(recorded, int) and 0 <= recorded < len(messages):
-        used += sum(estimate_message_tokens(m) for m in messages[recorded:])
-    return used
+    size = len(getattr(conversation, 'messages', ()))
+    return used, recorded if isinstance(recorded, int) and 0 <= recorded < size else size
+
+
+def _message_tokens(messages) -> int:
+    return sum(estimate_message_tokens(m) for m in messages)
+
+
+def context_usage_tokens(conversation) -> int | None:
+    """Provider usage plus a local estimate of messages added since it was recorded."""
+    used, recorded = _usage_baseline(conversation)
+    if used is None:
+        return None
+    return used + _message_tokens(getattr(conversation, 'messages', ())[recorded:])
+
+
+def _t2_overhead(messages, used, recorded, high_water) -> int | None:
+    """None means below threshold; otherwise return the calibration for the post-T1 recheck."""
+    if used is None:
+        return 0 if _message_tokens(messages) >= high_water else None
+    tail_tokens = _message_tokens(messages[recorded:])
+    current = used + tail_tokens
+    if current < high_water:
+        return None
+    local_tokens = _message_tokens(messages[:recorded]) + tail_tokens
+    return max(0, current - local_tokens)
+
+
+async def _t2_count(messages) -> int:
+    if not messages:
+        return 0
+    return await monitored_to_thread(
+        _message_tokens, tuple(messages), caller='focus_context',
+        operation='focus.t2.recount', pool=BlockingPool.CPU_RENDER,
+    )
+
+
+def _focus_message_key(message):
+    if isinstance(message, AssistantMessage) and any(isinstance(p, ToolUsePart) and p.name in {'focus', 'resolve'}
+                                                      for p in message.content):
+        return (message.message_id,)
+    return ()
+
+
+def _history_version(messages):
+    return (messages.prefix_token, len(messages)) if isinstance(messages, MessageHistory) else tuple(messages)
+
+
+def _detached_focus_state(state):
+    # The frozen records/tuples can be shared; these two JSON mappings cannot.
+    return replace(state, shelved_problems=deepcopy(state.shelved_problems),
+                   compaction_sources=deepcopy(state.compaction_sources))
+
+
+def _apply_snapshot(messages, patches, state, allow_last_assistant):
+    anchors = {m.message_id for m in messages if isinstance(m, (AgentDefinitionMessage, SystemMessage))}
+    return apply(messages, patches, state, anchors, allow_last_assistant=allow_last_assistant)
 
 
 def reconcile_state(conversation) -> FocusState:
@@ -120,7 +171,14 @@ def reconcile_state(conversation) -> FocusState:
     boundary = previous.inherited_until_message_id
     active = boundary is None
     messages = conversation.messages
-    for index, message in enumerate(messages):
+    if isinstance(messages, MessageHistory):
+        start = conversation.message_position(boundary) if boundary is not None else -1
+        candidates = messages.indexed_values(_focus_message_key).values()
+        entries = ((i, messages[i]) for i in candidates if i > start and (boundary is None or start >= 0))
+        active = True
+    else:
+        entries = enumerate(messages)
+    for index, message in entries:
         if not active:
             if message.message_id == boundary:
                 active = True
@@ -584,32 +642,31 @@ class FocusContextService:
             (p.focus_message_id for p in state.problems if p.problem_id == active_pid),
             '',
         )
-        start_idx = next(
-            (i for i, m in enumerate(conversation.messages) if m.message_id == focus_msg_id),
-            -1,
-        )
+        msgs = conversation.messages
+        tracked = isinstance(msgs, MessageHistory)
+        start_idx = (conversation.message_position(focus_msg_id) if tracked else
+                     next((i for i, m in enumerate(msgs) if m.message_id == focus_msg_id), -1))
         if start_idx < 0:
             return False
-
-        read_tokens = 0
-        msgs = conversation.messages[start_idx:]
-        for i, m in enumerate(msgs):
+        cached = msgs.bloat_checkpoint if tracked else None
+        prior, read_tokens = (cached[1:3] if cached and cached[0] == focus_msg_id else (start_idx, 0))
+        for i in range(prior, len(msgs)):
+            m = msgs[i]
             if isinstance(m, AssistantMessage):
-                read_tuids: set[str] = set()
-                for part in m.content:
-                    if isinstance(part, ToolUsePart):
-                        if resolve_tool_call_type(part.name, part.input) == 'read':
-                            read_tuids.add(part.tool_use_id)
-                    elif isinstance(part, HostedToolPart):
-                        read_tokens += _estimate_part_tokens(part)
-                if read_tuids and i + 1 < len(msgs) and isinstance(msgs[i + 1], ToolMessage):
-                    for res in msgs[i + 1].results:
-                        if isinstance(res, ToolResultPart) and res.tool_use_id in read_tuids:
-                            read_tokens += _estimate_part_tokens(res)
+                read_tokens += sum(_estimate_part_tokens(p) for p in m.content if isinstance(p, HostedToolPart))
+            elif isinstance(m, ToolMessage) and i > start_idx and isinstance(msgs[i - 1], AssistantMessage):
+                reads = {p.tool_use_id for p in msgs[i - 1].content if isinstance(p, ToolUsePart)
+                         and resolve_tool_call_type(p.name, p.input) == 'read'}
+                read_tokens += sum(_estimate_part_tokens(r) for r in m.results if r.tool_use_id in reads)
 
-        total_tokens = context_usage_tokens(conversation)
-        if total_tokens is None:
-            total_tokens = sum(estimate_message_tokens(m) for m in conversation.messages)
+        used, recorded = _usage_baseline(conversation)
+        # Current usage may be replaced independently of history; cache only the token suffix.
+        base = recorded if used is not None else 0
+        token_start, tokens = (cached[1], cached[4]) if cached and cached[3] == base else (base, 0)
+        tokens += _message_tokens(msgs[token_start:])
+        total_tokens = (used or 0) + tokens
+        if tracked:
+            msgs.bloat_checkpoint = focus_msg_id, len(msgs), read_tokens, base, tokens
         should_remind = (
             read_tokens >= ACTIVE_SEGMENT_READ_BLOAT_TOKENS
             or (
@@ -636,35 +693,53 @@ class FocusContextService:
         conversation.state.focus_state = new_state.to_dict()
         return True
 
-    def ensure_jobs(self, conversation, ctx):
-        if self.repository is None:
-            return
+    @staticmethod
+    def _collect_pending_job_specs(conversation, ctx) -> list[dict[str, Any]]:
         state = FocusState.from_dict(conversation.state.focus_state)
+        specs: list[dict[str, Any]] = []
         if state.segments:
             for seg in state.segments:
                 if seg.resolve_message_id and seg.compaction in {'none', 'pending', 'running'}:
-                    self.repository.create_job(
-                        conversation_id=conversation.id,
-                        problem_id=seg.problem_id,
-                        segment_id=seg.segment_id,
-                        task_id=ctx.metadata['task_id'],
-                        agent_instance_id=ctx.metadata['agent_instance_id'],
-                        scene_id=ctx.metadata.get('scene_id'),
+                    specs.append(
+                        {
+                            'conversation_id': conversation.id,
+                            'problem_id': seg.problem_id,
+                            'segment_id': seg.segment_id,
+                            'task_id': ctx.metadata['task_id'],
+                            'agent_instance_id': ctx.metadata['agent_instance_id'],
+                            'scene_id': ctx.metadata.get('scene_id'),
+                        }
                     )
         else:
             for p in state.problems:
                 if p.state in {'closed', 'shelved'} and p.compaction in {'none', 'pending', 'running'}:
-                    self.repository.create_job(
-                        conversation_id=conversation.id,
-                        problem_id=p.problem_id,
-                        task_id=ctx.metadata['task_id'],
-                        agent_instance_id=ctx.metadata['agent_instance_id'],
-                        scene_id=ctx.metadata.get('scene_id'),
+                    specs.append(
+                        {
+                            'conversation_id': conversation.id,
+                            'problem_id': p.problem_id,
+                            'segment_id': '',
+                            'task_id': ctx.metadata['task_id'],
+                            'agent_instance_id': ctx.metadata['agent_instance_id'],
+                            'scene_id': ctx.metadata.get('scene_id'),
+                        }
                     )
+        return specs
+
+    def ensure_jobs(self, conversation, ctx):
+        if self.repository is None:
+            return
+        for spec in self._collect_pending_job_specs(conversation, ctx):
+            self.repository.create_job(**spec)
+
+    async def aensure_jobs(self, conversation, ctx):
+        if self.repository is None:
+            return
+        for spec in self._collect_pending_job_specs(conversation, ctx):
+            await self.repository.acreate_job(**spec)
 
     async def on_batch_saved(self, conversation, ctx, *, skip_inner_brain_jobs: bool = False):
         if not skip_inner_brain_jobs:
-            self.ensure_jobs(conversation, ctx)
+            await self.aensure_jobs(conversation, ctx)
         state = FocusState.from_dict(conversation.state.focus_state)
         if len(conversation.messages) >= 2:
             last = conversation.messages[-2]
@@ -694,7 +769,7 @@ class FocusContextService:
         if pending_check and await pending_check(conversation.id):
             return
         old_state = FocusState.from_dict(conversation.state.focus_state)
-        all_jobs = self.repository.list_jobs(conversation.id)
+        all_jobs = await self.repository.alist_jobs(conversation.id)
         jobs_by_problem = {j.problem_id: j for j in all_jobs}
         jobs_by_segment = {j.segment_id: j for j in all_jobs if j.segment_id}
 
@@ -722,39 +797,45 @@ class FocusContextService:
             segments.append(s)
 
         state = replace(old_state, problems=tuple(problems), segments=tuple(segments))
-        patches = self.repository.list_ready_patches(conversation.id)
-        result = apply(
-            conversation.messages,
-            patches,
-            state,
-            {
-                m.message_id
-                for m in conversation.messages
-                if isinstance(m, (AgentDefinitionMessage, SystemMessage))
-            },
-            allow_last_assistant=allow_last_assistant,
-        )
+        patches = await self.repository.alist_ready_patches(conversation.id)
+        if FocusState.from_dict(conversation.state.focus_state) != old_state:
+            return  # State advanced during the repository read; retry at the next safe boundary.
+        if not patches or all(p.patch_id in state.applied_patches for p in patches):
+            result = ApplyResult(conversation.messages, state, list(patches), [])
+        else:
+            version = _history_version(conversation.messages)
+            old_state = _detached_focus_state(old_state)
+            state = replace(old_state, problems=state.problems, segments=state.segments)
+            result = await monitored_to_thread(
+                _apply_snapshot, tuple(conversation.messages), tuple(patches), state, allow_last_assistant,
+                operation='focus.t1.apply', caller='focus_context', pool=BlockingPool.CPU_RENDER,
+            )
+            if (_history_version(conversation.messages) != version or
+                    FocusState.from_dict(conversation.state.focus_state) != old_state):
+                return  # Leave patches ready: never publish or acknowledge a stale worker result.
         if result.applied or result.failed or result.state != old_state:
             old_messages, old_conversation_state = conversation.messages, deepcopy(conversation.state)
-            conversation.messages = result.messages
+            messages_changed = result.messages is not old_messages
+            if messages_changed:
+                conversation.messages = result.messages
             conversation.state.focus_state = result.state.to_dict()
             try:
-                if self.statistics_refresher is not None:
+                if messages_changed and self.statistics_refresher is not None:
                     await self.statistics_refresher(conversation)
                 await self.conversations.save(conversation)
             except BaseException:
                 conversation.messages, conversation.state = old_messages, old_conversation_state
                 raise
-        self.repository.mark_applied(result.applied)
+        await self.repository.amark_applied(result.applied)
         for patch in result.applied:
             if patch.segment_id:
                 release_segment_file_modify_cache(conversation.id, patch.segment_id)
         for patch, error in result.failed:
-            self.repository.update_job(patch.job_id, 'failed', error)
+            await self.repository.aupdate_job(patch.job_id, 'failed', error)
             await self.publish(ctx, conversation.id, patch.problem_id, result.state.session_version, 'compaction_failed')
         for patch in result.applied:
             await self.publish(ctx, conversation.id, patch.problem_id, result.state.session_version, 'compaction_applied')
-        self.ensure_jobs(conversation, ctx)
+        await self.aensure_jobs(conversation, ctx)
         if self.scheduler:
             await self.scheduler.kick()
 
@@ -776,15 +857,18 @@ class FocusContextService:
         if pending_check and await pending_check(conversation.id):
             return False
         await self.apply_ready_patches(conversation, ctx, allow_last_assistant=True)
-        local_tokens = sum(estimate_message_tokens(m) for m in conversation.messages)
-        usage_tokens = context_usage_tokens(conversation)
-        overhead = max(0, usage_tokens - local_tokens) if usage_tokens is not None else 0
-        current_tokens = usage_tokens if usage_tokens is not None else local_tokens
-        if current_tokens < high_water_tokens:
+        used, recorded = _usage_baseline(conversation)
+        if used is not None and recorded == len(conversation.messages) and used < high_water_tokens:
+            return False
+        overhead = await monitored_to_thread(
+            _t2_overhead, tuple(conversation.messages), used, recorded, high_water_tokens,
+            caller='focus_context', operation='focus.t2.watermark', pool=BlockingPool.CPU_RENDER,
+        )
+        if overhead is None:
             return False
 
         # Wait for all pending/running T1 jobs of this conversation to complete and apply them first
-        self.ensure_jobs(conversation, ctx)
+        await self.aensure_jobs(conversation, ctx)
         if self.scheduler is not None:
             await self.scheduler.kick()
             if hasattr(self.scheduler, 'wait_for_conversation_jobs'):
@@ -792,17 +876,34 @@ class FocusContextService:
         await self.apply_ready_patches(conversation, ctx, allow_last_assistant=True)
 
         # T1 落地后复核：usage 已过期（反映压缩前上下文），用「本地消息估算 + 已校准开销」投影当前水位
-        projected_tokens = sum(estimate_message_tokens(m) for m in conversation.messages) + overhead
+        projected_tokens = await _t2_count(conversation.messages) + overhead
         if projected_tokens < high_water_tokens:
             return True
 
         if self.t2_runner is None:
             return False
 
-        current_state = FocusState.from_dict(conversation.state.focus_state)
-        context_reader = getattr(self.t2_runner, 'collaboration_snapshot', None)
-        collaboration = context_reader(ctx.metadata.get('agent_instance_id')) if callable(context_reader) else {}
-        signature = _t2_snapshot_id(conversation.messages, current_state, collaboration, target_budget_tokens)
+        current_state = _detached_focus_state(FocusState.from_dict(conversation.state.focus_state))
+        version = _history_version(conversation.messages)
+        def still_current():
+            return (_history_version(conversation.messages) == version and
+                    FocusState.from_dict(conversation.state.focus_state) == current_state)
+
+        instance_id = ctx.metadata.get('agent_instance_id')
+        reader = getattr(self.t2_runner, 'acollaboration_snapshot', None)
+        if callable(reader):
+            collaboration = await reader(instance_id)
+        else:
+            reader = getattr(self.t2_runner, 'collaboration_snapshot', None)
+            collaboration = (await monitored_to_thread(reader, instance_id, operation='focus.t2.collaboration',
+                                                       caller='focus_context', pool=BlockingPool.DB_CORE)
+                             if callable(reader) else {})
+        signature = await monitored_to_thread(
+            _t2_snapshot_id, tuple(conversation.messages), current_state, collaboration, target_budget_tokens,
+            operation='focus.t2.signature', caller='focus_context', pool=BlockingPool.CPU_RENDER,
+        )
+        if not still_current():
+            return False
         if current_state.t2_no_safe_snapshot_id == signature:
             return False
         await self.publish(
@@ -831,19 +932,26 @@ class FocusContextService:
             )
             raise
         no_safe_id = (
-            _t2_snapshot_id(new_messages, new_state, collaboration, target_budget_tokens)
+            await monitored_to_thread(
+                _t2_snapshot_id, tuple(new_messages), new_state, collaboration, target_budget_tokens,
+                operation='focus.t2.signature', caller='focus_context', pool=BlockingPool.CPU_RENDER,
+            )
             if summary.get('completion_reason') == 'no_safe_candidates' and summary.get('review_completed')
             else None
         )
         new_state = replace(new_state, t2_no_safe_snapshot_id=no_safe_id)
-        if new_messages != list(conversation.messages) or new_state != FocusState.from_dict(conversation.state.focus_state):
+        if not still_current():
+            return False
+        if new_messages != conversation.messages or new_state != current_state:
+            # 在发布新消息/状态前完成估算：取消不能留下只替换了一半的会话。
+            projected_used = await _t2_count(new_messages) + overhead
+            if not still_current():
+                return False
             old_messages, old_conversation_state = conversation.messages, deepcopy(conversation.state)
             updated_state = replace(new_state, session_version=new_state.session_version + 1)
             conversation.messages = new_messages
             conversation.state.focus_state = updated_state.to_dict()
-            # T2 已替换消息列表，旧 usage 与新列表不再对应；不刷新会在业务请求失败重试时
-            # 把压缩差值误算成渲染开销，导致水位复核再次误触发 T2。
-            projected_used = sum(estimate_message_tokens(m) for m in new_messages) + overhead
+            # 新 usage 与压缩后的消息集匹配，避免重试时重复触发。
             previous_usage = old_conversation_state.last_context_usage or {}
             conversation.state.last_context_usage = {
                 'token_usage': {'total_tokens': int(projected_used)},
@@ -908,7 +1016,7 @@ class FocusContextService:
             )
         conv = await self.conversations.get(conversation_id)
         state = reconcile_state(conv)
-        jobs = {j.problem_id: j for j in self.repository.list_jobs(conversation_id)} if self.repository else {}
+        jobs = {j.problem_id: j for j in await self.repository.alist_jobs(conversation_id)} if self.repository else {}
         items = []
         for p in state.problems:
             item = asdict(p)

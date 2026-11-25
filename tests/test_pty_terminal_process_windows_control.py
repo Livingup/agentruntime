@@ -158,6 +158,168 @@ def test_windows_pty_close_falls_back_to_kill_on_bounded_control_failure(
 
 
 
+@pytest.mark.parametrize(('closing', 'code', 'expected_eof'), [(True, 10053, True), (False, 10053, False), (True, 5, False)])
+def test_read_distinguishes_intentional_socket_abort_from_native_errors(closing, code, expected_eof):
+    session = _session()
+    error = OSError('fixture socket read error')
+    error.winerror = code
+
+    def broken_read(_size):
+        raise error
+
+    session.winpty.read = broken_read
+    session.closing = closing
+    if expected_eof:
+        assert pty._read_windows_pty(session) == ''
+    else:
+        with pytest.raises(RuntimeError) as caught:
+            pty._read_windows_pty(session)
+        assert caught.value.__cause__ is error
+
+
+def test_watcher_closes_live_shell_when_output_consumer_fails():
+    async def run():
+        session = _session()
+        manager = pty.PtyTerminalProcessManager()
+        manager._sessions[session.terminal_id] = session
+        exits = []
+
+        async def direct(func, *args, **_diagnostics):
+            return func(*args)
+
+        async def fail_output(_stream, _text):
+            raise ValueError('consumer failed')
+
+        async def record_exit(_code, error):
+            exits.append(error)
+
+        session.run_blocking = direct
+        session.winpty.read = lambda _size: 'fixture output'
+        session.on_exit = record_exit
+        session.active_command = pty._ActiveCommand('cmd', fail_output, record_exit)
+        await manager._watch_windows_terminal(session)
+        assert session.winpty.close_calls == [(True,)]
+        assert session.native_closed and session.terminal_id not in manager._sessions
+        assert exits == ['consumer failed', 'consumer failed']  # command, then session
+        await pty._close_terminal_session(session)
+        assert session.winpty.close_calls == [(True,)]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('exit_path', ['read_error', 'cancel', 'concurrent_close'])
+def test_unclosed_windows_handle_remains_owned_until_retry(exit_path):
+    async def run():
+        session, manager = _session(), pty.PtyTerminalProcessManager()
+        manager._sessions[session.terminal_id] = session
+        reading, closing, finish_close = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        exits, controls = [], []
+        recovered = False
+
+        async def controlled(func, *args, operation, **_):
+            if operation == 'terminal.windows_pty.read':
+                reading.set()
+                if exit_path == 'read_error':
+                    raise OSError('read failed')
+                await asyncio.Event().wait()
+            controls.append(operation)
+            if not recovered:
+                if exit_path == 'concurrent_close' and operation.endswith('.close'):
+                    closing.set()
+                    await finish_close.wait()
+                raise OSError('driver unavailable')
+            return func(*args)
+
+        async def on_exit(_code, error):
+            exits.append(error)
+
+        session.run_blocking, session.on_exit = controlled, on_exit
+        watcher = session.task = asyncio.create_task(manager._watch_windows_terminal(session))
+        await asyncio.wait_for(reading.wait(), 1)
+        if exit_path == 'concurrent_close':
+            owner = asyncio.create_task(manager.terminate_terminal(session.terminal_id))
+            await asyncio.wait_for(closing.wait(), 1)
+        if exit_path != 'read_error':
+            watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        if exit_path == 'concurrent_close':
+            finish_close.set()
+            with pytest.raises(RuntimeError, match='Could not close Windows PTY'):
+                await owner
+        assert manager._sessions.get(session.terminal_id) is session
+        assert session.closing and not session.native_closed
+        assert controls == ['terminal.windows_pty.close', 'terminal.windows_pty.kill']
+        with pytest.raises(KeyError):
+            await manager.write_input(session.terminal_id, 'never sent')
+        assert not session.winpty.writes
+        recovered = True
+        await manager.terminate_terminal(session.terminal_id)
+        assert session.native_closed and session.terminal_id not in manager._sessions
+        assert session.winpty.close_calls == [(True,)] and len(exits) == 1
+
+    asyncio.run(run())
+
+
+def test_cancel_terminate_waiter_does_not_cancel_exit_notification():
+    async def run():
+        manager, session = pty.PtyTerminalProcessManager(), _session()
+        manager._sessions[session.terminal_id] = session
+        reading, closed = asyncio.Event(), asyncio.Event()
+        notifying, finish = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def driver(func, *args, operation, **_):
+            if operation == 'terminal.windows_pty.read':
+                reading.set()
+                await closed.wait()
+                return ''
+            result = func(*args)
+            closed.set()
+            return result
+
+        async def on_exit(code, error):
+            notifying.set()
+            await finish.wait()
+            calls.append((code, error))
+
+        session.run_blocking, session.on_exit = driver, on_exit
+        watcher = session.task = asyncio.create_task(manager._watch_windows_terminal(session))
+        try:
+            async with asyncio.timeout(3):
+                await reading.wait()
+                owner = asyncio.create_task(manager.terminate_terminal(session.terminal_id))
+                await notifying.wait()
+                assert session.native_closed and not owner.done()
+                owner.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await owner
+                assert not watcher.done()
+                finish.set()
+                await watcher
+                assert len(calls) == 1 and session.terminal_id not in manager._sessions
+        finally:
+            finish.set()
+            closed.set()
+            await asyncio.gather(watcher, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_double_native_close_failure_is_not_success():
+    async def run():
+        session = _session()
+
+        async def fail(*args, **kwargs):
+            raise OSError('native driver unavailable')
+
+        session.run_blocking = fail
+        with pytest.raises(RuntimeError, match='Could not close Windows PTY'):
+            await pty._close_terminal_session(session)
+        assert not session.native_closed
+
+    asyncio.run(run())
+
+
 def test_command_input_only_normalizes_newlines_and_appends_cr() -> None:
     assert pty._command_input_text("echo hi") == "echo hi\r"
     assert pty._command_input_text("line1\nline2") == "line1\rline2\r"

@@ -10,6 +10,8 @@ from threading import RLock
 from typing import Any
 
 from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
+from agent_runtime.infrastructure.sqlite_repository_binding import ColdDatabaseSyncBridge
+from agent_runtime.sqlite_engine import SqliteEngineService
 
 
 _SCHEMA = """
@@ -24,6 +26,48 @@ CREATE TABLE IF NOT EXISTS lacp_settings (
 """
 
 _AUTO_REGISTER_COLUMN = "auto_register_definition_ids"
+_SELECT_SQL = (
+    "SELECT enabled, registry_url, api_key, auto_register_definition_ids, updated_at "
+    "FROM lacp_settings WHERE id = 1"
+)
+_UPSERT_SQL = (
+    "INSERT INTO lacp_settings "
+    " (id, enabled, registry_url, api_key, auto_register_definition_ids, updated_at) "
+    "VALUES (1, ?, ?, ?, ?, ?) "
+    "ON CONFLICT(id) DO UPDATE SET "
+    " enabled = excluded.enabled, "
+    " registry_url = excluded.registry_url, "
+    " api_key = excluded.api_key, "
+    " auto_register_definition_ids = excluded.auto_register_definition_ids, "
+    " updated_at = excluded.updated_at"
+)
+
+
+def _default_settings() -> LacpRuntimeSettings:
+    return LacpRuntimeSettings(
+        enabled=False,
+        registry_url="",
+        api_key=None,
+        updated_at=None,
+    )
+
+
+def _settings_from_row(row: tuple[Any, ...] | None) -> LacpRuntimeSettings:
+    if row is None:
+        return _default_settings()
+    api_key = str(row[2]) if row[2] is not None else None
+    return LacpRuntimeSettings(
+        enabled=bool(row[0]),
+        registry_url=str(row[1] or ""),
+        api_key=api_key if api_key else None,
+        updated_at=str(row[4]),
+        auto_register_definition_ids=_normalize_definition_ids(json.loads(row[3] or "[]")),
+    )
+
+
+def _init_lacp_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(_SCHEMA)
+    LacpSettingsRepository._ensure_auto_register_column(conn)
 
 
 def _normalize_definition_ids(values: Sequence[str] | None) -> tuple[str, ...]:
@@ -45,11 +89,25 @@ class LacpRuntimeSettings:
 class LacpSettingsRepository:
     """LACP Registry 服务设置的本地 SQLite 仓储。"""
 
-    def __init__(self, data_dir_accessor: Callable[[], str]) -> None:
+    def __init__(
+        self,
+        data_dir_accessor: Callable[[], str],
+        *,
+        sqlite_engine: SqliteEngineService | None = None,
+    ) -> None:
         self._data_dir_accessor = data_dir_accessor
         self._lock = RLock()
         self._cached_entry: tuple[tuple[str, int | None, int | None], LacpRuntimeSettings] | None = None
         self._initialized_db_paths: set[str] = set()
+        self._bridge = (
+            ColdDatabaseSyncBridge(
+                sqlite_engine,
+                name="lacp_settings",
+                schema=_init_lacp_schema,
+            )
+            if sqlite_engine is not None
+            else None
+        )
 
     def _file_signature(self, path: Path) -> tuple[str, int | None, int | None]:
         try:
@@ -60,43 +118,30 @@ class LacpSettingsRepository:
 
     def get_settings(self) -> LacpRuntimeSettings:
         path = self.db_path()
+        if self._bridge is not None and self._bridge.is_available():
+            # WAL commits do not update .db mtime; always read live WAL snapshot when missing -> zero-disk default.
+            if not path.exists():
+                return _default_settings()
+            result = self._bridge.query_one(
+                path,
+                _SELECT_SQL,
+                operation="lacp.settings.get",
+            )
+            return _settings_from_row(result.rows[0] if result.rows else None)
         with self._lock:
             signature = self._file_signature(path)
             if self._cached_entry is not None and self._cached_entry[0] == signature:
                 return self._cached_entry[1]
             if signature[1] is None:
-                default_settings = LacpRuntimeSettings(
-                    enabled=False,
-                    registry_url="",
-                    api_key=None,
-                    updated_at=None,
-                )
+                default_settings = _default_settings()
                 self._cached_entry = (signature, default_settings)
                 return default_settings
             conn = self._connect()
             try:
-                row = conn.execute(
-                    "SELECT enabled, registry_url, api_key, auto_register_definition_ids, updated_at "
-                    "FROM lacp_settings WHERE id = 1"
-                ).fetchone()
+                row = conn.execute(_SELECT_SQL).fetchone()
             finally:
                 conn.close()
-            if row is None:
-                settings = LacpRuntimeSettings(
-                    enabled=False,
-                    registry_url="",
-                    api_key=None,
-                    updated_at=None,
-                )
-            else:
-                api_key = str(row[2]) if row[2] is not None else None
-                settings = LacpRuntimeSettings(
-                    enabled=bool(row[0]),
-                    registry_url=str(row[1] or ""),
-                    api_key=api_key if api_key else None,
-                    updated_at=str(row[4]),
-                    auto_register_definition_ids=_normalize_definition_ids(json.loads(row[3] or "[]")),
-                )
+            settings = _settings_from_row(row)
             self._cached_entry = (self._file_signature(path), settings)
             return settings
 
@@ -114,37 +159,35 @@ class LacpSettingsRepository:
             normalized_api_key = None
         normalized_definition_ids = _normalize_definition_ids(auto_register_definition_ids)
         now = _utc_now_text()
+        params = (
+            1 if enabled else 0,
+            normalized_url,
+            normalized_api_key,
+            json.dumps(list(normalized_definition_ids), ensure_ascii=False),
+            now,
+        )
+        settings = LacpRuntimeSettings(
+            enabled=bool(enabled),
+            registry_url=normalized_url,
+            api_key=normalized_api_key,
+            updated_at=now,
+            auto_register_definition_ids=normalized_definition_ids,
+        )
+        if self._bridge is not None and self._bridge.is_available():
+            self._bridge.execute_write(
+                self.db_path(),
+                _UPSERT_SQL,
+                params,
+                operation="lacp.settings.save",
+            )
+            return settings
         with self._lock:
             conn = self._connect()
             try:
-                conn.execute(
-                    "INSERT INTO lacp_settings "
-                    " (id, enabled, registry_url, api_key, auto_register_definition_ids, updated_at) "
-                    "VALUES (1, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(id) DO UPDATE SET "
-                    " enabled = excluded.enabled, "
-                    " registry_url = excluded.registry_url, "
-                    " api_key = excluded.api_key, "
-                    " auto_register_definition_ids = excluded.auto_register_definition_ids, "
-                    " updated_at = excluded.updated_at",
-                    (
-                        1 if enabled else 0,
-                        normalized_url,
-                        normalized_api_key,
-                        json.dumps(list(normalized_definition_ids), ensure_ascii=False),
-                        now,
-                    ),
-                )
+                conn.execute(_UPSERT_SQL, params)
                 conn.commit()
             finally:
                 conn.close()
-            settings = LacpRuntimeSettings(
-                enabled=bool(enabled),
-                registry_url=normalized_url,
-                api_key=normalized_api_key,
-                updated_at=now,
-                auto_register_definition_ids=normalized_definition_ids,
-            )
             self._cached_entry = (self._file_signature(self.db_path()), settings)
             return settings
 
@@ -243,7 +286,11 @@ class PostgresLacpSettingsRepository:
         return "postgresql:cloud_user_config_items/lacp.registry_service_settings/default"
 
 
-def create_lacp_settings_repository(data_dir_accessor: Callable[[], str]):
+def create_lacp_settings_repository(
+    data_dir_accessor: Callable[[], str],
+    *,
+    sqlite_engine: SqliteEngineService | None = None,
+):
     """按当前配置模式创建 LACP Registry 服务设置仓储。
 
     PostgreSQL 云端用户配置启用时只装配云端仓储；未启用时只装配本地 SQLite 仓储。
@@ -253,11 +300,14 @@ def create_lacp_settings_repository(data_dir_accessor: Callable[[], str]):
     from agent_runtime.config import ConfigRegistry
 
     if ConfigRegistry.instance().cloud_user_config_database.is_postgresql_enabled:
-        store = PostgresUserConfigStore(
-            lambda: ConfigRegistry.instance().cloud_user_config_database,
+        config_accessor = lambda: ConfigRegistry.instance().cloud_user_config_database
+        store = (
+            PostgresUserConfigStore(config_accessor, sqlite_engine=sqlite_engine)
+            if sqlite_engine is not None
+            else PostgresUserConfigStore(config_accessor)
         )
         return PostgresLacpSettingsRepository(lambda: store)
-    return LacpSettingsRepository(data_dir_accessor)
+    return LacpSettingsRepository(data_dir_accessor, sqlite_engine=sqlite_engine)
 
 
 def _nullable_text(value: object) -> str | None:

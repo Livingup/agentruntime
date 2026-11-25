@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -201,6 +202,9 @@ class ConfigRegistry:
         self._yaml_path = yaml_path
         self._env_file_path = env_file_path
         self._section_cache: dict[str, Any] = {}
+        self._bootstrap_build_scope = threading.local()
+        self._active_database_lock = threading.Lock()
+        self._active_cloud_database: CloudUserConfigDatabaseConfig | None = None
         self._watcher: _ConfigFileWatcher | None = None
 
     # ── 单例生命周期 ──────────────────────────────────────
@@ -442,16 +446,60 @@ class ConfigRegistry:
         )
 
     @property
-    def cloud_user_config_database(self) -> CloudUserConfigDatabaseConfig:
+    def cloud_user_config_database_base(self) -> CloudUserConfigDatabaseConfig:
+        """Read the configured section only; do not open the local bootstrap database."""
         if self._config is not None:
-            base_config = self._config.cloud_user_config_database
-        elif self._raw_config_data is not None and "cloud_user_config_database" not in self._raw_config_data:
-            base_config = CloudUserConfigDatabaseConfig()
-        else:
-            base_config = self._get_section_config(
-                "cloud_user_config_database", _build_cloud_user_config_database_config,
-            )
-        return _apply_cloud_user_config_bootstrap(base_config)
+            return self._config.cloud_user_config_database
+        if self._raw_config_data is not None and "cloud_user_config_database" not in self._raw_config_data:
+            return CloudUserConfigDatabaseConfig()
+        return self._get_section_config(
+            "cloud_user_config_database", _build_cloud_user_config_database_config,
+        )
+
+    @contextmanager
+    def bootstrap_component_build(self, verified: CloudUserConfigDatabaseConfig):
+        """Use the verified config only for synchronous factories on this rebuilding thread."""
+        previous = getattr(self._bootstrap_build_scope, "config", None)
+        self._bootstrap_build_scope.config = verified
+        try:
+            yield
+        finally:
+            self._bootstrap_build_scope.config = previous
+
+    @property
+    def active_cloud_database(self) -> CloudUserConfigDatabaseConfig | None:
+        """Connection used by this Runtime, not the saved target for its next start."""
+        with self._active_database_lock:
+            return self._active_cloud_database
+
+    def activate_cloud_database(self, verified: CloudUserConfigDatabaseConfig) -> None:
+        """Publish the full-mode startup or successfully rebuilt first-run connection."""
+        if not verified.is_postgresql_enabled:
+            raise ValueError("Cannot activate an incomplete PostgreSQL configuration")
+        with self._active_database_lock:
+            active = self._active_cloud_database
+            if active is None:
+                self._active_cloud_database = verified
+            elif _cloud_user_config_database_key(active) != _cloud_user_config_database_key(verified):
+                raise RuntimeError("Changing the active PostgreSQL target requires a restart")
+
+    def apply_saved_connection_parameters(self, saved: CloudUserConfigDatabaseConfig) -> None:
+        """Use a verified Settings commit for new connections only to the active target."""
+        with self._active_database_lock:
+            active = self._active_cloud_database
+            if (active is not None and active.bootstrap_data_dir == saved.bootstrap_data_dir
+                    and _cloud_user_config_database_key(active) == _cloud_user_config_database_key(saved)):
+                self._active_cloud_database = saved
+
+    @property
+    def cloud_user_config_database(self) -> CloudUserConfigDatabaseConfig:
+        verified = getattr(self._bootstrap_build_scope, "config", None)
+        if verified is not None:
+            return verified
+        active = self.active_cloud_database
+        if active is not None:
+            return active
+        return _apply_cloud_user_config_bootstrap(self.cloud_user_config_database_base)
 
     def _get_section_config(self, section_name: str, builder: Any) -> Any:
         """按需解析并构建单个配置段。
@@ -703,9 +751,14 @@ def _cloud_user_config_database_key(config: CloudUserConfigDatabaseConfig) -> tu
 
 
 def _build_llm_http_trace_config(data: dict[str, Any]) -> LlmHttpTraceConfig:
+    defaults = LlmHttpTraceConfig()
     return LlmHttpTraceConfig(
-        enabled=bool(data.get("enabled", True)),
-        data_dir=str(data.get("data_dir", "~/.spread-ai/llm-http-traces")),
+        enabled=bool(data.get("enabled", defaults.enabled)),
+        data_dir=str(data.get("data_dir", defaults.data_dir)),
+        shard_max_bytes=data.get("shard_max_bytes", defaults.shard_max_bytes),
+        high_watermark_bytes=data.get("high_watermark_bytes", defaults.high_watermark_bytes),
+        low_watermark_bytes=data.get("low_watermark_bytes", defaults.low_watermark_bytes),
+        retention_days=data.get("retention_days", defaults.retention_days),
     )
 
 

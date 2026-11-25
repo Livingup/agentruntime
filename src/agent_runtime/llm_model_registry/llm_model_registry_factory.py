@@ -2,6 +2,8 @@
 """LLM 服务商与模型注册服务依赖装配。"""
 from __future__ import annotations
 
+from typing import Any
+
 from agent_runtime.llm_model_registry.infrastructure.sqlite_llm_model_registry_repository import (
     SqliteLlmModelRegistryRepository,
 )
@@ -29,6 +31,7 @@ class LlmModelRegistryFactory:
         *,
         db_filename: str | None = None,
         namespace_prefix: str = "",
+        sqlite_engine: Any | None = None,
     ):
         from agent_runtime.config import ConfigRegistry
 
@@ -38,17 +41,22 @@ class LlmModelRegistryFactory:
                 PostgresLlmModelRegistryRepository,
             )
 
-            store = PostgresUserConfigStore(
-                lambda: ConfigRegistry.instance().cloud_user_config_database,
+            config_accessor = lambda: ConfigRegistry.instance().cloud_user_config_database
+            store = (
+                PostgresUserConfigStore(config_accessor, sqlite_engine=sqlite_engine)
+                if sqlite_engine is not None
+                else PostgresUserConfigStore(config_accessor)
             )
             return PostgresLlmModelRegistryRepository(
                 lambda: store,
                 namespace_prefix=namespace_prefix,
             )
 
-        kwargs = {}
+        kwargs: dict[str, Any] = {}
         if db_filename is not None:
             kwargs["db_filename"] = db_filename
+        if sqlite_engine is not None:
+            kwargs["sqlite_engine"] = sqlite_engine
         return SqliteLlmModelRegistryRepository(
             registry_dir_accessor=(
                 lambda: ConfigRegistry.instance().llm_model_registry.registry_dir
@@ -57,13 +65,13 @@ class LlmModelRegistryFactory:
         )
 
     @staticmethod
-    def create() -> LlmModelRegistryGatewayImpl:
+    def create(*, sqlite_engine: Any | None = None) -> LlmModelRegistryGatewayImpl:
         """创建 LLM 注册模块北向网关实例。
 
         配置通过访问器从 ConfigRegistry 实时读取，不存储配置副本。
         装配链路：SQLite 仓储 → 领域服务 → 北向网关。
         """
-        repository = LlmModelRegistryFactory._create_repository()
+        repository = LlmModelRegistryFactory._create_repository(sqlite_engine=sqlite_engine)
         service = LlmModelRegistryService(
             repository,
             builtin_model_metadata=builtin_llm_model_metadata(),
@@ -71,13 +79,13 @@ class LlmModelRegistryFactory:
         return LlmModelRegistryGatewayImpl(service)
 
     @staticmethod
-    def create_image_generation_registry():
+    def create_image_generation_registry(*, sqlite_engine: Any | None = None):
         from agent_runtime.image_generation.llm_registry_gateway import (
             ImageGenerationLlmRegistryGateway,
             is_openai_responses_model_id,
         )
 
-        llm_registry_gateway = LlmModelRegistryFactory.create()
+        llm_registry_gateway = LlmModelRegistryFactory.create(sqlite_engine=sqlite_engine)
         image_model_metadata = builtin_image_generation_model_metadata()
 
         def external_model_metadata_resolver(model_id: str):
@@ -91,6 +99,7 @@ class LlmModelRegistryFactory:
         repository = LlmModelRegistryFactory._create_repository(
             db_filename="image_generation_llm_registry.sqlite3",
             namespace_prefix="image_generation_",
+            sqlite_engine=sqlite_engine,
         )
         service = LlmModelRegistryService(
             repository,

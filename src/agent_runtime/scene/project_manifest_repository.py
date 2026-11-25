@@ -7,6 +7,7 @@ manifest 层的职责：读写 ``<workspace>/.spread-ai/project.json`` 作为项
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Protocol
 
 from agent_runtime.scene.project import Project
@@ -14,6 +15,10 @@ from agent_runtime.scene.project import Project
 
 class ProjectManifestRepository(Protocol):
     """``<workspace>/.spread-ai/project.json`` 读写契约。"""
+
+    async def aread(self, workspace_path: str) -> Project | None:
+        """Read the last published manifest without entering the writer queue."""
+        ...
 
     def read(self, workspace_path: str) -> Project | None:
         """读取指定 workspace 下的项目 manifest。
@@ -24,6 +29,28 @@ class ProjectManifestRepository(Protocol):
         Returns:
             解析成功时返回 Project 聚合；文件不存在或内容损坏时返回 None。
         """
+        ...
+
+    def open_or_create(self, workspace_path: str, *, default_name: str, new_id: Callable[[], str]) -> Project:
+        """Open one committed manifest, allocating an ID only if absent or blank.
+
+        Keep existing fields and serialize initialization with other writes to the same target.
+        """
+        ...
+
+    async def aopen_or_create(self, workspace_path: str, *, default_name: str, new_id: Callable[[], str]) -> Project:
+        """Same identity contract; wait for other writers without occupying a file worker."""
+        ...
+
+    def mutate(self, workspace_path: str, transform: Callable[[Project | None], Project]) -> Project:
+        """Read, transform and commit one manifest under the same target's write protection.
+
+        Return the committed project. The transform must not perform I/O or re-enter this repository.
+        """
+        ...
+
+    async def amutate(self, workspace_path: str, transform: Callable[[Project | None], Project]) -> Project:
+        """As for mutate; cancellation withdraws unclaimed work, not a write already in progress."""
         ...
 
     def write(self, workspace_path: str, project: Project) -> None:

@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
+import weakref
 
 from agent_runtime.prompt_template.prompt_snippet import (
     PromptSnippet,
@@ -33,7 +34,16 @@ class PromptSnippetService:
 
     def __init__(self, repo: PromptSnippetRepository) -> None:
         self._repo = repo
-        self._lock = threading.Lock()
+        self._locks_guard = threading.Lock()
+        self._snippet_locks: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
+
+    def _lock_for(self, name: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._snippet_locks.get(name)
+            if lock is None:
+                lock = threading.Lock()
+                self._snippet_locks[name] = lock
+            return lock
 
     # ── 片段增删改查 ───────────────────────────────────────────────
 
@@ -103,7 +113,8 @@ class PromptSnippetService:
         4. 任意校验或匹配失败均不写入仓储（原子性保证）。
         5. 全部校验通过后单次保存到仓储，仅正文发生变更，name 和 category 保持不变。
         """
-        with self._lock:
+        snippet_lock = self._lock_for(request.name)
+        with snippet_lock:
             current = self._repo.find_by_name(request.name)
             if current is None:
                 raise KeyError(f"提示词片段不存在: {request.name}")

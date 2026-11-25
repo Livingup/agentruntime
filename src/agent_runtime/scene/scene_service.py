@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any
 
 from agent_runtime.scene.project import Project
@@ -83,6 +85,61 @@ def _require_absolute_workspace(workspace_path: str) -> None:
         raise ValueError(f"workspace_path 必须是绝对路径: {workspace_path}")
 
 
+def _project_open_name(workspace_path: str, name: str | None) -> str:
+    _require_absolute_workspace(workspace_path)
+    return name or _derive_project_name_from_path(workspace_path)
+
+
+def _change_existing(workspace_path: str, change: Callable[[Project], Project]) -> Callable[[Project | None], Project]:
+    _require_absolute_workspace(workspace_path)
+
+    def apply(existing: Project | None) -> Project:
+        if existing is None:
+            raise KeyError(f'项目 manifest 不存在: {workspace_path}')
+        return change(existing)
+
+    return apply
+
+
+def _require_project(workspace_path: str, project: Project | None) -> Project:
+    if project is None:
+        raise KeyError(f"项目 manifest 不存在: {workspace_path}")
+    return project
+
+
+def _recent_entry(workspace_path: str, project: Project) -> RecentWorkspaceEntry:
+    return RecentWorkspaceEntry(workspace_path=workspace_path, project_id=project.project_id,
+                                project_name=project.name, last_opened_at=project.last_opened_at)
+
+
+def _new_scene(*, project_id: str, name: str, bound_agent_definition_id: str,
+               description: str = '', metadata: dict[str, Any] | None = None) -> Scene:
+    return Scene(scene_id=_new_id('scene'), project_id=project_id, name=name,
+                 description=description, status=SCENE_STATUS_ACTIVE,
+                 bound_agent_definition_id=bound_agent_definition_id, metadata=dict(metadata or {}))
+
+
+def _require_scene(project: Project, scene_id: str, scene: Scene | None) -> Scene:
+    if scene is None:
+        raise KeyError(f"场景不存在: {scene_id}")
+    if scene.project_id != project.project_id:
+        raise KeyError(f"场景与 workspace 不匹配: scene_id={scene_id} scene.project_id={scene.project_id} "
+                       f"workspace_project_id={project.project_id}")
+    return scene
+
+
+def _update(scene: Scene, *, name: str | None, description: str | None,
+            status: str | None, metadata: dict[str, Any] | None) -> Scene:
+    if status is not None:
+        if status not in SCENE_STATUSES:
+            raise ValueError(f"未知 scene 状态: {status}")
+        if status != scene.status:
+            if status != 'archived':
+                raise ValueError('已归档 Scene 不允许恢复为 active。')
+            scene = scene.archive()
+    return scene.update_metadata(name=name, description=description, metadata=metadata)
+
+
 class SceneService:
     """Scene 模块领域服务（无状态）。
 
@@ -115,52 +172,73 @@ class SceneService:
     ) -> Project:
         """打开或创建项目（幂等）。
 
-        - 如果 ``<workspace>/.spread-ai/project.json`` 已存在 → 读出 + touch_opened + 写回；
-        - 否则生成新 project_id 并写入 manifest。
+        - 清单已有 project_id 时沿用；没有清单、内容为空或缺少 ID 时按首次打开补齐。
+        - 保留已有项目资料，在同一清单的写保护内更新身份与打开时间。
         - 无论哪条路径都会确保全局 scene 数据库已初始化、recent-workspaces 索引已更新。
         """
-        _require_absolute_workspace(workspace_path)
-        existing = self._manifest_repo.read(workspace_path)
-        if existing is not None:
-            project = existing.touch_opened()
-        else:
-            project = Project(
-                project_id=_new_id("proj"),
-                name=name or _derive_project_name_from_path(workspace_path),
-            )
-            logger.info(
-                "新建项目 manifest project_id=%s workspace=%s",
-                project.project_id, workspace_path,
-            )
-        self._manifest_repo.write(workspace_path, project)
+        project = self._manifest_repo.open_or_create(
+            workspace_path, default_name=_project_open_name(workspace_path, name), new_id=partial(_new_id, 'proj'),
+        )
         self._scene_repo.ensure_initialized()
-        self._sync_recent_index(workspace_path, project)
+        self._recent_index.put(_recent_entry(workspace_path, project))
+        return project
+
+    async def aopen_or_create_project(self, workspace_path: str, *, name: str | None = None) -> Project:
+        project = await self._manifest_repo.aopen_or_create(
+            workspace_path, default_name=_project_open_name(workspace_path, name), new_id=partial(_new_id, 'proj'),
+        )
+        await self._scene_repo.aensure_initialized()
+        await self._recent_index.aput(_recent_entry(workspace_path, project))
         return project
 
     def get_project_by_workspace_path(self, workspace_path: str) -> Project:
         """读取指定 workspace 的项目 manifest；不存在抛 KeyError。"""
         _require_absolute_workspace(workspace_path)
-        project = self._manifest_repo.read(workspace_path)
-        if project is None:
-            raise KeyError(f"项目 manifest 不存在: {workspace_path}")
-        return project
+        return _require_project(workspace_path, self._manifest_repo.read(workspace_path))
+
+    async def aget_project_by_workspace_path(self, workspace_path: str) -> Project:
+        _require_absolute_workspace(workspace_path)
+        return _require_project(workspace_path, await self._manifest_repo.aread(workspace_path))
+
+    async def alist_recent_workspaces(self) -> list[RecentWorkspaceEntry]:
+        return await self._recent_index.alist()
 
     def list_recent_workspaces(self) -> list[RecentWorkspaceEntry]:
         """列出最近打开过的 workspace（按最近使用倒序）。"""
         return self._recent_index.list()
 
+    def _change_project(self, workspace_path: str, change: Callable[[Project], Project]) -> Project:
+        return self._manifest_repo.mutate(workspace_path, _change_existing(workspace_path, change))
+
+    async def _achange_project(self, workspace_path: str, change: Callable[[Project], Project]) -> Project:
+        return await self._manifest_repo.amutate(workspace_path, _change_existing(workspace_path, change))
+
+    async def atouch_project_opened(self, workspace_path: str) -> Project:
+        project = await self._achange_project(workspace_path, Project.touch_opened)
+        await self._recent_index.aput(_recent_entry(workspace_path, project))
+        return project
+
+    async def arename_project(self, workspace_path: str, new_name: str) -> Project:
+        project = await self._achange_project(workspace_path, lambda current: current.rename(new_name))
+        await self._recent_index.aput(_recent_entry(workspace_path, project))
+        return project
+
+    async def aupdate_project_metadata(self, workspace_path: str, metadata: dict[str, Any]) -> Project:
+        return await self._achange_project(workspace_path, lambda current: current.with_metadata(metadata))
+
+    async def aforget_workspace(self, workspace_path: str) -> bool:
+        return await self._recent_index.aremove(workspace_path)
+
     def touch_project_opened(self, workspace_path: str) -> Project:
         """刷新项目 last_opened_at；同步到 manifest 与 recent 索引。"""
-        project = self.get_project_by_workspace_path(workspace_path).touch_opened()
-        self._manifest_repo.write(workspace_path, project)
-        self._sync_recent_index(workspace_path, project)
+        project = self._change_project(workspace_path, Project.touch_opened)
+        self._recent_index.put(_recent_entry(workspace_path, project))
         return project
 
     def rename_project(self, workspace_path: str, new_name: str) -> Project:
         """重命名项目。"""
-        project = self.get_project_by_workspace_path(workspace_path).rename(new_name)
-        self._manifest_repo.write(workspace_path, project)
-        self._sync_recent_index(workspace_path, project)
+        project = self._change_project(workspace_path, lambda current: current.rename(new_name))
+        self._recent_index.put(_recent_entry(workspace_path, project))
         return project
 
     def update_project_metadata(
@@ -169,9 +247,7 @@ class SceneService:
         metadata: dict[str, Any],
     ) -> Project:
         """全量替换项目 metadata。"""
-        project = self.get_project_by_workspace_path(workspace_path).with_metadata(metadata)
-        self._manifest_repo.write(workspace_path, project)
-        return project
+        return self._change_project(workspace_path, lambda current: current.with_metadata(metadata))
 
     def forget_workspace(self, workspace_path: str) -> bool:
         """从 recent 索引中移除该 workspace（不删除 manifest 与全局 scene 数据库里的场景）。
@@ -202,15 +278,8 @@ class SceneService:
             ValueError: 必填字段为空。
         """
         self._require_project_match(workspace_path, project_id)
-        scene = Scene(
-            scene_id=_new_id("scene"),
-            project_id=project_id,
-            name=name,
-            description=description,
-            status=SCENE_STATUS_ACTIVE,
-            bound_agent_definition_id=bound_agent_definition_id,
-            metadata=dict(metadata) if metadata else {},
-        )
+        scene = _new_scene(project_id=project_id, name=name, description=description,
+                           bound_agent_definition_id=bound_agent_definition_id, metadata=metadata)
         created = self._scene_repo.create_scene(scene)
         # 创建场景视为项目活跃事件，刷新项目 last_opened_at。
         self.touch_project_opened(workspace_path)
@@ -223,16 +292,26 @@ class SceneService:
         避免跨项目访问。场景不存在或不属于该 workspace 都报 KeyError。
         """
         project = self.get_project_by_workspace_path(workspace_path)
-        scene = self._scene_repo.get_scene(scene_id)
-        if scene is None:
-            raise KeyError(f"场景不存在: {scene_id}")
-        if scene.project_id != project.project_id:
-            raise KeyError(
-                f"场景与 workspace 不匹配: scene_id={scene_id} "
-                f"scene.project_id={scene.project_id} "
-                f"workspace_project_id={project.project_id}"
-            )
-        return scene
+        return _require_scene(project, scene_id, self._scene_repo.get_scene(scene_id))
+
+    async def acreate_scene(self, workspace_path: str, *, project_id: str, name: str,
+                            bound_agent_definition_id: str, description: str = '',
+                            metadata: dict[str, Any] | None = None) -> Scene:
+        await self._arequire_project_match(workspace_path, project_id)
+        created = await self._scene_repo.acreate_scene(_new_scene(
+            project_id=project_id, name=name, bound_agent_definition_id=bound_agent_definition_id,
+            description=description, metadata=metadata,
+        ))
+        await self.atouch_project_opened(workspace_path)
+        return created
+
+    async def aget_scene(self, workspace_path: str, scene_id: str) -> Scene:
+        project = await self.aget_project_by_workspace_path(workspace_path)
+        return _require_scene(project, scene_id, await self._scene_repo.aget_scene(scene_id))
+
+    async def alist_scenes_by_project(self, workspace_path: str, project_id: str) -> list[Scene]:
+        await self._arequire_project_match(workspace_path, project_id)
+        return await self._scene_repo.alist_scenes_by_project(project_id)
 
     def list_scenes_by_project(
         self,
@@ -248,8 +327,7 @@ class SceneService:
 
     def touch_scene_active(self, workspace_path: str, scene_id: str) -> Scene:
         """更新场景 last_active_at 时间戳。"""
-        scene = self.get_scene(workspace_path, scene_id).touch_active()
-        return self._scene_repo.save_scene(scene)
+        return self._change(workspace_path, scene_id, Scene.touch_active)
 
     def update_scene(
         self,
@@ -267,20 +345,8 @@ class SceneService:
         ``bound_root_conversation_id`` 是历史兼容字段，不在普通更新接口中修改。
         ``status`` 只允许 active -> archived 单向归档；archived 是业务删除终态，不允许恢复 active。
         """
-        scene = self.get_scene(workspace_path, scene_id)
-        if status is not None:
-            if status not in SCENE_STATUSES:
-                raise ValueError(f"未知 scene 状态: {status}")
-            if status != scene.status:
-                if status != "archived":
-                    raise ValueError("已归档 Scene 不允许恢复为 active。")
-                scene = scene.archive()
-        scene = scene.update_metadata(
-            name=name,
-            description=description,
-            metadata=metadata,
-        )
-        return self._scene_repo.save_scene(scene)
+        return self._change(workspace_path, scene_id, partial(_update, name=name, description=description,
+                                                             status=status, metadata=metadata))
 
     def set_bound_root_conversation_id(
         self,
@@ -297,46 +363,54 @@ class SceneService:
             KeyError: scene 不存在。
             ValueError: conversation_id 与既有 bound_root_conversation_id 冲突。
         """
-        scene = self.get_scene(workspace_path, scene_id)
-        updated = scene.with_bound_root_conversation_id(conversation_id)
-        if updated is scene:
-            return scene
-        return self._scene_repo.save_scene(updated)
+        return self._change(workspace_path, scene_id, lambda s: s.with_bound_root_conversation_id(conversation_id))
 
     def delete_scene(self, workspace_path: str, scene_id: str) -> bool:
         """归档场景。DELETE API 保持兼容，但业务语义不再硬删除 scene 行。"""
         project = self.get_project_by_workspace_path(workspace_path)
-        scene = self._scene_repo.get_scene(scene_id)
-        if scene is None:
-            return False
-        if scene.project_id != project.project_id:
-            raise KeyError(
-                f"场景与 workspace 不匹配: scene_id={scene_id} "
-                f"scene.project_id={scene.project_id} "
-                f"workspace_project_id={project.project_id}"
-            )
-        self._scene_repo.save_scene(scene.archive())
-        return True
+        return self._scene_repo.mutate_scene(scene_id, lambda s: _require_scene(project, scene_id, s).archive()) is not None
+
+    async def adelete_scene(self, workspace_path: str, scene_id: str) -> bool:
+        project = await self.aget_project_by_workspace_path(workspace_path)
+        scene = await self._scene_repo.amutate_scene(scene_id, lambda s: _require_scene(project, scene_id, s).archive())
+        return scene is not None
+
+    async def atouch_scene_active(self, workspace_path: str, scene_id: str) -> Scene:
+        return await self._achange(workspace_path, scene_id, Scene.touch_active)
+
+    async def aupdate_scene(self, workspace_path: str, scene_id: str, *, name: str | None = None,
+                            description: str | None = None, status: str | None = None,
+                            metadata: dict[str, Any] | None = None) -> Scene:
+        return await self._achange(workspace_path, scene_id, partial(_update, name=name, description=description,
+                                                                     status=status, metadata=metadata))
+
+    async def aset_bound_root_conversation_id(self, workspace_path: str, scene_id: str, conversation_id: str) -> Scene:
+        return await self._achange(workspace_path, scene_id, lambda s: s.with_bound_root_conversation_id(conversation_id))
+
+    def _change(self, workspace_path: str, scene_id: str, fn: Callable[[Scene], Scene]) -> Scene:
+        project = self.get_project_by_workspace_path(workspace_path)
+        scene = self._scene_repo.mutate_scene(scene_id, lambda s: fn(_require_scene(project, scene_id, s)))
+        return _require_scene(project, scene_id, scene)
+
+    async def _achange(self, workspace_path: str, scene_id: str, fn: Callable[[Scene], Scene]) -> Scene:
+        project = await self.aget_project_by_workspace_path(workspace_path)
+        scene = await self._scene_repo.amutate_scene(scene_id, lambda s: fn(_require_scene(project, scene_id, s)))
+        return _require_scene(project, scene_id, scene)
 
     # ── 内部辅助 ────────────────────────────────────────────────────
 
     def _require_project_match(self, workspace_path: str, project_id: str) -> Project:
         """校验 workspace_path 下的 manifest.project_id 与传入一致；不一致抛 KeyError。"""
-        project = self.get_project_by_workspace_path(workspace_path)
+        return self._match(workspace_path, project_id, self.get_project_by_workspace_path(workspace_path))
+
+    async def _arequire_project_match(self, workspace_path: str, project_id: str) -> Project:
+        return self._match(workspace_path, project_id, await self.aget_project_by_workspace_path(workspace_path))
+
+    @staticmethod
+    def _match(workspace_path: str, project_id: str, project: Project) -> Project:
         if project.project_id != project_id:
             raise KeyError(
                 f"workspace 与项目不匹配: workspace={workspace_path} "
                 f"manifest.project_id={project.project_id} expected={project_id}"
             )
         return project
-
-    def _sync_recent_index(self, workspace_path: str, project: Project) -> None:
-        """把当前 project 信息同步写入 recent-workspaces 索引。"""
-        self._recent_index.put(
-            RecentWorkspaceEntry(
-                workspace_path=workspace_path,
-                project_id=project.project_id,
-                project_name=project.name,
-                last_opened_at=project.last_opened_at,
-            )
-        )

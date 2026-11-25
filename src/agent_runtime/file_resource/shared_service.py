@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from threading import Lock
+
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 
 from agent_runtime.file_resource.factory import FileResourceServiceFactory
 from agent_runtime.file_resource.service import FileResourceService
@@ -25,6 +28,17 @@ def get_file_resource_service() -> FileResourceService:
         return _file_resource_service
 
 get_shared_file_resource_service = get_file_resource_service
+
+
+async def resolve_file_resource_service(
+    current: Callable[[], FileResourceService] | None = None, *,
+    caller: str, standalone: Callable[[], FileResourceService] | None = None,
+ ) -> FileResourceService:
+    """The injected current getter must only return an already composed in-memory target."""
+    if current is not None:
+        return current()
+    return await monitored_to_thread(standalone or get_file_resource_service, caller=caller,
+                                     operation='file_resource.resolve_standalone', pool=BlockingPool.DB_CORE)
 
 
 def get_file_resource_upload_task_service():

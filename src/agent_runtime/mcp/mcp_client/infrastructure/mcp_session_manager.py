@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
@@ -18,7 +19,7 @@ from mcp import ClientSession, types
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
-from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
+from agent_runtime.infrastructure.runtime_task_registry import RuntimeTaskRegistry, get_runtime_task_registry
 from agent_runtime.mcp.mcp_client.mcp_service_definition import McpServiceDefinition
 from agent_runtime.mcp.mcp_client.mcp_value_objects import (
     MCP_CONNECTION_STATUS_CONNECTED,
@@ -61,12 +62,6 @@ def _slow_or_debug(duration_ms: int) -> int:
 
 def _transport_type_name(definition: McpServiceDefinition) -> str:
     return type(definition.transport).__name__
-
-
-def _runtime_task_id_for(task: asyncio.Task[Any] | None) -> str | None:
-    if task is None:
-        return None
-    return get_runtime_task_registry().task_id_for(task)
 
 
 def _log_mcp_phase(
@@ -139,6 +134,7 @@ class _ManagedConnection:
 
 @dataclass
 class _ConnectionRuntimeState:
+    generation: int = 0
     status: str = MCP_CONNECTION_STATUS_DISCONNECTED
     last_error: str | None = None
     retry_attempt: int = 0
@@ -156,7 +152,8 @@ class McpSessionManager:
     提供连接建立、协议操作和优雅关闭的统一入口。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, task_registry: RuntimeTaskRegistry | None = None) -> None:
+        self._tasks = task_registry if task_registry is not None else get_runtime_task_registry()
         self._connections: dict[str, _ManagedConnection] = {}
         self._runtime_states: dict[str, _ConnectionRuntimeState] = {}
 
@@ -191,9 +188,18 @@ class McpSessionManager:
 
     async def disconnect_all(self) -> None:
         """断开所有连接（应用关闭时调用）。"""
-        service_ids = set(self._connections.keys()) | set(self._runtime_states.keys())
-        for service_id in service_ids:
-            await self.disconnect(service_id)
+        service_ids = sorted(self._connections.keys() | self._runtime_states.keys())
+        results = await asyncio.gather(
+            *(self.disconnect(service_id) for service_id in service_ids), return_exceptions=True,
+        )
+        cancelled: asyncio.CancelledError | None = None
+        for service_id, result in zip(service_ids, results):
+            if isinstance(result, asyncio.CancelledError):
+                cancelled = result
+            elif isinstance(result, BaseException):
+                logger.warning("MCP disconnect failed: service_id=%s error_type=%s", service_id, type(result).__name__)
+        if cancelled is not None:
+            raise cancelled
 
     async def mark_disabled(self, service_id: str) -> None:
         """标记服务禁用并停止重连。"""
@@ -217,10 +223,12 @@ class McpSessionManager:
         """在热路径中标记连接异常，不等待 owner task 清理完成。"""
         state = self._state(service_id)
         conn = self._connections.pop(service_id, None)
+        if conn is None and state.status == MCP_CONNECTION_STATUS_FAILED:
+            return  # Already evicted and counted; preserve the original backoff.
         self._record_failure(state, error)
         if conn is None:
             return
-        get_runtime_task_registry().create_task(
+        self._tasks.create_task(
             self._stop_owner_task(
                 conn.owner_task,
                 conn.close_event,
@@ -249,7 +257,7 @@ class McpSessionManager:
             return
         if state.reconnect_task is not None and not state.reconnect_task.done():
             return
-        state.reconnect_task = get_runtime_task_registry().create_task(
+        state.reconnect_task = self._tasks.create_task(
             self._reconnect_loop(definition),
             task_name=f"mcp-reconnect-loop-{definition.service_id}",
             owner_type="mcp_session_manager",
@@ -290,7 +298,7 @@ class McpSessionManager:
         state = self._state(service_id)
         task = state.reconnect_task
         if task is not None and not task.done():
-            get_runtime_task_registry().cancel(
+            self._tasks.cancel(
                 task,
                 message="mcp reconnect cancelled",
                 diagnostic_context={"service_id": service_id, "phase": "cancel_reconnect"},
@@ -316,6 +324,10 @@ class McpSessionManager:
         conn = self._connections.get(service_id)
         return conn.capabilities if conn else None
 
+    def connection_generation(self, service_id: str) -> int:
+        """Return the local lifecycle generation for correlating tool failures."""
+        return self._state(service_id).generation
+
     def get_connection_status(self, service_id: str) -> McpConnectionStatus:
         """获取 MCP 服务连接运行态。"""
         state = self._state(service_id)
@@ -337,22 +349,10 @@ class McpSessionManager:
 
         自动处理分页（nextCursor）。
         """
-        session = self._get_session(service_id)
-        all_tools: list[McpToolSummary] = []
-        cursor: str | None = None
-
-        while True:
-            result = await session.list_tools(cursor=cursor)
-            for tool in result.tools:
-                all_tools.append(
-                    McpToolSummary(name=tool.name, description=tool.description)
-                )
-            if result.nextCursor:
-                cursor = result.nextCursor
-            else:
-                break
-
-        return all_tools
+        return [
+            McpToolSummary(name=item.name, description=item.description)
+            for item in await self.list_tool_infos(service_id)
+        ]
 
     async def get_tool_detail(
         self, service_id: str, tool_names: list[str]
@@ -361,28 +361,23 @@ class McpSessionManager:
 
         从 list_tools 结果中筛选匹配的工具。
         """
-        session = self._get_session(service_id)
-        all_tools: list[types.Tool] = []
-        cursor: str | None = None
-
-        while True:
-            result = await session.list_tools(cursor=cursor)
-            all_tools.extend(result.tools)
-            if result.nextCursor:
-                cursor = result.nextCursor
-            else:
-                break
-
         name_set = set(tool_names)
-        return [
-            McpToolInfo(
-                name=tool.name,
-                description=tool.description,
-                input_schema=tool.inputSchema,
+        return [item for item in await self.list_tool_infos(service_id) if item.name in name_set]
+
+    async def list_tool_infos(self, service_id: str) -> list[McpToolInfo]:
+        """Fetch names, descriptions and input schemas from the same pages."""
+        session = self._get_session(service_id)
+        tools: list[McpToolInfo] = []
+        cursor: str | None = None
+        while True:
+            page = await session.list_tools(cursor=cursor)
+            tools.extend(
+                McpToolInfo(name=tool.name, description=tool.description, input_schema=tool.inputSchema)
+                for tool in page.tools
             )
-            for tool in all_tools
-            if tool.name in name_set
-        ]
+            cursor = page.nextCursor
+            if not cursor:
+                return tools
 
     async def call_tool(
         self, service_id: str, tool_name: str, arguments: dict[str, Any]
@@ -392,7 +387,8 @@ class McpSessionManager:
         解析 CallToolResult，提取文本内容和结构化内容。
         """
         session = self._get_session(service_id)
-        call_task = get_runtime_task_registry().create_task(
+        generation = self.connection_generation(service_id)
+        call_task = self._tasks.create_task(
             session.call_tool(tool_name, arguments),
             task_name=f"mcp-call-tool-{service_id}-{tool_name}",
             owner_type="mcp_session_manager",
@@ -405,12 +401,14 @@ class McpSessionManager:
                 "timeout_seconds": _MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS,
             },
         )
-        done, _pending = await asyncio.wait(
-            {call_task},
-            timeout=_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS,
-        )
+        try:
+            done, _pending = await asyncio.wait({call_task}, timeout=_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            # asyncio.wait does not cancel its children when the caller leaves.
+            self._tasks.cancel(call_task, message="mcp tool caller cancelled")
+            raise
         if call_task not in done:
-            get_runtime_task_registry().cancel(
+            self._tasks.cancel(
                 call_task,
                 message="mcp tool call timeout",
                 diagnostic_context={
@@ -420,14 +418,16 @@ class McpSessionManager:
                     "timeout_seconds": _MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS,
                 },
             )
-            self.mark_connection_lost_nowait(
-                service_id,
-                f"MCP tool call '{tool_name}' timed out after {_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS}s",
-            )
-            raise TimeoutError(
-                f"MCP 服务 '{service_id}' 工具 '{tool_name}' 执行超时：超过 {_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS}s 未返回"
-            )
-        result = call_task.result()
+            detail = f"MCP 服务 '{service_id}' 工具 '{tool_name}' 执行超时：超过 {_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS}s 未返回"
+            if self.connection_generation(service_id) == generation:
+                self.mark_connection_lost_nowait(service_id, detail)
+            raise TimeoutError(detail)
+        try:
+            result = call_task.result()
+        except asyncio.CancelledError as exc:
+            # The caller's cancellation is handled at asyncio.wait above. Here
+            # the SDK task itself ended without yielding a protocol result.
+            raise ConnectionError(f"MCP 服务 '{service_id}' 工具 '{tool_name}' 的协议调用被中断") from exc
 
         # 拼接所有 TextContent
         text_parts: list[str] = []
@@ -570,6 +570,7 @@ class McpSessionManager:
                 )
                 return self._connections[service_id].capabilities
 
+            state.generation += 1
             state.status = status
             state.last_error = None
             state.next_retry_at = None
@@ -578,7 +579,7 @@ class McpSessionManager:
                 asyncio.get_running_loop().create_future()
             )
             owner_task_created_at = time.perf_counter()
-            owner_task = get_runtime_task_registry().create_task(
+            owner_task = self._tasks.create_task(
                 self._connection_owner(
                     definition,
                     close_event,
@@ -596,8 +597,8 @@ class McpSessionManager:
                     "phase": "owner_task.created",
                 },
             )
-            owner_task_id = _runtime_task_id_for(owner_task)
-            get_runtime_task_registry().mark_progress(
+            owner_task_id = self._tasks.task_id_for(owner_task)
+            self._tasks.mark_progress(
                 owner_task,
                 diagnostic_context={
                     "service_id": service_id,
@@ -624,7 +625,7 @@ class McpSessionManager:
 
             try:
                 ready_wait_started_at = time.perf_counter()
-                get_runtime_task_registry().mark_progress(
+                self._tasks.mark_progress(
                     owner_task,
                     diagnostic_context={
                         "service_id": service_id,
@@ -640,7 +641,7 @@ class McpSessionManager:
                     timeout=_MCP_CONNECT_TIMEOUT_SECONDS,
                 )
                 ready_wait_ms = _duration_ms_since(ready_wait_started_at)
-                get_runtime_task_registry().mark_progress(
+                self._tasks.mark_progress(
                     owner_task,
                     diagnostic_context={
                         "service_id": service_id,
@@ -676,7 +677,7 @@ class McpSessionManager:
                 state.retry_attempt = 0
                 state.next_retry_at = None
                 state.last_connected_at = time.time()
-                get_runtime_task_registry().mark_progress(
+                self._tasks.mark_progress(
                     owner_task,
                     diagnostic_context={
                         "service_id": service_id,
@@ -709,7 +710,7 @@ class McpSessionManager:
                 return capabilities
             except TimeoutError as e:
                 ready_wait_ms = _duration_ms_since(ready_wait_started_at)
-                get_runtime_task_registry().mark_progress(
+                self._tasks.mark_progress(
                     owner_task,
                     diagnostic_context={
                         "service_id": service_id,
@@ -747,7 +748,7 @@ class McpSessionManager:
                     operation="mcp.connect.timeout_cleanup",
                 )
                 cleanup_ms = _duration_ms_since(cleanup_started_at)
-                get_runtime_task_registry().mark_progress(
+                self._tasks.mark_progress(
                     owner_task,
                     diagnostic_context={
                         "service_id": service_id,
@@ -776,7 +777,7 @@ class McpSessionManager:
                 self._record_failure(state, error)
                 raise ConnectionError(error) from e
             except asyncio.CancelledError as e:
-                get_runtime_task_registry().mark_progress(
+                self._tasks.mark_progress(
                     owner_task,
                     diagnostic_context={
                         "service_id": service_id,
@@ -817,7 +818,7 @@ class McpSessionManager:
                 self._record_failure(state, error)
                 raise ConnectionError(error) from e
             except Exception as e:
-                get_runtime_task_registry().mark_progress(
+                self._tasks.mark_progress(
                     owner_task,
                     diagnostic_context={
                         "service_id": service_id,
@@ -858,6 +859,7 @@ class McpSessionManager:
             state.lock.release()
 
     async def _close_connection(self, service_id: str) -> None:
+        self._state(service_id).generation += 1
         conn = self._connections.pop(service_id, None)
         if conn is None:
             return
@@ -884,9 +886,9 @@ class McpSessionManager:
         owner_started_at = time.perf_counter()
         start_delay_ms = int((owner_started_at - owner_task_created_at) * 1000)
         owner_task = asyncio.current_task()
-        owner_task_id = _runtime_task_id_for(owner_task)
+        owner_task_id = self._tasks.task_id_for(owner_task) if owner_task is not None else None
         owner_task_or_id = owner_task or f"mcp-connection-owner-{service_id}"
-        get_runtime_task_registry().mark_progress(
+        self._tasks.mark_progress(
             owner_task_or_id,
             diagnostic_context={
                 "service_id": service_id,
@@ -964,7 +966,7 @@ class McpSessionManager:
             capabilities = self._extract_capabilities(init_result)
             if not ready_future.done():
                 ready_future.set_result((session, capabilities))
-                get_runtime_task_registry().mark_progress(
+                self._tasks.mark_progress(
                     owner_task_or_id,
                     diagnostic_context={
                         "service_id": service_id,
@@ -985,7 +987,7 @@ class McpSessionManager:
                     owner_task_name=task_name,
                 )
             close_wait_started_at = time.perf_counter()
-            get_runtime_task_registry().mark_progress(
+            self._tasks.mark_progress(
                 owner_task_or_id,
                 diagnostic_context={
                     "service_id": service_id,
@@ -995,7 +997,7 @@ class McpSessionManager:
                 },
             )
             await close_event.wait()
-            get_runtime_task_registry().mark_progress(
+            self._tasks.mark_progress(
                 owner_task_or_id,
                 diagnostic_context={
                     "service_id": service_id,
@@ -1018,7 +1020,7 @@ class McpSessionManager:
                 owner_task_name=task_name,
             )
         except asyncio.CancelledError as e:
-            get_runtime_task_registry().mark_progress(
+            self._tasks.mark_progress(
                 owner_task_or_id,
                 diagnostic_context={
                     "service_id": service_id,
@@ -1046,7 +1048,7 @@ class McpSessionManager:
                 ready_future.set_exception(ConnectionError(f"连接 MCP 服务 '{service_id}' 初始化被取消"))
             raise
         except Exception as e:
-            get_runtime_task_registry().mark_progress(
+            self._tasks.mark_progress(
                 owner_task_or_id,
                 diagnostic_context={
                     "service_id": service_id,
@@ -1082,7 +1084,7 @@ class McpSessionManager:
         finally:
             cleanup_started_at = time.perf_counter()
             await self._close_exit_stack(exit_stack, service_id=service_id, operation=operation)
-            get_runtime_task_registry().mark_progress(
+            self._tasks.mark_progress(
                 owner_task_or_id,
                 diagnostic_context={
                     "service_id": service_id,
@@ -1108,7 +1110,7 @@ class McpSessionManager:
     ) -> None:
         actual_service_id = service_id or "unknown"
         task_name = _current_task_name()
-        owner_task_id = _runtime_task_id_for(owner_task)
+        owner_task_id = self._tasks.task_id_for(owner_task)
         stop_started_at = time.perf_counter()
         close_event.set()
         _log_mcp_phase(
@@ -1167,7 +1169,7 @@ class McpSessionManager:
                 owner_task_name=owner_task.get_name(),
                 error_type="TimeoutError",
             )
-            get_runtime_task_registry().cancel(
+            self._tasks.cancel(
                 owner_task,
                 message="mcp owner task stop timeout",
                 diagnostic_context={
@@ -1294,7 +1296,8 @@ class McpSessionManager:
         state.next_retry_at = state.last_disconnected_at + self._retry_delay(state.retry_attempt)
 
     def _retry_delay(self, retry_attempt: int) -> float:
-        exponent = max(retry_attempt - 1, 0)
+        max_exponent = max(0, math.ceil(math.log2(_MCP_RECONNECT_MAX_DELAY_SECONDS / _MCP_RECONNECT_BASE_DELAY_SECONDS)))
+        exponent = min(max(retry_attempt - 1, 0), max_exponent)
         return min(
             _MCP_RECONNECT_BASE_DELAY_SECONDS * (2 ** exponent),
             _MCP_RECONNECT_MAX_DELAY_SECONDS,
@@ -1305,10 +1308,10 @@ class McpSessionManager:
         state = self._state(service_id)
         transport_type = _transport_type_name(definition)
         reconnect_task = asyncio.current_task()
-        reconnect_task_id = _runtime_task_id_for(reconnect_task)
+        reconnect_task_id = self._tasks.task_id_for(reconnect_task) if reconnect_task is not None else None
         reconnect_task_or_id = reconnect_task or f"mcp-reconnect-loop-{service_id}"
         try:
-            get_runtime_task_registry().mark_progress(
+            self._tasks.mark_progress(
                 reconnect_task_or_id,
                 diagnostic_context={
                     "service_id": service_id,
@@ -1322,7 +1325,7 @@ class McpSessionManager:
                 if state.retry_attempt > 0:
                     delay = self._retry_delay(state.retry_attempt)
                     state.next_retry_at = time.time() + delay
-                    get_runtime_task_registry().mark_progress(
+                    self._tasks.mark_progress(
                         reconnect_task_or_id,
                         diagnostic_context={
                             "service_id": service_id,
@@ -1336,7 +1339,7 @@ class McpSessionManager:
                     )
                     await asyncio.sleep(delay)
                 try:
-                    get_runtime_task_registry().mark_progress(
+                    self._tasks.mark_progress(
                         reconnect_task_or_id,
                         diagnostic_context={
                             "service_id": service_id,
@@ -1351,7 +1354,7 @@ class McpSessionManager:
                         definition,
                         status=MCP_CONNECTION_STATUS_RECONNECTING,
                     )
-                    get_runtime_task_registry().mark_progress(
+                    self._tasks.mark_progress(
                         reconnect_task_or_id,
                         diagnostic_context={
                             "service_id": service_id,
@@ -1363,7 +1366,7 @@ class McpSessionManager:
                     )
                     return
                 except Exception as e:
-                    get_runtime_task_registry().mark_progress(
+                    self._tasks.mark_progress(
                         reconnect_task_or_id,
                         diagnostic_context={
                             "service_id": service_id,

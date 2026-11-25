@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import json
 import logging
 import os
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 import time
 from typing import Any
 
+from agent_runtime.file_io import CallContext, Durability, FileIoClosedError
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 from agent_runtime.lacp.models import LacpInstanceRegistration
@@ -18,14 +19,33 @@ from agent_runtime.lacp.models import LacpInstanceRegistration
 logger = logging.getLogger(__name__)
 
 
+def _parse_registrations_payload(raw_bytes: bytes) -> dict[str, LacpInstanceRegistration]:
+    if not raw_bytes:
+        return {}
+    try:
+        raw = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    items: dict[str, LacpInstanceRegistration] = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if isinstance(value, dict):
+                item = LacpInstanceRegistration.from_dict({"instance_id": key, **value})
+                if item.instance_id:
+                    items[item.instance_id] = item
+    return items
+
+
 class LacpRegistrationRegistry:
-    def __init__(self, data_dir_accessor) -> None:
+    def __init__(self, data_dir_accessor, *, file_io_service: Any | None = None) -> None:
         self._data_dir_accessor = data_dir_accessor
+        self._file_io_service = file_io_service
         self._lock = RLock()
         self._items: dict[str, LacpInstanceRegistration] | None = None
         self._dirty = False
         self._flush_task: asyncio.Task[None] | None = None
         self._flush_lock = asyncio.Lock()
+        self._sync_flush_lock = Lock()
         self._change_listener: Callable[[LacpInstanceRegistration], None] | None = None
 
     def set_change_listener(self, listener: Callable[[LacpInstanceRegistration], None] | None) -> None:
@@ -37,13 +57,15 @@ class LacpRegistrationRegistry:
             with contextlib.suppress(Exception):
                 listener(item)
 
+    def _get_loaded_items(self) -> dict[str, LacpInstanceRegistration]:
+        items = self._items  # Once published, a snapshot is never mutated.
+        return items if items is not None else self._ensure_loaded()
+
     def list_registrations(self) -> list[LacpInstanceRegistration]:
-        with self._lock:
-            return list(self._ensure_loaded().values())
+        return list(self._get_loaded_items().values())
 
     def get_registration(self, instance_id: str) -> LacpInstanceRegistration | None:
-        with self._lock:
-            return self._ensure_loaded().get(instance_id)
+        return self._get_loaded_items().get(instance_id)
 
     def is_registered(self, instance_id: str) -> bool:
         """返回持久化的最后确认状态，仅供恢复或前置过滤，不代表当前连接在线。"""
@@ -51,18 +73,18 @@ class LacpRegistrationRegistry:
         return bool(item and item.enabled and item.status == "registered")
 
     def upsert_enabled(self, registration: LacpInstanceRegistration) -> LacpInstanceRegistration:
+        self._get_loaded_items()
+        updated = LacpInstanceRegistration(
+            instance_id=registration.instance_id,
+            role_name=registration.role_name,
+            description=registration.description,
+            workspace=registration.workspace,
+            enabled=True,
+            status="registering",
+        )
         with self._lock:
-            items = self._ensure_loaded()
-            updated = LacpInstanceRegistration(
-                instance_id=registration.instance_id,
-                role_name=registration.role_name,
-                description=registration.description,
-                workspace=registration.workspace,
-                enabled=True,
-                status="registering",
-            )
-            items[updated.instance_id] = updated
-            self._save(items)
+            self._put_locked(updated)
+        self._schedule_save()
         self._notify_change(updated)
         return updated
 
@@ -88,48 +110,82 @@ class LacpRegistrationRegistry:
         - 待补发注册：enabled=True 且 status=registering（创建/开启时未发出或未确认）。
         - 待补发注销：enabled=False 且 status=unregistering（注销未送达注册中心）。
         """
-        with self._lock:
-            items = list(self._ensure_loaded().values())
+        items = self._get_loaded_items().values()
         pending_registers = [item for item in items if item.enabled and item.status == "registering"]
         pending_unregisters = [item for item in items if not item.enabled and item.status == "unregistering"]
         return pending_registers, pending_unregisters
 
     def _update_state(self, instance_id: str, **kwargs) -> None:
+        self._get_loaded_items()
         with self._lock:
-            items = self._ensure_loaded()
-            item = items.get(instance_id)
+            assert self._items is not None
+            item = self._items.get(instance_id)
             if item is None:
                 return
             updated = item.with_state(**kwargs)
-            items[instance_id] = updated
-            self._save(items)
+            self._put_locked(updated)
+        self._schedule_save()
         self._notify_change(updated)
 
-    def _ensure_loaded(self) -> dict[str, LacpInstanceRegistration]:
-        if self._items is not None:
-            return self._items
-        path = self._file_path()
-        if not path.exists():
-            self._items = {}
-            return self._items
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = {}
-        items: dict[str, LacpInstanceRegistration] = {}
-        if isinstance(raw, dict):
-            for key, value in raw.items():
-                if isinstance(value, dict):
-                    item = LacpInstanceRegistration.from_dict({"instance_id": key, **value})
-                    if item.instance_id:
-                        items[item.instance_id] = item
-        self._items = items
-        return self._items
+    def _put_locked(self, updated: LacpInstanceRegistration) -> None:
+        assert self._items is not None
+        new_items = dict(self._items)
+        new_items[updated.instance_id] = updated
+        self._items = new_items
+        self._dirty = True
 
-    def _save(self, items: dict[str, LacpInstanceRegistration]) -> None:
+    def _install_loaded(self, items: dict[str, LacpInstanceRegistration]) -> dict[str, LacpInstanceRegistration]:
         with self._lock:
-            self._dirty = True
-        self._schedule_save()
+            if self._items is None:
+                self._items = items
+            return self._items
+
+    async def aensure_loaded(self) -> dict[str, LacpInstanceRegistration]:
+        items = self._items
+        if items is not None:
+            return items
+        file_io = self._file_io_service
+        if file_io is not None:
+            if file_io.is_closed:
+                raise FileIoClosedError("FileIoService is closed.")
+            path = self._file_path()
+            try:
+                items = await file_io.read_decoded(
+                    path,
+                    _parse_registrations_payload,
+                    ctx=CallContext(caller_id="lacp.registration_registry.load"),
+                )
+            except (FileNotFoundError, OSError):
+                items = {}
+            return self._install_loaded(items)
+        return await monitored_to_thread(
+            self._ensure_loaded,
+            pool=BlockingPool.FILE_RESOURCE,
+            caller="LacpRegistrationRegistry.aensure_loaded",
+            operation="lacp.registration_registry.load",
+        )
+
+    def _ensure_loaded(self) -> dict[str, LacpInstanceRegistration]:
+        items = self._items
+        if items is not None:
+            return items
+        path = self._file_path()
+        file_io = self._file_io_service
+        if file_io is not None and file_io.is_closed:
+            raise FileIoClosedError("FileIoService is closed.")
+        try:
+            if file_io is not None and file_io.has_running_loop and not _on_loop_thread(file_io):
+                items = file_io.run_on_loop_sync(
+                    lambda: file_io.read_decoded(
+                        path, _parse_registrations_payload,
+                        ctx=CallContext(caller_id="lacp.registration_registry.load"),
+                    )
+                )
+            else:
+                items = _parse_registrations_payload(path.read_bytes())
+        except OSError:
+            items = {}
+        return self._install_loaded(items)
 
     def _schedule_save(self) -> None:
         try:
@@ -152,38 +208,82 @@ class LacpRegistrationRegistry:
         await asyncio.sleep(0.05)
         await self.flush()
 
+    @contextlib.contextmanager
+    def _flush_snapshot(self) -> Iterator[dict[str, Any] | None]:
+        with self._lock:
+            items = self._items if self._dirty else None
+            self._dirty = False
+        if items is None:
+            yield None
+            return
+        written = False
+        try:
+            yield {key: item.to_dict() for key, item in sorted(items.items())}
+            written = True
+        finally:
+            with self._lock:
+                # Retry failures, or a stale completion racing a compatibility writer.
+                if not written or self._items is not items:
+                    self._dirty = True
+
     async def flush(self) -> None:
         async with self._flush_lock:
-            while True:
-                with self._lock:
-                    if not self._dirty or self._items is None:
-                        return
-                    self._dirty = False
-                    snapshot = {instance_id: item.to_dict() for instance_id, item in sorted(self._items.items())}
-
+            file_io = self._file_io_service
+            if file_io is None:
+                # Standalone async and sync callers share one ordered disk writer.
                 await monitored_to_thread(
-                    self._write_snapshot_sync,
-                    snapshot,
-                    operation="lacp.registration_registry.save",
-                    caller="LacpRegistrationRegistry.flush",
-                    pool=BlockingPool.FILE_RESOURCE,
-                    log=logger,
-                    diagnostic_context={"item_count": len(snapshot)},
+                    self.flush_sync, operation="lacp.registration_registry.save",
+                    caller="LacpRegistrationRegistry.flush", pool=BlockingPool.FILE_RESOURCE, log=logger,
                 )
+                return
+            while True:
+                with self._flush_snapshot() as snapshot:
+                    if snapshot is None:
+                        return
+                    if file_io.is_closed:
+                        raise FileIoClosedError("FileIoService is closed.")
+                    content = json.dumps(snapshot, ensure_ascii=False, indent=2)
+                    await file_io.atomic_write(
+                        self._file_path(),
+                        content.encode("utf-8"),
+                        durability=Durability.STRICT_ATOMIC,
+                        create_parents=True,
+                        ctx=CallContext(caller_id="lacp.registration_registry.save"),
+                    )
 
     def flush_sync(self) -> None:
-        with self._lock:
-            if not self._dirty or self._items is None:
-                return
-            self._dirty = False
-            snapshot = {instance_id: item.to_dict() for instance_id, item in sorted(self._items.items())}
-        self._write_snapshot_sync(snapshot)
+        file_io = self._file_io_service
+        if file_io is not None and not file_io.is_closed and file_io.has_running_loop and not _on_loop_thread(file_io):
+            # Serialize hosted worker writes with the async writer on its owning loop.
+            file_io.run_on_loop_sync(self.flush)
+            return
+        with self._sync_flush_lock:
+            while True:
+                with self._flush_snapshot() as snapshot:
+                    if snapshot is None:
+                        return
+                    self._write_snapshot_sync(snapshot)
 
     def _write_snapshot_sync(self, snapshot: dict[str, Any]) -> None:
         path = self._file_path()
+        content = json.dumps(snapshot, ensure_ascii=False, indent=2)
+        file_io = self._file_io_service
+        if file_io is not None:
+            if file_io.is_closed:
+                raise FileIoClosedError("FileIoService is closed.")
+            if file_io.has_running_loop and not _on_loop_thread(file_io):
+                file_io.run_on_loop_sync(
+                    lambda: file_io.atomic_write(
+                        path,
+                        content.encode("utf-8"),
+                        durability=Durability.STRICT_ATOMIC,
+                        create_parents=True,
+                        ctx=CallContext(caller_id="lacp.registration_registry.save"),
+                    )
+                )
+                return
         if path.parent and not path.parent.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
-        content = json.dumps(snapshot, ensure_ascii=False, indent=2)
         temp_path = path.with_suffix(f".tmp.{os.getpid()}.{time.monotonic_ns()}")
         try:
             temp_path.write_text(content, encoding="utf-8")
@@ -196,3 +296,10 @@ class LacpRegistrationRegistry:
 
     def _file_path(self) -> Path:
         return Path(str(self._data_dir_accessor())).expanduser() / "registrations.json"
+
+
+def _on_loop_thread(file_io: Any) -> bool:
+    try:
+        return asyncio.get_running_loop() is getattr(file_io, "_loop", None)
+    except RuntimeError:
+        return False

@@ -10,6 +10,7 @@ from agent_runtime.infrastructure.asyncio_diagnostics import (
     BlockingPool,
     _default_pool_configs,
     configure_blocking_pool,
+    shutdown_blocking_executors,
 )
 from agent_runtime.terminal.terminal import TerminalInstance
 from agent_runtime.terminal.terminal_command import TerminalCommand
@@ -205,6 +206,36 @@ def _scope(agent_instance_id: str | None = "agent-1") -> TerminalRuntimeScope:
     )
 
 
+def test_same_scene_distinct_agents_do_not_serialize_startup_or_leak_cancelled_slot(monkeypatch):
+    async def scenario():
+        service, repo, manager = _service(max_live_terminals=2, max_live_terminals_per_agent=1)
+        entered, release = asyncio.Event(), asyncio.Event()
+        for key in ('A', 'B'):
+            repo.save_terminal(TerminalInstance(terminal_id=key, owner_type='scene', owner_id='scene-1',
+                                              cwd='D:/workspace', shell='powershell', metadata={'agent_instance_id': key}))
+        original = manager.start_terminal
+        async def delayed(request, **kwargs):
+            if request.terminal_id == 'A':
+                entered.set()
+                await release.wait()
+            return await original(request, **kwargs)
+        monkeypatch.setattr(manager, 'start_terminal', delayed)
+        a = asyncio.create_task(service.execute_command(_scope('A'), command_line='a', terminal_id='A'))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            b = await asyncio.wait_for(service.execute_command(_scope('B'), command_line='b', terminal_id='B'), 2)
+            assert b.accepted and not a.done() and service.live_terminal_count() == 2
+        finally:
+            a.cancel()
+            await asyncio.gather(a, return_exceptions=True)
+            release.set()
+        assert service.live_terminal_count_for_agent('A') == 0
+        assert service.live_terminal_count_for_agent('B') == 1
+        assert (await service.execute_command(_scope('A'), command_line='retry', terminal_id='A')).accepted
+        await service.shutdown()
+    asyncio.run(scenario())
+
+
 def test_global_live_terminal_quota_rejects_201st_create() -> None:
     service, repo, process_manager = _service(max_live_terminals=2, max_live_terminals_per_agent=2)
 
@@ -217,6 +248,8 @@ def test_global_live_terminal_quota_rejects_201st_create() -> None:
             await service.create_terminal(scope, cwd="D:/workspace")
         assert exc_info.value.error_code == "terminal_capacity_exceeded"
         assert exc_info.value.scope == "global"
+        assert service.capacity_snapshot() == dict(reserved=2, peak_reserved=2, limit=2, per_agent_limit=2,
+                                                   rejected_global=1, rejected_agent=0)
         assert service.live_terminal_count() == 2
         assert len(process_manager.started) == 2
         assert first.terminal_id in repo.terminals
@@ -236,6 +269,7 @@ def test_agent_live_terminal_quota_rejects_17th_for_same_agent() -> None:
         with pytest.raises(TerminalCapacityExceededError) as exc_info:
             await service.create_terminal(agent_a, cwd="D:/workspace")
         assert exc_info.value.scope == "agent"
+        assert service.capacity_snapshot()['rejected_agent'] == 1 and not service.capacity_snapshot()['rejected_global']
         # Another agent can still create while global capacity remains.
         other = await service.create_terminal(agent_b, cwd="D:/workspace")
         assert other.terminal_id
@@ -270,6 +304,7 @@ def test_delete_and_task_cleanup_release_live_slots() -> None:
 
 
 def test_output_coalesce_batches_chunks_before_persist() -> None:
+    default = _default_pool_configs()[BlockingPool.DB_CORE.value]
     configure_blocking_pool(
         BlockingPool.DB_BLOCKING,
         max_workers=2,
@@ -291,7 +326,19 @@ def test_output_coalesce_batches_chunks_before_persist() -> None:
         assert len(repo.chunks) == 1
         assert repo.chunks[0].chunk == "hello world"
 
-    asyncio.run(run_case())
+    try:
+        asyncio.run(run_case())
+    finally:
+        shutdown_blocking_executors(wait=True, cancel_futures=True)
+        configure_blocking_pool(
+            BlockingPool.DB_CORE,
+            max_workers=default.max_workers,
+            isolated=default.isolated,
+            thread_name_prefix=default.thread_name_prefix,
+            max_pending=default.max_pending,
+            max_waiters=default.max_waiters,
+            wait_timeout_ms=default.wait_timeout_ms,
+        )
 
 
 def test_terminal_blocking_pool_defaults_align_to_200_capacity() -> None:
@@ -467,7 +514,7 @@ def test_terminal_execute_command_tool_rejects_foreign_agent_instance(monkeypatc
     asyncio.run(run_case())
 
 
-def test_terminal_execute_command_waits_for_accepted_workspace_write(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+def test_terminal_execute_command_ignores_unrelated_workspace_write(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     from types import SimpleNamespace
 
     from agent_runtime.file_tools.workspace_path_locks import workspace_path_lease
@@ -489,17 +536,10 @@ def test_terminal_execute_command_waits_for_accepted_workspace_write(monkeypatch
     lease = workspace_path_lease(tmp_path / "pending-write.txt").acquire()
 
     async def run_case() -> None:
-        task = asyncio.create_task(
-            terminal_execute_command(
-                TerminalExecuteCommandToolRequest(problem_id="P1", command_line="type pending-write.txt", terminal_id="term-visible"),
-                ToolRuntimeContext(),
-            )
-        )
-        await asyncio.sleep(0.05)
-        assert not task.done()
-        assert gateway.executed is False
-        lease.release()
-        result = await asyncio.wait_for(task, timeout=2)
+        result = await asyncio.wait_for(terminal_execute_command(
+            TerminalExecuteCommandToolRequest(problem_id="P1", command_line="echo ready", terminal_id="term-visible"),
+            ToolRuntimeContext(),
+        ), timeout=2)
         assert result.success is True
         assert result.output["command_id"] == "cmd-visible"
         assert gateway.executed is True
@@ -509,4 +549,80 @@ def test_terminal_execute_command_waits_for_accepted_workspace_write(monkeypatch
     finally:
         lease.release()
         shutdown_blocking_executors(wait=True, cancel_futures=True)
+
+
+def test_terminal_config_reload_keeps_host_gateway_and_running_command(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from agent_runtime.agent.agent_runtime_factory import AgentRuntimeFactory
+    from agent_runtime.communication.communication_factory import CommunicationFactory
+    from agent_runtime.config import ConfigRegistry
+    from agent_runtime.sqlite_engine import SqliteEngineFactory
+    from agent_runtime.terminal.terminal_factory import TerminalFactory
+    from agent_runtime.terminal.terminal_tool import TerminalListToolRequest, terminal_list
+    from agent_runtime.tool.tool_execution_models import ToolRuntimeContext
+
+    class Runtime:
+        async def aget_task(self, task_id):
+            assert task_id == 'task'
+            return SimpleNamespace(scene_id='scene')
+
+        async def aget_agent_instance(self, instance_id):
+            assert instance_id == 'owner'
+            return SimpleNamespace(task_id='task', current_working_directory=str(tmp_path), trace_id=None)
+
+    config_path = tmp_path / 'config.yaml'
+    def configure(limit):
+        config_path.write_text(json.dumps({'terminal': {
+            'data_dir': str(tmp_path / 'term'), 'max_live_terminals': limit,
+            'max_live_terminals_per_agent': 2,
+        }}), encoding='utf-8')
+
+    runtime = Runtime()
+    monkeypatch.setattr(ConfigRegistry, '_instance', None)
+    for key in ('_gateway', '_agent_runtime_gateway', '_sqlite_engine', '_config_signature'):
+        monkeypatch.setattr(TerminalFactory, key, None)
+    monkeypatch.setattr(CommunicationFactory, 'create', lambda: None)
+    monkeypatch.setattr(AgentRuntimeFactory, 'create', lambda **_: runtime)
+    configure(4)
+    ConfigRegistry.load(str(config_path), watch=False)
+
+    async def check():
+        engine = SqliteEngineFactory.create()
+        host = None
+        try:
+            host = await asyncio.to_thread(TerminalFactory.create, agent_runtime_gateway=runtime, sqlite_engine=engine)
+            repo = host._service._repo
+            command = TerminalCommand('cmd', 'term', 'echo owned', str(tmp_path), 'bash').mark_running()
+            terminal = TerminalInstance('term', 'scene', 'scene', str(tmp_path), 'bash',
+                                        metadata={'task_id': 'task', 'agent_instance_id': 'owner'}).mark_busy('cmd')
+            await repo.asave_terminal(terminal)
+            await repo.asave_command(command)
+            assert host.capacity_snapshot()['limit'] == 4
+            configure(3)
+            await asyncio.to_thread(ConfigRegistry.reload)
+            result = await terminal_list(TerminalListToolRequest(problem_id='p'),
+                                         ToolRuntimeContext(agent_instance_id='owner', task_id='task'))
+            assert result.success
+            rows = result.output['terminals']
+            (row,) = rows
+            borrowed = TerminalFactory.create()
+            observed = {'same_gateway': borrowed is host, 'host_sql': borrowed._service._repo._sqlite_engine is engine,
+                        'status': row['status'], 'current': row['current_command_id'],
+                        'command': (await borrowed._service._repo.aget_command('cmd')).status,
+                        'capacity': host.capacity_snapshot()['limit']}
+            assert observed == dict(same_gateway=True, host_sql=True, status='busy', current='cmd',
+                                    command='running', capacity=3)
+        finally:
+            try:
+                cached = TerminalFactory._gateway
+                if cached is not None and cached is not host:
+                    await cached.shutdown()
+                if host is not None:
+                    await host.shutdown()
+            finally:
+                await engine.aclose()
+
+    asyncio.run(check())
 

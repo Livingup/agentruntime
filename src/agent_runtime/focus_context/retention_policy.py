@@ -7,7 +7,7 @@ import json
 import uuid
 from typing import Any, Literal
 
-from agent_runtime.conversation_message.message.json_value import thaw_json
+from agent_runtime.conversation_message.message.models import MessageHistory
 from agent_runtime.conversation_message.message.models import (
     AssistantMessage,
     HostedToolPart,
@@ -100,9 +100,9 @@ RETENTION_TABLE: dict[str, Retention] = {
 }
 
 
-def _parse_input_dict(value: Any) -> dict[str, Any]:
+def _parse_input_dict(value: Any) -> Mapping[str, Any]:
     if isinstance(value, Mapping):
-        return dict(thaw_json(value))
+        return value
     if isinstance(value, str):
         try:
             parsed = json.loads(value)
@@ -131,11 +131,11 @@ def is_communication_or_topology_call(tool_name: str, inputs: Any) -> bool:
 
 def resolve_tool_call_type(tool_name: str, inputs: Any) -> str | None:
     """Return normalized tool call type ('read', 'write', 'lacp_send_message', or None)."""
-    params = _parse_input_dict(inputs)
     if tool_name in FIXED_READ_TOOLS:
         return 'read'
     if tool_name in FIXED_WRITE_TOOLS:
         return 'write'
+    params = _parse_input_dict(inputs)
     if tool_name == 'mcp_call_tool':
         if params.get('service_id') == 'lacp' and params.get('tool_name') == 'lacp_send_message':
             return 'lacp_send_message'
@@ -171,16 +171,19 @@ def get_part_call_id(part: ToolUsePart | HostedToolPart) -> str:
     return call_id or part.tool_use_id
 
 
+def _message_call_ids(message):
+    if isinstance(message, AssistantMessage):
+        for part in message.content:
+            if isinstance(part, (ToolUsePart, HostedToolPart)):
+                cid = get_part_call_id(part)
+                if cid:
+                    yield cid
+
+
 def collect_used_call_ids(messages: Sequence[Message]) -> set[str]:
-    used: set[str] = set()
-    for msg in messages:
-        if isinstance(msg, AssistantMessage):
-            for part in msg.content:
-                if isinstance(part, (ToolUsePart, HostedToolPart)):
-                    cid = get_part_call_id(part)
-                    if cid:
-                        used.add(cid)
-    return used
+    if isinstance(messages, MessageHistory):
+        return set(messages.indexed_values(_message_call_ids))
+    return {cid for message in messages for cid in _message_call_ids(message)}
 
 
 def normalize_assistant_message_for_enqueue(
@@ -193,7 +196,9 @@ def normalize_assistant_message_for_enqueue(
     Only rebuilds AssistantMessage with raw=None when a field actually had to be
     repaired or disambiguated, preserving provider raw payload on compliant outputs.
     """
-    used_call_ids = collect_used_call_ids(existing_messages)
+    historical_ids = (existing_messages.indexed_values(_message_call_ids) if isinstance(existing_messages, MessageHistory)
+                      else collect_used_call_ids(existing_messages))
+    used_call_ids: set[str] = set()
     new_content = []
     modified = False
 
@@ -203,7 +208,7 @@ def normalize_assistant_message_for_enqueue(
             if part.tool_use_id in invalid_set:
                 new_content.append(part)
                 continue
-            params = _parse_input_dict(part.input)
+            params = dict(_parse_input_dict(part.input))
             part_modified = False
 
             # 1. Normalize deterministic `type`
@@ -237,7 +242,7 @@ def normalize_assistant_message_for_enqueue(
                 base_cid = raw_cid or part.tool_use_id or f'call_{uuid.uuid4().hex[:8]}'
                 candidate = base_cid
                 suffix = 2
-                while candidate in used_call_ids:
+                while candidate in historical_ids or candidate in used_call_ids:
                     candidate = f'{base_cid}_{suffix}'
                     suffix += 1
                 used_call_ids.add(candidate)
@@ -255,7 +260,7 @@ def normalize_assistant_message_for_enqueue(
             base_cid = raw_cid or f'hosted_{getattr(part, "name", "") or getattr(part, "tool_name", "")}_{uuid.uuid4().hex[:8]}'
             candidate = base_cid
             suffix = 2
-            while candidate in used_call_ids:
+            while candidate in historical_ids or candidate in used_call_ids:
                 candidate = f'{base_cid}_{suffix}'
                 suffix += 1
             used_call_ids.add(candidate)

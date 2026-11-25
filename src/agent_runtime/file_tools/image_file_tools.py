@@ -11,14 +11,20 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass
+import errno
+from functools import partial
 import mimetypes
 import os
 from pathlib import Path
 from threading import Lock
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,17 +32,24 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_runtime.file_io import AtomicWriteOptions, CallContext, FileIoError, FileIoService, replace_file, resolve_path
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage
+
+if TYPE_CHECKING:
+    from agent_runtime.file_resource import FileResourceService
+
 from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_output_for_json
 from agent_runtime.file_tools.file_edit_tools import (
     FileEditBusinessError,
+    WorkspaceTarget,
     _ensure_existing_regular_file,
     _ensure_parent_directory,
     _prepare_workspace_target,
     _runtime_metadata,
     _sha256_bytes,
 )
-from agent_runtime.file_tools.workspace_path_locks import workspace_path_lease
-from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
+from agent_runtime.file_tools.workspace_path_locks import WorkspacePathLease, workspace_path_lease
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.tool.tool_decorator import tool
 from agent_runtime.tool.tool_execution_models import (
     BaseToolRequest,
@@ -135,7 +148,10 @@ def _normalize_remote_http_url(raw_url: str) -> str:
     url = (raw_url or "").strip()
     if not url:
         raise FileEditBusinessError("InvalidImageUrl", "远程图片 URL 不能为空。")
-    parsed = urllib.parse.urlparse(url)
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError as exc:
+        raise FileEditBusinessError('InvalidImageUrl', '远程图片 URL 格式无效。') from exc
     if parsed.scheme.lower() not in {"http", "https"}:
         raise FileEditBusinessError("InvalidImageUrl", f"远程图片 URL 仅支持 http 或 https: {url}")
     if not parsed.netloc:
@@ -354,7 +370,7 @@ def _resolve_or_download_image_for_save(
 
 
 def _write_bytes_atomically(path: Path, content: bytes) -> None:
-    """使用同目录临时文件 + os.replace 原子写入二进制文件。"""
+    """同步同目录暂存文件后原子提交二进制内容。"""
 
     temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
@@ -362,7 +378,7 @@ def _write_bytes_atomically(path: Path, content: bytes) -> None:
             file.write(content)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(str(temp_path), str(path))
+        replace_file(temp_path, path)
     except PermissionError as exc:
         raise FileEditBusinessError("WritePermissionDenied", f"没有权限写入文件: {path}") from exc
     except OSError as exc:
@@ -399,7 +415,7 @@ def _read_single_image_item(raw_item: str) -> tuple[dict[str, Any], dict[str, An
             "RelativePathNotAllowed",
             f"本地图片路径必须为绝对路径: {value}",
         )
-    resolved_path = raw_path.resolve()
+    resolved_path = resolve_path(raw_path)
     if not resolved_path.exists():
         raise FileEditBusinessError("PathNotFound", f"图片文件不存在: {resolved_path}")
     if not resolved_path.is_file():
@@ -438,20 +454,31 @@ def _read_single_image_item(raw_item: str) -> tuple[dict[str, Any], dict[str, An
     )
 
 
-def _save_single_image_item(
-    index: int,
-    project_root: str,
-    item: ImageSaveItem,
-    dir_lock: Lock,
-) -> dict[str, Any]:
-    """执行单张图片的本地资源查找/远程下载与工作区原子落盘。"""
+@dataclass(frozen=True, slots=True)
+class _PreparedImage:
+    lease: WorkspacePathLease
+    commit: Callable[[], dict[str, Any]]
+
+
+def _check_image_overwrite(target: WorkspaceTarget, item: ImageSaveItem) -> bool:
+    exists = target.path.exists()
+    if exists:
+        _ensure_existing_regular_file(target, directory_error_code='DirectoryOverwriteDenied')
+        if not item.overwrite:
+            raise FileEditBusinessError('FileAlreadyExists', f'文件已存在且 overwrite=false: {target.path}')
+    return exists
+
+
+def _prepare_image_item(
+    index: int, project_root: str, item: ImageSaveItem, dir_lock: Lock,
+) -> _PreparedImage | dict[str, Any]:
+    """Validate/fetch outside the path lease; acceptance starts only after the bytes are ready."""
 
     item_base: dict[str, Any] = {
         "index": index,
         "url": item.url,
         "file_path": item.file_path,
     }
-    path_lease = None
     try:
         target = _prepare_workspace_target(project_root, item.file_path, allow_missing=True)
         item_base.update(
@@ -460,30 +487,27 @@ def _save_single_image_item(
                 "relative_path": target.relative_path.as_posix(),
             }
         )
-        overwriting = target.path.exists()
-        if overwriting:
-            _ensure_existing_regular_file(target, directory_error_code="DirectoryOverwriteDenied")
-            if not item.overwrite:
-                raise FileEditBusinessError(
-                    "FileAlreadyExists",
-                    f"文件已存在且 overwrite=false: {target.path}",
-                )
+        _check_image_overwrite(target, item)
 
         normalized_url, content, mime_type, source = _resolve_or_download_image_for_save(
             item.url,
             target_path=target.path,
             max_bytes=MAX_IMAGE_BYTES,
         )
-        path_lease = workspace_path_lease(target.path)
-        path_lease.acquire()
-        overwriting = target.path.exists()
-        if overwriting:
-            _ensure_existing_regular_file(target, directory_error_code="DirectoryOverwriteDenied")
-            if not item.overwrite:
-                raise FileEditBusinessError(
-                    "FileAlreadyExists",
-                    f"文件已存在且 overwrite=false: {target.path}",
-                )
+        return _PreparedImage(
+            workspace_path_lease(target.path),
+            partial(_commit_image_item, target, item, dir_lock, item_base, normalized_url, content, mime_type, source),
+        )
+    except FileEditBusinessError as exc:
+        return _image_item_failure(item_base, exc)
+
+
+def _commit_image_item(
+    target: WorkspaceTarget, item: ImageSaveItem, dir_lock: Lock, item_base: dict[str, Any],
+    normalized_url: str, content: bytes, mime_type: str, source: str,
+) -> dict[str, Any]:
+    try:
+        overwriting = _check_image_overwrite(target, item)
         with dir_lock:
             parent_directories = _ensure_parent_directory(
                 target,
@@ -504,15 +528,19 @@ def _save_single_image_item(
             "created_parent_directory_count": len(parent_directories),
         }
     except FileEditBusinessError as exc:
-        return {
-            **item_base,
-            "success": False,
-            "error_code": exc.error_code,
-            "error_message": exc.error_message,
-        }
-    finally:
-        if path_lease is not None:
-            path_lease.release()
+        return _image_item_failure(item_base, exc)
+
+
+def _image_item_failure(base: dict[str, Any], exc: FileEditBusinessError) -> dict[str, Any]:
+    return {**base, 'success': False, 'error_code': exc.error_code, 'error_message': exc.error_message}
+
+
+def _save_single_image_item(index: int, project_root: str, item: ImageSaveItem, dir_lock: Lock) -> dict[str, Any]:
+    prepared = _prepare_image_item(index, project_root, item, dir_lock)
+    if isinstance(prepared, dict):
+        return prepared
+    with prepared.lease:
+        return prepared.commit()
 
 
 @tool(
@@ -588,10 +616,31 @@ def image_read(request: ImageReadRequest, ctx: ToolRuntimeContext) -> BaseToolRe
     blocking_pool=BlockingPool.FILE_RESOURCE,
     blocking_operation="tool.file.image_save",
 )
-def image_save(request: ImageSaveRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
-    """批量保存远程图片到工作区目标路径（优先复用本地 FileResourceService 缓存，未命中则最多 4 并发下载）。"""
+async def _aimage_save(request: ImageSaveRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+    submit = partial(monitored_to_thread, operation="tool.file.image_save", caller="file_tools.image_save",
+                     pool=BlockingPool.FILE_RESOURCE)
+    root = await submit(_image_save_root, request, ctx)
+    if isinstance(root, BaseToolResult):
+        return root
+    limit = asyncio.Semaphore(MAX_IMAGE_SAVE_CONCURRENCY)
+    dir_lock = Lock()
 
-    project_root_path = Path(request.project_root).expanduser().resolve()
+    async def save(index: int, item: ImageSaveItem) -> dict[str, Any]:
+        # Bound retained payloads as well as downloads/commits. A queued item
+        # holds at most this batch's permit, never a shared file worker.
+        async with limit:
+            prepared = await submit(_prepare_image_item, index, str(root), item, dir_lock)
+            if isinstance(prepared, dict):
+                return prepared
+            return await prepared.lease.run_in_worker(submit, prepared.commit)
+
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(save(i, item)) for i, item in enumerate(request.items)]
+    return _image_save_result(root, [task.result() for task in tasks], ctx)
+
+
+def _image_save_root(request: ImageSaveRequest, ctx: ToolRuntimeContext) -> Path | BaseToolResult:
+    project_root_path = resolve_path(request.project_root)
     output_base: dict[str, Any] = {"project_root": str(project_root_path)}
     if not project_root_path.exists():
         return BaseToolResult(
@@ -612,6 +661,14 @@ def image_save(request: ImageSaveRequest, ctx: ToolRuntimeContext) -> BaseToolRe
             metadata=_runtime_metadata(ctx, "image_save"),
         )
 
+    return project_root_path
+
+
+def image_save(request: ImageSaveRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+    """Synchronous compatibility entry; uses the same validation/commit as the registered tool."""
+    root = _image_save_root(request, ctx)
+    if isinstance(root, BaseToolResult):
+        return root
     dir_lock = Lock()
     max_workers = min(MAX_IMAGE_SAVE_CONCURRENCY, len(request.items))
     if max_workers <= 1:
@@ -626,9 +683,266 @@ def image_save(request: ImageSaveRequest, ctx: ToolRuntimeContext) -> BaseToolRe
             ]
             item_results = [future.result() for future in futures]
 
+    return _image_save_result(root, item_results, ctx)
+
+
+class HostImageReadTool:
+    """Read local image headers and normalize image sources via the host FileIoService."""
+
+    def __init__(self, files: FileIoService) -> None:
+        self._files = files
+
+    async def _read_one(
+        self,
+        raw_item: str,
+        ctx: CallContext,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        value = (raw_item or "").strip()
+        if not value:
+            raise FileEditBusinessError("EmptyImageSource", "图片 URL 或本地文件路径不能为空。")
+        if "://" in value:
+            normalized_url = _normalize_remote_http_url(value)
+            guessed_mime = _guess_image_mime_from_name(urllib.parse.urlparse(normalized_url).path)
+            output_part: dict[str, Any] = {"kind": "image", "url": normalized_url}
+            if guessed_mime:
+                output_part["mime_type"] = guessed_mime
+            preview_item = {"source_type": "url", "url": normalized_url}
+            if guessed_mime:
+                preview_item["mime_type"] = guessed_mime
+            return output_part, preview_item
+
+        raw_path = Path(value).expanduser()
+        if not raw_path.is_absolute():
+            raise FileEditBusinessError(
+                "RelativePathNotAllowed",
+                f"本地图片路径必须为绝对路径: {value}",
+            )
+        try:
+            st = await self._files.stat(raw_path, ctx=ctx)
+        except FileNotFoundError as exc:
+            raise FileEditBusinessError("PathNotFound", f"图片文件不存在: {raw_path}") from exc
+        except (OSError, FileIoError) as exc:
+            raise FileEditBusinessError("ReadError", f"读取图片文件失败: {raw_path}: {exc}") from exc
+
+        resolved_path = Path(st.path)
+        if not st.is_file:
+            raise FileEditBusinessError("NotAFile", f"路径不是普通文件: {resolved_path}")
+        if st.size <= 0:
+            raise FileEditBusinessError("EmptyImageFile", f"图片文件内容为空: {resolved_path}")
+        if st.size > MAX_IMAGE_BYTES:
+            raise FileEditBusinessError(
+                "ImageFileTooLarge",
+                f"图片文件大小 {st.size} bytes 超过上限 {MAX_IMAGE_BYTES} bytes: {resolved_path}",
+            )
+        try:
+            header_res = await self._files.read(resolved_path, offset=0, length=32, use_cache=False, ctx=ctx)
+        except FileNotFoundError as exc:
+            raise FileEditBusinessError("PathNotFound", f"图片文件不存在: {resolved_path}") from exc
+        except (OSError, FileIoError) as exc:
+            raise FileEditBusinessError("ReadError", f"读取图片文件失败: {resolved_path}: {exc}") from exc
+
+        mime_type = _detect_local_image_mime_type(resolved_path, header_res.data)
+        canonical_path = str(resolved_path)
+        return (
+            {
+                "kind": "image",
+                "path": canonical_path,
+                "mime_type": mime_type,
+            },
+            {
+                "source_type": "path",
+                "file_path": canonical_path,
+                "mime_type": mime_type,
+                "size_in_bytes": st.size,
+            },
+        )
+
+    async def read(self, request: ImageReadRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+        context = CallContext(caller_id=ctx.agent_instance_id or "workspace.image_read", trace_id=ctx.trace_id)
+
+        async def _item_task(index: int, raw_item: str):
+            try:
+                part, preview = await self._read_one(raw_item, context)
+                return index, raw_item, part, preview, None
+            except FileEditBusinessError as exc:
+                return index, raw_item, None, None, exc
+
+        results = await asyncio.gather(
+            *(_item_task(index, raw_item) for index, raw_item in enumerate(request.images))
+        )
+        output_parts: list[dict[str, Any]] = []
+        preview_items: list[dict[str, Any]] = []
+        failed_items: list[dict[str, Any]] = []
+        for index, raw_item, part, preview, exc in results:
+            if exc is not None:
+                failed_items.append(
+                    {
+                        "index": index,
+                        "source": raw_item,
+                        "error_code": exc.error_code,
+                        "error_message": exc.error_message,
+                    }
+                )
+            else:
+                assert part is not None and preview is not None
+                output_parts.append(part)
+                preview_items.append(preview)
+
+        if failed_items:
+            return BaseToolResult(
+                success=False,
+                execution_status="failed",
+                error_code="ImageReadBatchFailed",
+                error_message=f"{len(failed_items)} 个图片读取失败。",
+                output={
+                    "failed_items": failed_items,
+                    "succeeded_count": len(output_parts),
+                    "failed_count": len(failed_items),
+                },
+                metadata=_runtime_metadata(ctx, "image_read"),
+            )
+
+        return BaseToolResult(
+            success=True,
+            execution_status="success",
+            output=normalize_tool_output_for_json(output_parts),
+            metadata={
+                **_runtime_metadata(ctx, "image_read"),
+                "ui_kind": "image_read",
+                "preview_output": {"images": preview_items},
+            },
+        )
+
+
+class HostImageSaveTool:
+    """Save with this host's archive, file workers and workspace path reservations."""
+
+    def __init__(self, files: FileIoService, resources: Callable[[], FileResourceService]) -> None:
+        self._files = files
+        self._resources = resources
+
+    async def save(self, request: ImageSaveRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+        context = CallContext(caller_id=ctx.agent_instance_id or 'workspace.image_save', trace_id=ctx.trace_id)
+        try:
+            info = await self._files.stat(request.project_root, ctx=context)
+            root = Path(info.path)
+            if not info.is_dir:
+                raise FileEditBusinessError('ProjectRootNotADirectory', f'项目根路径不是目录: {root}')
+        except (OSError, FileIoError, FileEditBusinessError) as exc:
+            path = getattr(exc, 'filename', None) or request.project_root
+            if isinstance(exc, FileEditBusinessError):
+                code, message = exc.error_code, exc.error_message
+                path = str(root)
+            elif isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                code, message = 'ProjectRootNotFound', f'项目根目录不存在: {path}'
+            else:
+                code, message = type(exc).__name__, str(exc)
+            return BaseToolResult(success=False, execution_status='failed', error_code=code, error_message=message,
+                                  output={'project_root': str(path)}, metadata=_runtime_metadata(ctx, 'image_save'))
+
+        resources = self._resources()  # Pin the current application generation for the batch.
+        limit = asyncio.Semaphore(MAX_IMAGE_SAVE_CONCURRENCY)
+
+        async def save_one(index: int, item: ImageSaveItem) -> dict[str, Any]:
+            async with limit:  # Bound retained payloads as well as downloads and writes.
+                return await self._save_one(index, item, request.project_root, root, resources, context)
+
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(save_one(i, item)) for i, item in enumerate(request.items)]
+        return _image_save_result(root, [task.result() for task in tasks], ctx)
+
+    async def _source(self, url: str, path: Path, resources: FileResourceService, context: CallContext):
+        try:
+            record = await resources.alocate_by_object_storage_url(url)
+        except Exception as exc:
+            # An archive error is not a cache miss. Never retry an authorization failure over HTTP.
+            raise FileEditBusinessError('ResourceLookupFailed', f'本地资源查询失败: {type(exc).__name__}') from exc
+        if record is None:
+            _, content, mime = await monitored_to_thread(
+                _download_remote_image, url, target_path=path, max_bytes=MAX_IMAGE_BYTES,
+                caller='file_tools.image_save', operation='tool.file.image_save.download', pool=BlockingPool.NETWORK,
+            )
+            return content, mime, 'remote_download'
+        if not record.local_storage_path:
+            raise FileEditBusinessError('ReadError', '资源档案没有本地文件路径。')
+        try:
+            content = await self._files.read_bounded(record.local_storage_path, MAX_IMAGE_BYTES, ctx=context)
+        except OSError as exc:
+            if exc.errno == errno.EFBIG:
+                raise FileEditBusinessError('ImageFileTooLarge', f'本地图片超过上限 {MAX_IMAGE_BYTES} bytes。') from exc
+            raise FileEditBusinessError('ReadError', f'无法读取本地资源文件: {exc}') from exc
+        if not content:
+            raise FileEditBusinessError('EmptyImageContent', f'本地图片内容为空: {url}')
+        mime = _detect_magic_image_mime_type(content)
+        if mime is None:
+            # mimetypes may lazily load platform tables; keep that fallback off the loop.
+            mime = await monitored_to_thread(_resolve_downloaded_image_mime_type, content, record.resource_mime_type,
+                url, path, caller='file_tools.image_save', operation='tool.file.image_save.mime', pool=BlockingPool.CPU_RENDER)
+        return content, mime, 'local_resource'
+
+    async def _save_one(self, index: int, item: ImageSaveItem, raw_root: str, root: Path,
+                        resources: FileResourceService, context: CallContext) -> dict[str, Any]:
+        base = {'index': index, 'url': item.url, 'file_path': item.file_path}
+
+        def check(checked: Path) -> WorkspaceTarget:
+            target = _prepare_workspace_target(raw_root, item.file_path, allow_missing=True)
+            if target.project_root != root or target.path != checked:
+                raise FileEditBusinessError('WorkspacePathChanged', '图片保存目标在等待期间已改变。')
+            return target
+
+        def prepare(checked: Path):
+            target = check(checked)
+            _check_image_overwrite(target, item)
+            return target, workspace_path_lease(checked)
+
+        try:
+            target, lease = await self._files.inspect_write_target(item.file_path, prepare, relative_to=root, ctx=context)
+            base.update(file_path=str(target.path), relative_path=target.relative_path.as_posix())
+            url = _normalize_remote_http_url(item.url)
+            content, mime, source = await self._source(url, target.path, resources, context)
+            overwritten = False
+
+            def verify(checked: Path) -> None:
+                nonlocal overwritten
+                current = check(checked)
+                if current != target:
+                    raise FileEditBusinessError('WorkspacePathChanged', '图片保存目标已改变。')
+                overwritten = _check_image_overwrite(target, item)
+                _ensure_parent_directory(target, create_parent_directories=item.create_parent_directories, dry_run=True)
+
+            async def publish(claim):
+                @contextmanager
+                def scope(checked: Path):
+                    with claim():
+                        verify(checked)
+                        yield
+
+                return await self._files.atomic_write(target.path, content, ctx=context,
+                    create_parents=item.create_parent_directories, options=AtomicWriteOptions(
+                        mode=0o666, route_by_payload=True, worker_scope=scope, require_absent=not item.overwrite,
+                        validate_before_publish=verify))
+
+            receipt = await lease.run_with_worker_claim(publish, work_stage=ResourceStage.WRITE_WORK)
+            return {**base, 'url': url, 'success': True, 'source': source, 'mime_type': mime,
+                    'size_in_bytes': receipt.bytes_written, 'content_sha256': receipt.sha256, 'created': not overwritten,
+                    'overwritten': overwritten, 'created_parent_directory_count': receipt.created_parent_directory_count}
+        except FileEditBusinessError as exc:
+            return _image_item_failure(base, exc)
+        except (FileIoError, OSError) as exc:
+            code = type(exc).__name__
+            if isinstance(exc, FileExistsError):
+                code = 'FileAlreadyExists'
+            elif isinstance(exc, PermissionError):
+                code = 'WritePermissionDenied'
+            elif isinstance(exc, OSError) and not isinstance(exc, FileIoError):
+                code = 'AtomicReplaceFailed'
+            return _image_item_failure(base, FileEditBusinessError(code, str(exc)))
+
+
+def _image_save_result(root: Path, item_results: list[dict[str, Any]], ctx: ToolRuntimeContext) -> BaseToolResult:
     failed_items = [entry for entry in item_results if not entry.get("success")]
     output = {
-        **output_base,
+        "project_root": str(root),
         "items": item_results,
         "succeeded_count": len(item_results) - len(failed_items),
         "failed_count": len(failed_items),

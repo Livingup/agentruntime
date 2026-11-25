@@ -258,6 +258,8 @@ class PostgresContextCompressionSettingsRepository:
 
 def create_context_compression_settings_repository(
     data_dir_accessor: Callable[[], str],
+    *,
+    sqlite_engine: Any | None = None,
 ):
     """创建上下文压缩共享运行态设置仓储。
 
@@ -269,8 +271,11 @@ def create_context_compression_settings_repository(
     from agent_runtime.cloud_user_config.postgres_store import PostgresUserConfigStore
     from agent_runtime.config import ConfigRegistry
 
-    store = PostgresUserConfigStore(
-        lambda: ConfigRegistry.instance().cloud_user_config_database,
+    config_accessor = lambda: ConfigRegistry.instance().cloud_user_config_database
+    store = (
+        PostgresUserConfigStore(config_accessor, sqlite_engine=sqlite_engine)
+        if sqlite_engine is not None
+        else PostgresUserConfigStore(config_accessor)
     )
     return PostgresContextCompressionSettingsRepository(lambda: store)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from threading import RLock
+from typing import Any, Callable
 
 from agent_runtime.agent.agent_runtime_config import (
     AGENT_RUNTIME_REPOSITORY_MEMORY,
@@ -43,23 +44,35 @@ class AgentRuntimeFactory:
     _lock = RLock()
     _gateway: AgentRuntimeGatewayImpl | None = None
     _repository_signature: tuple[str, str] | None = None
+    _sqlite_engine: Any | None = None
 
     @classmethod
     def create(
         cls,
         scene_gateway: SceneGateway | None = None,
         communication_gateway: CommunicationGateway | None = None,
+        sqlite_engine: Any | None = None,
+        *,
+        file_resource_service_getter: Callable[[], Any] | None = None,
     ) -> AgentRuntimeGatewayImpl:
         """创建或返回进程内共享的 Agent 运行时北向网关。
 
         scene_gateway 注入仅在首次创建网关或仓储签名变更时生效；后续调用会复用已缓存
-        的网关。组合根 (cli.py serve) 应在首次调用时传入 scene_gateway。
+        的网关。组合根 (server.py) 应在首次调用时传入 scene_gateway 与 sqlite_engine。
         """
         with cls._lock:
             config = cls._read_config()
             signature = (config.repository_type, config.data_dir)
-            if cls._gateway is None or cls._repository_signature != signature:
-                repository = cls._create_repository(config)
+            engine_closed = bool(
+                cls._sqlite_engine is not None and getattr(cls._sqlite_engine, "is_closed", False)
+            )
+            if (
+                cls._gateway is None
+                or cls._repository_signature != signature
+                or (sqlite_engine is not None and sqlite_engine is not cls._sqlite_engine)
+                or engine_closed
+            ):
+                repository = cls._create_repository(config, sqlite_engine=sqlite_engine)
                 reset_count = repository.reset_runtime_state()
                 if reset_count:
                     logger.warning("Agent 运行态启动恢复已重置过期执行状态: reset_count=%s", reset_count)
@@ -68,9 +81,27 @@ class AgentRuntimeFactory:
                     service,
                     scene_gateway=scene_gateway,
                     communication_gateway=communication_gateway,
+                    file_resource_service_getter=file_resource_service_getter,
                 )
                 cls._repository_signature = signature
+                cls._sqlite_engine = sqlite_engine
+            elif file_resource_service_getter is not None:
+                cls._gateway.set_file_resource_service_getter(file_resource_service_getter)
             return cls._gateway
+
+    @classmethod
+    def reset(cls) -> None:
+        """重置进程内缓存网关，关闭非托管 SQLite 连接（供测试与生命周期切换调用）。"""
+        with cls._lock:
+            gateway = cls._gateway
+            cls._gateway = None
+            cls._repository_signature = None
+            cls._sqlite_engine = None
+            if gateway is not None:
+                repo = getattr(getattr(gateway, "_service", None), "_repository", None)
+                close_fn = getattr(repo, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
     @staticmethod
     def _read_config() -> AgentRuntimeStateConfig:
@@ -85,10 +116,12 @@ class AgentRuntimeFactory:
     @staticmethod
     def _create_repository(
         config: AgentRuntimeStateConfig,
+        *,
+        sqlite_engine: Any | None = None,
     ) -> AgentRuntimeRepository:
         """根据运行态配置创建具体仓储实现。"""
         if config.repository_type == AGENT_RUNTIME_REPOSITORY_MEMORY:
             return InMemoryAgentRuntimeRepository()
         if config.repository_type == AGENT_RUNTIME_REPOSITORY_SQLITE:
-            return SqliteAgentRuntimeRepository(config.data_dir)
+            return SqliteAgentRuntimeRepository(config.data_dir, sqlite_engine=sqlite_engine)
         raise ValueError(f"不支持的 Agent 运行态仓储类型: {config.repository_type}")

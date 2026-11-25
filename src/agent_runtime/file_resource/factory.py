@@ -8,13 +8,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent_runtime.file_io import FileIoService
 from agent_runtime.file_resource.config import FileResourceServiceConfig
 from agent_runtime.file_resource.infrastructure import SqliteFileResourceArchiveRepository
 from agent_runtime.file_resource.local_storage import LocalResourceStorage
 from agent_runtime.file_resource.metadata_parser import FileResourceMetadataParser
 from agent_runtime.file_resource.models import InMemoryFileResourceArchiveRepository
 from agent_runtime.file_resource.settings_repository import create_object_storage_settings_repository
-from agent_runtime.file_resource.service import FileResourceService
+from agent_runtime.file_resource.service import FileResourceService, ResourceOperationGates
+from agent_runtime.sqlite_engine import SqliteEngineService
 from agent_runtime.file_resource.south_gateway.object_storage.contracts import (
     ObjectStorageGateway,
 )
@@ -55,7 +57,6 @@ class FileResourceServiceFactory:
         使用内存档案仓储 + 本地文件存储 + 内存对象存储网关。
         """
 
-        Path(config.local_storage_root_path).mkdir(parents=True, exist_ok=True)
         return FileResourceService(
             archive_repository=InMemoryFileResourceArchiveRepository(),
             local_storage=LocalResourceStorage(
@@ -83,49 +84,58 @@ class FileResourceServiceFactory:
     @staticmethod
     def create_from_config(
         svc_config: FileResourceServiceConfig,
+        *,
+        sqlite_engine: SqliteEngineService | None = None,
+        file_io_service: FileIoService | None = None,
+        operation_gates: ResourceOperationGates | None = None,
     ) -> FileResourceService:
-        """从结构化配置创建统一文件资源服务实例。"""
+        """装配资源服务；仅本机资源档案借用运行时引擎，不影响 OSS 设置权威选择。"""
         return FileResourceService(
             archive_repository=FileResourceServiceFactory._create_archive_repository(
-                svc_config,
+                svc_config, sqlite_engine=sqlite_engine,
             ),
-            local_storage=FileResourceServiceFactory._create_local_storage(svc_config),
+            local_storage=FileResourceServiceFactory._create_local_storage(svc_config, file_io_service=file_io_service),
             object_storage_gateway=FileResourceServiceFactory._create_object_storage_gateway(
-                svc_config,
+                svc_config, sqlite_engine=sqlite_engine,
             ),
             metadata_parser=FileResourceMetadataParser(),
             batch_limit=svc_config.file_resource_batch_limit,
+            operation_gates=operation_gates,
         )
 
     @staticmethod
     def _create_archive_repository(
         svc_config: FileResourceServiceConfig,
+        *,
+        sqlite_engine: SqliteEngineService | None = None,
     ) -> SqliteFileResourceArchiveRepository:
         archive_data_dir = (
             Path(svc_config.local_resource_storage_root_path)
             / "archive"
         )
-        return SqliteFileResourceArchiveRepository(archive_data_dir)
+        return SqliteFileResourceArchiveRepository(archive_data_dir, sqlite_engine=sqlite_engine)
 
     @staticmethod
     def _create_local_storage(
         svc_config: FileResourceServiceConfig,
+        *,
+        file_io_service: FileIoService | None = None,
     ) -> LocalResourceStorage:
         """根据配置创建本地资源存储服务。"""
 
-        Path(svc_config.local_resource_storage_root_path).mkdir(
-            parents=True,
-            exist_ok=True,
-        )
         return LocalResourceStorage(
             local_storage_root_path=svc_config.local_resource_storage_root_path,
+            file_io_service=file_io_service,
         )
 
     @staticmethod
     def _create_object_storage_gateway(
         svc_config: FileResourceServiceConfig,
+        *,
+        sqlite_engine: SqliteEngineService | None = None,
     ) -> ObjectStorageGateway:
         settings_repository = create_object_storage_settings_repository(
             data_dir_accessor=lambda: svc_config.local_resource_storage_root_path,
+            sqlite_engine=sqlite_engine,
         )
         return RuntimeConfiguredObjectStorageGateway(settings_repository)

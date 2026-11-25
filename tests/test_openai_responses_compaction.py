@@ -1,8 +1,16 @@
 """OpenAI Responses 原生云端上下文压缩切分与策略拦截单元测试。"""
 from __future__ import annotations
 
-import pytest
+import asyncio
+import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from agent_runtime.agent import agent_execution_engine as engine
+from agent_runtime.agent import openai_responses_compactor as compact
+from agent_runtime.conversation_message.message import context_token_estimator as estimator
 
 from agent_runtime.agent.openai_responses_compactor import (
     split_messages_for_openai_responses_compaction,
@@ -193,41 +201,163 @@ def test_switch_policy_interception_logic():
     assert allowed is True
 
 
+@pytest.mark.parametrize(('roles', 'limit', 'budget', 'cut', 'max_counts'), [
+    ('uuuu', 2, 50, 4, 0),        # no assistant can begin a retained suffix
+    ('uauauaua', 2, 50, 5, 3),    # nothing before the last two assistants is a candidate
+    ('uuauau', 8, 4, 2, 4),       # equality fits; preceding users cannot be retained
+    ('auauau', 5, 1, 6, 2),       # the last complete turn alone exceeds the budget
+    ('auauau', 5, 2, 4, 3),       # stop as soon as the next older turn cannot fit
+    ('au', 0, 50, 2, 0),
+    ('', 2, 50, 0, 0),
+])
+def test_split_avoids_tokenizing_excluded_history(monkeypatch, roles, limit, budget, cut, max_counts):
+    msgs = [_make_msg('assistant' if r == 'a' else 'user', 1, str(i)) for i, r in enumerate(roles)]
+    counted = []
+    def unit(message):
+        counted.append(message.message_id)
+        return 1
+    monkeypatch.setattr(compact, '_estimate_message_tokens', unit)
+    prefix, tail = split_messages_for_openai_responses_compaction(msgs, budget, limit)
+    assert prefix == msgs[:cut] and tail == msgs[cut:]
+    assert len(counted) <= max_counts and len(counted) == len(set(counted))
+
+
+def test_split_matches_suffix_definition_across_budgets(monkeypatch):
+    from itertools import product
+    for roles in product('ua', repeat=5):
+        msgs = [_make_msg('assistant' if r == 'a' else 'user', 1, str(i)) for i, r in enumerate(roles)]
+        costs = [3, 1, 4, 1, 2]
+        monkeypatch.setattr(compact, '_estimate_message_tokens', lambda m: costs[int(m.message_id)])
+        for limit in range(4):
+            for budget in range(13):
+                cut = next((i for i, r in enumerate(roles) if r == 'a' and roles[i:].count('a') <= limit
+                            and sum(costs[i:]) <= budget), len(msgs))
+                assert split_messages_for_openai_responses_compaction(msgs, budget, limit) == (msgs[:cut], msgs[cut:])
+
+
+def _guard_fixture(monkeypatch):
+    service = SimpleNamespace(_llm_request_service=object(), _event_publisher=AsyncMock(),
+                              _conversation_repository=AsyncMock(), _record_execution_instance_event=MagicMock())
+    # Observe the boundary reached after the real guard, without running another tokenizer or a provider.
+    split = MagicMock(side_effect=lambda messages: (list(messages), []))
+    transport = AsyncMock()
+    monkeypatch.setattr(compact, 'split_messages_for_openai_responses_compaction', split)
+    monkeypatch.setattr(compact, 'execute_openai_responses_compaction', transport)
+    async def check(conv, threshold):
+        await engine.AgentExecutionEngine._maybe_trigger_openai_responses_compact(
+            service, instance=SimpleNamespace(instance_id=conv.id, task_id=conv.id), conversation=conv,
+            resolved_model=SimpleNamespace(compression_threshold=threshold),
+        )
+    return check, service, split, transport
+
+
 @pytest.mark.asyncio
-async def test_trigger_uses_real_last_context_usage_tokens():
-    """验证压缩触发判定优先采用上一轮真实上报的 context_window_used_tokens。"""
-    conv = Conversation(
-        id="conv_trigger_test",
-        general_system_prompt_template_id="default",
-        messages=[
-            _make_msg("user", 100, "u1"),
-            _make_msg("assistant", 100, "a1"),
-        ],
-        state=ConversationState(),
-    )
-    # 模拟上游模型返回的真实 total_tokens 达到了 255,000（超过 250k），
-    # 但由于字符长度只有 200 字符，若按字符除以 4 估算只有 50 tokens！
-    conv.state.last_context_usage = {
-        "context_window_used_tokens": 255_000,
-        "recorded_message_count": 2,
-    }
-
-    target_model = MagicMock()
-    target_model.compression_threshold = 250_000
-
-    # 提取实际判定逻辑
-    last_usage = getattr(getattr(conv, "state", None), "last_context_usage", None) or {}
-    real_tokens = last_usage.get("context_window_used_tokens")
-    if real_tokens and real_tokens > 0:
-        current_tokens = int(real_tokens)
-        recorded_count = last_usage.get("recorded_message_count")
-        if isinstance(recorded_count, int) and recorded_count < len(conv.messages):
-            from agent_runtime.conversation_message.message.context_token_estimator import _estimate_message_tokens
-            current_tokens += sum(_estimate_message_tokens(m) for m in conv.messages[recorded_count:])
+@pytest.mark.parametrize('path', ['off', 'covered_low', 'covered_equal', 'tail', 'fallback'])
+async def test_cloud_threshold_calls_real_engine(monkeypatch, path):
+    check, service, split, transport = _guard_fixture(monkeypatch)
+    messages = [_make_msg('user', 4, 'old'), _make_msg('user', 3, 'new')]
+    conv = Conversation('C', 'general', messages=messages)
+    conv.state.audio_duration_seconds = 1.25
+    conv.state.video_duration_seconds = 2.25
+    conv.state.last_context_usage = {'context_window_used_tokens': 100, 'recorded_message_count': 2}
+    counted = []
+    def count(message):
+        counted.append(message.message_id)
+        return 11
+    monkeypatch.setattr(estimator, '_estimate_message_tokens', count)
+    if path in ('off', 'fallback'):
+        conv.state.last_context_usage = None
+    if path == 'tail':
+        conv.state.last_context_usage['recorded_message_count'] = 1
+    threshold = {'off': 0, 'covered_low': 101, 'covered_equal': 100, 'tail': 111, 'fallback': 504}[path]
+    await check(conv, threshold)
+    assert counted == {'off': [], 'covered_low': [], 'covered_equal': [], 'tail': ['new'], 'fallback': ['old', 'new']}[path]
+    if path in ('off', 'covered_low'):
+        split.assert_not_called()
+        transport.assert_not_awaited()
+        service._conversation_repository.save.assert_not_awaited()
     else:
-        from agent_runtime.conversation_message.message.context_token_estimator import estimate_full_context_tokens
-        current_tokens = estimate_full_context_tokens(conv)
+        assert service._record_execution_instance_event.call_args_list[0].kwargs['details']['current_tokens'] == threshold
+        transport.assert_awaited_once()
+        service._conversation_repository.save.assert_awaited_once_with(conv)
 
-    # 真实 token 超过阈值，应判定触发！
-    assert current_tokens == 255_000
-    assert current_tokens >= target_model.compression_threshold
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('baseline', [None, {'context_window_used_tokens': 5, 'recorded_message_count': 0}])
+async def test_cloud_count_allows_peer_result_before_cancel(monkeypatch, baseline):
+    check, service, split, transport = _guard_fixture(monkeypatch)
+    a = Conversation('A', 'general', messages=[_make_msg('user', 2, 'a')])
+    b = Conversation('B', 'general', messages=[_make_msg('user', 2, 'b')])
+    a.state.last_context_usage = baseline
+    b.state.last_context_usage = {'context_window_used_tokens': 20, 'recorded_message_count': 1}
+    loop = asyncio.get_running_loop()
+    entered, finished = asyncio.Event(), asyncio.Event()
+    release, expired = threading.Event(), threading.Event()
+    def hold(message):
+        assert message.message_id == 'a'
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(3):
+            expired.set()
+        loop.call_soon_threadsafe(finished.set)
+        return 100
+    monkeypatch.setattr(estimator, '_estimate_message_tokens', hold)
+    task = asyncio.create_task(check(a, 10))
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        assert not expired.is_set() and not task.done(), 'A count blocked the event loop'
+        await asyncio.wait_for(check(b, 20), 1)
+        assert not release.is_set()
+        transport.assert_awaited_once()
+        service._conversation_repository.save.assert_awaited_once_with(b)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        await asyncio.wait_for(finished.wait(), 2)
+        assert split.call_count == 1 and a.state.last_context_usage is baseline
+        service._conversation_repository.save.assert_awaited_once_with(b)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cloud_split_peer_completes_while_tail_is_held(monkeypatch):
+    check, service, _, transport = _guard_fixture(monkeypatch)
+    monkeypatch.setattr(compact, 'split_messages_for_openai_responses_compaction', split_messages_for_openai_responses_compaction)
+    def conversation(key):
+        c = Conversation(key, 'general', messages=[_make_msg('user', 2, key + '-old'),
+                                                   _make_msg('assistant', 2, key + '-tail')])
+        c.state.last_context_usage = {'context_window_used_tokens': 40, 'recorded_message_count': 2}
+        return c
+    a, b = conversation('A'), conversation('B')
+    entered, finished = asyncio.Event(), asyncio.Event()
+    release, expired = threading.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    def count(message):
+        if message.message_id == 'A-tail':
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(3):
+                expired.set()
+            loop.call_soon_threadsafe(finished.set)
+        return 1
+    monkeypatch.setattr(compact, '_estimate_message_tokens', count)
+    task = asyncio.create_task(check(a, 40))
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        assert not expired.is_set() and not task.done(), 'A split held the event loop'
+        await asyncio.wait_for(check(b, 40), 1)
+        assert not release.is_set()
+        args = transport.await_args.kwargs
+        assert args['to_compress_messages'] == b.messages[:1] and args['preserved_messages'] == b.messages[1:]
+        service._conversation_repository.save.assert_awaited_once_with(b)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        await asyncio.wait_for(finished.wait(), 2)
+        transport.assert_awaited_once()
+        service._conversation_repository.save.assert_awaited_once_with(b)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)

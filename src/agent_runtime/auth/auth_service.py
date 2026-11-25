@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from agent_runtime.auth.infrastructure.sqlite_auth_repository import SqliteRuntimeAuthRepository
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.auth.models import (
     AuthenticatedRuntimeSession,
     RuntimeAccount,
@@ -25,6 +26,7 @@ PASSWORD_HASH_ALGORITHM = "pbkdf2_sha256"
 PASSWORD_HASH_ITERATIONS = 200_000
 SESSION_IDLE_TTL_DAYS = 30
 SESSION_ABSOLUTE_TTL_DAYS = 90
+SESSION_RENEW_THROTTLE_SECONDS = 3600.0
 MIN_RUNTIME_PASSWORD_LENGTH = 12
 PASSWORD_COMPLEXITY_MIN_CLASSES = 3
 
@@ -91,35 +93,7 @@ class RuntimeAuthService:
     def check_token(self, token: str | None, *, renew: bool) -> RuntimeAuthCheckResult:
         if not token:
             return RuntimeAuthCheckResult(session=None, failure_reason=RuntimeAuthFailureReason.TOKEN_MISSING)
-        session = self._repository.get_session_by_token_hash(_hash_token(token))
-        if session is None:
-            return RuntimeAuthCheckResult(session=None, failure_reason=RuntimeAuthFailureReason.TOKEN_INVALID)
-        if session.revoked_at is not None:
-            return RuntimeAuthCheckResult(session=None, failure_reason=RuntimeAuthFailureReason.SESSION_REVOKED)
-        now = _now()
-        if _parse_datetime(session.expires_at) <= now or _parse_datetime(session.created_at) + timedelta(days=SESSION_ABSOLUTE_TTL_DAYS) <= now:
-            return RuntimeAuthCheckResult(session=None, failure_reason=RuntimeAuthFailureReason.SESSION_EXPIRED)
-        account = self._repository.get_account_by_id(session.account_id)
-        if account is None or account.status != ACCOUNT_STATUS_ACTIVE:
-            return RuntimeAuthCheckResult(session=None, failure_reason=RuntimeAuthFailureReason.TOKEN_INVALID)
-        if not renew:
-            return RuntimeAuthCheckResult(
-                session=AuthenticatedRuntimeSession(account=account, session=session),
-                failure_reason=None,
-            )
-        new_expires = _renewed_expires_at(session, now)
-        now_text = now.isoformat()
-        new_expires_text = new_expires.isoformat()
-        self._repository.touch_session(session.session_id, now_text, new_expires_text)
-        updated_session = replace(
-            session,
-            last_seen_at=now_text,
-            expires_at=new_expires_text,
-        )
-        return RuntimeAuthCheckResult(
-            session=AuthenticatedRuntimeSession(account=account, session=updated_session),
-            failure_reason=None,
-        )
+        return self._repository.check_session(_hash_token(token), renew=renew, evaluate=_evaluate_session)
 
     def authenticate_token(self, token: str | None) -> AuthenticatedRuntimeSession | None:
         return self.check_token(token, renew=True).session
@@ -127,11 +101,49 @@ class RuntimeAuthService:
     def revoke_token(self, token: str | None) -> bool:
         if not token:
             return False
-        session = self._repository.get_session_by_token_hash(_hash_token(token))
-        if session is None or session.revoked_at is not None:
+        return self._repository.revoke_token_hash(_hash_token(token), _now_text())
+
+    async def ahas_accounts(self) -> bool:
+        return await self._repository.ahas_accounts()
+
+    async def abootstrap(
+        self, *, username: str, password: str, device_id: str | None, client_kind: str, user_agent: str | None,
+    ) -> tuple[AuthenticatedRuntimeSession, str]:
+        if await self.ahas_accounts():
+            raise ValueError('运行时账号已初始化，请直接登录。')
+        account = await monitored_to_thread(
+            self._new_account, username=username, password=password, caller='runtime_auth',
+            operation='auth.derive_password', pool=BlockingPool.CPU_RENDER,
+        )
+        token, session = self._new_session(account_id=account.account_id, device_id=device_id,
+                                           client_kind=client_kind, user_agent=user_agent)
+        # The writer checks first-account uniqueness again and commits both records together.
+        await self._repository.acreate_first_account(account, session)
+        return AuthenticatedRuntimeSession(account=account, session=session), token
+
+    async def alogin(
+        self, *, username: str, password: str, device_id: str | None, client_kind: str, user_agent: str | None,
+    ) -> tuple[AuthenticatedRuntimeSession, str]:
+        account = await self._repository.aget_account_by_username(_normalize_username(username))
+        if account is None or account.status != ACCOUNT_STATUS_ACTIVE:
+            raise ValueError('账号或密码错误。')
+        if not await monitored_to_thread(_verify_password, password, account.password_hash, caller='runtime_auth',
+                                         operation='auth.verify_password', pool=BlockingPool.CPU_RENDER):
+            raise ValueError('账号或密码错误。')
+        token, session = self._new_session(account_id=account.account_id, device_id=device_id,
+                                           client_kind=client_kind, user_agent=user_agent)
+        await self._repository.acreate_session(account, session)
+        return AuthenticatedRuntimeSession(account=account, session=session), token
+
+    async def acheck_token(self, token: str | None, *, renew: bool) -> RuntimeAuthCheckResult:
+        if not token:
+            return RuntimeAuthCheckResult(session=None, failure_reason=RuntimeAuthFailureReason.TOKEN_MISSING)
+        return await self._repository.acheck_session(_hash_token(token), renew=renew, evaluate=_evaluate_session)
+
+    async def arevoke_token(self, token: str | None) -> bool:
+        if not token:
             return False
-        self._repository.revoke_session(session.session_id, _now_text())
-        return True
+        return await self._repository.arevoke_token_hash(_hash_token(token), _now_text())
 
     def _new_account(self, *, username: str, password: str) -> RuntimeAccount:
         normalized_username = _normalize_username(username)
@@ -172,6 +184,36 @@ class RuntimeAuthService:
             expires_at=expires_at,
         )
         return token, session
+
+
+def _session_failure(session: RuntimeDeviceSession | None, now: datetime) -> RuntimeAuthFailureReason | None:
+    if session is None:
+        return RuntimeAuthFailureReason.TOKEN_INVALID
+    if session.revoked_at is not None:
+        return RuntimeAuthFailureReason.SESSION_REVOKED
+    if (_parse_datetime(session.expires_at) <= now
+            or _parse_datetime(session.created_at) + timedelta(days=SESSION_ABSOLUTE_TTL_DAYS) <= now):
+        return RuntimeAuthFailureReason.SESSION_EXPIRED
+    return None
+
+
+def _checked_account(session: RuntimeDeviceSession, account: RuntimeAccount | None, renew: bool,
+                     now: datetime) -> RuntimeAuthCheckResult:
+    if account is None or account.status != ACCOUNT_STATUS_ACTIVE:
+        return RuntimeAuthCheckResult(session=None, failure_reason=RuntimeAuthFailureReason.TOKEN_INVALID)
+    if renew and (now - _parse_datetime(session.last_seen_at)).total_seconds() >= SESSION_RENEW_THROTTLE_SECONDS:
+        session = replace(session, last_seen_at=now.isoformat(), expires_at=_renewed_expires_at(session, now).isoformat())
+    return RuntimeAuthCheckResult(session=AuthenticatedRuntimeSession(account=account, session=session), failure_reason=None)
+
+
+def _evaluate_session(session: RuntimeDeviceSession | None, account: RuntimeAccount | None,
+                      renew: bool) -> RuntimeAuthCheckResult:
+    now = _now()
+    failure = _session_failure(session, now)
+    if failure is not None:
+        return RuntimeAuthCheckResult(session=None, failure_reason=failure)
+    assert session is not None
+    return _checked_account(session, account, renew, now)
 
 
 def _renewed_expires_at(session: RuntimeDeviceSession, now: datetime) -> datetime:

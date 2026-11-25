@@ -1,6 +1,5 @@
 """Pure, all-or-nothing unit replacement and crash-safe patch reconciliation."""
 from __future__ import annotations
-from copy import deepcopy
 from dataclasses import dataclass, replace
 from .models import FocusState, Patch
 from .unit_slicer import slice_units, unit_hash, problem_units_until_resolve
@@ -46,6 +45,9 @@ def apply(
     *,
     allow_last_assistant: bool = False,
 ) -> ApplyResult:
+    patches = tuple(patches)
+    if not patches or all(p.patch_id in state.applied_patches for p in patches):
+        return ApplyResult(messages if isinstance(messages, list) else list(messages), state, list(patches), [])
     current = list(messages)
     applied, failed = [], []
     for patch in patches:
@@ -146,7 +148,7 @@ def apply(
                 for unit in units:
                     value = patch.units.get(unit.unit_id, unit.messages)
                     if value is not None:
-                        rewritten.append(replace(unit, messages=tuple(deepcopy(value))))
+                        rewritten.append(replace(unit, messages=tuple(value)))
                 # Only descendants already applied when the parent closed may move.
                 positions = {m.message_id: i for i, m in enumerate(current)}
                 parent_end = positions.get(problem.resolve_message_id, -1)

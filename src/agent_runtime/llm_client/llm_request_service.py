@@ -165,6 +165,7 @@ class LlmRequestService:
                     else None
                 ),
                 cancellation_checker=cancellation_checker,
+                register_canceller=request.request_canceller_observer if request is not None else None,
             )
         except asyncio.CancelledError:
             if cancellation_checker is not None and cancellation_checker():
@@ -200,9 +201,10 @@ class LlmRequestService:
         tools: tuple[dict[str, Any], ...],
         request_params: dict[str, Any],
         api_key: str | None,
+        api_key_index: int = 0,
         prompt_cache_key: str | None = None,
     ) -> Any:
-        """Dispatch a raw standard Responses request through the configured protocol client."""
+        """Dispatch using the caller's configured key position (zero for a single/default key)."""
         resolved = resolved_model
         if resolved.api_format not in {API_FORMAT_OPENAI_RESPONSES, API_FORMAT_CODEX_RESPONSES}:
             raise ValueError(
@@ -245,7 +247,9 @@ class LlmRequestService:
         if owns_credentials_and_retries:
             client_request_kwargs["conversation_id"] = conversation_id
         return await self._call_with_provider_admission(
-            scope=_provider_admission_scope(resolved, key_index=0, owns_credentials_and_retries=owns_credentials_and_retries),
+            scope=_provider_admission_scope(
+                resolved, key_index=api_key_index, owns_credentials_and_retries=owns_credentials_and_retries,
+            ),
             call_factory=lambda: client.request(**client_request_kwargs),
         )
 
@@ -500,18 +504,23 @@ class LlmRequestService:
                     }
                     if owns_credentials_and_retries:
                         client_request_kwargs["conversation_id"] = request.conversation.id
-                    raw_response = await self._call_with_provider_admission(
-                        scope=_provider_admission_scope(
-                            resolved,
-                            key_index=key_index,
-                            owns_credentials_and_retries=owns_credentials_and_retries,
-                        ),
-                        call_factory=lambda: _await_client_request(
-                            client.request(**client_request_kwargs),
-                            request,
-                        ),
-                        request=request,
-                    )
+                    try:
+                        raw_response = await self._call_with_provider_admission(
+                            scope=_provider_admission_scope(
+                                resolved,
+                                key_index=key_index,
+                                owns_credentials_and_retries=owns_credentials_and_retries,
+                            ),
+                            call_factory=lambda: _await_client_request(
+                                client.request(**client_request_kwargs),
+                                request,
+                            ),
+                            request=request,
+                        )
+                        await stream_event_handler.close()
+                    except BaseException:
+                        await stream_event_handler.abort()
+                        raise
                     if request.cancellation_checker is not None and request.cancellation_checker():
                         raise LlmRequestCancelled("LLM request cancelled.")
                     api_response_received = True
@@ -583,10 +592,7 @@ class LlmRequestService:
                     service_error = _as_llm_service_failure(exc)
                     last_error = service_error
                     last_service_call_error = service_error
-                    partial_output = bool(
-                        getattr(service_error, "partial_output", False)
-                        or (owns_credentials_and_retries and stream_state.get("output_projected") is True)
-                    )
+                    partial_output = bool(getattr(service_error, "partial_output", False) or stream_state["output_projected"])
                     if partial_output and not bool(getattr(service_error, "partial_output", False)):
                         setattr(service_error, "partial_output", True)
                     retry_target = _build_retry_target_payload(
@@ -596,12 +602,11 @@ class LlmRequestService:
                         retry_index=retry_index,
                         max_retries=max_retries,
                         api_key_count=len(api_keys),
-                        next_resolved_model=None if partial_output else request.next_resolved_model,
-                        retryable=(
-                            False
-                            if partial_output or owns_credentials_and_retries
-                            else _should_retry(service_error, resolved.retry.retryable_status_codes)
+                        next_resolved_model=request.next_resolved_model,
+                        retryable=not owns_credentials_and_retries and _should_retry(
+                            service_error, resolved.retry.retryable_status_codes,
                         ),
+                        partial_output=partial_output,
                     )
                     failed_payload = {
                         **request_payload,
@@ -673,8 +678,12 @@ class LlmRequestService:
                         llm_request_id=llm_request_id,
                         cost=request_cost,
                     )
+            # A key change would replay the same prompt just as a same-key retry would.
+            if getattr(last_error, "partial_output", False):
+                break
         if last_error is not None:
-            if request.next_resolved_model is None:
+            partial_output_error = bool(getattr(last_error, "partial_output", False))
+            if request.next_resolved_model is None or partial_output_error:
                 call_failed_payload = {
                     "llm_call_id": llm_call_id,
                     "llm_request_id": llm_request_id,
@@ -698,7 +707,6 @@ class LlmRequestService:
                     source="llm_client",
                     metadata={"conversation_id": request.conversation.id},
                 )
-            partial_output_error = bool(getattr(last_error, "partial_output", False))
             if partial_output_error:
                 raise last_error
             if last_service_call_error is not None or request.next_resolved_model is not None:
@@ -894,7 +902,10 @@ def _build_retry_target_payload(
     api_key_count: int,
     next_resolved_model: Any | None,
     retryable: bool,
+    partial_output: bool = False,
 ) -> dict[str, Any]:
+    if partial_output:
+        return {"retryable": False, "will_retry": False, "final": True}
     retry_same_key = retryable and retry_index < max_retries
     retry_next_key = not retry_same_key and api_key_index < api_key_count - 1
     retry_next_candidate = not retry_same_key and not retry_next_key and next_resolved_model is not None
@@ -987,6 +998,35 @@ def _merge_json_field(target: dict[str, Any], json_text: str | None, fallback_ke
         target[fallback_key] = value
 
 
+class _AttemptStreamEvents:
+    """A callback is shared across copies of request options; its queue belongs to one attempt."""
+
+    def __init__(self, handle: Callable[[dict[str, Any]], Awaitable[None]], queue: LlmRuntimeEventPublishQueue) -> None:
+        self._handle = handle
+        self._queue = queue
+
+    def __copy__(self) -> _AttemptStreamEvents:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _AttemptStreamEvents:
+        return self
+
+    async def __call__(self, event: dict[str, Any]) -> None:
+        try:
+            await self._handle(event)
+            if event.get("event_type") in {"llm.response.stream.completed", "llm.response.stream.failed"}:
+                await self.close()
+        except asyncio.CancelledError:
+            await self.abort()
+            raise
+
+    async def close(self) -> None:
+        await self._queue.close()
+
+    async def abort(self) -> None:
+        await self._queue.abort()
+
+
 def _build_stream_event_handler(
     *,
     publisher: RuntimeEventPublisher,
@@ -1006,7 +1046,7 @@ def _build_stream_event_handler(
     retry_index: int,
     attempt_count: int,
     stream_state: dict[str, bool],
-) -> Callable[[dict[str, Any]], Awaitable[None]]:
+) -> _AttemptStreamEvents:
     semantic_parser = LlmSemanticStreamParser(api_format)
 
     async def publish_semantic_event(event_type: str, payload: dict[str, Any]) -> None:
@@ -1081,15 +1121,11 @@ def _build_stream_event_handler(
                 stream_state["output_projected"] = True
             if event_type not in _SUPPRESSED_FRONTEND_SEMANTIC_EVENTS:
                 events_to_publish.append((event_type, {**base_payload, **event_payload}))
-        try:
-            for publish_event_type, publish_payload in events_to_publish:
-                _notify_request_observer(request_event_observer, publish_event_type, publish_payload)
-                await publish_queue.submit(publish_event_type, publish_payload)
-        finally:
-            if event_type in {"llm.response.stream.completed", "llm.response.stream.failed"}:
-                await publish_queue.close()
+        for publish_event_type, publish_payload in events_to_publish:
+            _notify_request_observer(request_event_observer, publish_event_type, publish_payload)
+            await publish_queue.submit(publish_event_type, publish_payload)
 
-    return handle
+    return _AttemptStreamEvents(handle, publish_queue)
 
 
 def accept_prompt_response(conversation, response: LlmPromptResponse) -> None:

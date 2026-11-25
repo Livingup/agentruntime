@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
+from agent_runtime.infrastructure.sqlite_repository_binding import ColdDatabaseSyncBridge
+from agent_runtime.sqlite_engine import SqliteEngineService
 
 
 _SCHEMA = """
@@ -33,6 +35,7 @@ DEFAULT_OBJECT_STORAGE_BUCKET_NAME = "agent-runtime-resources"
 DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL = "https://agent-runtime-resources.oss-cn-hongkong.aliyuncs.com/agent-runtime/file-resource"
 DEFAULT_OBJECT_STORAGE_OBJECT_KEY_PREFIX = "agent-runtime/file-resource"
 DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS = 120
+OBJECT_STORAGE_SHARED_KEY = ('file_resource.object_storage_settings', 'default')
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,46 +64,88 @@ class ObjectStorageRuntimeSettings:
         ))
 
 
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(_SCHEMA)
+
+
+_SELECT_SQL = (
+    "SELECT gateway_provider, object_storage_endpoint, object_storage_region, "
+    "object_storage_bucket_name, object_storage_public_base_url, object_storage_object_key_prefix, "
+    "object_storage_access_key_id, object_storage_access_key_secret, connect_timeout_seconds, updated_at "
+    "FROM object_storage_settings WHERE id = 1"
+)
+_UPSERT_SQL = (
+    "INSERT INTO object_storage_settings ("
+    "id, gateway_provider, object_storage_endpoint, object_storage_region, "
+    "object_storage_bucket_name, object_storage_public_base_url, object_storage_object_key_prefix, "
+    "object_storage_access_key_id, object_storage_access_key_secret, connect_timeout_seconds, updated_at"
+    ") VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT(id) DO UPDATE SET "
+    "gateway_provider = excluded.gateway_provider, "
+    "object_storage_endpoint = excluded.object_storage_endpoint, "
+    "object_storage_region = excluded.object_storage_region, "
+    "object_storage_bucket_name = excluded.object_storage_bucket_name, "
+    "object_storage_public_base_url = excluded.object_storage_public_base_url, "
+    "object_storage_object_key_prefix = excluded.object_storage_object_key_prefix, "
+    "object_storage_access_key_id = excluded.object_storage_access_key_id, "
+    "object_storage_access_key_secret = excluded.object_storage_access_key_secret, "
+    "connect_timeout_seconds = excluded.connect_timeout_seconds, "
+    "updated_at = excluded.updated_at"
+)
+
+
+def _settings_from_row(row: tuple[Any, ...] | None) -> ObjectStorageRuntimeSettings:
+    if row is None:
+        return _default_object_storage_settings()
+    return ObjectStorageRuntimeSettings(
+        gateway_provider=_normalize_gateway_provider(row[0]),
+        object_storage_endpoint=str(row[1] or DEFAULT_OBJECT_STORAGE_ENDPOINT),
+        object_storage_region=str(row[2] or DEFAULT_OBJECT_STORAGE_REGION),
+        object_storage_bucket_name=str(row[3] or DEFAULT_OBJECT_STORAGE_BUCKET_NAME),
+        object_storage_public_base_url=str(row[4] or DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL),
+        object_storage_object_key_prefix=str(row[5] or DEFAULT_OBJECT_STORAGE_OBJECT_KEY_PREFIX),
+        object_storage_access_key_id=_nullable_text(row[6]),
+        object_storage_access_key_secret=_nullable_text(row[7]),
+        connect_timeout_seconds=max(
+            int(row[8] or DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS),
+            DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS,
+        ),
+        updated_at=str(row[9]) if row[9] is not None else None,
+    )
+
+
 class ObjectStorageSettingsRepository:
-    def __init__(self, data_dir_accessor: Callable[[], str]) -> None:
+    def __init__(
+        self,
+        data_dir_accessor: Callable[[], str],
+        *,
+        sqlite_engine: SqliteEngineService | None = None,
+    ) -> None:
         self._data_dir_accessor = data_dir_accessor
+        self._bridge = (
+            ColdDatabaseSyncBridge(
+                sqlite_engine,
+                name="object_storage_settings",
+                schema=_init_schema,
+            )
+            if sqlite_engine is not None
+            else None
+        )
 
     def get_settings(self) -> ObjectStorageRuntimeSettings:
+        if self._bridge is not None and self._bridge.is_available():
+            result = self._bridge.query_one(
+                self.db_path(),
+                _SELECT_SQL,
+                operation="file_resource.object_storage_settings.get",
+            )
+            return _settings_from_row(result.rows[0] if result.rows else None)
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT gateway_provider, object_storage_endpoint, object_storage_region, "
-                "object_storage_bucket_name, object_storage_public_base_url, object_storage_object_key_prefix, "
-                "object_storage_access_key_id, object_storage_access_key_secret, connect_timeout_seconds, updated_at "
-                "FROM object_storage_settings WHERE id = 1"
-            ).fetchone()
+            row = conn.execute(_SELECT_SQL).fetchone()
         finally:
             conn.close()
-        if row is None:
-            return ObjectStorageRuntimeSettings(
-                gateway_provider=DEFAULT_OBJECT_STORAGE_GATEWAY_PROVIDER,
-                object_storage_endpoint=DEFAULT_OBJECT_STORAGE_ENDPOINT,
-                object_storage_region=DEFAULT_OBJECT_STORAGE_REGION,
-                object_storage_bucket_name=DEFAULT_OBJECT_STORAGE_BUCKET_NAME,
-                object_storage_public_base_url=DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL,
-                object_storage_object_key_prefix=DEFAULT_OBJECT_STORAGE_OBJECT_KEY_PREFIX,
-                object_storage_access_key_id=None,
-                object_storage_access_key_secret=None,
-                connect_timeout_seconds=DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS,
-                updated_at=None,
-            )
-        return ObjectStorageRuntimeSettings(
-            gateway_provider=_normalize_gateway_provider(row[0]),
-            object_storage_endpoint=str(row[1] or DEFAULT_OBJECT_STORAGE_ENDPOINT),
-            object_storage_region=str(row[2] or DEFAULT_OBJECT_STORAGE_REGION),
-            object_storage_bucket_name=str(row[3] or DEFAULT_OBJECT_STORAGE_BUCKET_NAME),
-            object_storage_public_base_url=str(row[4] or DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL),
-            object_storage_object_key_prefix=str(row[5] or DEFAULT_OBJECT_STORAGE_OBJECT_KEY_PREFIX),
-            object_storage_access_key_id=_nullable_text(row[6]),
-            object_storage_access_key_secret=_nullable_text(row[7]),
-            connect_timeout_seconds=max(int(row[8] or DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS), DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS),
-            updated_at=str(row[9]) if row[9] is not None else None,
-        )
+        return _settings_from_row(row)
 
     def save_settings(
         self,
@@ -115,39 +160,40 @@ class ObjectStorageSettingsRepository:
         object_storage_access_key_secret: str | None,
         connect_timeout_seconds: int,
     ) -> ObjectStorageRuntimeSettings:
-        now = _utc_now_text()
+        settings, _ = prepare_object_storage_save(
+            gateway_provider=gateway_provider,
+            object_storage_endpoint=object_storage_endpoint,
+            object_storage_region=object_storage_region,
+            object_storage_bucket_name=object_storage_bucket_name,
+            object_storage_public_base_url=object_storage_public_base_url,
+            object_storage_object_key_prefix=object_storage_object_key_prefix,
+            object_storage_access_key_id=object_storage_access_key_id,
+            object_storage_access_key_secret=object_storage_access_key_secret,
+            connect_timeout_seconds=connect_timeout_seconds,
+        )
+        params = (
+            settings.gateway_provider,
+            settings.object_storage_endpoint,
+            settings.object_storage_region,
+            settings.object_storage_bucket_name,
+            settings.object_storage_public_base_url,
+            settings.object_storage_object_key_prefix,
+            settings.object_storage_access_key_id,
+            settings.object_storage_access_key_secret,
+            settings.connect_timeout_seconds,
+            settings.updated_at,
+        )
+        if self._bridge is not None and self._bridge.is_available():
+            self._bridge.execute_write(
+                self.db_path(),
+                _UPSERT_SQL,
+                params,
+                operation="file_resource.object_storage_settings.save",
+            )
+            return settings
         conn = self._connect()
         try:
-            conn.execute(
-                "INSERT INTO object_storage_settings ("
-                "id, gateway_provider, object_storage_endpoint, object_storage_region, "
-                "object_storage_bucket_name, object_storage_public_base_url, object_storage_object_key_prefix, "
-                "object_storage_access_key_id, object_storage_access_key_secret, connect_timeout_seconds, updated_at"
-                ") VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET "
-                "gateway_provider = excluded.gateway_provider, "
-                "object_storage_endpoint = excluded.object_storage_endpoint, "
-                "object_storage_region = excluded.object_storage_region, "
-                "object_storage_bucket_name = excluded.object_storage_bucket_name, "
-                "object_storage_public_base_url = excluded.object_storage_public_base_url, "
-                "object_storage_object_key_prefix = excluded.object_storage_object_key_prefix, "
-                "object_storage_access_key_id = excluded.object_storage_access_key_id, "
-                "object_storage_access_key_secret = excluded.object_storage_access_key_secret, "
-                "connect_timeout_seconds = excluded.connect_timeout_seconds, "
-                "updated_at = excluded.updated_at",
-                (
-                    _normalize_gateway_provider(gateway_provider),
-                    object_storage_endpoint.strip() or DEFAULT_OBJECT_STORAGE_ENDPOINT,
-                    object_storage_region.strip() or DEFAULT_OBJECT_STORAGE_REGION,
-                    object_storage_bucket_name.strip() or DEFAULT_OBJECT_STORAGE_BUCKET_NAME,
-                    (object_storage_public_base_url.strip() or DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL).rstrip("/"),
-                    (object_storage_object_key_prefix.strip() or DEFAULT_OBJECT_STORAGE_OBJECT_KEY_PREFIX).strip("/"),
-                    _normalize_nullable_text(object_storage_access_key_id),
-                    _normalize_nullable_text(object_storage_access_key_secret),
-                    max(int(connect_timeout_seconds), DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS),
-                    now,
-                ),
-            )
+            conn.execute(_UPSERT_SQL, params)
             conn.commit()
         finally:
             conn.close()
@@ -169,17 +215,14 @@ class ObjectStorageSettingsRepository:
 class PostgresObjectStorageSettingsRepository:
     """对象存储用户设置的云端 PostgreSQL 仓储。"""
 
-    _NAMESPACE = "file_resource.object_storage_settings"
-    _ITEM_ID = "default"
+    _NAMESPACE, _ITEM_ID = OBJECT_STORAGE_SHARED_KEY
 
     def __init__(self, store_accessor) -> None:
         self._store_accessor = store_accessor
 
     def get_settings(self) -> ObjectStorageRuntimeSettings:
         payload = self._store_accessor().get_payload(self._NAMESPACE, self._ITEM_ID)
-        if payload is None:
-            return _default_object_storage_settings()
-        return _object_storage_settings_from_payload(payload)
+        return object_storage_settings_from_payload(payload)
 
     def save_settings(
         self,
@@ -194,38 +237,27 @@ class PostgresObjectStorageSettingsRepository:
         object_storage_access_key_secret: str | None,
         connect_timeout_seconds: int,
     ) -> ObjectStorageRuntimeSettings:
-        now = _utc_now_text()
-        settings = ObjectStorageRuntimeSettings(
-            gateway_provider=_normalize_gateway_provider(gateway_provider),
-            object_storage_endpoint=object_storage_endpoint.strip() or DEFAULT_OBJECT_STORAGE_ENDPOINT,
-            object_storage_region=object_storage_region.strip() or DEFAULT_OBJECT_STORAGE_REGION,
-            object_storage_bucket_name=object_storage_bucket_name.strip() or DEFAULT_OBJECT_STORAGE_BUCKET_NAME,
-            object_storage_public_base_url=(
-                object_storage_public_base_url.strip() or DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL
-            ).rstrip("/"),
-            object_storage_object_key_prefix=(
-                object_storage_object_key_prefix.strip() or DEFAULT_OBJECT_STORAGE_OBJECT_KEY_PREFIX
-            ).strip("/"),
-            object_storage_access_key_id=_normalize_nullable_text(object_storage_access_key_id),
-            object_storage_access_key_secret=_normalize_nullable_text(object_storage_access_key_secret),
-            connect_timeout_seconds=max(
-                int(connect_timeout_seconds),
-                DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS,
-            ),
-            updated_at=now,
+        settings, payload = prepare_object_storage_save(
+            gateway_provider=gateway_provider, object_storage_endpoint=object_storage_endpoint,
+            object_storage_region=object_storage_region, object_storage_bucket_name=object_storage_bucket_name,
+            object_storage_public_base_url=object_storage_public_base_url,
+            object_storage_object_key_prefix=object_storage_object_key_prefix,
+            object_storage_access_key_id=object_storage_access_key_id,
+            object_storage_access_key_secret=object_storage_access_key_secret,
+            connect_timeout_seconds=connect_timeout_seconds,
         )
-        self._store_accessor().save_payload(
-            self._NAMESPACE,
-            self._ITEM_ID,
-            _object_storage_settings_payload(settings),
-        )
+        self._store_accessor().save_payload(self._NAMESPACE, self._ITEM_ID, payload)
         return settings
 
     def db_path(self) -> str:
         return "postgresql:cloud_user_config_items/file_resource.object_storage_settings/default"
 
 
-def create_object_storage_settings_repository(data_dir_accessor: Callable[[], str]):
+def create_object_storage_settings_repository(
+    data_dir_accessor: Callable[[], str],
+    *,
+    sqlite_engine: SqliteEngineService | None = None,
+):
     """按当前配置模式创建对象存储设置仓储。
 
     PostgreSQL 云端用户配置启用时只装配云端仓储；未启用时只装配本地 SQLite 仓储。
@@ -235,11 +267,14 @@ def create_object_storage_settings_repository(data_dir_accessor: Callable[[], st
     from agent_runtime.config import ConfigRegistry
 
     if ConfigRegistry.instance().cloud_user_config_database.is_postgresql_enabled:
-        store = PostgresUserConfigStore(
-            lambda: ConfigRegistry.instance().cloud_user_config_database,
+        config_accessor = lambda: ConfigRegistry.instance().cloud_user_config_database
+        store = (
+            PostgresUserConfigStore(config_accessor, sqlite_engine=sqlite_engine)
+            if sqlite_engine is not None
+            else PostgresUserConfigStore(config_accessor)
         )
         return PostgresObjectStorageSettingsRepository(lambda: store)
-    return ObjectStorageSettingsRepository(data_dir_accessor)
+    return ObjectStorageSettingsRepository(data_dir_accessor, sqlite_engine=sqlite_engine)
 
 
 def _default_object_storage_settings() -> ObjectStorageRuntimeSettings:
@@ -257,9 +292,11 @@ def _default_object_storage_settings() -> ObjectStorageRuntimeSettings:
     )
 
 
-def _object_storage_settings_from_payload(
-    payload: dict[str, Any],
+def object_storage_settings_from_payload(
+    payload: dict[str, Any] | None,
 ) -> ObjectStorageRuntimeSettings:
+    if payload is None:
+        return _default_object_storage_settings()
     return ObjectStorageRuntimeSettings(
         gateway_provider=_normalize_gateway_provider(payload.get("gateway_provider")),
         object_storage_endpoint=str(payload.get("object_storage_endpoint") or DEFAULT_OBJECT_STORAGE_ENDPOINT),
@@ -279,6 +316,31 @@ def _object_storage_settings_from_payload(
         ),
         updated_at=str(payload["updated_at"]) if payload.get("updated_at") is not None else None,
     )
+
+
+def prepare_object_storage_save(
+    *, gateway_provider: str, object_storage_endpoint: str, object_storage_region: str,
+    object_storage_bucket_name: str, object_storage_public_base_url: str, object_storage_object_key_prefix: str,
+    object_storage_access_key_id: str | None, object_storage_access_key_secret: str | None, connect_timeout_seconds: int,
+) -> tuple[ObjectStorageRuntimeSettings, dict[str, Any]]:
+    """Normalize one shared setting and its PG payload, without touching the authority or the snapshot."""
+    settings = ObjectStorageRuntimeSettings(
+        gateway_provider=_normalize_gateway_provider(gateway_provider),
+        object_storage_endpoint=object_storage_endpoint.strip() or DEFAULT_OBJECT_STORAGE_ENDPOINT,
+        object_storage_region=object_storage_region.strip() or DEFAULT_OBJECT_STORAGE_REGION,
+        object_storage_bucket_name=object_storage_bucket_name.strip() or DEFAULT_OBJECT_STORAGE_BUCKET_NAME,
+        object_storage_public_base_url=(
+            object_storage_public_base_url.strip() or DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL
+        ).rstrip('/'),
+        object_storage_object_key_prefix=(
+            object_storage_object_key_prefix.strip() or DEFAULT_OBJECT_STORAGE_OBJECT_KEY_PREFIX
+        ).strip('/'),
+        object_storage_access_key_id=_normalize_nullable_text(object_storage_access_key_id),
+        object_storage_access_key_secret=_normalize_nullable_text(object_storage_access_key_secret),
+        connect_timeout_seconds=max(int(connect_timeout_seconds), DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS),
+        updated_at=_utc_now_text(),
+    )
+    return settings, _object_storage_settings_payload(settings)
 
 
 def _object_storage_settings_payload(

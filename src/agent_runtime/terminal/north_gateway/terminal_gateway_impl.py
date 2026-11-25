@@ -23,14 +23,19 @@ from agent_runtime.terminal.north_gateway.terminal_contracts import (
 class TerminalGatewayImpl:
     def __init__(self, service: TerminalService) -> None:
         self._service = service
+        self._lifecycle = 'open'
+
+    @property
+    def lifecycle(self) -> str:
+        return self._lifecycle
 
     async def create_terminal(self, request: CreateTerminalRequest) -> TerminalInfo:
-        scope = self._scope_from_request(request)
+        scope = await self._scope_from_request(request)
         terminal = await self._service.create_terminal(scope, cwd=request.cwd, shell=request.shell)
         return _terminal_to_info(terminal)
 
     async def execute_command(self, request: ExecuteTerminalCommandRequest) -> ExecuteTerminalCommandResult:
-        scope = self._scope_from_request(request)
+        scope = await self._scope_from_request(request)
         accepted = await self._service.execute_command(
             scope,
             command_line=request.command_line,
@@ -49,7 +54,7 @@ class TerminalGatewayImpl:
         )
 
     async def read_output(self, request: ReadTerminalOutputRequest) -> ReadTerminalOutputResult:
-        scope = self._scope_from_request(request)
+        scope = await self._scope_from_request(request)
         result = await self._service.read_output(
             scope,
             terminal_id=request.terminal_id,
@@ -67,7 +72,7 @@ class TerminalGatewayImpl:
         return _read_result_to_dto(result)
 
     async def write_input(self, request: WriteTerminalInputRequest) -> WriteTerminalInputResult:
-        scope = self._scope_from_request(request)
+        scope = await self._scope_from_request(request)
         bytes_written = await self._service.write_input(
             scope,
             terminal_id=request.terminal_id,
@@ -78,7 +83,7 @@ class TerminalGatewayImpl:
         return WriteTerminalInputResult(accepted=True, terminal_id=request.terminal_id, bytes_written=bytes_written)
 
     def list_terminals(self, request: ListTerminalsRequest) -> list[TerminalInfo]:
-        scope = self._scope_from_request(request)
+        scope = self._service.resolve_scope(**self._scope_fields(request))
         return [
             _terminal_to_info(
                 terminal,
@@ -87,13 +92,22 @@ class TerminalGatewayImpl:
             for terminal in self._service.list_terminals(scope)
         ]
 
+    async def alist_terminals(self, request: ListTerminalsRequest) -> list[TerminalInfo]:
+        scope = await self._scope_from_request(request)
+        terminals = await self._service.alist_terminals(scope)
+        items: list[TerminalInfo] = []
+        for terminal in terminals:
+            latest = await self._service.aget_latest_command(terminal.terminal_id)
+            items.append(_terminal_to_info(terminal, latest_command=latest))
+        return items
+
     async def close_terminal(self, request: CloseTerminalRequest) -> TerminalInfo:
-        scope = self._scope_from_request(request)
+        scope = await self._scope_from_request(request)
         terminal = await self._service.close_terminal(scope, request.terminal_id)
         return _terminal_to_info(terminal)
 
     async def delete_terminal(self, request: CloseTerminalRequest) -> TerminalInfo:
-        scope = self._scope_from_request(request)
+        scope = await self._scope_from_request(request)
         terminal = await self._service.delete_terminal(scope, request.terminal_id)
         return _terminal_to_info(terminal)
 
@@ -101,22 +115,28 @@ class TerminalGatewayImpl:
         terminals = await self._service.delete_task_terminals(task_id)
         return [_terminal_to_info(terminal) for terminal in terminals]
 
+    def capacity_snapshot(self) -> dict[str, int]:
+        return self._service.capacity_snapshot()
+
     def output_persistence_snapshot(self) -> dict[str, Any]:
         return self._service.output_persistence_snapshot()
 
     async def shutdown(self) -> None:
+        if self._lifecycle == 'closed':
+            return
+        self._lifecycle = 'closing'
         await self._service.shutdown()
+        self._lifecycle = 'closed'
 
-    def _scope_from_request(self, request: Any) -> TerminalRuntimeScope:
-        return self._service.resolve_scope(
-            scene_id=getattr(request, "scene_id", None),
-            task_id=getattr(request, "task_id", None),
-            agent_instance_id=getattr(request, "agent_instance_id", None),
-            communication_stream_id=getattr(request, "communication_stream_id", None),
-            request_id=getattr(request, "request_id", None),
-            trace_id=getattr(request, "trace_id", None),
-            workspace_path=getattr(request, "workspace_path", None),
-        )
+    async def _scope_from_request(self, request: Any) -> TerminalRuntimeScope:
+        return await self._service.aresolve_scope(**self._scope_fields(request))
+
+    @staticmethod
+    def _scope_fields(request: Any) -> dict[str, str | None]:
+        return {name: getattr(request, name, None) for name in (
+            'scene_id', 'task_id', 'agent_instance_id', 'communication_stream_id',
+            'request_id', 'trace_id', 'workspace_path',
+        )}
 
 
 def _terminal_to_info(terminal: TerminalInstance, *, latest_command: TerminalCommand | None = None) -> TerminalInfo:

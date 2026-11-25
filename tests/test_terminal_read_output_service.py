@@ -6,6 +6,7 @@ import pytest
 
 from agent_runtime.infrastructure.asyncio_diagnostics import (
     BlockingPool,
+    _default_pool_configs,
     configure_blocking_pool,
     shutdown_blocking_executors,
 )
@@ -211,6 +212,7 @@ def _scope() -> TerminalRuntimeScope:
 
 
 def test_read_output_offloads_since_page_and_tail_repo_queries_to_db_pool() -> None:
+    default = _default_pool_configs()[BlockingPool.DB_TRACE_LOG.value]
     configure_blocking_pool(
         BlockingPool.DB_TRACE_LOG,
         max_workers=2,
@@ -257,12 +259,22 @@ def test_read_output_offloads_since_page_and_tail_repo_queries_to_db_pool() -> N
         asyncio.run(run_case())
     finally:
         shutdown_blocking_executors(wait=True, cancel_futures=True)
+        configure_blocking_pool(
+            BlockingPool.DB_TRACE_LOG,
+            max_workers=default.max_workers,
+            isolated=default.isolated,
+            thread_name_prefix=default.thread_name_prefix,
+            max_pending=default.max_pending,
+            max_waiters=default.max_waiters,
+            wait_timeout_ms=default.wait_timeout_ms,
+        )
 
     assert repo.list_threads
     assert all(thread_name.startswith("test-terminal-db") for thread_name in repo.list_threads)
 
 
 def test_read_output_search_offload_diagnostics_do_not_log_query(caplog: pytest.LogCaptureFixture) -> None:
+    default = _default_pool_configs()[BlockingPool.DB_TRACE_LOG.value]
     configure_blocking_pool(
         BlockingPool.DB_TRACE_LOG,
         max_workers=1,
@@ -290,6 +302,15 @@ def test_read_output_search_offload_diagnostics_do_not_log_query(caplog: pytest.
         result = asyncio.run(run_case())
     finally:
         shutdown_blocking_executors(wait=True, cancel_futures=True)
+        configure_blocking_pool(
+            BlockingPool.DB_TRACE_LOG,
+            max_workers=default.max_workers,
+            isolated=default.isolated,
+            thread_name_prefix=default.thread_name_prefix,
+            max_pending=default.max_pending,
+            max_waiters=default.max_waiters,
+            wait_timeout_ms=default.wait_timeout_ms,
+        )
 
     assert result.chunks_returned == 2
     assert repo.search_threads

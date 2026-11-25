@@ -29,12 +29,24 @@ class RecentWorkspaceEntry:
 class RecentWorkspacesIndex(Protocol):
     """``~/.spread-ai/recent-workspaces.json`` 读写契约。"""
 
+    async def alist(self) -> list[RecentWorkspaceEntry]:
+        """Read a published index snapshot, newest workspace first."""
+        ...
+
+    async def aremove(self, workspace_path: str) -> bool:
+        """Remove from the index only. A missing entry is an idempotent no-op."""
+        ...
+
     def list(self) -> list[RecentWorkspaceEntry]:
         """列出全部条目，按 last_opened_at 倒序排列。"""
         ...
 
     def put(self, entry: RecentWorkspaceEntry) -> None:
         """插入或更新条目（按 workspace_path 为唯一键）。"""
+        ...
+
+    async def aput(self, entry: RecentWorkspaceEntry) -> None:
+        """按工作区路径更新，写入成功才返回；等待同一索引的写者时不占文件线程。"""
         ...
 
     def remove(self, workspace_path: str) -> bool:

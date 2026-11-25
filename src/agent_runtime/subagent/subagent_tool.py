@@ -5,6 +5,7 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent_runtime.tool import tool
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
 from agent_runtime.tool.tool_execution_models import (
     BaseToolResult,
     ProblemScopedToolRequest,
@@ -115,6 +116,9 @@ async def send_agent_message(request: SendAgentMessageRequest, ctx: ToolRuntimeC
 @tool(
     name="get_agent_status",
     description="查询当前 Agent 自身、未释放直接父 Agent 或未释放直接子 Agent 的公开状态：running / paused / ended。",
+    execution_mode="blocking",
+    blocking_pool=BlockingPool.DB_CORE,
+    blocking_operation="tool.subagent.get_agent_status",
     group="subagent",
     category="system",
     allowed_loop_decisions=("continue",),
@@ -150,6 +154,9 @@ async def end_subagent(request: EndSubagentRequest, ctx: ToolRuntimeContext) -> 
 @tool(
     name="list_subagents",
     description="列出当前 Agent 直接创建且尚未释放的子 Agent。只返回直接子 Agent，不返回孙级或历史已释放子 Agent。",
+    execution_mode="blocking",
+    blocking_pool=BlockingPool.DB_CORE,
+    blocking_operation="tool.subagent.list_subagents",
     group="subagent",
     category="system",
     allowed_loop_decisions=("continue",),

@@ -43,6 +43,10 @@ class TerminalRepository(Protocol):
     def save_command(self, command: TerminalCommand) -> TerminalCommand:
         ...
 
+    def finish_unwritten_command(self, completed: TerminalCommand) -> bool:
+        """Finish an existing running record; release the terminal only if still claimed by it."""
+        ...
+
     def get_command(self, command_id: str) -> TerminalCommand | None:
         ...
 

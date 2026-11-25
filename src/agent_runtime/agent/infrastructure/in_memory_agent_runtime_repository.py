@@ -2,11 +2,18 @@
 """线程安全的 Agent 运行时内存仓储。"""
 from __future__ import annotations
 
+from collections.abc import Callable
 from threading import RLock
+from typing import TypeVar
 
 from agent_runtime.agent.agent_instance import AgentInstance
-from agent_runtime.agent.agent_runtime_repository import AgentRuntimeRepository
+from agent_runtime.agent.agent_runtime_repository import (
+    AgentRuntimeRepository,
+    AgentRuntimeTx,
+)
 from agent_runtime.agent.agent_task import AgentTask
+
+_T = TypeVar("_T")
 
 
 class InMemoryAgentRuntimeRepository(AgentRuntimeRepository):
@@ -119,3 +126,63 @@ class InMemoryAgentRuntimeRepository(AgentRuntimeRepository):
         """判断 Agent 实例是否存在。"""
         with self._lock:
             return instance_id in self._instances
+
+    def close(self) -> None:
+        """内存仓储关闭空操作。"""
+
+    def run_write_transaction(
+        self,
+        operation: str,
+        fn: Callable[[AgentRuntimeTx], _T],
+    ) -> _T:
+        """在服务级仓储锁内执行一次原子读写操作。"""
+        del operation
+        with self._lock:
+            return fn(self)
+
+    async def arun_write_transaction(
+        self,
+        operation: str,
+        fn: Callable[[AgentRuntimeTx], _T],
+    ) -> _T:
+        """异步入口直接在锁内完成内存事务。"""
+        return self.run_write_transaction(operation, fn)
+
+    async def asave_task(self, task: AgentTask) -> None:
+        self.save_task(task)
+
+    async def aget_task(self, task_id: str) -> AgentTask | None:
+        return self.get_task(task_id)
+
+    async def alist_tasks(self) -> list[AgentTask]:
+        return self.list_tasks()
+
+    async def asave_agent_instance(self, instance: AgentInstance) -> None:
+        self.save_agent_instance(instance)
+
+    async def aget_agent_instance(self, instance_id: str) -> AgentInstance | None:
+        return self.get_agent_instance(instance_id)
+
+    async def adelete_agent_instance(self, instance_id: str) -> None:
+        self.delete_agent_instance(instance_id)
+
+    async def alist_agent_instances_by_task(self, task_id: str) -> list[AgentInstance]:
+        return self.list_agent_instances_by_task(task_id)
+
+    async def alist_agent_instances_by_thread(self, thread_id: str) -> list[AgentInstance]:
+        return self.list_agent_instances_by_thread(thread_id)
+
+    async def alist_tasks_by_scene_id(self, scene_id: str) -> list[AgentTask]:
+        return self.list_tasks_by_scene_id(scene_id)
+
+    async def areset_runtime_state(self) -> int:
+        return self.reset_runtime_state()
+
+    async def acontains_task(self, task_id: str) -> bool:
+        return self.contains_task(task_id)
+
+    async def acontains_agent_instance(self, instance_id: str) -> bool:
+        return self.contains_agent_instance(instance_id)
+
+    async def aclose(self) -> None:
+        self.close()

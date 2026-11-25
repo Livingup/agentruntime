@@ -7,6 +7,7 @@ from threading import RLock
 from agent_runtime.agent.agent_runtime_config import AgentRuntimeStateConfig
 from agent_runtime.auth.auth_service import RuntimeAuthService
 from agent_runtime.auth.infrastructure.sqlite_auth_repository import SqliteRuntimeAuthRepository
+from agent_runtime.sqlite_engine import SqliteEngineService
 
 
 class RuntimeAuthFactory:
@@ -17,7 +18,13 @@ class RuntimeAuthFactory:
     _config_signature: tuple[str] | None = None
 
     @classmethod
-    def create_service(cls) -> RuntimeAuthService:
+    def create_service(cls, *, sqlite_engine: SqliteEngineService | None = None) -> RuntimeAuthService:
+        if sqlite_engine is not None:
+            from agent_runtime.config import ConfigRegistry
+
+            return RuntimeAuthService(SqliteRuntimeAuthRepository(
+                lambda: ConfigRegistry.instance().agent_runtime.data_dir, sqlite_engine=sqlite_engine,
+            ))
         with cls._lock:
             config = cls._read_config()
             signature = (config.data_dir,)

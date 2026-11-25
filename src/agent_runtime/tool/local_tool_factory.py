@@ -4,7 +4,12 @@
 """
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from agent_runtime.file_io import FileIoService
+    from agent_runtime.file_resource import FileResourceService
 
 from agent_runtime.tool._global_registry import get_global_repository
 from agent_runtime.tool.infrastructure.claude_schema_generator import (
@@ -40,6 +45,9 @@ class LocalToolFactory:
     def create(
         schema_cache: ToolSchemaCache | None = None,
         execution_loop_logger: Any | None = None,
+        *,
+        file_io_service: FileIoService | None = None,
+        file_resource_service_getter: Callable[[], FileResourceService] | None = None,
     ) -> LocalToolGatewayImpl:
         """创建本地工具北向网关实例。
 
@@ -52,9 +60,11 @@ class LocalToolFactory:
             LocalToolGatewayImpl 实例，实现 LocalToolGateway 协议。
         """
         import agent_runtime.agent_lifecycle.agent_lifecycle_tool  # noqa: F401
-        import agent_runtime.file_tools.file_tools  # noqa: F401
-        import agent_runtime.file_tools.file_edit_tools  # noqa: F401
-        import agent_runtime.file_tools.image_file_tools  # noqa: F401
+        from agent_runtime.file_tools.file_tools import HostFileReadTools
+        from agent_runtime.file_tools.file_edit_tools import (
+            HostFileCreateTool, HostFileDeleteTool, HostFileModifyTool, HostFileMoveTool,
+        )
+        from agent_runtime.file_tools.image_file_tools import HostImageReadTool, HostImageSaveTool
         import agent_runtime.frontend_debug.frontend_debug_tool  # noqa: F401
         import agent_runtime.image_generation.image_generation_tool  # noqa: F401
         import agent_runtime.mcp.mcp_meta_tools.mcp_meta_tools  # noqa: F401
@@ -74,10 +84,29 @@ class LocalToolFactory:
             schema_cache.register_generator(ClaudeSchemaGenerator())
             schema_cache.register_generator(GeminiSchemaGenerator())
             schema_cache.register_generator(ZhipuChatCompletionsSchemaGenerator())
+        async_handlers = {}
+        if file_io_service is not None:
+            reads = HostFileReadTools(file_io_service)
+            async_handlers = {
+                'file_read': reads.read,
+                'file_read_line_slice': reads.read_line_slice,
+                'text_search': reads.search,
+                'file_name_search': reads.name_search,
+                'context_document_discover': reads.discover,
+                'directory_explore': reads.explore,
+                'file_modify': HostFileModifyTool(file_io_service).modify,
+                'file_create': HostFileCreateTool(file_io_service).create,
+                'file_delete': HostFileDeleteTool(file_io_service).delete,
+                'file_move': HostFileMoveTool(file_io_service).move,
+                'image_read': HostImageReadTool(file_io_service).read,
+            }
+            if file_resource_service_getter is not None:
+                async_handlers['image_save'] = HostImageSaveTool(file_io_service, file_resource_service_getter).save
         service = LocalToolService(
             repository=repository,
             schema_cache=schema_cache,
             execution_loop_logger=execution_loop_logger,
+            async_handlers=async_handlers,
         )
         return LocalToolGatewayImpl(
             service=service,

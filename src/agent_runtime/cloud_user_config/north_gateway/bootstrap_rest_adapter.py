@@ -2,12 +2,17 @@
 """Runtime 初始化引导 REST 入口。"""
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
+from agent_runtime.cloud_user_config.bootstrap_readiness import BootstrapDiagnosticView, BootstrapReadinessReader
 from agent_runtime.cloud_user_config.bootstrap_settings import (
     CloudUserConfigBootstrapSettings,
     CloudUserConfigBootstrapSettingsRepository,
@@ -17,14 +22,17 @@ from agent_runtime.cloud_user_config.config import (
     CloudUserConfigDatabasePoolConfig,
 )
 from agent_runtime.cloud_user_config.local_state import (
+    BootstrapDatabaseBinding,
     CloudUserConfigLocalReadiness,
     CloudUserConfigLocalStateRepository,
     OBJECT_STORAGE_DECISION_CONFIGURED,
+    OBJECT_STORAGE_DECISION_PENDING,
     OBJECT_STORAGE_DECISION_SKIPPED,
     atomic_commit_database_reconfigure,
 )
 from agent_runtime.cloud_user_config.postgres_store import PostgresUserConfigStore
 from agent_runtime.config import ConfigRegistry
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.file_resource.settings_repository import (
     DEFAULT_OBJECT_STORAGE_BUCKET_NAME,
     DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS,
@@ -33,7 +41,11 @@ from agent_runtime.file_resource.settings_repository import (
     DEFAULT_OBJECT_STORAGE_OBJECT_KEY_PREFIX,
     DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL,
     DEFAULT_OBJECT_STORAGE_REGION,
+    OBJECT_STORAGE_SHARED_KEY,
+    ObjectStorageRuntimeSettings,
     PostgresObjectStorageSettingsRepository,
+    object_storage_settings_from_payload,
+    prepare_object_storage_save,
 )
 
 logger = logging.getLogger(__name__)
@@ -147,47 +159,69 @@ def create_runtime_bootstrap_router(
     *,
     cloud_user_config_database_active_at_start: bool,
     active_database_config_key_at_start: tuple[object, ...] | None = None,
-    on_bootstrap_ready: Callable[[], None] | None = None,
+    on_bootstrap_ready: Callable[[], Awaitable[None] | None] | None = None,
+    bootstrap_reader: BootstrapReadinessReader | None = None,
+    first_run_database: BootstrapDatabaseBinding | None = None,
 ) -> APIRouter:
+    if first_run_database is not None and bootstrap_reader is None:
+        raise ValueError('宿主引导写入需要配套的已提交状态读取器。')
     router = APIRouter()
+    reconfigure_lock = asyncio.Lock()
 
     @router.get("/status", response_model=RuntimeBootstrapStatusResponse)
-    def get_runtime_bootstrap_status() -> RuntimeBootstrapStatusResponse:
-        return _runtime_bootstrap_status(
-            cloud_user_config_database_active_at_start,
-            active_database_config_key_at_start=active_database_config_key_at_start,
+    async def get_runtime_bootstrap_status() -> RuntimeBootstrapStatusResponse:
+        if bootstrap_reader is None:
+            return await run_in_threadpool(_runtime_bootstrap_status, cloud_user_config_database_active_at_start)
+        return await bootstrap_reader.read_diagnostics(
+            _diagnostic_directory(), lambda view: _status_from_view(view, cloud_user_config_database_active_at_start),
         )
 
     @router.get("/database-settings", response_model=CloudUserConfigDatabaseSettingsResponse)
-    def get_cloud_user_config_database_settings() -> CloudUserConfigDatabaseSettingsResponse:
-        return _database_settings_response(
-            cloud_user_config_database_active_at_start,
-            active_database_config_key_at_start=active_database_config_key_at_start,
+    async def get_cloud_user_config_database_settings() -> CloudUserConfigDatabaseSettingsResponse:
+        if bootstrap_reader is None:
+            return await run_in_threadpool(
+                _database_settings_response, cloud_user_config_database_active_at_start,
+                active_database_config_key_at_start=active_database_config_key_at_start,
+            )
+        return await bootstrap_reader.read_diagnostics(
+            _diagnostic_directory(),
+            lambda view: _database_settings_from_view(
+                view, cloud_user_config_database_active_at_start, active_database_config_key_at_start,
+            ),
         )
 
     @router.put("/database-settings", response_model=CloudUserConfigDatabaseSettingsResponse)
-    def update_cloud_user_config_database_settings(
+    async def update_cloud_user_config_database_settings(
         body: CloudUserConfigDatabaseSettingsUpdateBody,
     ) -> CloudUserConfigDatabaseSettingsResponse:
-        return _update_database_settings(
-            body,
-            cloud_user_config_database_active_at_start=cloud_user_config_database_active_at_start,
-            active_database_config_key_at_start=active_database_config_key_at_start,
-        )
+        if first_run_database is None:
+            return await run_in_threadpool(
+                _update_database_settings,
+                body,
+                cloud_user_config_database_active_at_start=cloud_user_config_database_active_at_start,
+                active_database_config_key_at_start=active_database_config_key_at_start,
+            )
+        assert bootstrap_reader is not None
+        async with reconfigure_lock:
+            return await _update_host_database_settings(
+                body,
+                database=first_run_database,
+                reader=bootstrap_reader,
+                cloud_user_config_database_active_at_start=cloud_user_config_database_active_at_start,
+                active_database_config_key_at_start=active_database_config_key_at_start,
+            )
 
-    @router.post("/configure", response_model=RuntimeBootstrapStatusResponse)
-    def configure_runtime_bootstrap(
+    def persist_standalone_first_run(
         body: RuntimeBootstrapConfigureBody,
     ) -> RuntimeBootstrapStatusResponse:
         if body.cloud_user_config_database is not None:
-            candidate = _database_config_from_body(body.cloud_user_config_database)
+            candidate = _database_config_from_body(body.cloud_user_config_database, _cloud_database_base_config())
             if not candidate.is_postgresql_enabled:
                 raise HTTPException(status_code=400, detail="云端用户配置 PostgreSQL 连接参数不完整。")
             try:
-                PostgresUserConfigStore(lambda: candidate).reload_cache_from_database()
+                PostgresUserConfigStore(lambda: candidate, bootstrap_only=True).reload_cache_from_database()
             except Exception as exc:  # noqa: BLE001 - 需要把连接失败反馈给初始化 UI
-                logger.warning("云端用户配置 PostgreSQL 初始快照拉取失败: %s", exc, exc_info=True)
-                raise HTTPException(status_code=400, detail=f"云端 PostgreSQL 连接或初始快照拉取失败：{exc}") from exc
+                raise _initial_snapshot_error(exc) from None
 
             _cloud_bootstrap_repository().save_config(candidate)
             _local_state_repository().reset_object_storage_decision()
@@ -202,19 +236,213 @@ def create_runtime_bootstrap_router(
         elif body.object_storage_skipped:
             _local_state_repository().mark_object_storage_skipped()
 
-        status = _runtime_bootstrap_status(
-            cloud_user_config_database_active_at_start,
-            active_database_config_key_at_start=active_database_config_key_at_start,
-        )
+        return _runtime_bootstrap_status(cloud_user_config_database_active_at_start)
+
+    @router.post("/configure", response_model=RuntimeBootstrapStatusResponse)
+    async def configure_runtime_bootstrap(body: RuntimeBootstrapConfigureBody) -> RuntimeBootstrapStatusResponse:
+        if first_run_database is None:
+            status = await run_in_threadpool(persist_standalone_first_run, body)
+        else:
+            assert bootstrap_reader is not None
+            try:
+                status = await _persist_host_first_run(
+                    body, first_run_database, bootstrap_reader, cloud_user_config_database_active_at_start,
+                )
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logger.warning('Runtime 首次引导未能确认: error_type=%s', type(exc).__name__)
+                raise HTTPException(500, '引导设置的保存结果未能确认，请查看当前状态后重试。') from None
         if status.ready and on_bootstrap_ready is not None:
             try:
-                on_bootstrap_ready()
-            except Exception as exc:  # noqa: BLE001 - 需要让初始化 UI 感知同进程激活失败
-                logger.exception("Runtime bootstrap 已完成，但当前进程完整模式激活失败。")
-                raise HTTPException(status_code=500, detail=f"Runtime 完整模式激活失败：{exc}") from exc
+                if inspect.iscoroutinefunction(on_bootstrap_ready):
+                    await on_bootstrap_ready()
+                else:
+                    pending = await run_in_threadpool(on_bootstrap_ready)
+                    if inspect.isawaitable(pending):
+                        await pending
+            except Exception as exc:
+                logger.error("Runtime bootstrap 激活失败: error_type=%s", type(exc).__name__)
+                raise HTTPException(status_code=500, detail="Runtime 完整模式激活失败。") from None
         return status
 
     return router
+
+
+def _initial_snapshot_error(error: Exception) -> HTTPException:
+    logger.warning('首次引导未取得有效的 PostgreSQL 快照: error_type=%s', type(error).__name__)
+    return HTTPException(400, '云端 PostgreSQL 连接或初始快照拉取失败，请检查连接设置。')
+
+
+async def _persist_host_first_run(
+    body: RuntimeBootstrapConfigureBody, database: BootstrapDatabaseBinding, reader: BootstrapReadinessReader,
+    active_at_start: bool,
+) -> RuntimeBootstrapStatusResponse:
+    registry = ConfigRegistry.instance()
+    active = registry.active_cloud_database
+    base = active or registry.cloud_user_config_database_base
+    directory = base.bootstrap_data_dir
+
+    async def saved_target() -> CloudUserConfigDatabaseConfig:
+        saved = await database.read_credentials(directory)
+        if saved is None or not saved.configured:
+            raise HTTPException(400, '请先完成云端用户配置 PostgreSQL 初始化。')
+        return saved.to_database_config(base)
+
+    target: CloudUserConfigDatabaseConfig | None = None
+    if body.cloud_user_config_database is not None:
+        # Inherit pool limits exactly as the synchronous effective-config accessor did; no legacy SQLite read.
+        effective = active or await reader.read_config(base) or base
+        candidate = _database_config_from_body(body.cloud_user_config_database, effective)
+        if not candidate.is_postgresql_enabled:
+            raise HTTPException(400, '云端用户配置 PostgreSQL 连接参数不完整。')
+        try:
+            await PostgresUserConfigStore(lambda: candidate, bootstrap_only=True).save_first_run_snapshot(database)
+        except Exception as exc:
+            raise _initial_snapshot_error(exc) from None
+        await database.save_credentials(candidate)
+        await database.save_decision(directory, OBJECT_STORAGE_DECISION_PENDING)
+    else:
+        target = await saved_target()
+
+    # A contradictory OSS decision does not roll back the three connection-step commits.
+    if body.object_storage_settings is not None and body.object_storage_skipped:
+        raise HTTPException(400, 'OSS 配置和跳过 OSS 只能二选一。')
+    if body.object_storage_settings is not None:
+        config = target or await saved_target()
+        active = registry.active_cloud_database
+        candidate_only = (
+            active is None or _cloud_user_config_database_key(active) != _cloud_user_config_database_key(config)
+        )
+        store = PostgresUserConfigStore(lambda: config, bootstrap_only=candidate_only)
+        _, payload = prepare_object_storage_save(**body.object_storage_settings.model_dump())
+        await store.save_first_run_payload(database, *OBJECT_STORAGE_SHARED_KEY, payload)
+        await database.save_decision(directory, OBJECT_STORAGE_DECISION_CONFIGURED)
+    elif body.object_storage_skipped:
+        await database.save_decision(directory, OBJECT_STORAGE_DECISION_SKIPPED)
+
+    return await reader.read_diagnostics(directory, lambda view: _status_from_view(view, active_at_start))
+
+
+async def _update_host_database_settings(
+    body: CloudUserConfigDatabaseSettingsUpdateBody,
+    *,
+    database: BootstrapDatabaseBinding,
+    reader: BootstrapReadinessReader,
+    cloud_user_config_database_active_at_start: bool,
+    active_database_config_key_at_start: tuple[object, ...] | None,
+) -> CloudUserConfigDatabaseSettingsResponse:
+    registry = ConfigRegistry.instance()
+    base_section = registry.active_cloud_database or registry.cloud_user_config_database_base
+    base = (
+        CloudUserConfigDatabaseConfig(
+            bootstrap_data_dir=base_section.bootstrap_data_dir,
+            pool=base_section.pool,
+        )
+        if base_section.is_postgresql_enabled
+        else base_section
+    )
+    directory = base.bootstrap_data_dir
+    existing = await database.read_credentials(directory)
+    candidate = _database_config_from_update_body_with_base(body, base=base, existing=existing)
+    if not candidate.is_postgresql_enabled:
+        raise HTTPException(status_code=400, detail="用户通用数据 PostgreSQL 连接参数不完整。")
+
+    old_key = (
+        _cloud_user_config_database_key(existing)
+        if existing is not None and existing.configured
+        else None
+    )
+    new_key = _cloud_user_config_database_key(candidate)
+
+    candidate_store = PostgresUserConfigStore(lambda: candidate)
+    try:
+        # 候选验证必须无进程 cache / 本机 snapshot 副作用；当前进程仍应继续服务旧目标。
+        snapshot = await monitored_to_thread(
+            candidate_store.read_authoritative_snapshot_without_process_side_effects,
+            caller="runtime_bootstrap",
+            operation="database_settings.pull_snapshot",
+            pool=BlockingPool.DB_CORE,
+        )
+    except Exception as exc:  # noqa: BLE001 - 连接/快照失败时不得覆盖旧凭据
+        logger.warning(
+            "用户通用数据 PostgreSQL 连接或快照拉取失败 host=%s port=%s database=%s username=%s sslmode=%s: %s",
+            candidate.host,
+            candidate.port,
+            candidate.database,
+            candidate.username,
+            candidate.sslmode,
+            exc,
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=f"PostgreSQL 连接或共享配置快照拉取失败：{exc}",
+        ) from exc
+
+    if old_key == new_key:
+        oss_decision = None
+    elif _oss_configured_in_snapshot(snapshot.items):
+        oss_decision = OBJECT_STORAGE_DECISION_CONFIGURED
+    else:
+        current_state = await database.read_state(directory)
+        oss_decision = (
+            OBJECT_STORAGE_DECISION_SKIPPED
+            if current_state.object_storage_decision == OBJECT_STORAGE_DECISION_SKIPPED
+            else None
+        )
+
+    try:
+        await database.atomic_commit_reconfigure(
+            directory,
+            enabled=candidate.enabled,
+            backend=candidate.backend,
+            host=candidate.host,
+            port=candidate.port,
+            database=candidate.database,
+            username=candidate.username,
+            password=candidate.password,
+            sslmode=candidate.sslmode,
+            pool_min_size=candidate.pool.min_size,
+            pool_max_size=candidate.pool.max_size,
+            connect_timeout_seconds=candidate.pool.connect_timeout_seconds,
+            config_key=new_key,
+            revision=snapshot.revision,
+            items=snapshot.items,
+            object_storage_decision=oss_decision,
+        )
+    except Exception as exc:  # noqa: BLE001 - durable 原子提交失败时不得留下半写状态
+        logger.exception(
+            "用户通用数据 PostgreSQL 本机 durable 原子提交失败 host=%s port=%s database=%s",
+            candidate.host,
+            candidate.port,
+            candidate.database,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"本机 PostgreSQL 连接配置保存失败，已保持旧配置不变：{exc}",
+        ) from exc
+
+    registry.apply_saved_connection_parameters(candidate)
+    response = await reader.read_diagnostics(
+        directory,
+        lambda view: _database_settings_from_view(
+            view,
+            cloud_user_config_database_active_at_start,
+            active_database_config_key_at_start,
+        ),
+    )
+    logger.info(
+        "用户通用数据 PostgreSQL 连接配置已保存 host=%s port=%s database=%s username=%s sslmode=%s revision=%s restart_required=%s",
+        candidate.host,
+        candidate.port,
+        candidate.database,
+        candidate.username,
+        candidate.sslmode,
+        snapshot.revision,
+        response.restart_required,
+    )
+    return response
 
 
 def _update_database_settings(
@@ -305,6 +533,7 @@ def _update_database_settings_locked(
             detail=f"本机 PostgreSQL 连接配置保存失败，已保持旧配置不变：{exc}",
         ) from exc
 
+    ConfigRegistry.instance().apply_saved_connection_parameters(candidate)
     response = _database_settings_response(
         cloud_user_config_database_active_at_start,
         active_database_config_key_at_start=active_database_config_key_at_start,
@@ -332,6 +561,40 @@ def _database_settings_response(
     repository = _cloud_bootstrap_repository()
     settings = repository.get_settings()
     bootstrap_db_path = str(repository.db_path())
+    readiness = None
+    if settings is not None and settings.configured:
+        readiness = _local_readiness(settings, _cloud_database_config_from_settings(settings))
+        if snapshot_revision is None:
+            snapshot = _local_state_repository().get_snapshot(expected_config_key=_cloud_user_config_database_key(settings))
+            snapshot_revision = snapshot.revision if snapshot is not None else None
+    return _format_database_settings(
+        cloud_user_config_database_active_at_start, active_database_config_key_at_start,
+        settings=settings, bootstrap_db_path=bootstrap_db_path, readiness=readiness, revision=snapshot_revision,
+    )
+
+
+def _database_settings_from_view(
+    view: BootstrapDiagnosticView, active_at_start: bool, startup_key: tuple[object, ...] | None,
+) -> CloudUserConfigDatabaseSettingsResponse:
+    # Missing or non-matching snapshots have no revision; malformed data is a read error on this GET.
+    if view.readiness.error_message:
+        raise HTTPException(status_code=500, detail=view.readiness.error_message)
+    return _format_database_settings(
+        active_at_start, startup_key, settings=view.settings, bootstrap_db_path=view.db_path,
+        readiness=view.readiness, revision=view.snapshot.revision if view.snapshot is not None else None,
+    )
+
+
+def _format_database_settings(
+    cloud_user_config_database_active_at_start: bool, active_database_config_key_at_start: tuple[object, ...] | None,
+    *, settings: CloudUserConfigBootstrapSettings | None, bootstrap_db_path: str,
+    readiness: CloudUserConfigLocalReadiness | None, revision: int | None,
+) -> CloudUserConfigDatabaseSettingsResponse:
+    active = ConfigRegistry.instance().active_cloud_database
+    active_key = (
+        _cloud_user_config_database_key(active) if active is not None
+        else active_database_config_key_at_start if cloud_user_config_database_active_at_start else None
+    )
     if settings is None or not settings.configured:
         return CloudUserConfigDatabaseSettingsResponse(
             configured=False,
@@ -340,18 +603,13 @@ def _database_settings_response(
             bootstrap_db_path=bootstrap_db_path,
             active_at_start=cloud_user_config_database_active_at_start,
             effective_target_matches_saved=False,
-            restart_required=cloud_user_config_database_active_at_start,
+            restart_required=active is not None or cloud_user_config_database_active_at_start,
             warnings=["本机尚未保存用户通用数据 PostgreSQL 连接配置。"],
         )
 
-    cloud_config = _cloud_database_config_from_settings(settings)
-    readiness = _local_readiness(settings, cloud_config)
-    saved_key = _cloud_user_config_database_key(cloud_config)
-    effective_target_matches_saved = (
-        cloud_user_config_database_active_at_start
-        and active_database_config_key_at_start is not None
-        and active_database_config_key_at_start == saved_key
-    )
+    assert readiness is not None
+    saved_key = _cloud_user_config_database_key(settings)
+    effective_target_matches_saved = active_key == saved_key
     warnings: list[str] = []
     if readiness.error_message:
         warnings.append(f"本机 bootstrap 状态读取失败：{readiness.error_message}")
@@ -359,11 +617,6 @@ def _database_settings_response(
         warnings.append("本机共享配置快照缺失、不匹配或损坏；请重新保存 PostgreSQL 连接以拉取权威快照。")
     if not readiness.object_storage_configured_or_skipped:
         warnings.append("对象存储尚未配置或跳过；可在下方对象存储卡片中处理，不会自动进入首次引导。")
-
-    revision = snapshot_revision
-    if revision is None:
-        snapshot = _local_state_repository().get_snapshot(expected_config_key=saved_key)
-        revision = snapshot.revision if snapshot is not None else None
 
     restart_required = not effective_target_matches_saved
     if restart_required:
@@ -392,6 +645,21 @@ def _database_settings_response(
     )
 
 
+def _oss_configured_in_snapshot(snapshot_items: dict[tuple[str, str], dict[str, object]]) -> bool:
+    payload = snapshot_items.get(OBJECT_STORAGE_SHARED_KEY)
+    if not isinstance(payload, dict):
+        return False
+    return all((
+        str(payload.get("gateway_provider") or "").strip(),
+        str(payload.get("object_storage_endpoint") or "").strip(),
+        str(payload.get("object_storage_region") or "").strip(),
+        str(payload.get("object_storage_bucket_name") or "").strip(),
+        str(payload.get("object_storage_public_base_url") or "").strip(),
+        str(payload.get("object_storage_access_key_id") or "").strip(),
+        str(payload.get("object_storage_access_key_secret") or "").strip(),
+    ))
+
+
 def _resolve_object_storage_decision_for_reconfigure(
     *,
     config_key_changed: bool,
@@ -405,19 +673,7 @@ def _resolve_object_storage_decision_for_reconfigure(
     if not config_key_changed:
         return None
 
-    payload = snapshot_items.get(("file_resource.object_storage_settings", "default"))
-    oss_configured = False
-    if isinstance(payload, dict):
-        oss_configured = all((
-            str(payload.get("gateway_provider") or "").strip(),
-            str(payload.get("object_storage_endpoint") or "").strip(),
-            str(payload.get("object_storage_region") or "").strip(),
-            str(payload.get("object_storage_bucket_name") or "").strip(),
-            str(payload.get("object_storage_public_base_url") or "").strip(),
-            str(payload.get("object_storage_access_key_id") or "").strip(),
-            str(payload.get("object_storage_access_key_secret") or "").strip(),
-        ))
-    if oss_configured:
+    if _oss_configured_in_snapshot(snapshot_items):
         return OBJECT_STORAGE_DECISION_CONFIGURED
 
     current = _local_state_repository().get_state()
@@ -427,12 +683,12 @@ def _resolve_object_storage_decision_for_reconfigure(
     return None
 
 
-def _database_config_from_update_body(
+def _database_config_from_update_body_with_base(
     body: CloudUserConfigDatabaseSettingsUpdateBody,
     *,
+    base: CloudUserConfigDatabaseConfig,
     existing: CloudUserConfigBootstrapSettings | None,
 ) -> CloudUserConfigDatabaseConfig:
-    base = _cloud_database_base_config()
     requested_password = (body.password or "").strip()
     if requested_password:
         password = requested_password
@@ -463,14 +719,43 @@ def _database_config_from_update_body(
     )
 
 
-def _runtime_bootstrap_status(
-    cloud_user_config_database_active_at_start: bool,
+def _database_config_from_update_body(
+    body: CloudUserConfigDatabaseSettingsUpdateBody,
     *,
-    active_database_config_key_at_start: tuple[object, ...] | None = None,
-) -> RuntimeBootstrapStatusResponse:
+    existing: CloudUserConfigBootstrapSettings | None,
+) -> CloudUserConfigDatabaseConfig:
+    return _database_config_from_update_body_with_base(
+        body,
+        base=_cloud_database_base_config(),
+        existing=existing,
+    )
+
+
+def _runtime_bootstrap_status(cloud_user_config_database_active_at_start: bool) -> RuntimeBootstrapStatusResponse:
     settings = _cloud_bootstrap_repository().get_settings()
     cloud_config = _cloud_database_config_from_settings(settings) if settings and settings.configured else None
     readiness = _local_readiness(settings, cloud_config)
+
+    def read_oss() -> ObjectStorageRuntimeSettings:
+        assert cloud_config is not None
+        store = PostgresUserConfigStore(lambda: cloud_config, bootstrap_only=True)
+        return PostgresObjectStorageSettingsRepository(lambda: store).get_settings()
+
+    return _format_status(cloud_user_config_database_active_at_start, settings, readiness, read_oss)
+
+
+def _status_from_view(view: BootstrapDiagnosticView, active_at_start: bool) -> RuntimeBootstrapStatusResponse:
+    def read_oss() -> ObjectStorageRuntimeSettings:
+        assert view.snapshot is not None
+        return object_storage_settings_from_payload(view.snapshot.items.get(OBJECT_STORAGE_SHARED_KEY))
+
+    return _format_status(active_at_start, view.settings, view.readiness, read_oss)
+
+
+def _format_status(
+    cloud_user_config_database_active_at_start: bool, settings: CloudUserConfigBootstrapSettings | None,
+    readiness: CloudUserConfigLocalReadiness, read_oss: Callable[[], ObjectStorageRuntimeSettings],
+) -> RuntimeBootstrapStatusResponse:
     missing_required_items: list[str] = []
     warnings: list[str] = []
 
@@ -484,10 +769,7 @@ def _runtime_bootstrap_status(
     if readiness.error_message:
         warnings.append(f"本机 bootstrap 状态读取失败：{readiness.error_message}")
 
-    object_status = _object_storage_status(
-        cloud_config=cloud_config,
-        readiness=readiness,
-    )
+    object_status = _object_storage_status(readiness, read_oss)
     ready = readiness.completed
     return RuntimeBootstrapStatusResponse(
         ready=ready,
@@ -520,12 +802,10 @@ def _cloud_database_configured() -> bool:
 
 
 def _object_storage_status(
-    *,
-    cloud_config: CloudUserConfigDatabaseConfig | None,
-    readiness: CloudUserConfigLocalReadiness,
+    readiness: CloudUserConfigLocalReadiness, read_settings: Callable[[], ObjectStorageRuntimeSettings],
 ) -> RuntimeBootstrapObjectStorageStatus:
     skipped = readiness.object_storage_decision == OBJECT_STORAGE_DECISION_SKIPPED
-    if cloud_config is None or not readiness.shared_config_snapshot_ready:
+    if not readiness.shared_config_snapshot_ready:
         return RuntimeBootstrapObjectStorageStatus(
             configured=False,
             skipped=skipped,
@@ -533,8 +813,7 @@ def _object_storage_status(
             error_message=readiness.error_message,
         )
     try:
-        store = PostgresUserConfigStore(lambda: cloud_config)
-        settings = PostgresObjectStorageSettingsRepository(lambda: store).get_settings()
+        settings = read_settings()
         return RuntimeBootstrapObjectStorageStatus(
             configured=settings.configured,
             skipped=skipped,
@@ -542,18 +821,20 @@ def _object_storage_status(
             updated_at=settings.updated_at,
         )
     except Exception as exc:  # noqa: BLE001 - 状态接口需要降级呈现配置错误
-        logger.warning("读取对象存储设置状态失败: %s", exc, exc_info=True)
+        logger.warning("读取对象存储设置状态失败: %s", type(exc).__name__)
         return RuntimeBootstrapObjectStorageStatus(
             configured=False,
             skipped=skipped,
             configured_or_skipped=readiness.object_storage_configured_or_skipped,
-            error_message=str(exc),
+            error_message="本机对象存储设置读取失败。",
         )
 
 
 def _save_object_storage_settings(body: ObjectStorageBootstrapBody) -> None:
     cloud_config = _required_saved_cloud_database_config()
-    store = PostgresUserConfigStore(lambda: cloud_config)
+    active = ConfigRegistry.instance().active_cloud_database
+    bootstrap_only = active is None or _cloud_user_config_database_key(active) != _cloud_user_config_database_key(cloud_config)
+    store = PostgresUserConfigStore(lambda: cloud_config, bootstrap_only=bootstrap_only)
     repository = PostgresObjectStorageSettingsRepository(lambda: store)
     repository.save_settings(
         gateway_provider=body.gateway_provider,
@@ -592,9 +873,8 @@ def _local_readiness(
 
 
 def _database_config_from_body(
-    body: CloudUserConfigDatabaseBootstrapBody,
+    body: CloudUserConfigDatabaseBootstrapBody, base: CloudUserConfigDatabaseConfig,
 ) -> CloudUserConfigDatabaseConfig:
-    base = _cloud_database_base_config()
     return CloudUserConfigDatabaseConfig(
         enabled=body.enabled,
         backend=body.backend.strip() or "postgresql",
@@ -623,7 +903,15 @@ def _cloud_database_base_config() -> CloudUserConfigDatabaseConfig:
     return cloud_config
 
 
-def _cloud_user_config_database_key(config: CloudUserConfigDatabaseConfig) -> tuple[object, ...]:
+def _diagnostic_directory() -> str:
+    registry = ConfigRegistry.instance()
+    config = registry.active_cloud_database or registry.cloud_user_config_database_base
+    return config.bootstrap_data_dir
+
+
+def _cloud_user_config_database_key(
+    config: CloudUserConfigDatabaseConfig | CloudUserConfigBootstrapSettings,
+) -> tuple[object, ...]:
     return (
         config.host,
         config.port,

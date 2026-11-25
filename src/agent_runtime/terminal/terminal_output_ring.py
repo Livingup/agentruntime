@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from threading import RLock
 from typing import Deque
@@ -21,13 +22,15 @@ class TerminalOutputRingEntry:
 class TerminalOutputRing:
     """按 terminal_id 保留最近输出 chunk，供 attach/reopen/tail 读取。"""
 
-    def __init__(self, *, max_chunks: int = 1000, max_chars: int = 100_000) -> None:
+    def __init__(
+        self, *, max_chunks: int = 1000, max_chars: int = 100_000,
+        limits_accessor: Callable[[], tuple[int, int]] | None = None,
+    ) -> None:
         if max_chunks < 1:
             raise ValueError("max_chunks 必须大于 0。")
         if max_chars < 1:
             raise ValueError("max_chars 必须大于 0。")
-        self._max_chunks = max_chunks
-        self._max_chars = max_chars
+        self._limits = limits_accessor or (lambda: (max_chunks, max_chars))
         self._lock = RLock()
         self._entries: dict[str, Deque[TerminalOutputRingEntry]] = {}
         self._chars: dict[str, int] = {}
@@ -59,7 +62,7 @@ class TerminalOutputRing:
                 self._chars[terminal_id] = 0
             queue.append(entry)
             self._chars[terminal_id] = self._chars.get(terminal_id, 0) + entry.char_len
-            self._evict_locked(terminal_id)
+            self._evict_locked(terminal_id, *self._limits())
 
     def list_tail(
         self,
@@ -68,9 +71,11 @@ class TerminalOutputRing:
         max_chunks: int | None = None,
         max_chars: int | None = None,
     ) -> list[TerminalOutputRingEntry]:
-        chunk_limit = max_chunks if max_chunks is not None else self._max_chunks
-        char_limit = max_chars if max_chars is not None else self._max_chars
         with self._lock:
+            chunks, chars = self._limits()
+            self._evict_locked(terminal_id, chunks, chars)
+            chunk_limit = max_chunks if max_chunks is not None else chunks
+            char_limit = max_chars if max_chars is not None else chars
             queue = self._entries.get(terminal_id)
             if not queue:
                 return []
@@ -86,16 +91,21 @@ class TerminalOutputRing:
             selected.reverse()
             return selected
 
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._chars.clear()
+
     def clear_terminal(self, terminal_id: str) -> None:
         with self._lock:
             self._entries.pop(terminal_id, None)
             self._chars.pop(terminal_id, None)
 
-    def _evict_locked(self, terminal_id: str) -> None:
+    def _evict_locked(self, terminal_id: str, max_chunks: int, max_chars: int) -> None:
         queue = self._entries.get(terminal_id)
         if queue is None:
             return
-        while len(queue) > self._max_chunks or self._chars.get(terminal_id, 0) > self._max_chars:
+        while len(queue) > max_chunks or self._chars.get(terminal_id, 0) > max_chars:
             if not queue:
                 break
             old = queue.popleft()

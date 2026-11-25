@@ -135,6 +135,58 @@ class SceneGatewayImpl:
         return self._service.delete_scene(workspace_path, scene_id)
 
 
+    async def aopen_or_create_project(self, request: OpenOrCreateProjectRequest) -> ProjectInfo:
+        return _project_to_info(await self._service.aopen_or_create_project(request.workspace_path, name=request.name))
+
+    async def aget_project_by_workspace_path(self, workspace_path: str) -> ProjectInfo:
+        return _project_to_info(await self._service.aget_project_by_workspace_path(workspace_path))
+
+    async def alist_recent_workspaces(self) -> list[RecentWorkspaceInfo]:
+        return [_entry_to_info(e) for e in await self._service.alist_recent_workspaces()]
+
+    async def aupdate_project(self, workspace_path: str, request: UpdateProjectRequest) -> ProjectInfo:
+        project = await self._service.aget_project_by_workspace_path(workspace_path)
+        if request.name is not None:
+            project = await self._service.arename_project(workspace_path, request.name)
+        if request.metadata is not None:
+            project = await self._service.aupdate_project_metadata(workspace_path, request.metadata)
+        return _project_to_info(project)
+
+    async def atouch_project_opened(self, workspace_path: str) -> ProjectInfo:
+        return _project_to_info(await self._service.atouch_project_opened(workspace_path))
+
+    async def aforget_workspace(self, workspace_path: str) -> bool:
+        return await self._service.aforget_workspace(workspace_path)
+
+    async def acreate_scene(self, request: CreateSceneRequest) -> SceneInfo:
+        return _scene_to_info(await self._service.acreate_scene(
+            request.workspace_path, project_id=request.project_id, name=request.name,
+            bound_agent_definition_id=request.bound_agent_definition_id,
+            description=request.description, metadata=request.metadata,
+        ))
+
+    async def aget_scene(self, workspace_path: str, scene_id: str) -> SceneInfo:
+        return _scene_to_info(await self._service.aget_scene(workspace_path, scene_id))
+
+    async def alist_scenes_by_project(self, workspace_path: str, project_id: str) -> list[SceneInfo]:
+        return [_scene_to_info(scene) for scene in await self._service.alist_scenes_by_project(workspace_path, project_id)]
+
+    async def aupdate_scene(self, workspace_path: str, scene_id: str, request: UpdateSceneRequest) -> SceneInfo:
+        return _scene_to_info(await self._service.aupdate_scene(
+            workspace_path, scene_id, name=request.name, description=request.description,
+            status=request.status, metadata=request.metadata,
+        ))
+
+    async def aset_bound_root_conversation_id(self, workspace_path: str, scene_id: str, conversation_id: str) -> SceneInfo:
+        return _scene_to_info(await self._service.aset_bound_root_conversation_id(workspace_path, scene_id, conversation_id))
+
+    async def atouch_scene_active(self, workspace_path: str, scene_id: str) -> SceneInfo:
+        return _scene_to_info(await self._service.atouch_scene_active(workspace_path, scene_id))
+
+    async def adelete_scene(self, workspace_path: str, scene_id: str) -> bool:
+        return await self._service.adelete_scene(workspace_path, scene_id)
+
+
 # ── 实体到 DTO 的转换 ─────────────────────────────────────────────
 
 

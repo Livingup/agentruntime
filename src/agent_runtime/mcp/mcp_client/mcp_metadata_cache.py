@@ -9,12 +9,16 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
+
+from agent_runtime.file_io import CallContext, Durability, FileIoClosedError
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 
 from agent_runtime.mcp.mcp_client.mcp_value_objects import (
     McpResourceInfo,
@@ -258,34 +262,128 @@ class McpServiceMetadataSnapshot:
         return [resource.to_resource_info() for resource in self.resources]
 
 
+def _parse_snapshot_bytes(raw_bytes: bytes, source_label: object) -> McpServiceMetadataSnapshot | None:
+    data = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(data, dict):
+        return None
+    snapshot = McpServiceMetadataSnapshot.from_dict(data)
+    return snapshot if snapshot.service_id else None
+
+
+def _on_file_io_loop_thread(file_io: Any) -> bool:
+    try:
+        return asyncio.get_running_loop() is getattr(file_io, "_loop", None)
+    except RuntimeError:
+        return False
+
+
 class JsonMcpMetadataSnapshotRepository:
     """基于本机 JSON 文件的 MCP 元数据快照仓储。"""
 
-    def __init__(self, cache_dir_accessor: Callable[[], str]) -> None:
+    def __init__(
+        self,
+        cache_dir_accessor: Callable[[], str],
+        *,
+        file_io_service: Any | None = None,
+    ) -> None:
         self._cache_dir_accessor = cache_dir_accessor
+        self._file_io_service = file_io_service
 
     @property
     def _cache_dir(self) -> Path:
         return Path(self._cache_dir_accessor()).expanduser()
 
+    async def aload_all(self) -> list[McpServiceMetadataSnapshot]:
+        file_io = self._file_io_service
+        if file_io is None:
+            return await monitored_to_thread(
+                self.load_all,
+                operation="mcp.metadata_cache.load_all",
+                caller="JsonMcpMetadataSnapshotRepository.aload_all",
+                pool=BlockingPool.DIAGNOSTIC,
+                log=logger,
+                diagnostic_context={"cache_operation": "load_all"},
+            )
+        if file_io.is_closed:
+            raise FileIoClosedError("FileIoService is closed.")
+        cache_dir = self._cache_dir
+        ctx = CallContext(caller_id="mcp.metadata_cache")
+        candidate_paths: list[str] = []
+        try:
+            async for batch in file_io.iter_dir(cache_dir, max_depth=0, ctx=ctx):
+                for entry in batch:
+                    if entry.is_file and entry.name.endswith(".json"):
+                        candidate_paths.append(entry.path)
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+
+        snapshots: list[McpServiceMetadataSnapshot] = []
+        for path_text in sorted(candidate_paths):
+            try:
+                snapshot = await file_io.read_decoded(
+                    path_text,
+                    lambda raw, label=path_text: _parse_snapshot_bytes(raw, label),
+                    ctx=ctx,
+                )
+                if snapshot is not None:
+                    snapshots.append(snapshot)
+            except Exception as exc:  # noqa: BLE001 - 单个缓存文件损坏不应阻断启动
+                logger.warning("MCP 元数据缓存文件读取失败，已跳过: %s — %s", path_text, exc)
+        return snapshots
+
     def load_all(self) -> list[McpServiceMetadataSnapshot]:
+        file_io = self._file_io_service
+        if file_io is not None:
+            if file_io.is_closed:
+                raise FileIoClosedError("FileIoService is closed.")
+            if file_io.has_running_loop and not _on_file_io_loop_thread(file_io):
+                return file_io.run_on_loop_sync(self.aload_all)
         cache_dir = self._cache_dir
         if not cache_dir.exists():
             return []
         snapshots: list[McpServiceMetadataSnapshot] = []
         for json_file in sorted(cache_dir.glob("*.json")):
             try:
-                data = json.loads(json_file.read_text(encoding="utf-8"))
-                if not isinstance(data, dict):
-                    continue
-                snapshot = McpServiceMetadataSnapshot.from_dict(data)
-                if snapshot.service_id:
+                snapshot = _parse_snapshot_bytes(json_file.read_bytes(), json_file)
+                if snapshot is not None:
                     snapshots.append(snapshot)
             except Exception as exc:  # noqa: BLE001 - 单个缓存文件损坏不应阻断启动
                 logger.warning("MCP 元数据缓存文件读取失败，已跳过: %s — %s", json_file, exc)
         return snapshots
 
+    async def asave(self, snapshot: McpServiceMetadataSnapshot) -> None:
+        file_io = self._file_io_service
+        if file_io is None:
+            await monitored_to_thread(
+                self.save,
+                snapshot,
+                operation="mcp.metadata_cache.save",
+                caller="JsonMcpMetadataSnapshotRepository.asave",
+                pool=BlockingPool.DIAGNOSTIC,
+                log=logger,
+                diagnostic_context={"service_id": snapshot.service_id, "cache_operation": "save"},
+            )
+            return
+        if file_io.is_closed:
+            raise FileIoClosedError("FileIoService is closed.")
+        payload = json.dumps(snapshot.to_dict(), ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+        target = self._path_for_service(snapshot.service_id)
+        await file_io.atomic_write(
+            target,
+            payload,
+            durability=Durability.BUFFERED,
+            create_parents=True,
+            ctx=CallContext(caller_id="mcp.metadata_cache.save"),
+        )
+
     def save(self, snapshot: McpServiceMetadataSnapshot) -> None:
+        file_io = self._file_io_service
+        if file_io is not None:
+            if file_io.is_closed:
+                raise FileIoClosedError("FileIoService is closed.")
+            if file_io.has_running_loop and not _on_file_io_loop_thread(file_io):
+                file_io.run_on_loop_sync(lambda: self.asave(snapshot))
+                return
         cache_dir = self._cache_dir
         cache_dir.mkdir(parents=True, exist_ok=True)
         target = self._path_for_service(snapshot.service_id)
@@ -296,7 +394,37 @@ class JsonMcpMetadataSnapshotRepository:
         )
         tmp.replace(target)
 
+    async def adelete(self, service_id: str) -> bool:
+        file_io = self._file_io_service
+        if file_io is None:
+            return await monitored_to_thread(
+                self.delete,
+                service_id,
+                operation="mcp.metadata_cache.delete",
+                caller="JsonMcpMetadataSnapshotRepository.adelete",
+                pool=BlockingPool.DIAGNOSTIC,
+                log=logger,
+                diagnostic_context={"service_id": service_id, "cache_operation": "delete"},
+            )
+        if file_io.is_closed:
+            raise FileIoClosedError("FileIoService is closed.")
+        target = self._path_for_service(service_id)
+        try:
+            result = await file_io.atomic_delete(
+                target,
+                ctx=CallContext(caller_id="mcp.metadata_cache.delete"),
+            )
+            return result.deleted
+        except FileNotFoundError:
+            return False
+
     def delete(self, service_id: str) -> bool:
+        file_io = self._file_io_service
+        if file_io is not None:
+            if file_io.is_closed:
+                raise FileIoClosedError("FileIoService is closed.")
+            if file_io.has_running_loop and not _on_file_io_loop_thread(file_io):
+                return file_io.run_on_loop_sync(lambda: self.adelete(service_id))
         target = self._path_for_service(service_id)
         if target.exists():
             target.unlink()
@@ -332,13 +460,13 @@ class McpMetadataRegistry:
             return self._snapshots.get(service_id)
 
     def upsert(self, snapshot: McpServiceMetadataSnapshot) -> bool:
-        """更新内存快照。返回 True 表示状态发生变化。"""
+        """更新观测时间；仅元数据内容、成功状态或错误原因变化时返回 True。"""
         with self._lock:
             current = self._snapshots.get(snapshot.service_id)
-            if current == snapshot:
-                return False
             self._snapshots[snapshot.service_id] = snapshot
-            return True
+            return current is None or snapshot != replace(
+                current, refreshed_at=snapshot.refreshed_at, last_refresh_error_at=snapshot.last_refresh_error_at,
+            )
 
     def remove(self, service_id: str) -> bool:
         with self._lock:

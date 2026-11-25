@@ -7,9 +7,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
 
 from agent_runtime.skill.builtin_skill_installer import BuiltinSkillInstallResult
+
+if TYPE_CHECKING:
+    from agent_runtime.skill.settings_repository import SkillRuntimeSettings
 
 
 # ══════════════════════════════════════════
@@ -33,6 +37,14 @@ class SkillInfo:
     """应用层分组标签（非 Skill 标准协议字段）。"""
 
 
+@dataclass(frozen=True, slots=True)
+class SkillCatalogSnapshot:
+    """The selected root and optional metadata from that same root (never Skill bodies)."""
+
+    skills_dir: str
+    skills: tuple[SkillInfo, ...] = ()
+
+
 # ══════════════════════════════════════════
 # Gateway Protocol — 北向网关契约
 # ══════════════════════════════════════════
@@ -43,6 +55,22 @@ class SkillGateway(Protocol):
 
     所有外部调用方通过此 Protocol 使用 Skill 模块能力。
     """
+
+    async def aget_settings(self) -> SkillRuntimeSettings: ...
+
+    async def asave_settings(self, *, skills_dir: str) -> SkillRuntimeSettings: ...
+
+    async def acatalog_snapshot(self, *, include_skills: bool) -> SkillCatalogSnapshot: ...
+
+    async def aget_skill(self, skill_id: str) -> SkillInfo: ...
+
+    async def aset_skill_group(self, skill_id: str, group: str) -> None: ...
+
+    async def aget_skill_content(self, skill_id: str) -> str: ...
+
+    async def aensure_builtin_skills(self) -> list[BuiltinSkillInstallResult]: ...
+
+    async def arefresh(self) -> None: ...
 
     def list_skills(self) -> list[SkillInfo]:
         """列出所有已发现的 Skill（完整元数据 + 目录路径 + 应用层分组）。"""
@@ -64,7 +92,7 @@ class SkillGateway(Protocol):
         """保存 Skill 用户设置。"""
         ...
 
-    def settings_db_path(self):
+    def settings_db_path(self) -> Path:
         """读取 Skill 用户设置数据库路径。"""
         ...
 

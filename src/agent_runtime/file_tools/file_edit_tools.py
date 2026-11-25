@@ -12,15 +12,24 @@ import hashlib
 import os
 import re
 import uuid
+from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import IO, Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_runtime.file_io import (
+    AtomicWriteOptions, CallContext, ConcurrencyConflictError, FileIoError, FileIoService, FileUpdatePlan,
+    NotRegularFileError, PlatformSharingViolationError, VersionedDeleteOptions, VersionedMoveOptions,
+    open_shared_reader, replace_file, resolve_path,
+)
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage
 from agent_runtime.file_tools.file_tools import ALWAYS_EXCLUDED_NAMES, _encoding_candidates, _is_binary_file
-from agent_runtime.file_tools.workspace_path_locks import workspace_path_lease
-from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
+from agent_runtime.file_tools.workspace_path_locks import WorkspacePathLease, workspace_path_lease
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.tool.tool_decorator import tool
 from agent_runtime.tool.tool_execution_models import (
     BaseToolRequest,
@@ -172,7 +181,7 @@ def _prepare_workspace_target(project_root_value: str, path_value: str, *, allow
     目录，且路径链路中的既有组件不能是符号链接，防止 Agent 通过软链越权修改项目外文件。
     """
 
-    project_root = Path(project_root_value).expanduser().resolve()
+    project_root = resolve_path(project_root_value)
     if not project_root.exists():
         raise FileEditBusinessError("ProjectRootNotFound", f"项目根目录不存在: {project_root}")
     if not project_root.is_dir():
@@ -182,7 +191,7 @@ def _prepare_workspace_target(project_root_value: str, path_value: str, *, allow
     if not raw_path.is_absolute():
         raw_path = project_root / raw_path
     lexical_path = Path(os.path.abspath(raw_path))
-    resolved_path = lexical_path.resolve(strict=False)
+    resolved_path = resolve_path(lexical_path)
 
     try:
         lexical_relative = lexical_path.relative_to(project_root)
@@ -199,7 +208,7 @@ def _prepare_workspace_target(project_root_value: str, path_value: str, *, allow
     current = project_root
     for part in lexical_relative.parts:
         current = current / part
-        if current.exists() and current.is_symlink():
+        if current.is_symlink():
             raise FileEditBusinessError("SymlinkOperationDenied", f"写入类工具默认拒绝操作符号链接路径: {current}")
 
     if not allow_missing and not resolved_path.exists():
@@ -325,7 +334,11 @@ def _validate_expected_sha256(
     非法格式返回 InvalidExpectedHash。
     """
 
-    current_sha256 = _sha256_file(path)
+    return _check_digest(path, _sha256_file(path), expected_content_sha256, field_name)
+
+
+def _check_digest(path: Path, current_sha256: str, expected_content_sha256: str | None,
+                  field_name: str = 'expected_content_sha256') -> str:
     expected = _parse_optional_expected_sha256(expected_content_sha256, field_name=field_name)
     if expected is not None and current_sha256 != expected:
         raise FileEditBusinessError(
@@ -336,14 +349,12 @@ def _validate_expected_sha256(
     return current_sha256
 
 
-def _read_text_content(path: Path, encoding: str | None) -> tuple[str, str]:
-    """按现有 file_read 的编码候选策略读取完整文本内容。"""
-
+def _decode_edit_content(data: bytes, encoding: str | None) -> tuple[str, str]:
+    """Retry text encodings on the very bytes hashed, without translating newlines."""
     last_error: UnicodeDecodeError | LookupError | None = None
     for candidate in _encoding_candidates(encoding):
         try:
-            with path.open("r", encoding=candidate, errors="strict", newline="") as file:
-                return file.read(), candidate
+            return data.decode(candidate, errors='strict'), candidate
         except (UnicodeDecodeError, LookupError) as exc:
             last_error = exc
     message = "文件编码无法识别。"
@@ -495,7 +506,7 @@ def _find_closest_candidates(lines: list[str], search_lines: list[str]) -> list[
 
 
 def _write_text_atomically(path: Path, text: str, encoding: str) -> None:
-    """用临时文件 + os.replace 原子写入文本，避免半写入破坏目标文件。"""
+    """同步暂存文件后原子提交，不覆盖旧读者正在使用的字节。"""
 
     temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
@@ -503,7 +514,7 @@ def _write_text_atomically(path: Path, text: str, encoding: str) -> None:
             file.write(text)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(str(temp_path), str(path))
+        replace_file(temp_path, path)
     except PermissionError as exc:
         raise FileEditBusinessError("WritePermissionDenied", f"没有权限写入文件: {path}") from exc
     except LookupError as exc:
@@ -518,6 +529,57 @@ def _write_text_atomically(path: Path, text: str, encoding: str) -> None:
                 pass
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedEdit:
+    targets: tuple[WorkspaceTarget, ...]
+    lease: WorkspacePathLease
+    output: dict[str, Any]
+
+
+_Request = TypeVar('_Request', FileCreateRequest, FileDeleteRequest, FileMoveRequest, FileModifyRequest)
+
+
+def _prepare_edit(request: _Request) -> _PreparedEdit | BaseToolResult:
+    # This phase resolves and validates paths in the worker but owns no lock/epoch.
+    output = {'project_root': request.project_root, 'dry_run': request.dry_run}
+    if isinstance(request, (FileMoveRequest, FileDeleteRequest)):
+        output['reason'] = request.reason
+    try:
+        if isinstance(request, FileMoveRequest):
+            output.update(source_path=request.source_path, target_path=request.target_path)
+            source = _prepare_workspace_target(request.project_root, request.source_path, allow_missing=False)
+            target = _prepare_workspace_target(request.project_root, request.target_path, allow_missing=True)
+            targets = (source, target)
+            output.update(project_root=str(source.project_root), source_path=str(source.path), target_path=str(target.path),
+                          source_relative_path=source.relative_path.as_posix(), target_relative_path=target.relative_path.as_posix())
+        else:
+            output['file_path'] = request.file_path
+            target = _prepare_workspace_target(request.project_root, request.file_path, allow_missing=isinstance(request, FileCreateRequest))
+            targets = (target,)
+            output.update(project_root=str(target.project_root), file_path=str(target.path), relative_path=target.relative_path.as_posix())
+        return _PreparedEdit(targets, workspace_path_lease(*(t.path for t in targets)), output)
+    except FileEditBusinessError as exc:
+        return _build_failure(exc, output)
+
+
+def _sync_edit(request: _Request, ctx: ToolRuntimeContext,
+               apply: Callable[[_Request, ToolRuntimeContext, _PreparedEdit], BaseToolResult]) -> BaseToolResult:
+    prepared = _prepare_edit(request)
+    if isinstance(prepared, BaseToolResult):
+        return prepared
+    with prepared.lease:
+        return apply(request, ctx, prepared)
+
+
+async def _async_edit(request: _Request, ctx: ToolRuntimeContext, operation: str,
+                      apply: Callable[[_Request, ToolRuntimeContext, _PreparedEdit], BaseToolResult]) -> BaseToolResult:
+    submit = partial(monitored_to_thread, operation=operation, caller='file_tools.edit', pool=BlockingPool.FILE_RESOURCE)
+    prepared = await submit(_prepare_edit, request)
+    if isinstance(prepared, BaseToolResult):
+        return prepared
+    return await prepared.lease.run_in_worker(submit, partial(apply, request, ctx, prepared))
+
+
 @tool(
     name="file_modify",
     description="在项目工作区内通过连续行精确匹配修改文本文件内容；所有 edits 统一基于修改前原始文件快照定位（可选传 start_line 辅助局部优先检索与多处重复代码块消歧，无需计算前序编辑引起的行号偏移），校验区间互不重叠后一次性原子写回。同一文件的多处修改请聚合在单次调用中。",
@@ -527,158 +589,186 @@ def _write_text_atomically(path: Path, text: str, encoding: str) -> None:
     blocking_pool=BlockingPool.FILE_RESOURCE,
     blocking_operation="tool.file.modify",
 )
+async def _afile_modify(request: FileModifyRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+    return await _async_edit(request, ctx, 'tool.file.modify', _modify_locked)
+
+
 def file_modify(request: FileModifyRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
-    """基于修改前原始文件快照对一个或多个连续行块执行统一行号定位、不重叠校验与原子替换。"""
+    return _sync_edit(request, ctx, _modify_locked)
 
-    output_base = {"project_root": request.project_root, "file_path": request.file_path, "dry_run": request.dry_run}
-    path_lease = None
+
+def _modify_locked(request: FileModifyRequest, ctx: ToolRuntimeContext, prepared: _PreparedEdit) -> BaseToolResult:
+    target, = prepared.targets
     try:
-        target = _prepare_workspace_target(request.project_root, request.file_path, allow_missing=False)
-        output_base.update({"project_root": str(target.project_root), "file_path": str(target.path), "relative_path": target.relative_path.as_posix()})
-        path_lease = workspace_path_lease(target.path)
-        path_lease.acquire()
-        _ensure_existing_regular_file(target, directory_error_code="DirectoryModificationDenied")
-        if _is_binary_file(target.path):
-            raise FileEditBusinessError("BinaryFileNotEditable", f"文件可能是二进制文件，默认不修改: {target.path}")
-
-        old_sha256 = _validate_expected_sha256(target.path, request.expected_content_sha256)
-        old_text, used_encoding = _read_text_content(target.path, request.encoding)
-        newline_info = _detect_newline_info(old_text)
-        if newline_info["newline"] == "MIXED":
-            raise FileEditBusinessError("MixedNewlineUnsupported", f"文件存在混合换行符，拒绝自动修改以避免格式扩大化变更: {target.path}", output={"newline_counts": newline_info["newline_counts"]})
-
-        original_lines = old_text.splitlines()
-        total_lines = len(original_lines)
-        resolved_spans: list[tuple[int, int, int, FileModifyEdit]] = []
-        for edit_index, edit in enumerate(request.edits):
-            matches = _resolve_edit_match(original_lines, edit)
-            if not matches:
-                failure_output: dict[str, Any] = {
-                    "edit_index": edit_index,
-                    "feature_desc": edit.feature_desc,
-                    "search_line_count": len(edit.search_lines),
-                    "start_line": edit.start_line,
-                    "current_content_sha256": old_sha256,
-                    "total_lines": total_lines,
-                    "closest_candidates": _find_closest_candidates(original_lines, edit.search_lines),
-                }
-                if edit.start_line is not None and total_lines > 0:
-                    hint_idx = max(0, min(edit.start_line - 1, total_lines - 1))
-                    failure_output["hint_window"] = _slice_context_window(original_lines, hint_idx - _HINT_WINDOW_PADDING, hint_idx + len(edit.search_lines) + _HINT_WINDOW_PADDING)
-                raise FileEditBusinessError(
-                    "SearchBlockNotFound",
-                    f"未找到要替换的连续行块: {edit.feature_desc}",
-                    output=failure_output,
-                )
-            if len(matches) > 1:
-                candidate_contexts = [
-                    {
-                        "start_line": match_index + 1,
-                        "end_line": match_index + len(edit.search_lines),
-                        "context": _slice_context_window(original_lines, match_index - _DIAGNOSTIC_CONTEXT_PADDING, match_index + len(edit.search_lines) + _DIAGNOSTIC_CONTEXT_PADDING),
-                    }
-                    for match_index in matches[:10]
-                ]
-                raise FileEditBusinessError(
-                    "SearchBlockNotUnique",
-                    f"要替换的连续行块匹配到多处，请提供 start_line（修改前起始行号）或更长上下文: {edit.feature_desc}",
-                    output={
-                        "edit_index": edit_index,
-                        "feature_desc": edit.feature_desc,
-                        "start_line": edit.start_line,
-                        "matched_start_lines": [index + 1 for index in matches[:20]],
-                        "match_count": len(matches),
-                        "current_content_sha256": old_sha256,
-                        "total_lines": total_lines,
-                        "candidate_contexts": candidate_contexts,
-                    },
-                )
-            start_index = matches[0]
-            end_index = start_index + len(edit.search_lines)
-            resolved_spans.append((start_index, end_index, edit_index, edit))
-
-        ordered_spans = sorted(resolved_spans, key=lambda item: (item[0], item[1], item[2]))
-        for prev_item, next_item in zip(ordered_spans, ordered_spans[1:]):
-            prev_start, prev_end, prev_idx, prev_edit = prev_item
-            next_start, next_end, next_idx, next_edit = next_item
-            if next_start < prev_end:
-                raise FileEditBusinessError(
-                    "OverlappingEditBlocks",
-                    f"同一文件的多个编辑块在原始文件行区间上存在重叠: {prev_edit.feature_desc} 与 {next_edit.feature_desc}",
-                    output={
-                        "current_content_sha256": old_sha256,
-                        "total_lines": total_lines,
-                        "overlapping_edits": [
-                            {
-                                "edit_index": prev_idx,
-                                "feature_desc": prev_edit.feature_desc,
-                                "start_line": prev_start + 1,
-                                "end_line": prev_end,
-                            },
-                            {
-                                "edit_index": next_idx,
-                                "feature_desc": next_edit.feature_desc,
-                                "start_line": next_start + 1,
-                                "end_line": next_end,
-                            },
-                        ],
-                    },
-                )
-
-        merged_lines: list[str] = []
-        cursor = 0
-        for start_index, end_index, _edit_index, edit in ordered_spans:
-            merged_lines.extend(original_lines[cursor:start_index])
-            merged_lines.extend(edit.replace_lines)
-            cursor = end_index
-        merged_lines.extend(original_lines[cursor:])
-        current_lines = merged_lines
-        applied_edits: list[dict[str, Any]] = [
-            {
-                "feature_desc": edit.feature_desc,
-                "start_line": start_index + 1,
-                "end_line": end_index,
-                "deleted_lines": len(edit.search_lines),
-                "inserted_lines": len(edit.replace_lines),
-            }
-            for start_index, end_index, _edit_index, edit in resolved_spans
-        ]
-
-        new_text = _render_text(current_lines, newline_info["newline_sequence"], final_newline=newline_info["has_final_newline"])
-        new_sha256 = _sha256_bytes(new_text.encode(used_encoding))
-        modified = old_text != new_text
-        if modified and not request.dry_run:
-            _write_text_atomically(target.path, new_text, used_encoding)
-            from agent_runtime.focus_context.file_modify_cache import record_file_modify_diff
-            record_file_modify_diff(
-                conversation_id=ctx.conversation_id,
-                agent_instance_id=ctx.agent_instance_id,
-                problem_id=request.problem_id,
-                normalized_file_path=target.path.as_posix(),
-                before_content=old_text,
-                written_content=new_text,
-                tool_use_id=ctx.request_id,
-                call_id=request.call_id,
-                dry_run=request.dry_run,
-                actual_write=True,
-            )
-
-        output = {
-            **output_base,
-            "operation": "modify",
-            "old_content_sha256": old_sha256,
-            "new_content_sha256": new_sha256,
-            "modified": modified,
-            "written": modified and not request.dry_run,
-            "would_modify": modified and request.dry_run,
-            "edit_count": len(applied_edits),
-        }
-        return BaseToolResult(output=output, metadata=_runtime_metadata(ctx, "file_modify"))
+        _ensure_existing_regular_file(target, directory_error_code='DirectoryModificationDenied')
+        with open_shared_reader(target.path, regular_only=True) as source:
+            result = _plan_modify(request, ctx, prepared, source)
+        if result.replacement is not None:
+            _write_text_atomically(target.path, result.text, result.encoding)
+            result.record()
+        return result.receipt
     except FileEditBusinessError as exc:
-        return _build_failure(exc, output_base)
-    finally:
-        if path_lease is not None:
-            path_lease.release()
+        return _build_failure(exc, prepared.output)
+
+
+@dataclass(frozen=True, slots=True)
+class _EditPlan:
+    receipt: BaseToolResult
+    replacement: bytes | None
+    text: str
+    encoding: str
+    record: Callable[[], None]
+
+
+def _plan_modify(request: FileModifyRequest, ctx: ToolRuntimeContext, prepared: _PreparedEdit, source: IO[bytes]) -> _EditPlan:
+    target, = prepared.targets
+    if b'\0' in source.read(4096):
+        raise FileEditBusinessError('BinaryFileNotEditable', f'文件可能是二进制文件，默认不修改: {target.path}')
+    source.seek(0)
+    data = source.read()
+    old_sha256 = _check_digest(target.path, _sha256_bytes(data), request.expected_content_sha256)
+    old_text, used_encoding = _decode_edit_content(data, request.encoding)
+    newline_info = _detect_newline_info(old_text)
+    new_text = _apply_exact_edits(request, target, old_text, old_sha256, newline_info)
+    try:
+        encoded = new_text.encode(used_encoding)
+    except (UnicodeEncodeError, LookupError) as exc:
+        raise FileEditBusinessError('InvalidEncoding', f'无法用指定编码写入文件: {used_encoding}') from exc
+    modified = old_text != new_text
+    written = modified and not request.dry_run
+    output = {**prepared.output, 'operation': 'modify', 'old_content_sha256': old_sha256,
+              'new_content_sha256': _sha256_bytes(encoded), 'modified': modified, 'written': written,
+              'would_modify': modified and request.dry_run, 'edit_count': len(request.edits)}
+
+    def record() -> None:
+        from agent_runtime.focus_context.file_modify_cache import record_file_modify_diff
+        record_file_modify_diff(conversation_id=ctx.conversation_id, agent_instance_id=ctx.agent_instance_id,
+            problem_id=request.problem_id, normalized_file_path=target.path.as_posix(), before_content=old_text,
+            written_content=new_text, tool_use_id=ctx.request_id, call_id=request.call_id)
+
+    return _EditPlan(BaseToolResult(output=output, metadata=_runtime_metadata(ctx, 'file_modify')),
+                     encoded if written else None, new_text, used_encoding, record)
+
+
+def _apply_exact_edits(request: FileModifyRequest, target: WorkspaceTarget, old_text: str, old_sha256: str,
+                       newline_info: dict[str, Any]) -> str:
+    if newline_info['newline'] == 'MIXED':
+        raise FileEditBusinessError('MixedNewlineUnsupported', f'文件存在混合换行符，拒绝自动修改以避免格式扩大化变更: {target.path}',
+                                    output={'newline_counts': newline_info['newline_counts']})
+    lines = old_text.splitlines()
+    spans: list[tuple[int, int, int, FileModifyEdit]] = []
+    for idx, edit in enumerate(request.edits):
+        matches = _resolve_edit_match(lines, edit)
+        if len(matches) != 1:
+            details = dict(edit_index=idx, feature_desc=edit.feature_desc, start_line=edit.start_line,
+                           current_content_sha256=old_sha256, total_lines=len(lines))
+            if not matches:
+                details.update(search_line_count=len(edit.search_lines),
+                               closest_candidates=_find_closest_candidates(lines, edit.search_lines))
+                if edit.start_line is not None and lines:
+                    hint = max(0, min(edit.start_line - 1, len(lines) - 1))
+                    details['hint_window'] = _slice_context_window(lines, hint - _HINT_WINDOW_PADDING,
+                        hint + len(edit.search_lines) + _HINT_WINDOW_PADDING)
+                raise FileEditBusinessError('SearchBlockNotFound', f'未找到要替换的连续行块: {edit.feature_desc}', details)
+            details.update(matched_start_lines=[i + 1 for i in matches[:20]], match_count=len(matches),
+                           candidate_contexts=[dict(start_line=i + 1, end_line=i + len(edit.search_lines),
+                               context=_slice_context_window(lines, i - _DIAGNOSTIC_CONTEXT_PADDING,
+                                   i + len(edit.search_lines) + _DIAGNOSTIC_CONTEXT_PADDING)) for i in matches[:10]])
+            raise FileEditBusinessError('SearchBlockNotUnique',
+                f'要替换的连续行块匹配到多处，请提供 start_line（修改前起始行号）或更长上下文: {edit.feature_desc}', details)
+        start = matches[0]
+        spans.append((start, start + len(edit.search_lines), idx, edit))
+
+    spans.sort(key=lambda s: s[:3])
+    for prev, curr in zip(spans, spans[1:]):
+        if curr[0] < prev[1]:
+            details = [dict(edit_index=idx, feature_desc=e.feature_desc, start_line=a + 1, end_line=b)
+                       for a, b, idx, e in (prev, curr)]
+            raise FileEditBusinessError('OverlappingEditBlocks',
+                f'同一文件的多个编辑块在原始文件行区间上存在重叠: {prev[3].feature_desc} 与 {curr[3].feature_desc}',
+                dict(current_content_sha256=old_sha256, total_lines=len(lines), overlapping_edits=details))
+
+    merged: list[str] = []
+    cursor = 0
+    for start, end, _, edit in spans:
+        merged.extend(lines[cursor:start])
+        merged.extend(edit.replace_lines)
+        cursor = end
+    merged.extend(lines[cursor:])
+    return _render_text(merged, newline_info['newline_sequence'], final_newline=newline_info['has_final_newline'])
+
+
+def _bounded_edit_request(request: FileModifyRequest) -> bool:
+    # Bound this check itself, including enormous lists of empty strings. Custom codecs run on scan.
+    if request.encoding not in (None, '', 'utf-8') or len(request.edits) > 4:
+        return False
+    if len(request.expected_content_sha256 or '') > 80:
+        return False
+    chars = 0
+    for edit in request.edits:
+        if len(edit.search_lines) + len(edit.replace_lines) > 16 or len(edit.feature_desc) > 128:
+            return False
+        chars += sum(map(len, edit.search_lines)) + sum(map(len, edit.replace_lines))
+    return chars <= 256
+
+
+class HostFileModifyTool:
+    def __init__(self, files: FileIoService) -> None:
+        self._files = files
+
+    async def modify(self, request: FileModifyRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+        context = CallContext(caller_id=ctx.agent_instance_id or 'workspace.modify', trace_id=ctx.trace_id)
+        output = dict(project_root=request.project_root, file_path=request.file_path, dry_run=request.dry_run)
+
+        def prepare(checked: Path) -> _PreparedEdit | BaseToolResult:
+            result = _prepare_edit(request)
+            if isinstance(result, _PreparedEdit) and result.targets[0].path != checked:
+                raise FileEditBusinessError('WorkspacePathChanged', '修改目标在校验过程中已改变。')
+            return result
+
+        try:
+            prepared = await self._files.inspect_write_target(request.file_path, prepare,
+                                                              relative_to=request.project_root, ctx=context)
+            if isinstance(prepared, BaseToolResult):
+                return prepared
+            output = prepared.output
+            target, = prepared.targets
+
+            def verify(checked: Path) -> None:
+                current = _prepare_workspace_target(request.project_root, request.file_path, allow_missing=False)
+                if current != target or target.path != checked:
+                    raise FileEditBusinessError('WorkspacePathChanged', '修改目标在等候期间已改变，拒绝修改。')
+                _ensure_existing_regular_file(current, directory_error_code='DirectoryModificationDenied')
+
+            def plan(_: Path, source: IO[bytes]) -> FileUpdatePlan[BaseToolResult]:
+                edit = _plan_modify(request, ctx, prepared, source)
+                return FileUpdatePlan(edit.receipt, edit.replacement, edit.record)
+
+            async def submit(claim):
+                from agent_runtime.focus_context.file_modify_cache import has_bounded_diff_history
+                owner = ctx.conversation_id or ctx.agent_instance_id or '__default__'
+                bounded = (_bounded_edit_request(request) and (request.dry_run or
+                    has_bounded_diff_history(owner, request.problem_id, target.path.as_posix())))
+                return await self._files.atomic_update(target.path, plan, validate_target=verify,
+                    bounded_transform=bounded,
+                    options=AtomicWriteOptions(mode=0o666, worker_scope=lambda _: claim()), ctx=context)
+
+            return await prepared.lease.run_with_worker_claim(submit, work_stage=ResourceStage.WRITE_WORK)
+        except FileEditBusinessError as exc:
+            return _build_failure(exc, output)
+        except ConcurrencyConflictError as exc:
+            return _build_failure(FileEditBusinessError('HashMismatch', '文件版本已改变，请重新读取。',
+                {'current_content_sha256': exc.actual_sha256, 'expected_content_sha256': request.expected_content_sha256}), output)
+        except NotRegularFileError as exc:
+            return _build_failure(FileEditBusinessError('NotAFile', str(exc)), output)
+        except PlatformSharingViolationError as exc:
+            code = 'WritePermissionDenied' if isinstance(exc.last_os_error, PermissionError) else 'AtomicReplaceFailed'
+            return _build_failure(FileEditBusinessError(code, str(exc)), output)
+        except FileIoError as exc:
+            return _build_failure(FileEditBusinessError(type(exc).__name__, str(exc)), output)
+        except OSError as exc:
+            code = 'WritePermissionDenied' if isinstance(exc, PermissionError) else 'AtomicReplaceFailed'
+            return _build_failure(FileEditBusinessError(code, str(exc)), output)
 
 
 @tool(
@@ -690,61 +780,152 @@ def file_modify(request: FileModifyRequest, ctx: ToolRuntimeContext) -> BaseTool
     blocking_pool=BlockingPool.FILE_RESOURCE,
     blocking_operation="tool.file.create",
 )
+async def _afile_create(request: FileCreateRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+    return await _async_edit(request, ctx, 'tool.file.create', _create_locked)
+
+
 def file_create(request: FileCreateRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
-    """创建文本文件，必要时在受控边界内创建父目录。"""
+    return _sync_edit(request, ctx, _create_locked)
 
-    output_base = {"project_root": request.project_root, "file_path": request.file_path, "dry_run": request.dry_run}
-    path_lease = None
+
+def _create_precondition(request: FileCreateRequest, target: WorkspaceTarget) -> str | None:
+    if not target.path.exists():
+        return None
+    _ensure_existing_regular_file(target, directory_error_code='DirectoryOverwriteDenied')
+    if not request.overwrite:
+        raise FileEditBusinessError('FileAlreadyExists', f'文件已存在，默认禁止覆盖: {target.path}')
+    return _require_expected_sha256(request.expected_content_sha256, field_name='expected_content_sha256',
+                                    error_message=f'覆盖已有文件时必须提供 expected_content_sha256: {target.path}')
+
+
+def _reject_binary_overwrite(target: WorkspaceTarget) -> None:
+    if _is_binary_file(target.path):
+        raise FileEditBusinessError('BinaryFileNotEditable', f'目标文件可能是二进制文件，默认不覆盖: {target.path}')
+
+
+def _create_payload(request: FileCreateRequest) -> tuple[str, bytes]:
+    text = _render_text(request.content_lines, _line_ending_sequence(request.line_ending), final_newline=request.final_newline)
     try:
-        target = _prepare_workspace_target(request.project_root, request.file_path, allow_missing=True)
-        output_base.update({"project_root": str(target.project_root), "file_path": str(target.path), "relative_path": target.relative_path.as_posix()})
-        path_lease = workspace_path_lease(target.path)
-        path_lease.acquire()
-        old_sha256: str | None = None
-        overwriting = target.path.exists()
-        if overwriting:
-            _ensure_existing_regular_file(target, directory_error_code="DirectoryOverwriteDenied")
-            if not request.overwrite:
-                raise FileEditBusinessError("FileAlreadyExists", f"文件已存在，默认禁止覆盖: {target.path}")
-            expected_hash = _require_expected_sha256(
-                request.expected_content_sha256,
-                field_name="expected_content_sha256",
-                error_message=f"覆盖已有文件时必须提供 expected_content_sha256: {target.path}",
-            )
-            if _is_binary_file(target.path):
-                raise FileEditBusinessError("BinaryFileNotEditable", f"目标文件可能是二进制文件，默认不覆盖: {target.path}")
-            old_sha256 = _validate_expected_sha256(target.path, expected_hash)
+        return text, text.encode(request.encoding)
+    except (LookupError, UnicodeEncodeError) as exc:
+        raise FileEditBusinessError('InvalidEncoding', f'无法用指定编码写入文件: {request.encoding}') from exc
 
-        parent_directories = _ensure_parent_directory(target, create_parent_directories=request.create_parent_directories, dry_run=request.dry_run)
-        new_text = _render_text(request.content_lines, _line_ending_sequence(request.line_ending), final_newline=request.final_newline)
-        try:
-            new_bytes = new_text.encode(request.encoding)
-        except LookupError as exc:
-            raise FileEditBusinessError("InvalidEncoding", f"无效的文件编码: {request.encoding}") from exc
-        new_sha256 = _sha256_bytes(new_bytes)
 
+def _create_bytes(request: FileCreateRequest) -> bytes:
+    return _create_payload(request)[1]
+
+
+def _is_small_utf8_create(request: FileCreateRequest) -> bool:
+    # Bound both the size test and the encode: at most 64 lengths and 4 KiB of UTF-8.
+    # Include a possible CRLF after every line. Unknown codecs never run on a point worker.
+    lines = request.content_lines
+    return (request.encoding == 'utf-8' and len(lines) <= 64
+            and sum(map(len, lines)) + 2 * len(lines) <= 1024)
+
+
+def _create_result(request: FileCreateRequest, ctx: ToolRuntimeContext, prepared: _PreparedEdit,
+                   old: str | None, new: str, parent_count: int) -> BaseToolResult:
+    overwriting = old is not None
+    return BaseToolResult(output={**prepared.output, 'operation': 'create',
+        'created': not overwriting and not request.dry_run, 'overwritten': overwriting and not request.dry_run,
+        'would_create': not overwriting and request.dry_run, 'would_overwrite': overwriting and request.dry_run,
+        'old_content_sha256': old, 'new_content_sha256': new, 'created_parent_directory_count': parent_count,
+    }, metadata=_runtime_metadata(ctx, 'file_create'))
+
+
+def _create_locked(request: FileCreateRequest, ctx: ToolRuntimeContext, prepared: _PreparedEdit) -> BaseToolResult:
+    target, = prepared.targets
+    try:
+        expected = _create_precondition(request, target)
+        if expected is not None:
+            _reject_binary_overwrite(target)
+            _validate_expected_sha256(target.path, expected)
+        parents = _ensure_parent_directory(target, create_parent_directories=request.create_parent_directories, dry_run=request.dry_run)
+        text, data = _create_payload(request)
         if not request.dry_run:
             if target.path.exists() and not request.overwrite:
-                raise FileEditBusinessError("FileAlreadyExists", f"文件已存在，默认禁止覆盖: {target.path}")
-            _write_text_atomically(target.path, new_text, request.encoding)
-
-        output = {
-            **output_base,
-            "operation": "create",
-            "created": not overwriting and not request.dry_run,
-            "overwritten": overwriting and not request.dry_run,
-            "would_create": not overwriting and request.dry_run,
-            "would_overwrite": overwriting and request.dry_run,
-            "old_content_sha256": old_sha256,
-            "new_content_sha256": new_sha256,
-            "created_parent_directory_count": len(parent_directories),
-        }
-        return BaseToolResult(output=output, metadata=_runtime_metadata(ctx, "file_create"))
+                raise FileEditBusinessError('FileAlreadyExists', f'文件已存在，默认禁止覆盖: {target.path}')
+            _write_text_atomically(target.path, text, request.encoding)
+        return _create_result(request, ctx, prepared, expected, _sha256_bytes(data), len(parents))
     except FileEditBusinessError as exc:
-        return _build_failure(exc, output_base)
-    finally:
-        if path_lease is not None:
-            path_lease.release()
+        return _build_failure(exc, prepared.output)
+
+
+class HostFileCreateTool:
+    def __init__(self, files: FileIoService) -> None:
+        self._files = files
+
+    async def create(self, request: FileCreateRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+        context = CallContext(caller_id=ctx.agent_instance_id or 'workspace.create', trace_id=ctx.trace_id)
+        output = {'project_root': request.project_root, 'file_path': request.file_path, 'dry_run': request.dry_run}
+
+        def prepare(checked: Path) -> _PreparedEdit:
+            target = _prepare_workspace_target(request.project_root, request.file_path, allow_missing=True)
+            if target.path != checked:
+                raise FileEditBusinessError('WorkspacePathChanged', '创建目标在校验过程中已改变。')
+            return _PreparedEdit((target,), workspace_path_lease(target.path),
+                                 {**output, 'project_root': str(target.project_root), 'file_path': str(target.path),
+                                  'relative_path': target.relative_path.as_posix()})
+
+        try:
+            prepared = await self._files.inspect_write_target(request.file_path, prepare, relative_to=request.project_root, ctx=context)
+            output = prepared.output
+            target, = prepared.targets
+
+            def verify(checked: Path) -> None:
+                current = _prepare_workspace_target(request.project_root, request.file_path, allow_missing=True)
+                if current != target or checked != target.path:
+                    raise FileEditBusinessError('WorkspacePathChanged', '创建目标在等候期间已改变，拒绝写入。')
+
+            async def submit(claim):
+                if request.dry_run:
+                    # A preview may hash the whole prior file; keep it off the fast worker.
+                    def preview(checked, _check_child):
+                        with claim():
+                            verify(checked)
+                            return _create_locked(request, ctx, prepared)
+                    return await self._files.scan_path(target.path, preview, ctx=context)
+
+                def inspect_version(checked: Path) -> tuple[str | None, bytes | None]:
+                    verify(checked)
+                    expected = _create_precondition(request, target)
+                    return expected, _create_bytes(request) if _is_small_utf8_create(request) else None
+
+                expected, data = await self._files.inspect_write_target(target.path, inspect_version, ctx=context)
+                if data is None:
+                    data = await monitored_to_thread(_create_bytes, request, operation='tool.file.create.encode',
+                                                     caller='file_tools.create', pool=BlockingPool.CPU_RENDER)
+                parent_count = 0
+
+                @contextmanager
+                def scope(checked: Path):
+                    nonlocal parent_count
+                    with claim():
+                        verify(checked)
+                        if expected is not None and target.path.is_file():
+                            _reject_binary_overwrite(target)
+                        parent_count = len(_ensure_parent_directory(target, create_parent_directories=request.create_parent_directories,
+                                                                    dry_run=True))
+                        yield
+
+                receipt = await self._files.atomic_write(target.path, data, expected_sha256=expected,
+                    create_parents=request.create_parent_directories, ctx=context,
+                    options=AtomicWriteOptions(mode=0o666, worker_scope=scope, require_absent=expected is None))
+                return _create_result(request, ctx, prepared, expected, receipt.sha256, parent_count)
+
+            return await prepared.lease.run_with_worker_claim(submit, work_stage=ResourceStage.WRITE_WORK)
+        except FileEditBusinessError as exc:
+            return _build_failure(exc, output)
+        except FileExistsError as exc:
+            return _build_failure(FileEditBusinessError('FileAlreadyExists', str(exc)), output)
+        except ConcurrencyConflictError as exc:
+            return _build_failure(FileEditBusinessError('HashMismatch', '文件版本已改变，请重新读取。',
+                {'current_content_sha256': exc.actual_sha256, 'expected_content_sha256': exc.expected_sha256}), output)
+        except FileIoError as exc:
+            return _build_failure(FileEditBusinessError(type(exc).__name__, str(exc)), output)
+        except OSError as exc:
+            code = 'WritePermissionDenied' if isinstance(exc, PermissionError) else 'AtomicReplaceFailed'
+            return _build_failure(FileEditBusinessError(code, str(exc)), output)
 
 
 @tool(
@@ -756,16 +937,86 @@ def file_create(request: FileCreateRequest, ctx: ToolRuntimeContext) -> BaseTool
     blocking_pool=BlockingPool.FILE_RESOURCE,
     blocking_operation="tool.file.delete",
 )
-def file_delete(request: FileDeleteRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
-    """删除单个文件，目录删除和递归删除不属于本工具边界。"""
+async def _afile_delete(request: FileDeleteRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+    return await _async_edit(request, ctx, 'tool.file.delete', _delete_locked)
 
-    output_base = {"project_root": request.project_root, "file_path": request.file_path, "dry_run": request.dry_run, "reason": request.reason}
-    path_lease = None
+
+def file_delete(request: FileDeleteRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+    return _sync_edit(request, ctx, _delete_locked)
+
+
+def _delete_result(request: FileDeleteRequest, ctx: ToolRuntimeContext, prepared: _PreparedEdit, digest: str) -> BaseToolResult:
+    return BaseToolResult(output={**prepared.output, 'operation': 'delete', 'deleted': not request.dry_run,
+                                  'would_delete': request.dry_run, 'old_content_sha256': digest},
+                          metadata=_runtime_metadata(ctx, 'file_delete', request.reason))
+
+
+class HostFileDeleteTool:
+    def __init__(self, files: FileIoService) -> None:
+        self._files = files
+
+    async def delete(self, request: FileDeleteRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+        context = CallContext(caller_id=ctx.agent_instance_id or 'workspace.delete', trace_id=ctx.trace_id)
+        output = dict(project_root=request.project_root, file_path=request.file_path,
+                      dry_run=request.dry_run, reason=request.reason)
+
+        def prepare(checked: Path):
+            prepared = _prepare_edit(request)
+            if isinstance(prepared, BaseToolResult):
+                return prepared
+            try:
+                target, = prepared.targets
+                if target.path != checked:
+                    raise FileEditBusinessError('WorkspacePathChanged', '删除目标在校验过程中已改变。')
+                _ensure_existing_regular_file(target, directory_error_code='DirectoryDeletionDenied')
+                expected = _parse_optional_expected_sha256(request.expected_content_sha256)
+                return prepared, expected
+            except FileEditBusinessError as exc:
+                return _build_failure(exc, prepared.output)
+
+        try:
+            inspected = await self._files.inspect_write_target(request.file_path, prepare,
+                relative_to=request.project_root, for_delete=True, ctx=context)
+            if isinstance(inspected, BaseToolResult):
+                return inspected
+            prepared, expected = inspected
+            output = prepared.output
+            target, = prepared.targets
+
+            def verify(checked: Path) -> None:
+                current = _prepare_workspace_target(request.project_root, request.file_path, allow_missing=True)
+                if current != target or target.path != checked:
+                    raise FileEditBusinessError('WorkspacePathChanged', '删除目标在等候期间已改变，拒绝删除。')
+                _ensure_existing_regular_file(target, directory_error_code='DirectoryDeletionDenied')
+
+            async def submit(claim):
+                receipt = await self._files.atomic_delete(target.path, expected_sha256=expected, ctx=context,
+                    options=VersionedDeleteOptions(preview=request.dry_run, validate_target=verify, worker_scope=lambda _: claim()))
+                assert receipt.old_sha256 is not None
+                return _delete_result(request, ctx, prepared, receipt.old_sha256)
+
+            return await prepared.lease.run_with_worker_claim(submit, work_stage=ResourceStage.WRITE_WORK)
+        except FileEditBusinessError as exc:
+            return _build_failure(exc, output)
+        except ConcurrencyConflictError as exc:
+            return _build_failure(FileEditBusinessError('HashMismatch', '文件版本已改变，请重新读取。',
+                {'current_content_sha256': exc.actual_sha256, 'expected_content_sha256': request.expected_content_sha256}), output)
+        except NotRegularFileError as exc:
+            return _build_failure(FileEditBusinessError('NotAFile', str(exc)), output)
+        except PlatformSharingViolationError as exc:
+            code = 'WritePermissionDenied' if isinstance(exc.last_os_error, PermissionError) else 'FileDeleteFailed'
+            return _build_failure(FileEditBusinessError(code, str(exc)), output)
+        except FileIoError as exc:
+            return _build_failure(FileEditBusinessError(type(exc).__name__, str(exc)), output)
+        except OSError as exc:
+            code = 'WritePermissionDenied' if isinstance(exc, PermissionError) else 'FileDeleteFailed'
+            return _build_failure(FileEditBusinessError(code, str(exc)), output)
+
+
+def _delete_locked(request: FileDeleteRequest, ctx: ToolRuntimeContext, prepared: _PreparedEdit) -> BaseToolResult:
+    target, = prepared.targets
+    output_base = prepared.output
     try:
-        target = _prepare_workspace_target(request.project_root, request.file_path, allow_missing=False)
-        output_base.update({"project_root": str(target.project_root), "file_path": str(target.path), "relative_path": target.relative_path.as_posix()})
-        path_lease = workspace_path_lease(target.path)
-        path_lease.acquire()
         _ensure_existing_regular_file(target, directory_error_code="DirectoryDeletionDenied")
         old_sha256 = _validate_expected_sha256(target.path, request.expected_content_sha256)
 
@@ -777,19 +1028,9 @@ def file_delete(request: FileDeleteRequest, ctx: ToolRuntimeContext) -> BaseTool
             except OSError as exc:
                 raise FileEditBusinessError("FileDeleteFailed", f"删除文件失败: {target.path}: {exc}") from exc
 
-        output = {
-            **output_base,
-            "operation": "delete",
-            "deleted": not request.dry_run,
-            "would_delete": request.dry_run,
-            "old_content_sha256": old_sha256,
-        }
-        return BaseToolResult(output=output, metadata=_runtime_metadata(ctx, "file_delete", request.reason))
+        return _delete_result(request, ctx, prepared, old_sha256)
     except FileEditBusinessError as exc:
         return _build_failure(exc, output_base)
-    finally:
-        if path_lease is not None:
-            path_lease.release()
 
 
 @tool(
@@ -801,31 +1042,99 @@ def file_delete(request: FileDeleteRequest, ctx: ToolRuntimeContext) -> BaseTool
     blocking_pool=BlockingPool.FILE_RESOURCE,
     blocking_operation="tool.file.move",
 )
-def file_move(request: FileMoveRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
-    """移动或重命名单个文件，统一承载 rename 和 move 两类路径变更。"""
+async def _afile_move(request: FileMoveRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+    return await _async_edit(request, ctx, 'tool.file.move', _move_locked)
 
-    output_base = {
-        "project_root": request.project_root,
-        "source_path": request.source_path,
-        "target_path": request.target_path,
-        "dry_run": request.dry_run,
-        "reason": request.reason,
-    }
-    path_lease = None
+
+def file_move(request: FileMoveRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+    return _sync_edit(request, ctx, _move_locked)
+
+
+def _move_result(request: FileMoveRequest, ctx: ToolRuntimeContext, prepared: _PreparedEdit,
+                 source_sha: str, target_sha: str | None, parent_count: int) -> BaseToolResult:
+    source, target = prepared.targets
+    preview = request.dry_run
+    return BaseToolResult(output={**prepared.output,
+        'operation_kind': 'rename' if source.path.parent == target.path.parent else 'move',
+        'moved': not preview, 'would_move': preview, 'overwritten': target_sha is not None and not preview,
+        'would_overwrite': target_sha is not None and preview, 'source_content_sha256': source_sha,
+        'target_old_content_sha256': target_sha, 'created_parent_directory_count': parent_count},
+        metadata=_runtime_metadata(ctx, 'file_move', request.reason))
+
+
+class HostFileMoveTool:
+    def __init__(self, files: FileIoService) -> None:
+        self._files = files
+
+    async def move(self, request: FileMoveRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
+        context = CallContext(caller_id=ctx.agent_instance_id or 'workspace.move', trace_id=ctx.trace_id)
+        output = dict(project_root=request.project_root, source_path=request.source_path, target_path=request.target_path,
+                      dry_run=request.dry_run, reason=request.reason)
+
+        def prepare(src: Path, dst: Path):
+            prepared = _prepare_edit(request)
+            if not isinstance(prepared, BaseToolResult) and (src, dst) != tuple(t.path for t in prepared.targets):
+                raise FileEditBusinessError('WorkspacePathChanged', '移动路径在校验期间已改变。')
+            return prepared
+
+        try:
+            prepared = await self._files.inspect_move_targets(request.source_path, request.target_path, prepare,
+                relative_to=request.project_root, ctx=context)
+            if isinstance(prepared, BaseToolResult):
+                return prepared
+            source, target = prepared.targets
+            output = prepared.output
+            if source.path == target.path:
+                raise FileEditBusinessError('SamePath', f'源路径和目标路径相同，无需移动: {source.path}')
+            src_want = _parse_optional_expected_sha256(request.expected_source_sha256, field_name='expected_source_sha256')
+            dst_want = _parse_optional_expected_sha256(request.expected_target_sha256, field_name='expected_target_sha256')
+
+            def verify(src: Path, dst: Path) -> None:
+                current_src = _prepare_workspace_target(request.project_root, request.source_path, allow_missing=False)
+                current_dst = _prepare_workspace_target(request.project_root, request.target_path, allow_missing=True)
+                if (current_src, current_dst) != (source, target) or (src, dst) != (source.path, target.path):
+                    raise FileEditBusinessError('WorkspacePathChanged', '移动路径在等候期间已改变。')
+                _ensure_existing_regular_file(source, directory_error_code='DirectoryMoveDenied')
+                if dst.exists():
+                    _ensure_existing_regular_file(target, directory_error_code='TargetDirectoryOverwriteDenied')
+                    if not request.overwrite:
+                        raise FileEditBusinessError('FileAlreadyExists', f'目标文件已存在，默认禁止覆盖: {dst}')
+                    if dst_want is None:
+                        raise FileEditBusinessError('ExpectedHashRequiredForOverwrite', f'覆盖目标文件时必须提供 expected_target_sha256: {dst}')
+                elif dst_want is not None:
+                    raise FileEditBusinessError('TargetHashProvidedButMissing', f'目标文件不存在，不应提供 expected_target_sha256: {dst}')
+                _ensure_parent_directory(target, create_parent_directories=request.create_parent_directories, dry_run=True)
+
+            async def submit(claim):
+                receipt = await self._files.move_versioned(source.path, target.path, VersionedMoveOptions(
+                    expected_source_sha256=src_want, expected_target_sha256=dst_want, preview=request.dry_run,
+                    create_parents=request.create_parent_directories, validate_targets=verify, worker_scope=claim), ctx=context)
+                return _move_result(request, ctx, prepared, receipt.source_sha256, receipt.target_old_sha256,
+                                    receipt.parent_directory_count)
+
+            return await prepared.lease.run_with_worker_claim(submit, work_stage=ResourceStage.WRITE_WORK)
+        except FileEditBusinessError as exc:
+            return _build_failure(exc, output)
+        except ConcurrencyConflictError as exc:
+            field, expected = (('expected_source_sha256', request.expected_source_sha256) if
+                               Path(exc.path) == source.path else ('expected_target_sha256', dst_want))
+            return _build_failure(FileEditBusinessError('HashMismatch', f'移动文件版本已改变，请重新读取: {exc.path}',
+                {'current_content_sha256': exc.actual_sha256, field: expected}), output)
+        except FileExistsError as exc:
+            return _build_failure(FileEditBusinessError('FileAlreadyExists', str(exc)), output)
+        except NotRegularFileError as exc:
+            return _build_failure(FileEditBusinessError('NotAFile', str(exc)), output)
+        except FileIoError as exc:
+            return _build_failure(FileEditBusinessError(type(exc).__name__, str(exc)), output)
+        except (OSError, ValueError) as exc:
+            code = 'WritePermissionDenied' if isinstance(exc, PermissionError) else 'FileMoveFailed'
+            return _build_failure(FileEditBusinessError(code, str(exc)), output)
+
+
+def _move_locked(request: FileMoveRequest, ctx: ToolRuntimeContext, prepared: _PreparedEdit) -> BaseToolResult:
+    source, target = prepared.targets
+    output_base = prepared.output
     try:
-        source = _prepare_workspace_target(request.project_root, request.source_path, allow_missing=False)
-        target = _prepare_workspace_target(request.project_root, request.target_path, allow_missing=True)
-        output_base.update(
-            {
-                "project_root": str(source.project_root),
-                "source_path": str(source.path),
-                "target_path": str(target.path),
-                "source_relative_path": source.relative_path.as_posix(),
-                "target_relative_path": target.relative_path.as_posix(),
-            }
-        )
-        path_lease = workspace_path_lease(source.path, target.path)
-        path_lease.acquire()
         if source.path == target.path:
             raise FileEditBusinessError("SamePath", f"源路径和目标路径相同，无需移动: {source.path}")
         _ensure_existing_regular_file(source, directory_error_code="DirectoryMoveDenied")
@@ -859,12 +1168,11 @@ def file_move(request: FileMoveRequest, ctx: ToolRuntimeContext) -> BaseToolResu
             raise FileEditBusinessError("TargetHashProvidedButMissing", f"目标文件不存在，不应提供 expected_target_sha256: {target.path}")
 
         parent_directories = _ensure_parent_directory(target, create_parent_directories=request.create_parent_directories, dry_run=request.dry_run)
-        operation_kind = "rename" if source.path.parent == target.path.parent else "move"
 
         if not request.dry_run:
             try:
                 if request.overwrite:
-                    os.replace(str(source.path), str(target.path))
+                    replace_file(source.path, target.path)
                 else:
                     source.path.rename(target.path)
             except PermissionError as exc:
@@ -872,20 +1180,6 @@ def file_move(request: FileMoveRequest, ctx: ToolRuntimeContext) -> BaseToolResu
             except OSError as exc:
                 raise FileEditBusinessError("FileMoveFailed", f"移动文件失败: {source.path} -> {target.path}: {exc}") from exc
 
-        output = {
-            **output_base,
-            "operation_kind": operation_kind,
-            "moved": not request.dry_run,
-            "would_move": request.dry_run,
-            "overwritten": target_exists and request.overwrite and not request.dry_run,
-            "would_overwrite": target_exists and request.overwrite and request.dry_run,
-            "source_content_sha256": source_sha256,
-            "target_old_content_sha256": target_sha256,
-            "created_parent_directory_count": len(parent_directories),
-        }
-        return BaseToolResult(output=output, metadata=_runtime_metadata(ctx, "file_move", request.reason))
+        return _move_result(request, ctx, prepared, source_sha256, target_sha256, len(parent_directories))
     except FileEditBusinessError as exc:
         return _build_failure(exc, output_base)
-    finally:
-        if path_lease is not None:
-            path_lease.release()

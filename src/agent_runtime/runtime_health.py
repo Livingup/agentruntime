@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
 from agent_runtime.infrastructure.asyncio_diagnostics import blocking_scheduler_health_snapshot
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
+
+if TYPE_CHECKING:
+    from agent_runtime.perf_monitor import PerfHub
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +189,89 @@ def runtime_anyio_thread_pool_snapshot(limiter: Any | None) -> dict[str, Any]:
         return {"available": False, "error_type": type(exc).__name__}
 
 
+_STORAGE_POOL_FIELDS = (
+    "active_workers", "max_workers", "pending_count", "waiting_count", "rejected_total", "timeout_total",
+)
+
+
+def _finite_metric(value: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError("Non-finite diagnostic metric")
+    return value
+
+
+def _cached_storage_health_summary(
+    service: Any | None,
+    hub: PerfHub | None,
+    *,
+    probe_name: str,
+    counters: tuple[str, ...],
+    rounded_gauge: tuple[str, int],
+    detail_count: tuple[str, str],
+    stages: tuple[str, ...],
+    pools: tuple[str, ...],
+) -> dict[str, Any]:
+    if service is None:
+        return {"available": False, "reason": "service_unavailable"}
+    if hub is None:
+        return {"available": False, "reason": "perf_monitor_unavailable"}
+    try:
+        sample = hub.cached_probe_snapshot(probe_name)
+        if sample is None:
+            return {"available": False, "reason": "not_sampled_yet"}
+        if sample.error_type is not None:
+            return {"available": False, "reason": "probe_collect_error", "error_type": sample.error_type}
+
+        gauge_name, precision = rounded_gauge
+        collection, count_name = detail_count
+        gauges = sample.gauges
+        return {
+            "available": True,
+            "closed": bool(getattr(service, "is_closed", False)),
+            "health_state": sample.health_state.value,
+            "health_reasons": [_safe_label(reason) for reason in sample.health_reasons[:10]],
+            "timestamp": _finite_metric(sample.timestamp),
+            **{key: int(gauges[key]) for key in counters},
+            gauge_name: round(_finite_metric(gauges[gauge_name]), precision),
+            count_name: sample.detail_counts[collection],
+            "stage_latencies": {
+                key: {
+                    "count": latency.count, "p50_ms": _finite_metric(latency.p50_ms),
+                    "p95_ms": _finite_metric(latency.p95_ms), "p99_ms": _finite_metric(latency.p99_ms),
+                    "max_ms": _finite_metric(latency.max_ms),
+                }
+                for key in stages if (latency := sample.stage_latencies.get(key)) is not None
+            },
+            "pools": {
+                name: {field: int(gauges[f"pool.{name}.{field}"]) for field in _STORAGE_POOL_FIELDS}
+                for name in pools if f"pool.{name}.active_workers" in gauges
+            },
+        }
+    except Exception as exc:
+        return {"available": False, "reason": "probe_unavailable", "error_type": type(exc).__name__}
+
+
+def runtime_file_io_health_summary(file_io_service: Any | None, hub: PerfHub | None = None) -> dict[str, Any]:
+    return _cached_storage_health_summary(
+        file_io_service, hub, probe_name="file_io",
+        counters=("inflight_count", "active_path_locks", "cache_entries", "singleflight_saved_total",
+                  "cas_conflict_total", "win_retry_total"),
+        rounded_gauge=("cache_hit_ratio", 4), detail_count=("append_channels", "append_channel_count"),
+        stages=("fair_queue_wait_ms", "pool_queue_wait_ms", "path_lock_wait_ms", "os_syscall_exec_ms", "append_fsync_ms"),
+        pools=("file-fast", "file-scan"),
+    )
+
+
+def runtime_sqlite_engine_health_summary(sqlite_engine: Any | None, hub: PerfHub | None = None) -> dict[str, Any]:
+    return _cached_storage_health_summary(
+        sqlite_engine, hub, probe_name="sqlite",
+        counters=("inflight_count", "active_cold_db_locks", "singleflight_saved_total", "read_interrupted_total"),
+        rounded_gauge=("longest_open_read_tx_ms", 3), detail_count=("databases", "database_count"),
+        stages=("fair_queue_wait_ms", "db_queue_wait_ms", "lease_or_busy_wait_ms", "sqlite_exec_ms", "wal_checkpoint_ms"),
+        pools=("sqlite-read-fast", "sqlite-read-heavy", "sqlite-cold-write"),
+    )
+
+
 def runtime_concurrency_health_snapshot(
     *,
     event_loop_snapshot: dict[str, Any] | None = None,
@@ -193,6 +280,8 @@ def runtime_concurrency_health_snapshot(
     blocking_scheduler_snapshot: dict[str, Any] | None = None,
     provider_admission_snapshot: dict[str, Any] | None = None,
     terminal_output_persistence_snapshot: dict[str, Any] | None = None,
+    storage_snapshot: dict[str, Any] | None = None,
+    perf_monitor_snapshot: dict[str, Any] | None = None,
     anyio_thread_limiter: Any | None = None,
     top_limit: int = RUNTIME_CONCURRENCY_DEFAULT_TOP_LIMIT,
     operation_limit: int = RUNTIME_CONCURRENCY_DEFAULT_TOP_LIMIT,
@@ -251,6 +340,8 @@ def runtime_concurrency_health_snapshot(
         "anyio_thread_pool": runtime_anyio_thread_pool_snapshot(anyio_thread_limiter),
         "provider_admission": provider_admission_snapshot or {},
         "terminal_output_persistence": terminal_output_persistence_snapshot or {},
+        "storage": storage_snapshot or {},
+        "perf_monitor": perf_monitor_snapshot or {},
         "runtime_tasks": runtime_tasks,
         "network": network,
         "limits": {

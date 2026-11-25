@@ -93,6 +93,8 @@ Desktop.ini
 !/tests/test_cloud_user_config_migration.py
 !/tests/test_cloud_user_config_config_center.py
 !/tests/test_cloud_user_config_database_settings_api.py
+!/tests/test_bootstrap_readiness_storage.py
+!/tests/test_first_run_bootstrap_writes.py
 !/tests/test_logs_management_service.py
 !/tests/test_tool_schema_sanitizer.py
 !/tests/test_execution_loop_logger.py
@@ -116,6 +118,8 @@ Desktop.ini
 !/tests/test_workspace_memory_rest_adapter.py
 !/tests/test_pause_task_timeout.py
 !/tests/test_scene_task_completion.py
+!/tests/test_scene_cold_storage.py
+!/tests/test_auth_storage_concurrency.py
 !/tests/test_context_compression_worker_contents.py
 !/tests/test_context_compression_worker_fanout.py
 !/tests/test_context_compression_worker_activity_publish.py
@@ -158,15 +162,31 @@ Desktop.ini
 !/tests/test_unified_message_contract.py
 !/tests/test_conversation_definition_resolution.py
 !/tests/test_tool_permission_hot_update.py
+!/tests/test_dispatch_definition_scheduling.py
+!/tests/test_tool_catalog_scheduling.py
 !/tests/test_unified_media_ingestion.py
 !/tests/test_image_file_tools.py
 !/tests/test_web_sources_regression.py
 !/tests/test_focus_context.py
 !/tests/test_agent_execution_prompt_tool_usage.py
+!/tests/test_agent_response_usage.py
 !/tests/test_local_tool_gateway_multimodal_output.py
 !/tests/test_openai_responses_output_filter.py
 !/tests/test_switch_agent_instance_llm_policy.py
 !/tests/test_empty_assistant_response_and_completion_pause.py
+!/tests/test_file_io_append_engine.py
+!/tests/test_file_io_point_store.py
+!/tests/test_file_io_bulk_zerocopy_and_fairness.py
+!/tests/test_file_io_telemetry.py
+!/tests/test_perf_monitor_core.py
+!/tests/test_perf_monitor_file_io_integration.py
+!/tests/test_sqlite_engine_writer_and_group_commit.py
+!/tests/test_sqlite_engine_read_pool_and_isolation.py
+!/tests/test_sqlite_engine_wal_and_telemetry.py
+!/tests/test_perf_monitor_sqlite_integration.py
+!/tests/test_server_perf_monitor_and_p0_fixes.py
+!/tests/test_file_io_runtime_adoption.py
+!/tests/test_sqlite_engine_runtime_adoption.py
 
 /web-frontend/
 

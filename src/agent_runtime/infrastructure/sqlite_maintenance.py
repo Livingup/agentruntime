@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import inspect
 import logging
 import os
 import shutil
@@ -508,7 +509,12 @@ def coordinated_sqlite_repository(
 
     def decorate(repository_type: _RepositoryType) -> _RepositoryType:
         for name, attribute in tuple(repository_type.__dict__.items()):
-            if name.startswith("_") or name in exclude or not callable(attribute):
+            if (
+                name.startswith("_")
+                or name in exclude
+                or not callable(attribute)
+                or inspect.iscoroutinefunction(attribute)
+            ):
                 continue
 
             @wraps(attribute)

@@ -479,16 +479,18 @@ class RuntimeTaskRegistry:
     ) -> dict[str, Any]:
         current_task = asyncio.current_task()
         with self._lock:
-            items = [
-                (task_id, task, record)
-                for task_id, task in self._tasks.items()
-                if task is not current_task
-                and not task.done()
-                and not self._records[task_id].is_terminal
-                and (owner_type is None or self._records[task_id].owner_type == owner_type)
-                and (owner_id is None or self._records[task_id].owner_id == owner_id)
-                and (task_class is None or self._records[task_id].task_class == task_class)
-            ]
+            items = []
+            for task_id, task in self._tasks.items():
+                record = self._records[task_id]
+                if task is current_task or task.done() or record.is_terminal:
+                    continue
+                if owner_type is not None and record.owner_type != owner_type:
+                    continue
+                if owner_id is not None and record.owner_id != owner_id:
+                    continue
+                if task_class is not None and record.task_class != task_class:
+                    continue
+                items.append((task_id, task))
         logger.info(
             "Runtime task registry shutdown requested: task_count=%s owner_type=%s owner_id=%s task_class=%s timeout=%s cancel=%s context=%s",
             len(items),
@@ -500,14 +502,14 @@ class RuntimeTaskRegistry:
             _sanitize_context(diagnostic_context),
         )
         if cancel:
-            for task_id, _task, _record in items:
+            for task_id, _task in items:
                 self.cancel(
                     task_id,
                     message="runtime task registry shutdown",
                     stop=True,
                     diagnostic_context=diagnostic_context,
                 )
-        tasks = [task for _task_id, task, _record in items if not task.done()]
+        tasks = [task for _task_id, task in items if not task.done()]
         done: set[asyncio.Task[Any]] = set()
         pending: set[asyncio.Task[Any]] = set(tasks)
         if tasks:

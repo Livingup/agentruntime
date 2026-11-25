@@ -9,7 +9,7 @@
 ``workspace_path`` 参数 — 服务端读 manifest 获得当前项目身份，并与全局 scene 库中的
 ``project_id`` 交叉校验，防止跨 workspace 访问。
 - GET / DELETE 类接口：``workspace_path`` 通过 query 参数透传。
-- POST / PATCH 类接口：``workspace_path`` 通过 body 字段透传。
+- 创建/更新通过 body 传递工作区；显式 touch 使用 query，不改变既有请求形状。
 """
 from __future__ import annotations
 
@@ -183,7 +183,7 @@ def create_scene_router(gateway: SceneGateway) -> APIRouter:
     - ``GET    /api/scene/projects/recent``         — 列出最近打开的 workspace 索引。
     - ``GET    /api/scene/projects/by-workspace?workspace_path=...`` — 读取项目 manifest。
     - ``PATCH  /api/scene/projects``                — 更新项目（body 带 workspace_path）。
-    - ``POST   /api/scene/projects/touch``          — 刷新 last_opened_at（body 带 workspace_path）。
+    - ``POST   /api/scene/projects/touch?workspace_path=...`` — 刷新 last_opened_at。
     - ``DELETE /api/scene/projects/recent?workspace_path=...`` — 从 recent 索引中移除（不删除数据）。
     - ``GET    /api/scene/projects/scenes?workspace_path=...&project_id=...`` — 列项目下场景。
 
@@ -199,10 +199,10 @@ def create_scene_router(gateway: SceneGateway) -> APIRouter:
     # ── Project ────────────────────────────────────────────────────
 
     @router.post("/projects/open-or-create", response_model=ProjectResponse)
-    def open_or_create_project(body: OpenOrCreateProjectBody) -> ProjectResponse:
-        """打开或创建项目（幂等）。同步确保全局 scene 数据库已初始化与刷新 recent 索引。"""
+    async def open_or_create_project(body: OpenOrCreateProjectBody) -> ProjectResponse:
+        """打开或创建项目；场景库初始化和最近索引更新均完成后才返回。"""
         try:
-            info = gateway.open_or_create_project(
+            info = await gateway.aopen_or_create_project(
                 OpenOrCreateProjectRequest(workspace_path=body.workspace_path, name=body.name),
             )
         except ValueError as exc:
@@ -210,20 +210,17 @@ def create_scene_router(gateway: SceneGateway) -> APIRouter:
         return _project_info_to_response(info)
 
     @router.get("/projects/recent", response_model=list[RecentWorkspaceResponse])
-    def list_recent_workspaces() -> list[RecentWorkspaceResponse]:
+    async def list_recent_workspaces() -> list[RecentWorkspaceResponse]:
         """列出最近打开的 workspace 索引（按最近使用倒序）。"""
-        return [
-            _recent_workspace_info_to_response(e)
-            for e in gateway.list_recent_workspaces()
-        ]
+        return [_recent_workspace_info_to_response(e) for e in await gateway.alist_recent_workspaces()]
 
     @router.get("/projects/by-workspace", response_model=ProjectResponse)
-    def get_project_by_workspace(
+    async def get_project_by_workspace(
         workspace_path: str = Query(..., description="项目目录绝对路径。"),
     ) -> ProjectResponse:
         """按 workspace_path 读取项目 manifest。"""
         try:
-            info = gateway.get_project_by_workspace_path(workspace_path)
+            info = await gateway.aget_project_by_workspace_path(workspace_path)
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
@@ -231,10 +228,10 @@ def create_scene_router(gateway: SceneGateway) -> APIRouter:
         return _project_info_to_response(info)
 
     @router.patch("/projects", response_model=ProjectResponse)
-    def update_project(body: UpdateProjectBody) -> ProjectResponse:
+    async def update_project(body: UpdateProjectBody) -> ProjectResponse:
         """更新项目。``workspace_path`` 在 body 中。"""
         try:
-            info = gateway.update_project(
+            info = await gateway.aupdate_project(
                 body.workspace_path,
                 UpdateProjectRequest(name=body.name, metadata=body.metadata),
             )
@@ -245,12 +242,12 @@ def create_scene_router(gateway: SceneGateway) -> APIRouter:
         return _project_info_to_response(info)
 
     @router.post("/projects/touch", response_model=ProjectResponse)
-    def touch_project(
+    async def touch_project(
         workspace_path: str = Query(..., description="项目目录绝对路径。"),
     ) -> ProjectResponse:
         """显式刷新项目 ``last_opened_at`` 并同步 recent 索引。"""
         try:
-            info = gateway.touch_project_opened(workspace_path)
+            info = await gateway.atouch_project_opened(workspace_path)
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
@@ -258,20 +255,20 @@ def create_scene_router(gateway: SceneGateway) -> APIRouter:
         return _project_info_to_response(info)
 
     @router.delete("/projects/recent", status_code=status.HTTP_204_NO_CONTENT)
-    def forget_workspace(
+    async def forget_workspace(
         workspace_path: str = Query(..., description="项目目录绝对路径。"),
     ) -> None:
         """从 recent 索引中移除该 workspace（不删除 manifest 与全局 scene 数据库里的场景）。"""
-        gateway.forget_workspace(workspace_path)
+        await gateway.aforget_workspace(workspace_path)
 
     @router.get("/projects/scenes", response_model=list[SceneResponse])
-    def list_scenes_by_project(
+    async def list_scenes_by_project(
         workspace_path: str = Query(..., description="项目目录绝对路径。"),
         project_id: str = Query(..., description="项目 ID（必须与 manifest 一致）。"),
     ) -> list[SceneResponse]:
         """列出指定 workspace 下属于该项目的全部场景。"""
         try:
-            infos = gateway.list_scenes_by_project(workspace_path, project_id)
+            infos = await gateway.alist_scenes_by_project(workspace_path, project_id)
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
@@ -281,14 +278,14 @@ def create_scene_router(gateway: SceneGateway) -> APIRouter:
     # ── Scene ──────────────────────────────────────────────────────
 
     @router.post("/scenes", response_model=SceneResponse, status_code=status.HTTP_201_CREATED)
-    def create_scene(body: CreateSceneBody) -> SceneResponse:
+    async def create_scene(body: CreateSceneBody) -> SceneResponse:
         """创建场景。
 
         仅创建 scene 记录并绑定主 Agent 定义；instance 创建与连接交由
         ``POST /api/agent-runtime/scenes/{scene_id}/attach`` 负责。
         """
         try:
-            info = gateway.create_scene(
+            info = await gateway.acreate_scene(
                 CreateSceneRequest(
                     workspace_path=body.workspace_path,
                     project_id=body.project_id,
@@ -305,13 +302,13 @@ def create_scene_router(gateway: SceneGateway) -> APIRouter:
         return _scene_info_to_response(info)
 
     @router.get("/scenes/{scene_id}", response_model=SceneResponse)
-    def get_scene(
+    async def get_scene(
         scene_id: str,
         workspace_path: str = Query(..., description="项目目录绝对路径。"),
     ) -> SceneResponse:
         """按 scene_id 获取场景。"""
         try:
-            info = gateway.get_scene(workspace_path, scene_id)
+            info = await gateway.aget_scene(workspace_path, scene_id)
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
@@ -319,10 +316,10 @@ def create_scene_router(gateway: SceneGateway) -> APIRouter:
         return _scene_info_to_response(info)
 
     @router.patch("/scenes/{scene_id}", response_model=SceneResponse)
-    def update_scene(scene_id: str, body: UpdateSceneBody) -> SceneResponse:
+    async def update_scene(scene_id: str, body: UpdateSceneBody) -> SceneResponse:
         """更新场景（仅 name / description / status / metadata）。绑定字段不允许修改。"""
         try:
-            info = gateway.update_scene(
+            info = await gateway.aupdate_scene(
                 body.workspace_path,
                 scene_id,
                 UpdateSceneRequest(
@@ -339,13 +336,13 @@ def create_scene_router(gateway: SceneGateway) -> APIRouter:
         return _scene_info_to_response(info)
 
     @router.post("/scenes/{scene_id}/touch", response_model=SceneResponse)
-    def touch_scene(
+    async def touch_scene(
         scene_id: str,
         workspace_path: str = Query(..., description="项目目录绝对路径。"),
     ) -> SceneResponse:
         """显式刷新场景 ``last_active_at``。"""
         try:
-            info = gateway.touch_scene_active(workspace_path, scene_id)
+            info = await gateway.atouch_scene_active(workspace_path, scene_id)
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
@@ -353,13 +350,15 @@ def create_scene_router(gateway: SceneGateway) -> APIRouter:
         return _scene_info_to_response(info)
 
     @router.delete("/scenes/{scene_id}", status_code=status.HTTP_204_NO_CONTENT)
-    def delete_scene(
+    async def delete_scene(
         scene_id: str,
         workspace_path: str = Query(..., description="项目目录绝对路径。"),
     ) -> None:
         """删除场景。"""
         try:
-            deleted = gateway.delete_scene(workspace_path, scene_id)
+            deleted = await gateway.adelete_scene(workspace_path, scene_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         if not deleted:

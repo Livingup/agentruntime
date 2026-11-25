@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from agent_runtime.file_resource.models import FileResourceMetadata
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,3 +46,18 @@ class FileResourceAccessNorthGateway(Protocol):
         resource_ids: list[str],
     ) -> list[FileResourceAccessResult | None]:
         """按资源标识批量获取资源访问结果。"""
+
+
+async def call_file_resource_async(service: Any, operation: str, *args: Any, caller: str, **kwargs: Any) -> Any:
+    """Await the native use case. Only a sync-only embedding gets a monitored worker."""
+    native = getattr(service, 'a' + operation, None)
+    if callable(native):
+        return await native(*args, **kwargs)
+    method = getattr(service, operation, None)
+    if operation == 'get_resource_metadata_batch' and not callable(method):
+        # Historical stubs may expose only full-content access.
+        return await call_file_resource_async(service, 'get_resources', *args, caller=caller, **kwargs)
+    if not callable(method):
+        raise AttributeError(f'File resource gateway does not implement {operation}')
+    pool = BlockingPool.DB_CORE if operation in ('get_resource_metadata_batch', 'bind_conversation_resources') else BlockingPool.FILE_RESOURCE
+    return await monitored_to_thread(method, *args, caller=caller, operation='file_resource.' + operation, pool=pool, **kwargs)

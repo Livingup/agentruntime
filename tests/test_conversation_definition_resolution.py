@@ -123,6 +123,43 @@ async def test_single_request_template_read_shared_with_general_and_custom_rende
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async_callable', 'sync_returns_awaitable'])
+async def test_renderer_boundaries_preserve_delivery_order_and_fingerprint(kind):
+    import asyncio
+    import threading
+
+    sources = Definitions()
+    request = LlmPromptRequest(conversation(), model())
+    owner = threading.get_ident()
+    loop = asyncio.get_running_loop()
+    seen = []
+
+    def body(definition):
+        seen.append(definition.agent_id)
+        return '|'.join(part.text for part in definition.system_prompt)
+
+    def sync_render(definition, *_):
+        assert threading.get_ident() != owner
+        return body(definition)
+
+    class AsyncRenderer:
+        async def __call__(self, definition, *_):
+            assert threading.get_ident() == owner and asyncio.get_running_loop() is loop
+            return body(definition)
+
+    def render_later(*args):
+        assert threading.get_ident() != owner
+        return AsyncRenderer()(*args)
+
+    renderer = {'sync': sync_render, 'async_callable': AsyncRenderer(), 'sync_returns_awaitable': render_later}[kind]
+    expected = await sources.resolver().resolve(request, model())
+    resolver = RequestDefinitionResolver(prompt_gateway=sources, tool_gateway=sources, agent_gateway=sources,
+                                         agent_renderer=renderer)
+    assert await resolver.resolve(request, model()) == expected
+    assert seen == ['parent', 'child']
+
+
+@pytest.mark.asyncio
 async def test_general_template_reference_is_not_repeated_in_agent_definition():
     sources = Definitions()
     sources.agents['child'] = replace(
@@ -363,3 +400,250 @@ async def test_provider_admission_lease_is_released_across_retry_and_success():
     assert snapshot["inflight"] == 0
     assert snapshot["waiting"] == 0
     assert snapshot["scope_count"] == 0
+
+
+def _script_sdk_responses(monkeypatch, *, status, headers, frames=()):
+    """Exercise the installed SDK's HTTP classification/SSE parser. Only the wire is scripted."""
+    from pythonsdk import OpenAIResponsesClient
+    from agent_runtime.llm_client.pythonsdk_bridge import clients
+
+    handles = []
+
+    class Response:
+        status_text = 'scripted'
+        closed = False
+
+        async def read_all(self, **kwargs):
+            return b'{"error":"limited"}'
+
+        async def iter_bytes(self, **kwargs):
+            for frame in frames:
+                yield f'event: {frame["type"]}\ndata: {json.dumps(frame)}\n\n'.encode()
+            raise ConnectionResetError('offline stream disconnected')
+
+        async def close(self):
+            self.closed = True
+
+    async def send_stream(**kwargs):
+        response = Response()
+        response.headers, response.status = headers, status
+        handles.append(response)
+        return response
+
+    transport = SimpleNamespace(send_stream=send_stream)
+    monkeypatch.setenv('SPREAD_AI_LLM_RESPONSE_HEADER_TIMEOUT_SECONDS', '10')
+    monkeypatch.setattr(clients, 'OpenAIResponsesClient', lambda config: OpenAIResponsesClient(config, transport=transport))
+    return clients.PythonSdkOpenAIResponsesClient(), handles
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('projected', [True, False], ids=['content', 'headers-and-response-start-only'])
+async def test_sdk_outer_retries_stop_only_after_output(monkeypatch, projected):
+    from agent_runtime.llm_client.llm_protocol_clients import LlmProviderResponseError
+    from agent_runtime.llm_client.llm_request_service import LlmProviderModelServiceUnavailable
+    from agent_runtime.llm_model_registry.llm_provider_definition import LlmApiKey
+
+    frames = [{'type': 'response.created', 'response': {'id': 'r', 'model': 'model'}}]
+    if projected:
+        frames.extend([
+            {'type': 'response.output_item.added', 'output_index': 0, 'item': {'type': 'message', 'id': 'm'}},
+            {'type': 'response.output_text.delta', 'output_index': 0, 'delta': 'partial'},
+        ])
+    client, handles = _script_sdk_responses(monkeypatch, status=200, headers={'Content-Type': 'text/event-stream'}, frames=frames)
+    controller = ProviderAdmissionController(max_inflight=1)
+    publisher = SimpleNamespace(publish=AsyncMock())
+    service = LlmRequestService((client,), None, definition_resolver=Definitions().resolver(),
+                                provider_admission=controller, event_publisher=publisher)
+    resolved = model(api_keys=(LlmApiKey('fixture-a'), LlmApiKey('fixture-b')),
+                     retry=LlmRetryPolicy(max_retries_per_key=1, initial_delay_seconds=0))
+    conv = conversation()
+    before = deepcopy(conv.messages), deepcopy(conv.provider_state)
+    events = []
+    request = LlmPromptRequest(conv, resolved, next_resolved_model=model(binding_id='next'),
+                               request_event_observer=lambda name, payload: events.append((name, dict(payload))))
+    with pytest.raises((LlmProviderResponseError, LlmProviderModelServiceUnavailable)) as failure:
+        await service.send_prompt(request)
+    failed = [payload for name, payload in events if name == 'llm.request.failed']
+    published = Counter(call.args[1] for call in publisher.publish.await_args_list)
+    assert published['llm.response.started'] == len(handles)
+    assert published['llm.call.failed'] == int(projected)
+    assert len(handles) == len(failed) == (1 if projected else 4)
+    assert all(handle.closed for handle in handles)
+    if projected:
+        assert isinstance(failure.value, LlmProviderResponseError) and failure.value.partial_output
+        assert failed[0]['partial_response'] is True and failed[0]['final'] is True
+        assert not failed[0]['retryable'] and not failed[0]['will_retry']
+        assert not any(key.startswith('next_') for key in failed[0])
+    else:
+        assert isinstance(failure.value, LlmProviderModelServiceUnavailable)
+        assert not any(item['partial_response'] for item in failed)
+        assert [(item['api_key_index'], item['retry_index']) for item in failed] == [(0, 0), (0, 1), (1, 0), (1, 1)]
+        assert failed[-1]['will_retry'] and failed[-1]['next_binding_id'] == 'next'
+    assert (conv.messages, conv.provider_state) == before
+    assert controller.snapshot()['scope_count'] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('headers', 'seconds'), [
+    ({'rEtRy-AfTeR': '90', 'retry-after-ms': '100'}, 90),
+    ({'Retry-After': 'not a date'}, None),
+    ({'x-ratelimit-reset-requests': '90'}, None),
+    ({}, None),
+])
+async def test_sdk_429_cooldown_requires_explicit_retry_after(monkeypatch, headers, seconds):
+    from agent_runtime.llm_client.llm_protocol_clients import LlmHttpRequestError
+    from agent_runtime.llm_client.llm_request_service import LlmProviderModelServiceUnavailable
+    from agent_runtime.llm_client.provider_admission import ProviderAdmissionOverloadedError, ProviderAdmissionScope
+
+    client, handles = _script_sdk_responses(monkeypatch, status=429, headers=headers)
+    controller = ProviderAdmissionController(max_waiters=0)
+    service = LlmRequestService((client,), None, definition_resolver=Definitions().resolver(), provider_admission=controller)
+    resolved = model(retry=LlmRetryPolicy(max_retries_per_key=0))
+    with pytest.raises(LlmProviderModelServiceUnavailable) as failure:
+        await service.send_prompt(LlmPromptRequest(conversation(), resolved))
+    cause = failure.value.cause
+    assert isinstance(cause, LlmHttpRequestError) and cause.status_code == 429
+    assert cause.retry_after_seconds == seconds and len(handles) == 1 and handles[0].closed
+    scope = ProviderAdmissionScope(resolved.provider_id, resolved.binding_id, '0')
+    snapshot = controller.snapshot()
+    assert snapshot['inflight'] == snapshot['waiting'] == 0
+    if seconds is not None:
+        assert len(snapshot['scopes']) == 1 and 0 < snapshot['scopes'][0]['cooldown_remaining_ms'] <= seconds * 1000
+        with pytest.raises(ProviderAdmissionOverloadedError):
+            await controller.acquire(scope)
+    else:
+        assert not snapshot['scopes']
+        await (await controller.acquire(scope)).release()
+    for other in (replace(scope, key_slot='1'), replace(scope, binding_id='other')):
+        await (await controller.acquire(other)).release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pressure', ['inflight', 'cooldown'])
+async def test_other_provider_and_binding_return_while_same_scope_waits(monkeypatch, pressure):
+    import asyncio
+    from urllib.error import HTTPError
+    from agent_runtime.llm_client.llm_request_service import LlmProviderModelServiceUnavailable
+    from agent_runtime.llm_client.provider_admission import ProviderAdmissionTimeoutError
+
+    controller = ProviderAdmissionController(max_inflight=1, max_waiters=2)
+    entered, release, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def wire(*, resolved_model, **kwargs):
+        tag = resolved_model.custom_headers['x-relay-session-id']
+        sent.append(tag)
+        if tag == 'A':
+            entered.set()
+            if pressure == 'cooldown':
+                raise HTTPError('https://example.test', 429, 'limited', {'retry-after': '120'}, None)
+            await release.wait()
+        return {'output': [{'type': 'message', 'role': 'assistant',
+                            'content': [{'type': 'output_text', 'text': 'receipt:' + tag}]}]}
+
+    service = LlmRequestService((SimpleNamespace(api_format='openai_responses', request=wire),),
+                                None, provider_admission=controller, definition_resolver=Definitions().resolver())
+    base = model(retry=LlmRetryPolicy(max_retries_per_key=0))
+
+    def send(tag, target, **kwargs):
+        return service.send_prompt(LlmPromptRequest(replace(conversation(), id=tag), target, **kwargs))
+
+    owner = asyncio.create_task(send('A', base))
+    waiter = None
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        if pressure == 'cooldown':
+            with pytest.raises(LlmProviderModelServiceUnavailable):
+                await owner
+        waiter = asyncio.create_task(send('same', replace(base, model_id='another-model'),
+                                          request_canceller_observer=lambda _: waiting.set()))
+        await asyncio.wait_for(waiting.wait(), 3)
+        assert controller.snapshot()['waiting'] == 1 and sent == ['A']
+        for name, other in [('provider', replace(base, provider_id='other')),
+                            ('binding', replace(base, binding_id='other'))]:
+            result = await asyncio.wait_for(send(name, other), 3)
+            assert result.assistant_message.content[0].text == 'receipt:' + name
+            assert (result.provider_id, result.binding_id) == (other.provider_id, other.binding_id)
+            assert not waiter.done() and not release.is_set()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        # Change only the budget for the next attempt, not for an already running wire call.
+        with monkeypatch.context() as patch:
+            patch.setenv('SPREAD_AI_LLM_REQUEST_ATTEMPT_TIMEOUT_SECONDS', '0.05')
+            with pytest.raises(LlmProviderModelServiceUnavailable) as expired:
+                await asyncio.wait_for(send('expired', base), 3)
+            assert isinstance(expired.value.cause, ProviderAdmissionTimeoutError)
+        state = controller.snapshot()
+        assert state['waiting'] == 0 and state['inflight'] == int(pressure == 'inflight')
+        assert sent == ['A', 'provider', 'binding']
+        if pressure == 'inflight':
+            release.set()
+            assert (await asyncio.wait_for(owner, 3)).assistant_message.content[0].text == 'receipt:A'
+            assert (await asyncio.wait_for(send('after', base), 3)).assistant_message.content[0].text == 'receipt:after'
+            assert sent[-1] == 'after' and controller.snapshot()['scope_count'] == 0
+        else:
+            assert state['scope_count'] == 1 and state['scopes'][0]['cooldown_remaining_ms'] > 0
+    finally:
+        release.set()
+        tasks = [task for task in (owner, waiter) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_compaction_uses_selected_slot_while_first_slot_cools():
+    from agent_runtime.agent.openai_responses_compactor import execute_openai_responses_compaction
+    from agent_runtime.llm_client.provider_admission import ProviderAdmissionScope
+    from agent_runtime.llm_model_registry.llm_provider_definition import LlmApiKey
+
+    resolved = model(api_keys=(LlmApiKey('fixture-first'), LlmApiKey('fixture-second')),
+                     retry=LlmRetryPolicy(max_retries_per_key=1, initial_delay_seconds=0))
+    controller = ProviderAdmissionController(max_inflight=1, max_waiters=0)
+    await controller.report_retry_after(ProviderAdmissionScope(resolved.provider_id, resolved.binding_id, '0'), 120)
+    sent = []
+
+    async def wire(*, api_key, rendered_messages, **kwargs):
+        sent.append((api_key, rendered_messages.input[-1], controller.snapshot()['scopes']))
+        return {'output': [{'type': 'compaction', 'encrypted_content': 'offline-receipt'}]}
+
+    service = LlmRequestService((SimpleNamespace(api_format='openai_responses', request=wire),),
+                                None, definition_resolver=Definitions().resolver(), provider_admission=controller)
+    conv = conversation()
+    result = await execute_openai_responses_compaction(conversation=conv, resolved_model=resolved,
+                                                       to_compress_messages=conv.messages, preserved_messages=[],
+                                                       llm_request_service=service)
+    assert result.messages[0].raw['encrypted_content'] == 'offline-receipt'
+    assert len(sent) == 1 and sent[0][:2] == ('fixture-second', {'type': 'compaction_trigger'})
+    assert {(s['key_slot'], s['inflight']) for s in sent[0][2]} == {('0', 0), ('1', 1)}
+    state = controller.snapshot()
+    assert state['inflight'] == state['waiting'] == 0
+    assert state['scope_count'] == 1 and state['scopes'][0]['cooldown_remaining_ms'] > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('managed', [False, True], ids=['default-slot', 'managed-slot'])
+async def test_standard_responses_keeps_default_and_managed_scopes(managed):
+    from agent_runtime.llm_client.llm_request_service import CODEX_PROVIDER_ID
+
+    controller = ProviderAdmissionController(max_inflight=1)
+    resolved = model('codex_responses', provider_id=CODEX_PROVIDER_ID) if managed else model()
+    observed = []
+
+    async def wire(**kwargs):
+        scope, = controller.snapshot()['scopes']
+        observed.append((scope['key_slot'], scope['inflight'], kwargs['api_key']))
+        assert 'api_key_index' not in kwargs and 'api_key_index' not in kwargs['request_params']
+        return {'id': 'receipt'}
+
+    client = SimpleNamespace(api_format=resolved.api_format, owns_credentials_and_retries=managed, request=wire)
+    service = LlmRequestService((client,), None, provider_admission=controller)
+    result = await service.request_standard_responses(
+        resolved_model=resolved, conversation_id='local', input_items=[], system_prompt=None,
+        tools=(), request_params={}, api_key='fixture', **({'api_key_index': 2} if managed else {}),
+    )
+    assert result == {'id': 'receipt'}
+    assert observed == ([('managed', 1, None)] if managed else [('0', 1, 'fixture')])
+    assert controller.snapshot()['scope_count'] == 0

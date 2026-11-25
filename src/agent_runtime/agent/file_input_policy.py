@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from agent_runtime.agent.agent_instance import PendingUserMessageAttachment
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.input_modality import INPUT_MODALITY_IMAGE, INPUT_MODALITY_PDF
 
 
@@ -88,13 +89,13 @@ async def collect_next_request_file_input_stats(
     stats = FileInputStats()
     if conversation_repository is not None and getattr(instance, "conversation_id", None):
         conversation = await conversation_repository.get(instance.conversation_id)
-        _add_resource_reference_stats(
+        await _add_resource_reference_stats(
             stats,
             list(_iter_file_resource_references(getattr(conversation, "messages", []))),
             file_resource_service,
         )
     for message in getattr(instance, "pending_user_messages", ()):
-        _add_attachment_reference_stats(stats, tuple(message.attachments), file_resource_service)
+        await _add_attachment_reference_stats(stats, tuple(message.attachments), file_resource_service)
     return stats
 
 
@@ -118,7 +119,7 @@ async def validate_agent_instance_file_input_allowed(
         conversation_repository,
         file_resource_service,
     )
-    candidates = _attachment_candidates(new_attachments, file_resource_service)
+    candidates = await _attachment_candidates(new_attachments, file_resource_service)
     for candidate in candidates:
         add_file_input_stats(
             stats,
@@ -196,11 +197,11 @@ def add_file_input_stats(
         stats.total_image_bytes += safe_size
 
 
-def _attachment_candidates(
+async def _attachment_candidates(
     attachments: tuple[PendingUserMessageAttachment, ...],
     file_resource_service: Any,
 ) -> tuple[FileInputCandidate, ...]:
-    resources = _get_resources_in_batches(
+    resources = await _fetch_resources_for_stats(
         file_resource_service,
         [attachment.resource_id for attachment in attachments],
     )
@@ -213,7 +214,7 @@ def _attachment_candidates(
     return tuple(candidates)
 
 
-def _add_attachment_reference_stats(
+async def _add_attachment_reference_stats(
     stats: FileInputStats,
     attachments: tuple[PendingUserMessageAttachment, ...],
     file_resource_service: Any | None,
@@ -222,7 +223,7 @@ def _add_attachment_reference_stats(
         return
     if file_resource_service is None:
         raise FileInputLimitError("文件资源服务未启用，无法统计待处理文件输入。")
-    for candidate in _attachment_candidates(attachments, file_resource_service):
+    for candidate in await _attachment_candidates(attachments, file_resource_service):
         add_file_input_stats(stats, candidate.kind, candidate.size_in_bytes, candidate.page_count)
 
 
@@ -244,7 +245,7 @@ def _iter_file_resource_references_from_parts(parts: list[Any]):
                 yield from _iter_file_resource_references_from_parts(output)
 
 
-def _add_resource_reference_stats(
+async def _add_resource_reference_stats(
     stats: FileInputStats,
     references: list[tuple[str, str]],
     file_resource_service: Any | None,
@@ -253,7 +254,7 @@ def _add_resource_reference_stats(
         return
     if file_resource_service is None:
         raise FileInputLimitError("文件资源服务未启用，无法统计历史文件输入。")
-    resources = _get_resources_in_batches(
+    resources = await _fetch_resources_for_stats(
         file_resource_service,
         [resource_id for _, resource_id in references],
     )
@@ -265,15 +266,50 @@ def _add_resource_reference_stats(
         add_file_input_stats(stats, candidate.kind, candidate.size_in_bytes, candidate.page_count)
 
 
+async def _fetch_resources_for_stats(
+    file_resource_service: Any,
+    resource_ids: list[str],
+) -> list[Any]:
+    """运行态只查原生档案元数据；同步兼容网关仍在受监控 worker 内分批访问。"""
+
+    if not resource_ids:
+        return []
+    native = getattr(file_resource_service, 'aget_resource_metadata_batch', None)
+    if callable(native):
+        batch_size = _file_resource_service_batch_size(file_resource_service)
+        results = []
+        for start in range(0, len(resource_ids), batch_size):
+            results.extend(await native(resource_ids[start:start + batch_size]))
+        return results
+    has_metadata_batch = callable(getattr(file_resource_service, "get_resource_metadata_batch", None))
+    pool = BlockingPool.DB_CORE if has_metadata_batch else BlockingPool.FILE_RESOURCE
+    operation = (
+        "agent.file_input_policy.get_resource_metadata_batch"
+        if has_metadata_batch
+        else "agent.file_input_policy.get_resources"
+    )
+    return await monitored_to_thread(
+        _get_resources_in_batches,
+        file_resource_service,
+        resource_ids,
+        caller="agent.file_input_policy",
+        operation=operation,
+        pool=pool,
+    )
+
+
 def _get_resources_in_batches(file_resource_service: Any, resource_ids: list[str]) -> list[Any]:
-    """按文件资源服务单次批量上限分批读取资源，并保持输入顺序。"""
+    """按文件资源服务单次批量上限分批读取资源元数据（兼容只实现 get_resources 的桩），并保持输入顺序。"""
 
     if not resource_ids:
         return []
     batch_size = _file_resource_service_batch_size(file_resource_service)
+    fetcher = getattr(file_resource_service, "get_resource_metadata_batch", None)
+    if not callable(fetcher):
+        fetcher = file_resource_service.get_resources
     resources: list[Any] = []
     for start in range(0, len(resource_ids), batch_size):
-        resources.extend(file_resource_service.get_resources(resource_ids[start:start + batch_size]))
+        resources.extend(fetcher(resource_ids[start:start + batch_size]))
     return resources
 
 

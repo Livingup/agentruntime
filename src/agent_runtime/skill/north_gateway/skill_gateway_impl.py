@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from pathlib import Path
 from threading import RLock
+from typing import TypeVar
+
+from agent_runtime.file_io import CallContext, FileIoService
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 
 from agent_runtime.skill.builtin_skill_installer import (
     BUILTIN_CONFIG_MANAGEMENT_SKILL_ID,
@@ -12,9 +17,17 @@ from agent_runtime.skill.builtin_skill_installer import (
     BuiltinSkillInstallResult,
 )
 from agent_runtime.skill.infrastructure.skill_group_store import SkillGroupStore
-from agent_runtime.skill.north_gateway.skill_contracts import SkillInfo
-from agent_runtime.skill.settings_repository import SkillSettingsRepository
+from agent_runtime.skill.north_gateway.skill_contracts import SkillCatalogSnapshot, SkillInfo
+from agent_runtime.skill.settings_repository import SkillRuntimeSettings, SkillSettingsRepository
 from agent_runtime.skill.skill_service import SkillService
+
+
+_T = TypeVar('_T')
+
+
+async def _assets(operation: str, fn: Callable[..., _T], /, *args, **kwargs) -> _T:
+    return await monitored_to_thread(fn, *args, **kwargs, operation=operation, caller='skill_catalog',
+                                     pool=BlockingPool.FILE_RESOURCE)
 
 
 class SkillGatewayImpl:
@@ -26,14 +39,18 @@ class SkillGatewayImpl:
 
     def __init__(
         self,
-        service: SkillService,
+        service_for_directory: Callable[[str], SkillService],
         group_store: SkillGroupStore,
         *,
-        settings_repository: SkillSettingsRepository | None = None,
-        default_skills_dir_accessor: Callable[[], str] | None = None,
-        builtin_skill_installer: BuiltinSkillInstaller | None = None,
+        settings_repository: SkillSettingsRepository,
+        default_skills_dir_accessor: Callable[[], str],
+        builtin_skill_installer: BuiltinSkillInstaller,
+        file_io_service: FileIoService | None = None,
     ) -> None:
-        self._service = service
+        self._file_io = file_io_service
+        self._build_index = service_for_directory
+        self._index: tuple[str, SkillService] | None = None
+        self._index_lock = RLock()
         self._group_store = group_store
         self._settings_repository = settings_repository
         self._default_skills_dir_accessor = default_skills_dir_accessor
@@ -42,94 +59,171 @@ class SkillGatewayImpl:
         self._builtin_skill_last_ensured_at = 0.0
         self._builtin_skill_last_skills_dir: str | None = None
 
-    def list_skills(self) -> list[SkillInfo]:
-        """列出所有已发现的 Skill（合并应用层分组）。"""
-        self.ensure_builtin_skills()
-        groups = self._group_store.get_all()
-        return [self._to_skill_info(item, groups) for item in self._service.list_skills()]
+    def _service_at(self, root: str, *, rescan: bool = False) -> SkillService:
+        # A worker gets an index bound to its captured root. A later PUT cannot
+        # redirect its in-flight scan. Auto-refresh still applies within that root.
+        with self._index_lock:
+            if self._index is None or self._index[0] != root:
+                service = self._build_index(root)  # Host construction is memory-only.
+                self._index = (root, service)
+                return service
+            service = self._index[1]
+        if rescan:
+            service.refresh()
+        return service
 
-    def get_skill(self, skill_id: str) -> SkillInfo:
-        """根据 skill_id 获取 Skill 元数据详情。"""
-        self.ensure_builtin_skills()
-        groups = self._group_store.get_all()
-        return self._to_skill_info(self._service.get_skill(skill_id), groups)
+    def get_settings(self) -> SkillRuntimeSettings:
+        return self._settings_repository.get_settings(default_skills_dir=self._default_skills_dir_accessor())
 
-    def refresh(self) -> None:
-        """内部/诊断用途：触发重新扫描 Skill 仓库目录。"""
-        self._service.refresh()
+    async def aget_settings(self) -> SkillRuntimeSettings:
+        return await self._settings_repository.aget_settings(default_skills_dir=self._default_skills_dir_accessor())
 
-    def get_settings(self):
-        if self._settings_repository is None or self._default_skills_dir_accessor is None:
-            raise RuntimeError("Skill 设置仓储未初始化。")
-        return self._settings_repository.get_settings(
-            default_skills_dir=self._default_skills_dir_accessor(),
-        )
+    def open(self) -> None:
+        self._install_at(self.get_settings().skills_dir, force=True, rescan=True)
 
-    def save_settings(self, *, skills_dir: str):
-        if self._settings_repository is None:
-            raise RuntimeError("Skill 设置仓储未初始化。")
+    async def aopen(self) -> None:
+        root = (await self.aget_settings()).skills_dir
+        await self._ainstall_at(root, force=True, rescan=True)
+
+    def save_settings(self, *, skills_dir: str) -> SkillRuntimeSettings:
         settings = self._settings_repository.save_settings(skills_dir=skills_dir)
-        self.ensure_builtin_skills(settings.skills_dir, force=True)
-        self.refresh()
+        self._install_at(settings.skills_dir, force=True, rescan=True)
         return settings
 
-    def settings_db_path(self):
-        if self._settings_repository is None:
-            raise RuntimeError("Skill 设置仓储未初始化。")
+    async def asave_settings(self, *, skills_dir: str) -> SkillRuntimeSettings:
+        settings = await self._settings_repository.asave_settings(skills_dir=skills_dir)
+        await self._ainstall_at(settings.skills_dir, force=True, rescan=True)
+        return settings
+
+    def settings_db_path(self) -> Path:
         return self._settings_repository.db_path()
 
-    def ensure_builtin_skills(
-        self,
-        skills_dir: str | None = None,
-        *,
-        force: bool = False,
-    ) -> list[BuiltinSkillInstallResult]:
-        """幂等安装/跳过 Runtime 随包内置 Skill，并在首次安装后刷新仓库缓存。"""
-        if self._builtin_skill_installer is None:
-            return []
-        target_dir = skills_dir
-        if target_dir is None:
-            if self._settings_repository is None or self._default_skills_dir_accessor is None:
-                return []
-            target_dir = self._settings_repository.get_settings(
-                default_skills_dir=self._default_skills_dir_accessor(),
-            ).skills_dir
+    def list_skills(self) -> list[SkillInfo]:
+        return self._list_at(self.get_settings().skills_dir, self._group_store.get_all())
 
+    async def acatalog_snapshot(self, *, include_skills: bool) -> SkillCatalogSnapshot:
+        root = (await self.aget_settings()).skills_dir
+        if not include_skills:
+            return SkillCatalogSnapshot(root)
+        groups = await self._group_store.aget_all()
+        if self._file_io is None:
+            items = await _assets('skill.assets.list', self._list_at, root, groups)
+        else:
+            service = self._service_at(root)
+            await self._ainstall_at(root, service=service)
+            items = [self._to_skill_info(item, groups) for item in await service.alist_skills()]
+        return SkillCatalogSnapshot(root, tuple(items))
+
+    def _list_at(self, root: str, groups: dict[str, str]) -> list[SkillInfo]:
+        self._install_at(root)
+        return [self._to_skill_info(item, groups) for item in self._service_at(root).list_skills()]
+
+    def get_skill(self, skill_id: str) -> SkillInfo:
+        item = self._metadata_at(self.get_settings().skills_dir, skill_id)
+        return self._to_skill_info(item, self._group_store.get_all())
+
+    async def aget_skill(self, skill_id: str) -> SkillInfo:
+        root = (await self.aget_settings()).skills_dir
+        if self._file_io is None:
+            item = await _assets('skill.assets.get', self._metadata_at, root, skill_id)
+        else:
+            service = self._service_at(root)
+            await self._ainstall_at(root, service=service)
+            item = await service.aget_skill(skill_id)
+        return self._to_skill_info(item, await self._group_store.aget_all())
+
+    def _metadata_at(self, root: str, skill_id: str) -> dict[str, object]:
+        self._install_at(root)
+        return self._service_at(root).get_skill(skill_id)
+
+    def refresh(self) -> None:
+        self._service_at(self.get_settings().skills_dir, rescan=True)
+
+    async def arefresh(self) -> None:
+        root = (await self.aget_settings()).skills_dir
+        if self._file_io is None:
+            await _assets('skill.assets.refresh', self._service_at, root, rescan=True)
+        else:
+            await self._service_at(root).arefresh()
+
+    def ensure_builtin_skills(self, skills_dir: str | None = None, *, force: bool = False) -> list[BuiltinSkillInstallResult]:
+        root = skills_dir if skills_dir is not None else self.get_settings().skills_dir
+        return self._install_at(root, force=force)
+
+    async def aensure_builtin_skills(self) -> list[BuiltinSkillInstallResult]:
+        return await self._ainstall_at((await self.aget_settings()).skills_dir)
+
+    async def _ainstall_at(self, root: str, *, service: SkillService | None = None,
+                           force: bool = False, rescan: bool = False) -> list[BuiltinSkillInstallResult]:
+        if self._file_io is None:
+            return await _assets('skill.assets.ensure', self._install_at, root, force=force, rescan=rescan)
+        if service is None:
+            service = self._service_at(root)
+        if (not force and self._builtin_skill_last_skills_dir == root
+                and time.monotonic() - self._builtin_skill_last_ensured_at < 1.0):
+            try:
+                await service.aget_skill(BUILTIN_CONFIG_MANAGEMENT_SKILL_ID)
+            except KeyError:
+                pass
+            else:
+                return []
+        # Installation is independent of the catalog; never scan from the installer worker.
+        results = await _assets('skill.assets.install', self._builtin_skill_installer.install_all, root)
+        if rescan or any(result.changed for result in results):
+            await service.arefresh()
+        self._builtin_skill_last_skills_dir = root
+        self._builtin_skill_last_ensured_at = time.monotonic()
+        return results
+
+    def _install_at(self, root: str, *, force: bool = False, rescan: bool = False) -> list[BuiltinSkillInstallResult]:
+        if self._file_io is not None:
+            raise RuntimeError('Use the async catalog API with an injected file service.')
         with self._builtin_skill_ensure_lock:
-            now = time.monotonic()
-            if (
-                not force
-                and self._builtin_skill_last_skills_dir == target_dir
-                and now - self._builtin_skill_last_ensured_at < 1.0
-                and not self._builtin_skill_missing()
-            ):
-                return []
-
-            results = self._builtin_skill_installer.install_all(target_dir)
-            self._builtin_skill_last_skills_dir = target_dir
+            if (not force and self._builtin_skill_last_skills_dir == root
+                    and time.monotonic() - self._builtin_skill_last_ensured_at < 1.0):
+                try:
+                    self._service_at(root).get_skill(BUILTIN_CONFIG_MANAGEMENT_SKILL_ID)
+                except KeyError:
+                    pass  # missing despite the throttle; try the installer
+                else:
+                    return []
+            results = self._builtin_skill_installer.install_all(root)
+            self._builtin_skill_last_skills_dir = root
             self._builtin_skill_last_ensured_at = time.monotonic()
-            if any(result.changed for result in results):
-                self.refresh()
+            if rescan or any(result.changed for result in results):
+                self._service_at(root, rescan=True)
             return results
-
-    def _builtin_skill_missing(self) -> bool:
-        try:
-            self._service.get_skill(BUILTIN_CONFIG_MANAGEMENT_SKILL_ID)
-        except KeyError:
-            return True
-        return False
 
     def set_skill_group(self, skill_id: str, group: str) -> None:
         """设置指定 Skill 的应用层分组。"""
         self._group_store.set_group(skill_id, group)
 
+    async def aset_skill_group(self, skill_id: str, group: str) -> None:
+        await self._group_store.aset_group(skill_id, group)
+
     def get_skill_content(self, skill_id: str) -> str:
-        """读取指定 Skill 的 SKILL.md 正文（去除 frontmatter）。"""
-        target = self._service.get_skill(skill_id)
+        """独立装配的同步读；宿主调用异步入口。"""
+        if self._file_io is not None:
+            raise RuntimeError('Use aget_skill_content with an injected file service.')
+        return self._content_at(self.get_settings().skills_dir, skill_id)
 
-        from pathlib import Path
+    async def aget_skill_content(self, skill_id: str) -> str:
+        root = (await self.aget_settings()).skills_dir
+        if self._file_io is None:
+            return await _assets('skill.assets.content', self._content_at, root, skill_id)
+        target = await self._service_at(root).aget_skill(skill_id)
+        path = Path(target['directory_path']) / 'SKILL.md'
+        try:
+            return await self._file_io.read_decoded(path, _decode_skill_body, ctx=CallContext('skill_content'))
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f'SKILL.md 不存在: {path}') from exc
 
-        skill_md = Path(target["directory_path"]) / "SKILL.md"
+    def _content_path(self, root: str, skill_id: str) -> Path:
+        target = self._service_at(root).get_skill(skill_id)
+        return Path(target['directory_path']) / 'SKILL.md'
+
+    def _content_at(self, root: str, skill_id: str) -> str:
+        skill_md = self._content_path(root, skill_id)
         if not skill_md.exists():
             raise FileNotFoundError(f"SKILL.md 不存在: {skill_md}")
 
@@ -150,6 +244,11 @@ class SkillGatewayImpl:
             allowed_tools=item.get("allowed_tools") if isinstance(item.get("allowed_tools"), str) else None,
             group=groups.get(skill_id, SkillGroupStore.DEFAULT_GROUP),
         )
+
+
+def _decode_skill_body(raw: bytes) -> str:
+    # Match Path.read_text(encoding='utf-8', newline=None), including lone CR.
+    return _strip_frontmatter(raw.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n'))
 
 
 def _strip_frontmatter(content: str) -> str:

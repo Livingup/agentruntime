@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from datetime import datetime
 from typing import Literal
 
@@ -115,13 +116,14 @@ def create_terminal_router(gateway: TerminalGateway) -> APIRouter:
     router = APIRouter()
 
     @router.get("/{scene_id}/terminals", response_model=list[TerminalResponse])
-    def list_terminals(
+    async def list_terminals(
         scene_id: str,
         workspace_path: str = Query(description="当前 scene 所属 workspace 绝对路径。"),
         agent_instance_id: str = Query(min_length=1, description="仅列出该 Agent 实例所属终端。"),
     ) -> list[TerminalResponse]:
         try:
-            terminals = gateway.list_terminals(
+            terminals = await _call_list_terminals(
+                gateway,
                 ListTerminalsRequest(
                     scene_id=scene_id,
                     workspace_path=workspace_path,
@@ -357,6 +359,13 @@ def _read_result_to_response(result: ReadTerminalOutputResult) -> ReadTerminalOu
         next_chunk_index=result.next_chunk_index,
         has_more=result.has_more,
     )
+
+
+async def _call_list_terminals(gateway: TerminalGateway, request: ListTerminalsRequest) -> list[TerminalInfo]:
+    alist_terminals = getattr(gateway, "alist_terminals", None)
+    if inspect.iscoroutinefunction(alist_terminals):
+        return await alist_terminals(request)
+    return gateway.list_terminals(request)
 
 
 def _scene_stream_id(scene_id: str) -> str:

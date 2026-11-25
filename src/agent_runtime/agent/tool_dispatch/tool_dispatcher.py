@@ -2,13 +2,13 @@
 """Agent 执行循环内部工具调度器。"""
 from __future__ import annotations
 
-import json
+import inspect
 from collections.abc import Mapping
-from agent_runtime.conversation_message.message.json_value import thaw_json
+from itertools import islice
 import logging
 import time
 from datetime import datetime, timezone
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 
 from agent_runtime.agent.execution_loop_logger import (
@@ -22,7 +22,10 @@ from agent_runtime.communication.runtime_event_publisher import (
     RuntimeEventPublisher,
 )
 from agent_runtime.conversation_message.message.models import ImagePart, PdfPart, TextPart, ToolResultPart, ToolUsePart
-from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output, ingest_tool_result_output
+from agent_runtime.conversation_message.message.tool_result_output import (
+    ingest_tool_result_output, normalize_tool_output_for_json, normalize_tool_result_output,
+)
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.llm_api_protocol import (
     API_FORMAT_ANTHROPIC_MESSAGES,
     API_FORMAT_GEMINI_GENERATE_CONTENT,
@@ -121,12 +124,24 @@ class AgentToolDispatcher:
         api_format: str,
     ) -> tuple[LlmToolDefinition, ...]:
         """根据 AgentDefinition 本地工具能力边界构建本轮 LLM 可见工具定义。"""
+        return await monitored_to_thread(
+            self._build_llm_tools, agent_definition, api_format,
+            operation='tool_dispatch.build_llm_tools', caller='AgentToolDispatcher.build_llm_tools',
+            pool=BlockingPool.CPU_RENDER,
+        )
+
+    def _build_llm_tools(self, agent_definition, api_format):
         tools: list[LlmToolDefinition] = []
+        gateway = self._local_tool_gateway
+        narrow = _optional_method(gateway, 'get_tool_schema')
         for tool_name in self._visible_local_tool_names(agent_definition):
-            detail = self._local_tool_gateway.get_tool(tool_name)
-            if getattr(detail, "group", None) in {"focus_inner_brain", "context_compaction_internal"}:
+            detail = self._tool_summary(tool_name) if narrow else gateway.get_tool(tool_name)
+            if getattr(detail, 'group', None) in {'focus_inner_brain', 'context_compaction_internal'}:
                 continue
-            schema = detail.schemas.get(api_format)
+            try:
+                schema = narrow(tool_name, api_format) if narrow else detail.schemas.get(api_format)
+            except KeyError as exc:
+                raise ValueError(f"本地工具 {tool_name} 缺少 {api_format} 协议格式 schema。") from exc
             if schema is None:
                 raise ValueError(f"本地工具 {tool_name} 缺少 {api_format} 协议格式 schema。")
             tools.append(LlmToolDefinition(name=tool_name, schema=schema, source="local"))
@@ -150,6 +165,18 @@ class AgentToolDispatcher:
         source = "mcp" if tool_use.name.startswith(AGENT_MCP_TOOL_NAME_PREFIX) else "local"
         tool_call_id = _tool_use_ref(tool_use)
         started_at = time.perf_counter()
+        raw_input = tool_use.input
+        if len(raw_input) > TOOL_RESULT_PREVIEW_MAX_DICT_ITEMS or any(
+                isinstance(v, (tuple, Mapping)) for v in raw_input.values()):
+            params, event_input = await monitored_to_thread(
+                _dispatch_inputs, raw_input, operation='tool_dispatch.prepare_input',
+                caller='AgentToolDispatcher.dispatch_tool_call', pool=BlockingPool.CPU_RENDER,
+            )
+        else:
+            # All values are immutable scalars, including long strings.
+            params = dict(raw_input)
+            event_input = params.copy()
+        arguments_preview = _preview_value(params)
         metadata = communication_context.metadata if communication_context is not None else {}
         instance_id = str(metadata.get("agent_instance_id") or "")
         effective_llm_call_id = (
@@ -174,7 +201,7 @@ class AgentToolDispatcher:
                     "tool_call_id": tool_call_id,
                     "tool_name": tool_use.name,
                     "source": source,
-                    "arguments_preview": _preview_arguments(tool_use.input),
+                    "arguments_preview": arguments_preview,
                 },
                 expected_next="tool_dispatch.execute",
             )
@@ -193,8 +220,8 @@ class AgentToolDispatcher:
                 "title": tool_use.name,
                 "source": source,
                 "tool_source": source,
-                "input": thaw_json(tool_use.input),
-                "arguments_preview": _preview_arguments(tool_use.input),
+                "input": event_input,
+                "arguments_preview": arguments_preview,
                 "llm_call_id": effective_llm_call_id,
                 "llm_request_id": effective_llm_request_id,
             },
@@ -208,11 +235,17 @@ class AgentToolDispatcher:
                 source,
                 tool_call_id,
             )
-            agent_definition = self._current_definition(agent_definition.agent_id)
+            # started 发布期间可能撤权；同步网关也可能访问本机快照或 YAML。
+            agent_definition = await monitored_to_thread(
+                self._current_definition, agent_definition.agent_id,
+                operation="tool_dispatch.current_agent_definition",
+                caller="AgentToolDispatcher.dispatch_tool_call", pool=BlockingPool.DB_CORE,
+                diagnostic_context={"tool_call_id": tool_call_id, "agent_instance_id": instance_id},
+            )
             if source == "mcp":
-                result = await self._dispatch_mcp_tool(agent_definition, tool_use, communication_context)
+                result = await self._dispatch_mcp_tool(agent_definition, tool_use, communication_context, params)
             else:
-                result = await self._dispatch_local_tool(agent_definition, tool_use, communication_context)
+                result = await self._dispatch_local_tool(agent_definition, tool_use, communication_context, params)
         except Exception as exc:
             if instance_id:
                 self._execution_loop_logger.record_step(
@@ -261,6 +294,14 @@ class AgentToolDispatcher:
                 correlation_id=tool_call_id,
             )
             raise
+        if (_needs_preview_render(result.tool_result.output) or result.tool_result.frontend_message is not None
+                or _needs_preview_render(result.tool_result.metadata.get('preview_output'))):
+            result_preview, ui_preview = await monitored_to_thread(
+                _result_previews, result.tool_result, operation='tool_dispatch.result_preview',
+                caller='AgentToolDispatcher.dispatch_tool_call', pool=BlockingPool.CPU_RENDER,
+            )
+        else:
+            result_preview, ui_preview = _result_previews(result.tool_result)
         if instance_id:
             self._execution_loop_logger.record_step(
                 instance_id=instance_id,
@@ -277,7 +318,7 @@ class AgentToolDispatcher:
                     "execution_status": result.tool_result.execution_status,
                     "loop_decision": result.tool_result.loop_decision,
                     "duration_ms": int((time.perf_counter() - started_at) * 1000),
-                    "result_preview": _preview_tool_result(result.tool_result),
+                    "result_preview": result_preview,
                 },
                 expected_next="tool_result_part.persist_pending",
             )
@@ -305,8 +346,8 @@ class AgentToolDispatcher:
                 "error_code": result.tool_result.error_code,
                 "error_message": result.tool_result.error_message,
                 "duration_ms": int((time.perf_counter() - started_at) * 1000),
-                "result_preview": _preview_tool_result(result.tool_result),
-                "ui_preview": _preview_tool_ui(result.tool_result),
+                "result_preview": result_preview,
+                "ui_preview": ui_preview,
                 "llm_call_id": effective_llm_call_id,
                 "llm_request_id": effective_llm_request_id,
             },
@@ -315,14 +356,19 @@ class AgentToolDispatcher:
         )
         return result
 
+    def _tool_summary(self, name):
+        lookup = _optional_method(self._local_tool_gateway, 'get_tool_summary')
+        return (lookup or self._local_tool_gateway.get_tool)(name)
+
     async def _dispatch_local_tool(
         self,
         agent_definition: AgentDefinition,
         tool_use: ToolUsePart,
         communication_context: RuntimeCommunicationContext | None,
+        params: dict[str, Any],
     ) -> ToolDispatchResult:
         """执行本地工具调用。"""
-        detail = self._local_tool_gateway.get_tool(tool_use.name)
+        detail = self._tool_summary(tool_use.name)
         if getattr(detail, "group", None) in {"focus_inner_brain", "context_compaction_internal"} or tool_use.name in {"focus", "resolve"}:
             raise PermissionError("This tool requires its dedicated execution context")
         metadata = communication_context.metadata if communication_context is not None else {}
@@ -350,7 +396,6 @@ class AgentToolDispatcher:
             )
         if not is_allowed:
             raise PermissionError(f"Agent {agent_definition.agent_id} 无权调用本地工具: {tool_use.name}")
-        params = _ensure_dict_arguments(tool_use.input)
         if tool_use.name.startswith("mcp_"):
             _ensure_mcp_meta_allowed(agent_definition, tool_use.name, params)
         result = await self._local_tool_gateway.execute_tool(
@@ -385,6 +430,7 @@ class AgentToolDispatcher:
         agent_definition: AgentDefinition,
         tool_use: ToolUsePart,
         communication_context: RuntimeCommunicationContext | None,
+        params: dict[str, Any],
     ) -> ToolDispatchResult:
         """执行 MCP 工具调用。"""
         if self._mcp_client_gateway is None:
@@ -432,7 +478,6 @@ class AgentToolDispatcher:
                 },
                 expected_next="mcp_client.call_tool",
             )
-        params = _ensure_dict_arguments(tool_use.input)
         result = await self._mcp_client_gateway.call_tool(service_id, tool_name, params)
         output = await normalize_mcp_tool_content_for_llm(
             result.content_blocks, fallback_text=result.content, media_ingestion=self._media_ingestion,
@@ -546,11 +591,29 @@ def _ensure_mcp_tool_allowed(bindings: tuple[McpToolBinding, ...], service_id: s
     raise PermissionError(f"当前 Agent 无权调用 MCP 工具: {service_id}/{tool_name}")
 
 
-def _ensure_dict_arguments(value: Any) -> dict[str, Any]:
-    """把 LLM 返回的工具参数规范为字典。"""
-    if not isinstance(value, Mapping):
-        raise TypeError("Tool arguments must be a JSON object")
-    return thaw_json(value)
+def _optional_method(gateway, name):
+    # getattr alone synthesizes arbitrary methods on a legacy Mock gateway.
+    if inspect.getattr_static(gateway, name, None) is None:
+        return None
+    method = getattr(gateway, name)
+    return method if callable(method) else None
+
+
+def _dispatch_inputs(value):
+    """Event listeners and tool handlers may each mutate their copy."""
+    if isinstance(value, Mapping):
+        params, event = {}, {}
+        for key, item in value.items():
+            params[key], event[key] = _dispatch_inputs(item)
+        return params, event
+    if isinstance(value, (tuple, list)):
+        params, event = [], []
+        for item in value:
+            left, right = _dispatch_inputs(item)
+            params.append(left)
+            event.append(right)
+        return params, event
+    return value, value
 
 
 def _tool_use_ref(tool_use: ToolUsePart) -> str:
@@ -558,11 +621,50 @@ def _tool_use_ref(tool_use: ToolUsePart) -> str:
     return tool_use.tool_use_id
 
 
+def _prepare_output(value):
+    blocks = normalize_tool_output_for_json(value)
+    unresolved = [(index, block) for index, block in enumerate(blocks)
+                  if block['kind'] != 'text' and not block.get('resource_id')]
+    if not unresolved:
+        return normalize_tool_result_output(blocks), ()
+    positions = {index for index, _ in unresolved}
+    return [None if i in positions else normalize_tool_result_output([block])[0]
+            for i, block in enumerate(blocks)], unresolved
+
+
 async def _ingest_llm_visible_content(result: BaseToolResult, media_ingestion):
-    parts = await ingest_tool_result_output(result.output, media_ingestion) if result.output is not None else ()
+    if result.output is None:
+        parts = ()
+    elif isinstance(result.output, str):
+        parts = (TextPart(result.output),)
+    else:
+        parts, unresolved = await monitored_to_thread(
+            _prepare_output, result.output, operation='tool_dispatch.normalize_output',
+            caller='AgentToolDispatcher.dispatch_tool_call', pool=BlockingPool.CPU_RENDER,
+        )
+        if unresolved:
+            for index, block in unresolved:
+                parts[index], = await ingest_tool_result_output([block], media_ingestion)
+            parts = tuple(parts)
     if result.success:
         return parts
     return (TextPart(f"Tool execution failed: {result.error_message or 'Tool execution failed.'}"), *parts)
+
+
+def _needs_preview_render(value, depth=0):
+    if value is None or isinstance(value, (str, int, float, bool)) or depth >= TOOL_RESULT_PREVIEW_MAX_DEPTH:
+        return False
+    if isinstance(value, Mapping):
+        return any(_needs_preview_render(v, depth + 1) for v in islice(value.values(), TOOL_RESULT_PREVIEW_MAX_DICT_ITEMS))
+    if isinstance(value, (list, tuple)):
+        return any(_needs_preview_render(v, depth + 1) for v in value[:TOOL_RESULT_PREVIEW_MAX_LIST_ITEMS])
+    return True
+
+
+def _result_previews(result):
+    return _preview_tool_result(result), _preview_tool_ui(result)
+
+
 def _preview_tool_result(result: BaseToolResult) -> Any:
     if result.output is not None:
         return _preview_value(result.output)
@@ -595,13 +697,12 @@ def _preview_value(value: Any, *, depth: int = 0) -> Any:
     if depth >= TOOL_RESULT_PREVIEW_MAX_DEPTH:
         return "<truncated: max depth reached>"
     if isinstance(value, Mapping):
-        items = list(value.items())
         preview = {
             str(key): _preview_value(item_value, depth=depth + 1)
-            for key, item_value in items[:TOOL_RESULT_PREVIEW_MAX_DICT_ITEMS]
+            for key, item_value in islice(value.items(), TOOL_RESULT_PREVIEW_MAX_DICT_ITEMS)
         }
-        if len(items) > TOOL_RESULT_PREVIEW_MAX_DICT_ITEMS:
-            preview["<truncated>"] = f"{len(items) - TOOL_RESULT_PREVIEW_MAX_DICT_ITEMS} more keys"
+        if len(value) > TOOL_RESULT_PREVIEW_MAX_DICT_ITEMS:
+            preview['<truncated>'] = f'{len(value) - TOOL_RESULT_PREVIEW_MAX_DICT_ITEMS} more keys'
         return preview
     if isinstance(value, (list, tuple)):
         preview_items = [_preview_value(item, depth=depth + 1) for item in value[:TOOL_RESULT_PREVIEW_MAX_LIST_ITEMS]]
@@ -609,7 +710,7 @@ def _preview_value(value: Any, *, depth: int = 0) -> Any:
             preview_items.append(f"<truncated {len(value) - TOOL_RESULT_PREVIEW_MAX_LIST_ITEMS} more items>")
         return preview_items
     if is_dataclass(value) and not isinstance(value, type):
-        return _preview_value(asdict(value), depth=depth + 1)
+        return _preview_value({f.name: getattr(value, f.name) for f in fields(value)}, depth=depth + 1)
     if isinstance(value, BaseToolResult):
         return _preview_value(value.to_serializable_dict(), depth=depth + 1)
     if hasattr(value, "model_dump"):
@@ -619,13 +720,6 @@ def _preview_value(value: Any, *, depth: int = 0) -> Any:
             return str(value)
     return str(value)
 
-
-def _preview_arguments(value: Any) -> dict[str, Any]:
-    if isinstance(value, Mapping):
-        return thaw_json(value)
-    if value is None:
-        return {}
-    return {"input": value}
 
 def _ensure_mcp_meta_allowed(definition, name, params):
     service_id = params.get("service_id")

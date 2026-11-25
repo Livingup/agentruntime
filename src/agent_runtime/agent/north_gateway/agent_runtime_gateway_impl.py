@@ -34,9 +34,12 @@ from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
 from agent_runtime.communication.north_gateway.communication_contracts import (
     CommunicationGateway,
     CreateCommunicationStreamRequest,
+    call_communication_gateway_async,
 )
+from agent_runtime.file_resource.north_gateway.resource_access_contracts import call_file_resource_async
+from agent_runtime.file_resource.shared_service import resolve_file_resource_service
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
-from agent_runtime.scene.north_gateway.scene_contracts import SceneGateway
+from agent_runtime.scene.north_gateway.scene_contracts import SceneGateway, read_scene_async
 
 
 class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
@@ -54,6 +57,8 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         service: AgentRuntimeService,
         scene_gateway: SceneGateway | None = None,
         communication_gateway: CommunicationGateway | None = None,
+        *,
+        file_resource_service_getter: Callable[[], Any] | None = None,
     ) -> None:
         # Agent 运行时领域服务。负责维护任务、实例状态和任务内父子关系树。
         self._service = service
@@ -62,6 +67,22 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         self._scene_gateway = scene_gateway
         self._communication_gateway = communication_gateway
         self._lifecycle_observer: AgentInstanceLifecycleObserver | None = None
+        self._file_resource_service_getter = file_resource_service_getter
+        self._scene_cleanup: set[asyncio.Task] = set()
+
+    def _schedule_scene_cleanup(self, task_id: str, conversation_ids: list[str]) -> None:
+        worker = _delete_task_terminals(task_id, conversation_ids, self._file_resource_service_getter)
+        if worker is not None:
+            self._scene_cleanup.add(worker)
+            worker.add_done_callback(self._scene_cleanup.discard)
+
+    async def adrain_scene_cleanup(self) -> None:
+        # Producers are already stopped by lifespan. Do not cancel an admitted OSS/SQL effect.
+        while pending := [task for task in self._scene_cleanup if not task.done()]:
+            await asyncio.wait(pending)
+
+    def set_file_resource_service_getter(self, getter: Callable[[], Any]) -> None:
+        self._file_resource_service_getter = getter
 
     def set_agent_instance_lifecycle_observer(
         self,
@@ -522,6 +543,50 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         except ValueError:
             return
 
+    async def _aensure_scene_communication_stream(
+        self,
+        *,
+        stream_id: str,
+        scene_id: str,
+        workspace_path: str,
+        task: AgentTask,
+        instance: AgentInstance,
+    ) -> None:
+        if self._communication_gateway is None:
+            return
+        try:
+            await call_communication_gateway_async(
+                self._communication_gateway,
+                "aget_stream",
+                "get_stream",
+                stream_id,
+            )
+            return
+        except KeyError:
+            pass
+        try:
+            await call_communication_gateway_async(
+                self._communication_gateway,
+                "acreate_stream",
+                "create_stream",
+                CreateCommunicationStreamRequest(
+                    stream_id=stream_id,
+                    topic="agent.scene",
+                    owner_id=instance.agent_definition_id,
+                    metadata={
+                        "scene_id": scene_id,
+                        "workspace_path": workspace_path,
+                        "task_id": task.task_id,
+                        "thread_id": instance.thread_id,
+                        "agent_instance_id": instance.instance_id,
+                        "agent_definition_id": instance.agent_definition_id,
+                        "trace_id": instance.trace_id,
+                    },
+                ),
+            )
+        except ValueError:
+            return
+
     def detach_scene(
         self,
         scene_id: str,
@@ -551,7 +616,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
                     task_conversation_ids.append(instance.conversation_id)
                 self._service.cancel_agent_instance(instance_id)
                 cancelled_instance_count += 1
-            _delete_task_terminals(task.task_id, task_conversation_ids)
+            self._schedule_scene_cleanup(task.task_id, task_conversation_ids)
             self._service.cancel_task(task.task_id)
             cancelled_task_count += 1
 
@@ -568,8 +633,401 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
             cancelled_instance_count=cancelled_instance_count,
         )
 
+    # ── 异步北向网关 API（主事件循环非阻塞转发至 AgentRuntimeService） ────────
 
-def _delete_task_terminals(task_id: str, conversation_ids: list[str] | None = None) -> None:
+    async def acreate_task_with_root_agent_instance(
+        self,
+        request: CreateTaskWithRootAgentInstanceRequest,
+    ) -> tuple[AgentTask, AgentInstance]:
+        return await self._service.acreate_task_with_root_agent_instance(
+            task_id=request.task_id,
+            root_instance_id=request.root_instance_id,
+            thread_id=request.thread_id,
+            current_working_directory=request.current_working_directory,
+            agent_definition_id=request.agent_definition_id,
+            llm_provider_id=request.llm_provider_id,
+            llm_model_binding_id=request.llm_model_binding_id,
+            llm_policy_group_id=request.llm_policy_group_id,
+            conversation_id=request.conversation_id,
+            trace_id=request.trace_id,
+            scene_id=request.scene_id,
+        )
+
+    async def acreate_child_agent_instance(
+        self,
+        request: CreateChildAgentInstanceRequest,
+    ) -> tuple[AgentTask, AgentInstance, AgentParentChildRelation]:
+        return await self._service.acreate_child_agent_instance(
+            task_id=request.task_id,
+            parent_instance_id=request.parent_instance_id,
+            child_instance_id=request.child_instance_id,
+            thread_id=request.thread_id,
+            current_working_directory=request.current_working_directory,
+            agent_definition_id=request.agent_definition_id,
+            llm_provider_id=request.llm_provider_id,
+            llm_model_binding_id=request.llm_model_binding_id,
+            llm_policy_group_id=request.llm_policy_group_id,
+            conversation_id=request.conversation_id,
+            trace_id=request.trace_id,
+            relation_id=request.relation_id,
+        )
+
+    async def alist_tasks(self) -> list[AgentTask]:
+        return await self._service.alist_tasks()
+
+    async def alist_scene_tasks(self, scene_id: str) -> list[AgentTask]:
+        return await self._service.alist_tasks_by_scene_id(scene_id)
+
+    async def aget_task(self, task_id: str) -> AgentTask:
+        return await self._service.aget_task(task_id)
+
+    async def aget_agent_instance(self, instance_id: str) -> AgentInstance:
+        return await self._service.aget_agent_instance(instance_id)
+
+    async def alist_task_agent_instances(self, task_id: str) -> list[AgentInstance]:
+        return await self._service.alist_task_agent_instances(task_id)
+
+    async def alist_thread_agent_instances(self, thread_id: str) -> list[AgentInstance]:
+        return await self._service.alist_thread_agent_instances(thread_id)
+
+    async def alist_task_parent_child_relations(
+        self,
+        task_id: str,
+    ) -> tuple[AgentParentChildRelation, ...]:
+        return await self._service.alist_task_parent_child_relations(task_id)
+
+    async def alist_child_agent_instances(self, parent_instance_id: str) -> list[AgentInstance]:
+        return await self._service.alist_child_agent_instances(parent_instance_id)
+
+    async def alist_unreleased_child_agent_instances(
+        self,
+        parent_instance_id: str,
+    ) -> list[AgentInstance]:
+        return await self._service.alist_unreleased_child_agent_instances(parent_instance_id)
+
+    async def arelease_child_agent_instance(
+        self,
+        parent_instance_id: str,
+        child_instance_id: str,
+        *,
+        reason: str,
+    ) -> tuple[AgentTask, list[AgentInstance]]:
+        return await self._service.arelease_child_agent_instance(
+            parent_instance_id,
+            child_instance_id,
+            reason=reason,
+        )
+
+    async def arelease_task_child_agent_instances(
+        self,
+        task_id: str,
+        *,
+        reason: str,
+    ) -> tuple[AgentTask, list[AgentInstance]]:
+        return await self._service.arelease_task_child_agent_instances(
+            task_id,
+            reason=reason,
+        )
+
+    async def aget_parent_agent_instance(self, child_instance_id: str) -> AgentInstance | None:
+        return await self._service.aget_parent_agent_instance(child_instance_id)
+
+    async def astart_task(self, task_id: str) -> AgentTask:
+        return await self._service.astart_task(task_id)
+
+    async def apause_task(self, task_id: str) -> AgentTask:
+        return await self._service.apause_task(task_id)
+
+    async def aresume_task(self, task_id: str) -> AgentTask:
+        return await self._service.aresume_task(task_id)
+
+    async def acomplete_task(self, task_id: str) -> AgentTask:
+        return await self._service.acomplete_task(task_id)
+
+    async def acomplete_scene_task_and_reset_root_agent_instance(
+        self,
+        task_id: str,
+        root_instance_id: str,
+    ) -> tuple[AgentTask, AgentInstance]:
+        return await self._service.acomplete_scene_task_and_reset_root_agent_instance(
+            task_id,
+            root_instance_id,
+        )
+
+    async def areset_scene_root_agent_instance_for_next_task(
+        self,
+        task_id: str,
+        root_instance_id: str,
+    ) -> AgentInstance:
+        return await self._service.areset_scene_root_agent_instance_for_next_task(
+            task_id,
+            root_instance_id,
+        )
+
+    async def aprepare_scene_root_agent_instance_for_new_task(
+        self,
+        root_instance_id: str,
+    ) -> tuple[AgentTask, AgentInstance]:
+        return await self._service.aprepare_scene_root_agent_instance_for_new_task(
+            root_instance_id,
+        )
+
+    async def afail_task(self, task_id: str, failure_message: str) -> AgentTask:
+        return await self._service.afail_task(task_id, failure_message)
+
+    async def acancel_task(self, task_id: str) -> AgentTask:
+        return await self._service.acancel_task(task_id)
+
+    async def astart_agent_instance(self, instance_id: str) -> AgentInstance:
+        return await self._service.astart_agent_instance(instance_id)
+
+    async def apause_agent_instance(self, instance_id: str) -> AgentInstance:
+        return await self._service.apause_agent_instance(instance_id)
+
+    async def aresume_agent_instance(self, instance_id: str) -> AgentInstance:
+        return await self._service.aresume_agent_instance(instance_id)
+
+    async def acomplete_agent_instance(self, instance_id: str) -> AgentInstance:
+        return await self._service.acomplete_agent_instance(instance_id)
+
+    async def afail_agent_instance(
+        self,
+        instance_id: str,
+        failure_message: str,
+    ) -> AgentInstance:
+        return await self._service.afail_agent_instance(instance_id, failure_message)
+
+    async def ainterrupt_agent_instance(
+        self,
+        instance_id: str,
+        interruption_message: str,
+    ) -> AgentInstance:
+        return await self._service.ainterrupt_agent_instance(instance_id, interruption_message)
+
+    async def acancel_agent_instance(self, instance_id: str) -> AgentInstance:
+        return await self._service.acancel_agent_instance(instance_id)
+
+    async def abind_agent_instance_conversation(
+        self,
+        instance_id: str,
+        conversation_id: str,
+    ) -> AgentInstance:
+        return await self._service.abind_agent_instance_conversation(
+            instance_id,
+            conversation_id,
+        )
+
+    async def aswitch_agent_instance_conversation(
+        self,
+        instance_id: str,
+        conversation_id: str,
+    ) -> AgentInstance:
+        return await self._service.aswitch_agent_instance_conversation(
+            instance_id,
+            conversation_id,
+        )
+
+    async def aupdate_agent_instance_execution_substate(
+        self,
+        instance_id: str,
+        execution_substate: str | None,
+    ) -> AgentInstance:
+        return await self._service.aupdate_agent_instance_execution_substate(
+            instance_id,
+            execution_substate,
+        )
+
+    async def aenqueue_agent_instance_user_message(
+        self,
+        instance_id: str,
+        *,
+        user_text: str,
+        attachments=(),
+        client_message_id: str | None = None,
+        message_id: str | None = None,
+        metadata: dict[str, object] | None = None,
+    ):
+        return await self._service.aenqueue_agent_instance_user_message(
+            instance_id,
+            user_text=user_text,
+            attachments=attachments,
+            client_message_id=client_message_id,
+            message_id=message_id,
+            metadata=metadata,
+        )
+
+    async def adrain_agent_instance_user_messages(
+        self,
+        instance_id: str,
+        *,
+        predicate: Callable[[Any], bool] | None = None,
+    ):
+        return await self._service.adrain_agent_instance_user_messages(
+            instance_id,
+            predicate=predicate,
+        )
+
+    async def aremove_agent_instance_user_message(
+        self,
+        instance_id: str,
+        message_id: str,
+    ):
+        return await self._service.aremove_agent_instance_user_message(instance_id, message_id)
+
+    async def aswitch_agent_instance_llm_policy(
+        self,
+        instance_id: str,
+        *,
+        llm_policy_group_id: str,
+        llm_provider_id: str,
+        llm_model_binding_id: str,
+    ) -> AgentInstance:
+        return await self._service.aswitch_agent_instance_llm_policy(
+            instance_id,
+            llm_policy_group_id=llm_policy_group_id,
+            llm_provider_id=llm_provider_id,
+            llm_model_binding_id=llm_model_binding_id,
+        )
+
+    async def areset_runtime_state(self) -> int:
+        return await self._service.areset_runtime_state()
+
+    async def aattach_scene(
+        self,
+        scene_id: str,
+        request: AttachSceneRequest,
+    ) -> AttachSceneResponse:
+        if self._scene_gateway is None:
+            raise RuntimeError(
+                "AgentRuntimeGatewayImpl 未注入 SceneGateway，无法处理 attach_scene。"
+            )
+
+        workspace_path = request.workspace_path
+        scene = await read_scene_async(self._scene_gateway, workspace_path, scene_id)
+        if scene.status == "archived":
+            raise ValueError(f"Scene 已归档，不允许 attach: {scene_id}")
+
+        stream_id = f"stream-scene-{scene_id}"
+        event_stream_url = f"/api/communication/streams/{stream_id}/events"
+
+        active = await self._service.aget_active_root_agent_instance_by_scene(scene_id)
+        if active is not None:
+            task, instance = active
+            await self._aensure_scene_communication_stream(
+                stream_id=stream_id,
+                scene_id=scene_id,
+                workspace_path=workspace_path,
+                task=task,
+                instance=instance,
+            )
+            self._notify_instance_activated(instance)
+            return AttachSceneResponse(
+                mode="resumed",
+                task=task,
+                instance=instance,
+                communication_stream_id=stream_id,
+                event_stream_url=event_stream_url,
+            )
+
+        last = await self._service.aget_last_root_agent_instance_by_scene(scene_id)
+        if last is not None:
+            task, instance = last
+            if task.is_terminal:
+                instance = await self._service.areset_scene_root_agent_instance_for_next_task(
+                    task.task_id,
+                    instance.instance_id,
+                )
+            await self._aensure_scene_communication_stream(
+                stream_id=stream_id,
+                scene_id=scene_id,
+                workspace_path=workspace_path,
+                task=task,
+                instance=instance,
+            )
+            self._notify_instance_activated(instance)
+            return AttachSceneResponse(
+                mode="resumed",
+                task=task,
+                instance=instance,
+                communication_stream_id=stream_id,
+                event_stream_url=event_stream_url,
+            )
+
+        if not request.fallback_llm_provider_id or not request.fallback_llm_model_binding_id:
+            raise ValueError(
+                f"Scene 下首次创建 root agent instance 必须提供 fallback LLM"
+                f" provider 与 model binding: {scene_id}"
+            )
+        new_thread_id = f"thread-{uuid4()}"
+        task, instance = await self._service.acreate_task_with_root_agent_instance(
+            thread_id=new_thread_id,
+            current_working_directory=workspace_path,
+            agent_definition_id=scene.bound_agent_definition_id,
+            llm_provider_id=request.fallback_llm_provider_id,
+            llm_model_binding_id=request.fallback_llm_model_binding_id,
+            llm_policy_group_id=request.fallback_llm_policy_group_id,
+            conversation_id=None,
+            scene_id=scene_id,
+        )
+        await self._aensure_scene_communication_stream(
+            stream_id=stream_id,
+            scene_id=scene_id,
+            workspace_path=workspace_path,
+            task=task,
+            instance=instance,
+        )
+        return AttachSceneResponse(
+            mode="created",
+            task=task,
+            instance=instance,
+            communication_stream_id=stream_id,
+            event_stream_url=event_stream_url,
+        )
+
+    async def adetach_scene(
+        self,
+        scene_id: str,
+        request: DetachSceneRequest,
+    ) -> DetachSceneResponse:
+        tasks = await self._service.alist_tasks_by_scene_id(scene_id)
+        cancelled_task_count = 0
+        cancelled_instance_count = 0
+
+        for task in tasks:
+            if task.is_terminal:
+                continue
+            task_conversation_ids: list[str] = []
+            for instance_id in task.agent_instance_ids:
+                try:
+                    instance = await self._service.aget_agent_instance(instance_id)
+                except KeyError:
+                    continue
+                if instance.conversation_id:
+                    task_conversation_ids.append(instance.conversation_id)
+                await self._service.acancel_agent_instance(instance_id)
+                cancelled_instance_count += 1
+            self._schedule_scene_cleanup(task.task_id, task_conversation_ids)
+            await self._service.acancel_task(task.task_id)
+            cancelled_task_count += 1
+
+        logger.info(
+            "detach_scene 完成: scene_id=%s, workspace=%s, "
+            "cancelled_tasks=%d, cancelled_instances=%d",
+            scene_id,
+            request.workspace_path,
+            cancelled_task_count,
+            cancelled_instance_count,
+        )
+        return DetachSceneResponse(
+            cancelled_task_count=cancelled_task_count,
+            cancelled_instance_count=cancelled_instance_count,
+        )
+
+
+def _delete_task_terminals(
+    task_id: str, conversation_ids: list[str] | None = None,
+    file_resource_service_getter: Callable[[], Any] | None = None,
+) -> asyncio.Task | None:
     async def delete() -> None:
         try:
             from agent_runtime.terminal.terminal_factory import TerminalFactory
@@ -603,9 +1061,8 @@ def _delete_task_terminals(task_id: str, conversation_ids: list[str] | None = No
             logger.exception("Scene detach 清理任务终端失败: task_id=%s", task_id)
         if conversation_ids:
             try:
-                from agent_runtime.file_resource.shared_service import get_shared_file_resource_service
-                file_resource_service = get_shared_file_resource_service()
-                await asyncio.to_thread(file_resource_service.release_conversations_resources, conversation_ids)
+                service = await resolve_file_resource_service(file_resource_service_getter, caller='scene_detach')
+                await call_file_resource_async(service, 'release_conversations_resources', conversation_ids, caller='scene_detach')
             except Exception:
                 logger.warning("Scene detach 清理任务会话 OSS 资源失败: task_id=%s", task_id, exc_info=True)
 
@@ -614,7 +1071,7 @@ def _delete_task_terminals(task_id: str, conversation_ids: list[str] | None = No
     except RuntimeError:
         asyncio.run(delete())
     else:
-        get_runtime_task_registry().create_task(
+        return get_runtime_task_registry().create_task(
             delete(),
             task_name=f"scene-detach-terminal-cleanup-{_safe_runtime_task_label(task_id)}",
             owner_type="agent_runtime_gateway",

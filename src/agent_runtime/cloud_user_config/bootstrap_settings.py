@@ -20,7 +20,29 @@ from agent_runtime.cloud_user_config.config import (
 
 from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
 
-_SCHEMA = """
+BOOTSTRAP_SETTINGS_COLUMNS = (
+    "enabled, backend, host, port, database_name, username, password, "
+    "sslmode, pool_min_size, pool_max_size, connect_timeout_seconds, updated_at"
+)
+BOOTSTRAP_SETTINGS_SELECT = f"SELECT {BOOTSTRAP_SETTINGS_COLUMNS} FROM cloud_user_config_bootstrap_settings WHERE id = 1"
+_SETTINGS_FIELDS = tuple(field.strip() for field in BOOTSTRAP_SETTINGS_COLUMNS.split(','))
+BOOTSTRAP_SETTINGS_UPSERT = (
+    f"INSERT INTO cloud_user_config_bootstrap_settings (id, {BOOTSTRAP_SETTINGS_COLUMNS}) "
+    f"VALUES (1, {', '.join('?' for _ in _SETTINGS_FIELDS)}) ON CONFLICT(id) DO UPDATE SET "
+    + ', '.join(f'{name} = excluded.{name}' for name in _SETTINGS_FIELDS)
+)
+
+
+def bootstrap_settings_values(config: CloudUserConfigDatabaseConfig) -> tuple:
+    return (
+        int(config.enabled), config.backend.strip() or 'postgresql', config.host.strip(), int(config.port),
+        config.database.strip(), config.username.strip(), _nullable_text(config.password), config.sslmode.strip() or 'require',
+        max(int(config.pool.min_size), 1), max(int(config.pool.max_size), 1),
+        max(int(config.pool.connect_timeout_seconds), 1), datetime.now(timezone.utc).isoformat(),
+    )
+
+
+BOOTSTRAP_SETTINGS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS cloud_user_config_bootstrap_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     enabled INTEGER NOT NULL,
@@ -84,26 +106,10 @@ class CloudUserConfigBootstrapSettings:
             pool=self.pool,
         )
 
-
-class CloudUserConfigBootstrapSettingsRepository:
-    """机器本地 bootstrap SQLite 仓储。"""
-
-    def __init__(self, data_dir_accessor: Callable[[], str]) -> None:
-        self._data_dir_accessor = data_dir_accessor
-
-    def get_settings(self) -> CloudUserConfigBootstrapSettings | None:
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT enabled, backend, host, port, database_name, username, password, "
-                "sslmode, pool_min_size, pool_max_size, connect_timeout_seconds, updated_at "
-                "FROM cloud_user_config_bootstrap_settings WHERE id = 1"
-            ).fetchone()
-        finally:
-            conn.close()
-        if row is None:
-            return None
-        return CloudUserConfigBootstrapSettings(
+    @classmethod
+    def from_row(cls, row: tuple) -> CloudUserConfigBootstrapSettings:
+        """Decode BOOTSTRAP_SETTINGS_COLUMNS, including legacy NULL/default handling."""
+        return cls(
             enabled=bool(row[0]),
             backend=str(row[1] or "local"),
             host=str(row[2] or ""),
@@ -120,6 +126,21 @@ class CloudUserConfigBootstrapSettingsRepository:
             updated_at=str(row[11]) if row[11] is not None else None,
         )
 
+
+class CloudUserConfigBootstrapSettingsRepository:
+    """机器本地 bootstrap SQLite 仓储。"""
+
+    def __init__(self, data_dir_accessor: Callable[[], str]) -> None:
+        self._data_dir_accessor = data_dir_accessor
+
+    def get_settings(self) -> CloudUserConfigBootstrapSettings | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(BOOTSTRAP_SETTINGS_SELECT).fetchone()
+        finally:
+            conn.close()
+        return CloudUserConfigBootstrapSettings.from_row(row) if row is not None else None
+
     def get_effective_database_config(
         self,
         base_config: CloudUserConfigDatabaseConfig,
@@ -133,35 +154,9 @@ class CloudUserConfigBootstrapSettingsRepository:
         self,
         config: CloudUserConfigDatabaseConfig,
     ) -> CloudUserConfigBootstrapSettings:
-        now = datetime.now(timezone.utc).isoformat()
         conn = self._connect()
         try:
-            conn.execute(
-                "INSERT INTO cloud_user_config_bootstrap_settings ("
-                "id, enabled, backend, host, port, database_name, username, password, sslmode, "
-                "pool_min_size, pool_max_size, connect_timeout_seconds, updated_at"
-                ") VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET "
-                "enabled = excluded.enabled, backend = excluded.backend, host = excluded.host, "
-                "port = excluded.port, database_name = excluded.database_name, username = excluded.username, "
-                "password = excluded.password, sslmode = excluded.sslmode, "
-                "pool_min_size = excluded.pool_min_size, pool_max_size = excluded.pool_max_size, "
-                "connect_timeout_seconds = excluded.connect_timeout_seconds, updated_at = excluded.updated_at",
-                (
-                    1 if config.enabled else 0,
-                    config.backend.strip() or "postgresql",
-                    config.host.strip(),
-                    int(config.port),
-                    config.database.strip(),
-                    config.username.strip(),
-                    _normalize_nullable_text(config.password),
-                    config.sslmode.strip() or "require",
-                    max(int(config.pool.min_size), 1),
-                    max(int(config.pool.max_size), 1),
-                    max(int(config.pool.connect_timeout_seconds), 1),
-                    now,
-                ),
-            )
+            conn.execute(BOOTSTRAP_SETTINGS_UPSERT, bootstrap_settings_values(config))
             conn.commit()
         finally:
             conn.close()
@@ -178,7 +173,7 @@ class CloudUserConfigBootstrapSettingsRepository:
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(path))
         configure_sqlite_connection(conn, is_long_lived=False)
-        conn.execute(_SCHEMA)
+        conn.execute(BOOTSTRAP_SETTINGS_SCHEMA)
         conn.commit()
         return conn
 
@@ -187,11 +182,4 @@ def _nullable_text(value: object) -> str | None:
     if value is None:
         return None
     text = str(value).strip()
-    return text or None
-
-
-def _normalize_nullable_text(value: str | None) -> str | None:
-    if value is None:
-        return None
-    text = value.strip()
     return text or None

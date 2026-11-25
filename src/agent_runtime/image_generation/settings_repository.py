@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from agent_runtime.infrastructure.sqlite_maintenance import configure_sqlite_connection
+from agent_runtime.infrastructure.sqlite_repository_binding import ColdDatabaseSyncBridge
+from agent_runtime.sqlite_engine import SqliteEngineService
 
 
 _SCHEMA = """
@@ -26,30 +28,65 @@ class ImageGenerationRuntimeSettings:
     updated_at: str | None = None
 
 
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(_SCHEMA)
+
+
+_SELECT_SQL = "SELECT llm_policy_group_id, updated_at FROM image_generation_settings WHERE id = 1"
+_UPSERT_SQL = (
+    "INSERT INTO image_generation_settings ("
+    "id, llm_policy_group_id, default_request_params_json, updated_at"
+    ") VALUES (1, ?, ?, ?) "
+    "ON CONFLICT(id) DO UPDATE SET "
+    "llm_policy_group_id = excluded.llm_policy_group_id, "
+    "default_request_params_json = excluded.default_request_params_json, "
+    "updated_at = excluded.updated_at"
+)
+
+
+def _settings_from_row(row: tuple[Any, ...] | None) -> ImageGenerationRuntimeSettings:
+    if row is None:
+        return ImageGenerationRuntimeSettings(llm_policy_group_id=None, updated_at=None)
+    return ImageGenerationRuntimeSettings(
+        llm_policy_group_id=_nullable_text(row[0]),
+        updated_at=str(row[1]) if row[1] is not None else None,
+    )
+
+
 class ImageGenerationSettingsRepository:
     """图像生成运行时设置的本地 SQLite 仓储。"""
 
-    def __init__(self, data_dir_accessor: Callable[[], str]) -> None:
+    def __init__(
+        self,
+        data_dir_accessor: Callable[[], str],
+        *,
+        sqlite_engine: SqliteEngineService | None = None,
+    ) -> None:
         self._data_dir_accessor = data_dir_accessor
+        self._bridge = (
+            ColdDatabaseSyncBridge(
+                sqlite_engine,
+                name="image_generation_settings",
+                schema=_init_schema,
+            )
+            if sqlite_engine is not None
+            else None
+        )
 
     def get_settings(self) -> ImageGenerationRuntimeSettings:
+        if self._bridge is not None and self._bridge.is_available():
+            result = self._bridge.query_one(
+                self.db_path(),
+                _SELECT_SQL,
+                operation="image_generation.settings.get",
+            )
+            return _settings_from_row(result.rows[0] if result.rows else None)
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT llm_policy_group_id, updated_at "
-                "FROM image_generation_settings WHERE id = 1"
-            ).fetchone()
+            row = conn.execute(_SELECT_SQL).fetchone()
         finally:
             conn.close()
-        if row is None:
-            return ImageGenerationRuntimeSettings(
-                llm_policy_group_id=None,
-                updated_at=None,
-            )
-        return ImageGenerationRuntimeSettings(
-            llm_policy_group_id=_nullable_text(row[0]),
-            updated_at=str(row[1]) if row[1] is not None else None,
-        )
+        return _settings_from_row(row)
 
     def save_settings(
         self,
@@ -58,22 +95,21 @@ class ImageGenerationSettingsRepository:
     ) -> ImageGenerationRuntimeSettings:
         normalized_policy_id = _nullable_text(llm_policy_group_id)
         now = _utc_now_text()
+        params = (normalized_policy_id, "{}", now)
+        if self._bridge is not None and self._bridge.is_available():
+            self._bridge.execute_write(
+                self.db_path(),
+                _UPSERT_SQL,
+                params,
+                operation="image_generation.settings.save",
+            )
+            return ImageGenerationRuntimeSettings(
+                llm_policy_group_id=normalized_policy_id,
+                updated_at=now,
+            )
         conn = self._connect()
         try:
-            conn.execute(
-                "INSERT INTO image_generation_settings ("
-                "id, llm_policy_group_id, default_request_params_json, updated_at"
-                ") VALUES (1, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET "
-                "llm_policy_group_id = excluded.llm_policy_group_id, "
-                "default_request_params_json = excluded.default_request_params_json, "
-                "updated_at = excluded.updated_at",
-                (
-                    normalized_policy_id,
-                    "{}",
-                    now,
-                ),
-            )
+            conn.execute(_UPSERT_SQL, params)
             conn.commit()
         finally:
             conn.close()
@@ -137,7 +173,11 @@ class PostgresImageGenerationSettingsRepository:
         return "postgresql:cloud_user_config_items/image_generation.runtime_settings/default"
 
 
-def create_image_generation_settings_repository(data_dir_accessor: Callable[[], str]):
+def create_image_generation_settings_repository(
+    data_dir_accessor: Callable[[], str],
+    *,
+    sqlite_engine: SqliteEngineService | None = None,
+):
     """按当前配置模式创建图像生成运行时设置仓储。
 
     PostgreSQL 云端用户配置启用时只装配云端仓储；未启用时只装配本地 SQLite 仓储。
@@ -147,11 +187,14 @@ def create_image_generation_settings_repository(data_dir_accessor: Callable[[], 
     from agent_runtime.config import ConfigRegistry
 
     if ConfigRegistry.instance().cloud_user_config_database.is_postgresql_enabled:
-        store = PostgresUserConfigStore(
-            lambda: ConfigRegistry.instance().cloud_user_config_database,
+        config_accessor = lambda: ConfigRegistry.instance().cloud_user_config_database
+        store = (
+            PostgresUserConfigStore(config_accessor, sqlite_engine=sqlite_engine)
+            if sqlite_engine is not None
+            else PostgresUserConfigStore(config_accessor)
         )
         return PostgresImageGenerationSettingsRepository(lambda: store)
-    return ImageGenerationSettingsRepository(data_dir_accessor)
+    return ImageGenerationSettingsRepository(data_dir_accessor, sqlite_engine=sqlite_engine)
 
 
 def _settings_from_payload(payload: dict[str, Any]) -> ImageGenerationRuntimeSettings:

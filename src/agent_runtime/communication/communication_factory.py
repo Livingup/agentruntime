@@ -29,9 +29,10 @@ class CommunicationFactory:
     _gateway: CommunicationGatewayImpl | None = None
     _config_signature: tuple[Any, ...] | None = None
     _event_hub: InMemoryCommunicationEventHub | None = None
+    _sqlite_engine: Any | None = None
 
     @classmethod
-    def create(cls) -> CommunicationGatewayImpl:
+    def create(cls, *, sqlite_engine: Any | None = None) -> CommunicationGatewayImpl:
         """创建或返回进程内共享的通用通信北向网关。"""
         with cls._lock:
             config = cls._read_config()
@@ -49,7 +50,15 @@ class CommunicationFactory:
                 config.stream_idle_shrink_events,
                 config.idle_scan_interval_seconds,
             )
-            if cls._gateway is None or cls._config_signature != signature:
+            engine_closed = bool(
+                cls._sqlite_engine is not None and getattr(cls._sqlite_engine, "is_closed", False)
+            )
+            if (
+                cls._gateway is None
+                or cls._config_signature != signature
+                or (sqlite_engine is not None and sqlite_engine is not cls._sqlite_engine)
+                or engine_closed
+            ):
                 if config.storage_mode == "sqlite":
                     logger.warning(
                         "communication.storage_mode=sqlite is deprecated; "
@@ -57,8 +66,16 @@ class CommunicationFactory:
                     )
                 if cls._event_hub is not None:
                     cls._event_hub.close()
+                if cls._gateway is not None:
+                    old_repo = getattr(getattr(cls._gateway, "_service", None), "_repository", None)
+                    close_fn = getattr(old_repo, "close", None)
+                    if callable(close_fn):
+                        close_fn()
                 data_dir_accessor = cls._build_data_dir_accessor(config)
-                repository = SqliteCommunicationRepository(data_dir_accessor=data_dir_accessor)
+                repository = SqliteCommunicationRepository(
+                    data_dir_accessor=data_dir_accessor,
+                    sqlite_engine=sqlite_engine,
+                )
                 event_hub = InMemoryCommunicationEventHub(
                     replay_buffer_size=config.memory_ring_max_events or config.replay_buffer_size,
                     subscriber_queue_size=config.subscriber_queue_size,
@@ -79,7 +96,26 @@ class CommunicationFactory:
                 cls._event_hub = event_hub
                 cls._gateway = CommunicationGatewayImpl(service)
                 cls._config_signature = signature
+                cls._sqlite_engine = sqlite_engine
             return cls._gateway
+
+    @classmethod
+    def reset(cls) -> None:
+        """重置进程内缓存网关与事件 Hub（供测试与生命周期切换调用）。"""
+        with cls._lock:
+            gateway = cls._gateway
+            event_hub = cls._event_hub
+            cls._gateway = None
+            cls._config_signature = None
+            cls._event_hub = None
+            cls._sqlite_engine = None
+            if event_hub is not None:
+                event_hub.close()
+            if gateway is not None:
+                repo = getattr(getattr(gateway, "_service", None), "_repository", None)
+                close_fn = getattr(repo, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
     @staticmethod
     def _read_config() -> CommunicationConfig:

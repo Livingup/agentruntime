@@ -2,16 +2,28 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from .models import ConversationState, Message, media_parts
+from .models import ConversationState, Message, MessageHistory, media_parts
+
+
+def _copy_counts(state):
+    return ConversationState(providers=list(state.providers), vendors=list(state.vendors),
+                             modalities=list(state.modalities), image_count=state.image_count,
+                             pdf_page_count=state.pdf_page_count, audio_duration_seconds=state.audio_duration_seconds,
+                             video_duration_seconds=state.video_duration_seconds)
 
 
 async def recompute_state(msgs: list[Message], resolver, previous: ConversationState | None = None) -> ConversationState:
-    state = ConversationState(
-        last_context_usage=deepcopy(previous.last_context_usage) if previous else None,
-        focus_state=deepcopy(previous.focus_state) if previous else None,
-    )
+    history = msgs if isinstance(msgs, MessageHistory) else None
+    token = history.prefix_token if history is not None else None
+    checkpoint = history.media_checkpoint if history is not None else None
+    if checkpoint is not None and checkpoint[0] is resolver:
+        _, start, counts = checkpoint
+        state = _copy_counts(counts)
+    else:
+        start, state = 0, ConversationState()
+    stop = len(msgs)
     metadata = {}
-    for message in msgs:
+    for message in msgs[start:stop]:
         for field, value in (("providers", getattr(message, "source_provider", None)),
                              ("vendors", getattr(message, "source_vendor", None))):
             values = getattr(state, field)
@@ -37,4 +49,8 @@ async def recompute_state(msgs: list[Message], resolver, previous: ConversationS
                         state.audio_duration_seconds += meta.duration_seconds
                     else:
                         state.video_duration_seconds += meta.duration_seconds
+    if history is not None and history.prefix_token is token:
+        history.media_checkpoint = resolver, stop, _copy_counts(state)
+    state.last_context_usage = deepcopy(previous.last_context_usage) if previous else None
+    state.focus_state = deepcopy(previous.focus_state) if previous else None
     return state

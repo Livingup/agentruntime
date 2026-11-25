@@ -96,19 +96,69 @@ def _done_token(body: str) -> StreamToken:
 
 def _partial_hold_length(buffer: str) -> int:
     marker = "\x1b]633;SAI;"
+    idx = buffer.rfind(marker)
+    if idx >= 0:
+        tail = buffer[idx + len(marker):]
+        # A final ESC may be the first half of ST, not a new marker.
+        body = tail.removesuffix("\x1b")
+        if "\x07" not in body and "\x1b" not in body and (body in ("", "B", "D") or body.startswith("D;")):
+            return len(buffer) - idx
     for n in range(min(len(buffer), len(marker)), 0, -1):
         if marker.startswith(buffer[-n:]):
             return n
-    idx = buffer.rfind("\x1b]633;SAI;")
-    if idx >= 0:
-        tail = buffer[idx:]
-        if "\x07" not in tail and "\x1b\\" not in tail:
-            return len(buffer) - idx
-    if buffer.endswith("\x1b"):
-        return 1
-    if buffer.endswith("\x1b]"):
-        return 2
     return 0
+
+
+class ConPtyPromptParser:
+    """Join real shell status/READY with a prompt stamp painted after foreground output.
+
+    Legacy ConPTY forwards OSC independently of screen paints. Repaints can repeat
+    an old prompt; only the next stamp for *this* shell is a paint acknowledgement.
+    Visible text streams immediately. We retain only a possible split stamp, not
+    the command output. The printable stamp is part of the prompt (not a secret).
+    """
+
+    def __init__(self, tag: str) -> None:
+        self._osc = OrderedSaiStreamParser()
+        self._tag = tag
+        self._number = 1
+        self._expected = self._stamp()
+        self._tail = ""
+        self._painted = False
+        self._ready = False
+        self.pending_done: StreamToken | None = None
+
+    def _stamp(self) -> str:
+        return f"PS[{self._tag}:{self._number}]"
+
+    def feed(self, text: str) -> list[StreamToken]:
+        return self._join(self._osc.feed(text))
+
+    def flush(self) -> list[StreamToken]:
+        # EOF is not evidence that a pending paint or control frame arrived.
+        return self._join(self._osc.flush())
+
+    def _join(self, tokens: list[StreamToken]) -> list[StreamToken]:
+        out: list[StreamToken] = []
+        for token in tokens:
+            if token.kind == TokenKind.VISIBLE:
+                out.append(token)
+                if not self._painted:
+                    window = self._tail + token.text
+                    self._painted = self._expected in window
+                    self._tail = window[-(len(self._expected) - 1):]
+            elif token.kind == TokenKind.DONE:
+                self.pending_done = token
+            elif token.kind == TokenKind.READY:
+                self._ready = True
+            if self._painted and self.pending_done is not None and self._ready:
+                out.extend((self.pending_done, StreamToken(kind=TokenKind.READY)))
+                self.pending_done = None
+                self._ready = self._painted = False
+                self._tail = ""
+                self._number += 1
+                self._expected = self._stamp()
+        return out
 
 
 def build_powershell_integration_script() -> str:
@@ -121,6 +171,9 @@ def build_powershell_integration_script() -> str:
         "  exit 1\n"
         "}\n"
         "$ErrorActionPreference = 'Continue'\n"
+        "$global:__SAI_PromptNumber = [long]0\n"
+        "$global:__SAI_PaintTag = $env:SPREAD_AI_PTY_PAINT_TAG\n"
+        "Remove-Item Env:SPREAD_AI_PTY_PAINT_TAG -ErrorAction SilentlyContinue\n"
         "function Global:__SAI_Emit([string]$Body) {\n"
         "  [Console]::Write(([char]27) + ']633;SAI;' + $Body + ([char]7))\n"
         "}\n"
@@ -131,7 +184,10 @@ def build_powershell_integration_script() -> str:
         "  __SAI_Emit (\"D;\" + $__sai_code)\n"
         "  $location = $executionContext.SessionState.Path.CurrentLocation.Path\n"
         "  $suffix = '>' * ([Math]::Max(1, $nestedPromptLevel + 1))\n"
-        "  $promptText = \"PS $location$suffix \"\n"
+        "  $global:__SAI_PromptNumber++\n"
+        "  $stamp = 'PS[' + $global:__SAI_PaintTag + ':' + $global:__SAI_PromptNumber + ']'\n"
+        "  if ([Console]::BufferWidth - [Console]::CursorLeft -lt $stamp.Length) { [Console]::WriteLine() }\n"
+        "  $promptText = \"$stamp $location$suffix \"\n"
         "  [Console]::Out.Write($promptText)\n"
         "  __SAI_Emit 'B'\n"
         "  return ''\n"

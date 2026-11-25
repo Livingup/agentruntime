@@ -777,6 +777,138 @@ async def test_t0_parent_context_extractor_threshold_and_parent_model_policy():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('new_count', [0, 1])
+async def test_t2_low_water_skips_already_counted_messages(monkeypatch, new_count):
+    import threading
+    from agent_runtime.focus_context import focus_service as focus
+    owner = threading.get_ident()
+    rows = [UserMessage(content=(TextPart(str(i)),)) for i in range(6)]
+    conv = Conversation('known', 'general', messages=rows)
+    conv.state.last_context_usage = {'context_window_used_tokens': 90, 'recorded_message_count': 6-new_count}
+    seen = []
+    def count(message):
+        seen.append((message.message_id, threading.get_ident()))
+        return 5
+    monkeypatch.setattr(focus, 'estimate_message_tokens', count)
+    service = FocusContextService(repository=None, conversation_repository=SimpleNamespace(),
+                                  event_publisher=NoopRuntimeEventPublisher())
+    assert not await service.maybe_run_t2_compaction(conv, CTX, resolved_model=None, high_water_tokens=100)
+    assert [key for key, _ in seen] == [m.message_id for m in rows[6-new_count:]]
+    assert all(thread != owner for _, thread in seen)
+
+
+@pytest.mark.asyncio
+async def test_t2_cancel_count_does_not_publish_or_delay_independent_call(monkeypatch):
+    import threading
+    from agent_runtime.focus_context import focus_service as focus
+    loop = asyncio.get_running_loop()
+    entered, finished, release = asyncio.Event(), asyncio.Event(), threading.Event()
+    row = UserMessage(content=(TextPart('held'),))
+    a, b = Conversation('A', 'general', messages=[row]), Conversation('B', 'general')
+    b.state.last_context_usage = {'context_window_used_tokens': 1, 'recorded_message_count': 0}
+    repo = SimpleNamespace(save=AsyncMock())
+    service = FocusContextService(repository=None, conversation_repository=repo, event_publisher=NoopRuntimeEventPublisher())
+    real = focus.estimate_message_tokens
+    def hold(message):
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            assert release.wait(5), 'A calculation prevented B from completing'
+            return real(message)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+    monkeypatch.setattr(focus, 'estimate_message_tokens', hold)
+    task = asyncio.create_task(service.maybe_run_t2_compaction(a, CTX, resolved_model=None, high_water_tokens=100))
+    try:
+        await asyncio.wait_for(entered.wait(), 7)
+        assert not await service.maybe_run_t2_compaction(b, CTX, resolved_model=None, high_water_tokens=100)
+        assert not task.done() and not finished.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        if entered.is_set():
+            await asyncio.wait_for(finished.wait(), 5)
+    assert a.messages == [row] and a.state.last_context_usage is None
+    repo.save.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_t2_recheck_counts_post_t1_messages_with_original_overhead(monkeypatch):
+    from agent_runtime.focus_context import focus_service as focus
+    original = UserMessage(content=(TextPart('original'),))
+    shorter = UserMessage(content=(TextPart('T1 replacement'),))
+    conv = Conversation('recheck', 'general', messages=[original])
+    conv.state.last_context_usage = {'context_window_used_tokens': 100, 'recorded_message_count': 1}
+    runner = SimpleNamespace(run=AsyncMock())
+    service = FocusContextService(repository=None, conversation_repository=SimpleNamespace(),
+                                  event_publisher=NoopRuntimeEventPublisher(), t2_runner=runner)
+    async def land_patch(*args):
+        # T1 shrinks the conversation while T2 waits for this conversation's jobs.
+        conv.messages = [shorter]
+    monkeypatch.setattr(service, 'aensure_jobs', land_patch)
+    counted = []
+    def count(row):
+        counted.append(row.message_id)
+        return 40 if row is original else 20
+    monkeypatch.setattr(focus, 'estimate_message_tokens', count)
+    assert await service.maybe_run_t2_compaction(conv, CTX, resolved_model=None, high_water_tokens=100)
+    assert counted == [original.message_id, shorter.message_id]  # 100 - 40 + 20 = 80
+    runner.run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_t2_final_count_precedes_conversation_commit(monkeypatch, cancel):
+    import threading
+    from agent_runtime.focus_context import focus_service as focus
+    loop = asyncio.get_running_loop()
+    entered, finished, release = asyncio.Event(), asyncio.Event(), threading.Event()
+    old, new = (UserMessage(content=(TextPart(label),)) for label in ('old', 'new'))
+    conv = Conversation('final', 'general', messages=[old])
+    usage = {'context_window_used_tokens': 100, 'recorded_message_count': 1}
+    conv.state.last_context_usage = dict(usage)
+    repo = SimpleNamespace(save=AsyncMock())
+    runner = SimpleNamespace(run=AsyncMock(return_value=([new], FocusState(), {})))
+    service = FocusContextService(repository=None, conversation_repository=repo,
+                                  event_publisher=NoopRuntimeEventPublisher(), t2_runner=runner)
+    def count(row):
+        if row is old:
+            return 40
+        assert row is new
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            assert release.wait(8), 'stuck final token count'
+            return 20
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+    monkeypatch.setattr(focus, 'estimate_message_tokens', count)
+    task = asyncio.create_task(service.maybe_run_t2_compaction(conv, CTX, resolved_model=None, high_water_tokens=100))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert conv.messages == [old] and conv.state.last_context_usage == usage
+        repo.save.assert_not_awaited()
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        if entered.is_set():
+            await asyncio.wait_for(finished.wait(), 5)
+    if cancel:
+        assert conv.messages == [old] and conv.state.last_context_usage == usage and conv.state.focus_state is None
+        repo.save.assert_not_awaited()
+    else:
+        assert await task
+        assert conv.messages == [new] and conv.state.last_context_usage['context_window_used_tokens'] == 80
+        assert conv.state.last_context_usage['recorded_message_count'] == 1
+        repo.save.assert_awaited_once_with(conv)
+
+
+@pytest.mark.asyncio
 async def test_t2_high_water_uses_provider_usage_not_local_estimate():
     """T2 水位以 LLM 请求返回的真实 usage 判定，而不是本地消息估算。"""
     from agent_runtime.focus_context.focus_service import context_usage_tokens
@@ -935,5 +1067,59 @@ def test_resolve_model_handles_policy_and_direct_provider_model_binding():
     )
     assert runner.resolve_model(FocusJob('j1', 'c1', 'P1', 't1', 'inst_policy')) is direct_model
     assert runner.resolve_model(FocusJob('j2', 'c1', 'P1', 't1', 'inst_direct')) is direct_model
+
+
+def test_file_modify_cache_freeze_waits_only_for_its_own_writer(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from agent_runtime.focus_context import file_modify_cache as cache
+
+    first, other = 'blocked-cache', 'independent-cache'
+    entered, release, freeze_started = Event(), Event(), Event()
+    real_diff = cache.make_unified_diff
+    def gated(baseline, written, path):
+        diff = real_diff(baseline, written, path)
+        if written == 'A final\n':
+            entered.set()
+            assert release.wait(10)
+        return diff
+    monkeypatch.setattr(cache, 'make_unified_diff', gated)
+    def record(who, old, new, call):
+        cache.record_file_modify_diff(conversation_id=who, problem_id='p', file_path=str(tmp_path / who),
+            before_content=old, written_content=new, tool_use_id=call, call_id=call, call_tokens_estimate=10000)
+    def freeze(who):
+        if who == first:
+            freeze_started.set()
+        return cache.freeze_segment_file_modify_cache(who, 'p', 's')
+    for who in (first, other):
+        cache.open_segment_file_modify_cache(who, 'p', 's')
+    try:
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            record(first, 'A initial\n', 'A middle\n', 'a1')
+            writer = workers.submit(record, first, 'A middle\n', 'A final\n', 'a2')
+            try:
+                assert entered.wait(3)
+                blocked = workers.submit(freeze, first)
+                assert freeze_started.wait(3)
+                record_other = workers.submit(record, other, 'B initial\n', 'B final\n', 'b1')
+                record_other.result(2)
+                b = workers.submit(freeze, other).result(2)
+                assert b.replaceable_call_ids == ('b1',) and '+B final' in b.rendered_section
+                cache.release_segment_file_modify_cache(other, 's')
+                assert cache.get_frozen_segment_file_modify_state(other, 's') is None
+                assert other not in cache._CONVERSATIONS and not blocked.done()
+            finally:
+                release.set()
+            writer.result(3)
+            a = blocked.result(3)
+            entry, = a.mergeable_entries
+            assert entry.source_call_ids == ('a1', 'a2') and entry.write_count == 2
+            assert '-A initial' in entry.net_diff and '+A final' in entry.net_diff and 'A middle' not in entry.net_diff
+            assert freeze(first) is a
+    finally:
+        release.set()
+        for who in (first, other):
+            cache.clear_conversation_file_modify_cache(who)
+    assert not {first, other}.intersection(cache._CONVERSATIONS)
 
 

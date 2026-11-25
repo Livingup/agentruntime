@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import re
 import sys
 import time
 import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+from weakref import WeakValueDictionary
 
 from agent_runtime.agent.north_gateway.agent_runtime_contracts import AgentRuntimeGateway
 from agent_runtime.communication.north_gateway.communication_contracts import (
@@ -21,6 +25,7 @@ from agent_runtime.infrastructure.asyncio_diagnostics import (
     BlockingPoolOverloadedError,
     monitored_to_thread,
 )
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage
 from agent_runtime.terminal.terminal import (
     TERMINAL_STATUS_BUSY,
     TERMINAL_STATUS_DELETED,
@@ -36,8 +41,9 @@ from agent_runtime.terminal.terminal_command import (
     TerminalCommand,
 )
 from agent_runtime.terminal.shell_policy import platform_supported_shell, resolve_supported_shell
+from agent_runtime.terminal.terminal_config import TerminalConfig
 from agent_runtime.terminal.terminal_errors import TerminalCapacityExceededError
-from agent_runtime.terminal.terminal_output import TerminalOutputChunk
+from agent_runtime.terminal.terminal_output import TERMINAL_OUTPUT_STREAMS, TerminalOutputChunk
 from agent_runtime.terminal.terminal_output_ring import TerminalOutputRing
 from agent_runtime.terminal.terminal_process import TerminalProcessManager, TerminalProcessStartRequest, TerminalSessionStartRequest
 from agent_runtime.terminal.terminal_repository import TerminalRepository
@@ -52,6 +58,16 @@ TERMINAL_COMMAND_FINISHED_STATUSES = frozenset({
     TERMINAL_COMMAND_STATUS_TIMEOUT,
 })
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def _selection_guard(lock: asyncio.Lock) -> AsyncIterator[None]:
+    with observe_stage(ResourceStage.TERMINAL_SELECT):
+        await lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +122,48 @@ class TerminalOutputReadResult:
     active_line_tail: str = ""
 
 
+@dataclass(slots=True, kw_only=True)
+class _ScopeInputs:
+    """Request-local facts; the sync and async readers apply the same precedence rules."""
+    agent_instance_id: str | None = None
+    scene_id: str | None = None
+    task_id: str | None = None
+    communication_stream_id: str | None = None
+    request_id: str | None = None
+    trace_id: str | None = None
+    workspace_path: str | None = None
+
+    def __post_init__(self) -> None:
+        if _string_or_none(self.agent_instance_id) is None:
+            raise ValueError("终端操作必须显式提供非空 agent_instance_id，禁止从 task、scene 或 stream 猜测归属。")
+
+    def apply_task(self, task: Any) -> None:
+        self.scene_id = self.scene_id or task.scene_id
+
+    def apply_instance(self, instance: Any) -> str | None:
+        self.workspace_path = self.workspace_path or instance.current_working_directory
+        self.trace_id = self.trace_id or instance.trace_id
+        self.task_id = self.task_id or instance.task_id
+        return instance.task_id if self.scene_id is None else None
+
+    def finish(self, metadata: dict[str, Any]) -> TerminalRuntimeScope:
+        scene = self.scene_id or _string_or_none(metadata.get('scene_id'))
+        cwd = self.workspace_path or _string_or_none(metadata.get('workspace_path')) or os.getcwd()
+        if scene:
+            owner_type, owner_id = 'scene', scene
+        elif self.task_id:
+            owner_type, owner_id = 'task', self.task_id
+        elif self.communication_stream_id:
+            owner_type, owner_id = 'communication_stream', self.communication_stream_id
+        else:
+            raise ValueError("终端工具需要可解析的 task_id、agent_instance_id 或 communication_stream_id。")
+        return TerminalRuntimeScope(
+            owner_type=owner_type, owner_id=owner_id, default_cwd=str(Path(cwd).expanduser()),
+            communication_stream_id=self.communication_stream_id, tool_call_id=self.request_id,
+            task_id=self.task_id, agent_instance_id=self.agent_instance_id, trace_id=self.trace_id,
+        )
+
+
 class TerminalRuntimeScopeResolver:
     def __init__(
         self,
@@ -116,71 +174,50 @@ class TerminalRuntimeScopeResolver:
         self._agent_runtime_gateway = agent_runtime_gateway
         self._communication_gateway = communication_gateway
 
-    def resolve(
-        self,
-        *,
-        scene_id: str | None = None,
-        task_id: str | None = None,
-        agent_instance_id: str | None = None,
-        communication_stream_id: str | None = None,
-        request_id: str | None = None,
-        trace_id: str | None = None,
-        workspace_path: str | None = None,
-    ) -> TerminalRuntimeScope:
-        actual_scene_id: str | None = scene_id
-        default_cwd: str | None = workspace_path
-        actual_agent_instance_id = _string_or_none(agent_instance_id)
-        if actual_agent_instance_id is None:
-            raise ValueError("终端操作必须显式提供非空 agent_instance_id，禁止从 task、scene 或 stream 猜测归属。")
+    def resolve(self, **fields: str | None) -> TerminalRuntimeScope:
+        """Compatibility for synchronous callers, not for an asyncio request."""
+        hints = _ScopeInputs(**fields)
+        runtime, comm = self._agent_runtime_gateway, self._communication_gateway
+        if runtime is not None:
+            if hints.task_id:
+                hints.apply_task(runtime.get_task(hints.task_id))
+            fallback = hints.apply_instance(runtime.get_agent_instance(hints.agent_instance_id))
+            if fallback is not None:
+                with suppress(KeyError):
+                    hints.apply_task(runtime.get_task(fallback))
+        metadata = {}
+        if comm is not None and hints.communication_stream_id:
+            with suppress(KeyError):
+                metadata = comm.get_stream(hints.communication_stream_id).metadata
+        return hints.finish(metadata)
 
-        if self._agent_runtime_gateway is not None and task_id:
-            task = self._agent_runtime_gateway.get_task(task_id)
-            actual_scene_id = actual_scene_id or task.scene_id
-        if self._agent_runtime_gateway is not None:
-            instance = self._agent_runtime_gateway.get_agent_instance(actual_agent_instance_id)
-            default_cwd = default_cwd or instance.current_working_directory
-            trace_id = trace_id or instance.trace_id
-            task_id = task_id or instance.task_id
-            if actual_scene_id is None:
-                try:
-                    task = self._agent_runtime_gateway.get_task(instance.task_id)
-                    actual_scene_id = task.scene_id
-                except KeyError:
-                    pass
+    async def aresolve(self, **fields: str | None) -> TerminalRuntimeScope:
+        hints = _ScopeInputs(**fields)
+        runtime, comm = self._agent_runtime_gateway, self._communication_gateway
+        if runtime is not None:
+            if hints.task_id:
+                hints.apply_task(await self._read(runtime, 'get_task', hints.task_id))
+            instance = await self._read(runtime, 'get_agent_instance', hints.agent_instance_id)
+            fallback = hints.apply_instance(instance)
+            if fallback is not None:
+                with suppress(KeyError):
+                    hints.apply_task(await self._read(runtime, 'get_task', fallback))
+        metadata = {}
+        if comm is not None and hints.communication_stream_id:
+            with suppress(KeyError):
+                stream = await self._read(comm, 'get_stream', hints.communication_stream_id)
+                metadata = stream.metadata
+        return hints.finish(metadata)
 
-        stream_metadata: dict[str, Any] = {}
-        if self._communication_gateway is not None and communication_stream_id:
-            try:
-                stream_metadata = dict(self._communication_gateway.get_stream(communication_stream_id).metadata)
-            except KeyError:
-                stream_metadata = {}
-        actual_scene_id = actual_scene_id or _string_or_none(stream_metadata.get("scene_id"))
-        default_cwd = default_cwd or _string_or_none(stream_metadata.get("workspace_path"))
-
-        if actual_scene_id:
-            owner_type = "scene"
-            owner_id = actual_scene_id
-        elif task_id:
-            owner_type = "task"
-            owner_id = task_id
-        elif communication_stream_id:
-            owner_type = "communication_stream"
-            owner_id = communication_stream_id
-        else:
-            raise ValueError("终端工具需要可解析的 task_id、agent_instance_id 或 communication_stream_id。")
-
-        if not default_cwd:
-            default_cwd = os.getcwd()
-
-        return TerminalRuntimeScope(
-            owner_type=owner_type,
-            owner_id=owner_id,
-            default_cwd=str(Path(default_cwd).expanduser()),
-            communication_stream_id=communication_stream_id,
-            tool_call_id=request_id,
-            task_id=task_id,
-            agent_instance_id=actual_agent_instance_id,
-            trace_id=trace_id,
+    @staticmethod
+    async def _read(gateway: Any, method: str, key: str) -> Any:
+        native = getattr(gateway, 'a' + method, None)
+        if inspect.iscoroutinefunction(native):
+            return await native(key)
+        # Only legacy sync-only gateways take this branch. Do not wrap a native SQL read.
+        return await monitored_to_thread(
+            getattr(gateway, method), key, operation=f'terminal.scope.{method}',
+            caller='terminal.scope', pool=BlockingPool.DB_CORE,
         )
 
 
@@ -204,49 +241,41 @@ class TerminalService:
         output_ring_max_chars: int = 100_000,
         output_pending_high_water_bytes: int | None = None,
         output_pending_low_water_bytes: int | None = None,
+        config_accessor: Callable[[], TerminalConfig] | None = None,
     ) -> None:
         self._repo = repository
         self._process_manager = process_manager
         self._scope_resolver = scope_resolver
         self._communication_gateway = communication_gateway
-        self._default_shell = default_shell or _default_shell_name()
-        self._max_output_chars_per_read = max_output_chars_per_read
-        self._max_live_terminals = max(1, max_live_terminals)
-        self._max_live_terminals_per_agent = max(1, min(max_live_terminals_per_agent, self._max_live_terminals))
-        self._output_coalesce_interval_ms = max(0, output_coalesce_interval_ms)
-        # 优先 max_chars；兼容旧 max_bytes 配置。
-        coalesce_chars = (
-            output_coalesce_max_chars
-            if output_coalesce_max_chars is not None
-            else output_coalesce_max_bytes
-            if output_coalesce_max_bytes is not None
-            else 16_384
-        )
-        self._output_coalesce_max_chars = max(1, int(coalesce_chars))
-        self._output_coalesce_max_chunks = max(1, int(output_coalesce_max_chunks))
-        self._output_ring = TerminalOutputRing(
-            max_chunks=max(1, output_ring_max_chunks),
-            max_chars=max(1000, output_ring_max_chars),
-        )
-        self._output_pending_high_water_bytes = output_pending_high_water_bytes
-        self._output_pending_low_water_bytes = (
-            output_pending_low_water_bytes
-            if output_pending_low_water_bytes is not None
-            else output_pending_high_water_bytes // 2
-            if output_pending_high_water_bytes is not None
-            else None
-        )
+        if config_accessor is None:
+            coalesce_chars = output_coalesce_max_chars if output_coalesce_max_chars is not None else output_coalesce_max_bytes
+            config = TerminalConfig(
+                default_shell=default_shell or None, max_output_chars_per_read=max_output_chars_per_read,
+                max_live_terminals=max(1, max_live_terminals),
+                max_live_terminals_per_agent=max(1, min(max_live_terminals_per_agent, max_live_terminals)),
+                output_coalesce_interval_ms=max(0, output_coalesce_interval_ms),
+                output_coalesce_max_chars=max(1, 16_384 if coalesce_chars is None else coalesce_chars),
+                output_coalesce_max_chunks=max(1, output_coalesce_max_chunks),
+                output_ring_max_chunks=max(1, output_ring_max_chunks), output_ring_max_chars=max(1000, output_ring_max_chars),
+                output_pending_high_water_bytes=output_pending_high_water_bytes,
+                output_pending_low_water_bytes=output_pending_low_water_bytes,
+            )
+            config_accessor = lambda: config
+        self._config = config_accessor
+        self._output_ring = TerminalOutputRing(limits_accessor=self._ring_limits)
         self._output_backpressure_active = False
         self._output_backpressure_waiters = 0
         self._output_backpressure_wait_count = 0
         self._output_backpressure_total_wait_ms = 0
         self._locks: dict[str, asyncio.Lock] = {}
+        self._selection_locks: WeakValueDictionary[tuple[str, str, str | None], asyncio.Lock] = WeakValueDictionary()
         self._byte_offsets: dict[tuple[str, str], int] = {}
         self._stream_bytes: dict[tuple[str, str, str], int] = {}
         self._runtime_tokens: dict[str, str] = {}
         # terminal_id -> agent_instance_id for currently mounted live runtimes
         self._live_slots: dict[str, str | None] = {}
         self._capacity_lock = asyncio.Lock()
+        self._global_rejections = self._agent_rejections = self._peak_slots = 0
         self._pending_outputs: dict[tuple[str, str, str], _PendingTerminalOutput] = {}
         self._command_finish_events: dict[str, asyncio.Event] = {}
         self._command_output_events: dict[str, asyncio.Event] = {}
@@ -277,6 +306,9 @@ class TerminalService:
             workspace_path=workspace_path,
         )
 
+    async def aresolve_scope(self, **fields: str | None) -> TerminalRuntimeScope:
+        return await self._scope_resolver.aresolve(**fields)
+
     async def create_terminal(
         self,
         scope: TerminalRuntimeScope,
@@ -298,7 +330,7 @@ class TerminalService:
             scope.trace_id,
         )
         if terminal_id:
-            existing = self._repo.get_terminal(terminal_id)
+            existing = await self._repo_get_terminal(terminal_id)
             if existing is not None and existing.status == TERMINAL_STATUS_DELETED:
                 raise KeyError(f"终端已删除，不能复用: {terminal_id}")
         actual_cwd = self._resolve_cwd(cwd, scope.default_cwd)
@@ -317,7 +349,7 @@ class TerminalService:
             },
         )
         await self._ensure_terminal_runtime(scope, terminal, cwd=terminal.cwd or actual_cwd, shell=terminal.shell)
-        terminal = self._repo.get_terminal(terminal.terminal_id) or self._repo.save_terminal(terminal)
+        terminal = (await self._repo_get_terminal(terminal.terminal_id)) or (await self._repo_save_terminal(terminal))
         await self._publish(
             scope,
             "terminal.created",
@@ -349,8 +381,20 @@ class TerminalService:
             if _string_or_none((terminal.metadata or {}).get("agent_instance_id")) == scope.agent_instance_id
         ]
 
+    async def alist_terminals(self, scope: TerminalRuntimeScope) -> list[TerminalInstance]:
+        terminals = await self._repo_list_terminals_by_owner(scope.owner_type, scope.owner_id)
+        return [
+            terminal
+            for terminal in terminals
+            if _string_or_none((terminal.metadata or {}).get("agent_instance_id")) == scope.agent_instance_id
+        ]
+
     def get_latest_command(self, terminal_id: str) -> TerminalCommand | None:
         commands = self._repo.list_commands_by_terminal(terminal_id, limit=1)
+        return commands[0] if commands else None
+
+    async def aget_latest_command(self, terminal_id: str) -> TerminalCommand | None:
+        commands = await self._repo_list_commands_by_terminal(terminal_id, limit=1)
         return commands[0] if commands else None
 
     async def execute_command(
@@ -377,8 +421,13 @@ class TerminalService:
             scope.agent_instance_id,
             scope.trace_id,
         )
-        lock_key = f"{scope.owner_type}:{scope.owner_id}"
-        async with self._lock_for(lock_key):
+        # Implicit selection only considers this instance's terminals. Sibling agents
+        # share a storage/routing bucket but can never claim the same candidate.
+        lock_key = (scope.owner_type, scope.owner_id, scope.agent_instance_id)
+        lock = self._selection_locks.get(lock_key)
+        if lock is None:
+            self._selection_locks[lock_key] = lock = asyncio.Lock()
+        async with _selection_guard(lock):
             terminal = await self._select_terminal(scope, terminal_id=terminal_id, cwd=cwd, shell=shell)
             if not terminal.is_available:
                 raise ValueError(
@@ -388,7 +437,7 @@ class TerminalService:
             actual_cwd = self._resolve_cwd(terminal.cwd, scope.default_cwd)
             actual_shell = self._resolve_shell(terminal.shell)
             await self._ensure_terminal_runtime(scope, terminal, cwd=actual_cwd, shell=actual_shell)
-            terminal = self._repo.get_terminal(terminal.terminal_id) or terminal
+            terminal = (await self._repo_get_terminal(terminal.terminal_id)) or terminal
             if not terminal.is_available:
                 raise ValueError(
                     f"终端在挂载 runtime 后仍不可执行新命令: terminal_id={terminal.terminal_id} status={terminal.status}"
@@ -405,31 +454,32 @@ class TerminalService:
                 trace_id=scope.trace_id,
             ).mark_running()
             terminal = terminal.mark_busy(command.command_id, cwd=actual_cwd)
-            self._repo.save_terminal(terminal)
-            self._repo.save_command(command)
+            await self._repo_save_terminal(terminal)
+            await self._repo_save_command(command)
             self._register_command_wait_state(terminal.terminal_id, command.command_id)
             self._byte_offsets[(terminal.terminal_id, command.command_id)] = 0
             self._stream_bytes[(terminal.terminal_id, command.command_id, "stdout")] = 0
             self._stream_bytes[(terminal.terminal_id, command.command_id, "stderr")] = 0
 
-        await self._publish(
-            scope,
-            "terminal.session.started",
-            {
-                "terminal_session_id": command.command_id,
-                "terminal_id": terminal.terminal_id,
-                "command_id": command.command_id,
-                "tool_call_id": scope.tool_call_id or command.command_id,
-                "command_line": command.command_line,
-                "actual_cwd": command.actual_cwd,
-                "cwd": command.actual_cwd,
-                "shell": command.shell,
-                "started_at": command.started_at.isoformat() if command.started_at else None,
-            },
-            correlation_id=scope.tool_call_id,
-        )
-
+        dispatch_started = False
         try:
+            await self._publish(
+                scope,
+                "terminal.session.started",
+                {
+                    "terminal_session_id": command.command_id,
+                    "terminal_id": terminal.terminal_id,
+                    "command_id": command.command_id,
+                    "tool_call_id": scope.tool_call_id or command.command_id,
+                    "command_line": command.command_line,
+                    "actual_cwd": command.actual_cwd,
+                    "cwd": command.actual_cwd,
+                    "shell": command.shell,
+                    "started_at": command.started_at.isoformat() if command.started_at else None,
+                },
+                correlation_id=scope.tool_call_id,
+            )
+            dispatch_started = True
             await self._process_manager.start_command(
                 TerminalProcessStartRequest(
                     terminal_id=terminal.terminal_id,
@@ -459,9 +509,9 @@ class TerminalService:
                 scope,
                 terminal,
                 command,
-                error_message="command start cancelled",
+                error_message="command start cancelled" if dispatch_started else "command cancelled before dispatch",
                 finalizer="cancel",
-                definite_no_write=False,
+                definite_no_write=not dispatch_started,
                 started_at=started_at,
             )
             raise
@@ -472,7 +522,7 @@ class TerminalService:
                 command,
                 error_message=str(exc),
                 finalizer="fail",
-                definite_no_write=_is_definite_unwritten_command_error(exc),
+                definite_no_write=not dispatch_started or _is_definite_unwritten_command_error(exc),
                 started_at=started_at,
                 error_type=exc.__class__.__name__,
             )
@@ -507,9 +557,9 @@ class TerminalService:
             limit_lines,
             limit_chars,
         )
-        terminal = self._require_terminal(scope, terminal_id)
-        read_command = self._get_read_command(terminal_id, command_id)
-        effective_limit_chars = min(max(limit_chars, 1000), self._max_output_chars_per_read)
+        terminal = await self._arequire_terminal(scope, terminal_id)
+        read_command = await self._aget_read_command(terminal_id, command_id)
+        effective_limit_chars = min(max(limit_chars, 1000), self._config().max_output_chars_per_read)
         if mode == "search" and not query:
             raise ValueError("search 模式必须提供 query。")
         read_wait_rounds = 0
@@ -521,8 +571,8 @@ class TerminalService:
                 after_chunk_index=after_chunk_index,
                 wait_timeout_ms=effective_wait_timeout_ms,
             )
-            terminal = self._require_terminal(scope, terminal_id)
-            read_command = self._get_read_command(terminal_id, command_id)
+            terminal = await self._arequire_terminal(scope, terminal_id)
+            read_command = await self._aget_read_command(terminal_id, command_id)
         elif effective_wait_timeout_ms > 0 and command_id is None:
             # No command association: never blind-sleep; return immediate snapshot.
             pass
@@ -555,28 +605,20 @@ class TerminalService:
                 operation="terminal.read_output.repo_list",
             )
         else:
-            terminal_chunks = await self._read_output_repo_list(
+            chunks = await self._read_output_repo_list(
                 terminal_id=terminal_id,
+                command_id=command_id,
                 limit=5000,
                 mode=mode,
                 tail_lines=tail_lines,
-                operation="terminal.read_output.repo_tail_terminal_chunks",
-            )
-            command_chunks = (
-                await self._read_output_repo_list(
-                    terminal_id=terminal_id,
-                    command_id=command_id,
-                    limit=5000,
-                    mode=mode,
-                    tail_lines=tail_lines,
-                    operation="terminal.read_output.repo_tail_command_chunks",
-                )
-                if command_id is not None
-                else terminal_chunks
+                operation=(
+                    "terminal.read_output.repo_tail_command_chunks" if command_id is not None
+                    else "terminal.read_output.repo_tail_terminal_chunks"
+                ),
             )
             rendered = await monitored_to_thread(
                 render_terminal_chunks,
-                [chunk.chunk for chunk in terminal_chunks],
+                [chunk.chunk for chunk in chunks],
                 operation="terminal.read_output.render_tail",
                 caller="TerminalService.read_output",
                 pool=BlockingPool.TERMINAL_RENDER,
@@ -585,7 +627,7 @@ class TerminalService:
                     "terminal_id": terminal_id,
                     "command_id": command_id,
                     "mode": mode,
-                    "chunk_count": len(terminal_chunks),
+                    "chunk_count": len(chunks),
                     "tail_lines": tail_lines,
                 },
             )
@@ -596,11 +638,11 @@ class TerminalService:
                 command_id=command_id,
                 command=read_command,
                 status=terminal.status,
-                chunks=command_chunks,
+                chunks=chunks,
                 text=tail_text,
                 limit_chars=effective_limit_chars,
                 has_more=rendered.line_count > tail_lines,
-                active_line_tail="".join(chunk.chunk for chunk in terminal_chunks[-3:]) if terminal_chunks else "",
+                active_line_tail="".join(chunk.chunk for chunk in chunks[-3:]),
                 read_wait_rounds=read_wait_rounds,
             )
             logger.info(
@@ -667,6 +709,15 @@ class TerminalService:
         operation: str,
         tail_lines: int | None = None,
     ) -> list[TerminalOutputChunk]:
+        alist = getattr(self._repo, "alist_output_chunks", None)
+        if inspect.iscoroutinefunction(alist):
+            return await alist(
+                terminal_id,
+                command_id=command_id,
+                after_chunk_index=after_chunk_index,
+                offset=offset,
+                limit=limit,
+            )
         return await monitored_to_thread(
             self._repo.list_output_chunks,
             terminal_id,
@@ -699,6 +750,15 @@ class TerminalService:
         limit: int,
         mode: ReadMode,
     ) -> list[TerminalOutputChunk]:
+        asearch = getattr(self._repo, "asearch_output_chunks", None)
+        if inspect.iscoroutinefunction(asearch):
+            return await asearch(
+                terminal_id,
+                query,
+                command_id=command_id,
+                case_sensitive=case_sensitive,
+                limit=limit,
+            )
         return await monitored_to_thread(
             self._repo.search_output_chunks,
             terminal_id,
@@ -730,7 +790,7 @@ class TerminalService:
         append_newline: bool = False,
         control: str | None = None,
     ) -> int:
-        terminal = self._require_usable_terminal(scope, terminal_id)
+        terminal = await self._arequire_usable_terminal(scope, terminal_id)
         try:
             if control == "ctrl_c":
                 await self._process_manager.interrupt_terminal(terminal_id)
@@ -757,7 +817,7 @@ class TerminalService:
         return bytes_written
 
     async def close_terminal(self, scope: TerminalRuntimeScope, terminal_id: str) -> TerminalInstance:
-        terminal = self._require_usable_terminal(scope, terminal_id)
+        terminal = await self._arequire_usable_terminal(scope, terminal_id)
         await self._flush_terminal_outputs(terminal_id)
         # Keep runtime_token until terminate so watcher on_exit is not treated as stale.
         runtime_token_before_close = self._runtime_tokens.get(terminal_id)
@@ -788,15 +848,15 @@ class TerminalService:
         return detached
 
     async def delete_terminal(self, scope: TerminalRuntimeScope, terminal_id: str) -> TerminalInstance:
-        terminal = self._require_terminal(scope, terminal_id)
+        terminal = await self._arequire_terminal(scope, terminal_id)
         await self._flush_terminal_outputs(terminal_id)
         await self._process_manager.terminate_terminal(terminal_id)
         self._runtime_tokens.pop(terminal_id, None)
         await self._release_live_slot(terminal_id)
         self._discard_terminal_runtime_state(terminal_id)
         deleted = terminal.delete()
-        self._repo.save_terminal(deleted)
-        self._repo.delete_terminal_data(terminal_id)
+        await self._repo_save_terminal(deleted)
+        await self._repo_delete_terminal_data(terminal_id)
         await self._publish(
             scope,
             "terminal.deleted",
@@ -809,7 +869,7 @@ class TerminalService:
         return deleted
 
     async def delete_task_terminals(self, task_id: str) -> list[TerminalInstance]:
-        terminals = self._repo.list_terminals_by_task_id(task_id)
+        terminals = await self._repo_list_terminals_by_task_id(task_id)
         deleted_terminals: list[TerminalInstance] = []
         for terminal in terminals:
             try:
@@ -821,8 +881,8 @@ class TerminalService:
             await self._release_live_slot(terminal.terminal_id)
             self._discard_terminal_runtime_state(terminal.terminal_id)
             deleted = terminal.delete()
-            self._repo.save_terminal(deleted)
-            self._repo.delete_terminal_data(terminal.terminal_id)
+            await self._repo_save_terminal(deleted)
+            await self._repo_delete_terminal_data(terminal.terminal_id)
             deleted_terminals.append(deleted)
             scope = self._scope_for_existing_terminal(deleted)
             await self._publish(
@@ -837,7 +897,18 @@ class TerminalService:
         return deleted_terminals
 
     async def shutdown(self) -> None:
-        await self._process_manager.shutdown()
+        try:
+            await self._process_manager.shutdown()
+        finally:
+            self._output_ring.clear()
+            aclose = getattr(self._repo, "aclose", None)
+            if inspect.iscoroutinefunction(aclose):
+                await aclose()
+            else:
+                close_fn = getattr(self._repo, "close", None)
+                if callable(close_fn):
+                    await monitored_to_thread(close_fn, operation='terminal.repo.close',
+                                              caller='TerminalService.shutdown', pool=BlockingPool.DB_TRACE_LOG)
 
     async def _select_terminal(
         self,
@@ -848,8 +919,8 @@ class TerminalService:
         shell: str | None,
     ) -> TerminalInstance:
         if terminal_id:
-            terminal = self._require_usable_terminal(scope, terminal_id)
-            terminal = self._recover_terminal_slot_if_needed(terminal)
+            terminal = await self._arequire_usable_terminal(scope, terminal_id)
+            terminal = await self._arecover_terminal_slot_if_needed(terminal)
             if cwd is not None:
                 requested_cwd = self._resolve_cwd(cwd, scope.default_cwd)
                 current_cwd = self._resolve_cwd(terminal.cwd, scope.default_cwd)
@@ -863,7 +934,7 @@ class TerminalService:
             return terminal
         requested_cwd = self._resolve_cwd(cwd, scope.default_cwd) if cwd is not None else None
         requested_shell = self._resolve_shell(shell) if shell is not None else None
-        for terminal in self._repo.list_terminals_by_owner(scope.owner_type, scope.owner_id):
+        for terminal in await self._repo_list_terminals_by_owner(scope.owner_type, scope.owner_id):
             if _string_or_none((terminal.metadata or {}).get("agent_instance_id")) != scope.agent_instance_id:
                 continue
             if terminal.status not in {TERMINAL_STATUS_IDLE, TERMINAL_STATUS_ERROR}:
@@ -872,8 +943,37 @@ class TerminalService:
                 continue
             if requested_shell is not None and self._resolve_shell(terminal.shell) != requested_shell:
                 continue
-            return self._recover_terminal_slot_if_needed(terminal)
+            return await self._arecover_terminal_slot_if_needed(terminal)
         return await self.create_terminal(scope, cwd=cwd, shell=shell)
+
+    async def _arequire_terminal(self, scope: TerminalRuntimeScope, terminal_id: str) -> TerminalInstance:
+        terminal = await self._repo_get_terminal(terminal_id)
+        terminal_agent_instance_id = (
+            _string_or_none((terminal.metadata or {}).get("agent_instance_id"))
+            if terminal is not None
+            else None
+        )
+        if (
+            terminal is None
+            or terminal.owner_type != scope.owner_type
+            or terminal.owner_id != scope.owner_id
+            or terminal_agent_instance_id != scope.agent_instance_id
+        ):
+            raise KeyError(f"终端不存在: {terminal_id}")
+        return terminal
+
+    async def _arequire_usable_terminal(self, scope: TerminalRuntimeScope, terminal_id: str) -> TerminalInstance:
+        terminal = await self._arequire_terminal(scope, terminal_id)
+        if terminal.status == TERMINAL_STATUS_DELETED:
+            raise KeyError(f"终端已删除: {terminal_id}")
+        return terminal
+
+    async def _arecover_terminal_slot_if_needed(self, terminal: TerminalInstance) -> TerminalInstance:
+        if terminal.status != TERMINAL_STATUS_ERROR:
+            return terminal
+        recovered = terminal.mark_idle()
+        await self._repo_save_terminal(recovered)
+        return recovered
 
     def _require_terminal(self, scope: TerminalRuntimeScope, terminal_id: str) -> TerminalInstance:
         terminal = self._repo.get_terminal(terminal_id)
@@ -931,6 +1031,7 @@ class TerminalService:
             if not already_live:
                 self._assert_can_admit_live(scope.agent_instance_id)
                 self._live_slots[terminal.terminal_id] = scope.agent_instance_id
+                self._peak_slots = max(self._peak_slots, len(self._live_slots))
         # Phase 2: spawn/wait READY outside capacity lock.
         try:
             started = await self._process_manager.start_terminal(
@@ -952,10 +1053,9 @@ class TerminalService:
                     scope, terminal.terminal_id, command_id, exit_code, error_message, final_status
                 ),
             )
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             if not already_live:
-                async with self._capacity_lock:
-                    self._live_slots.pop(terminal.terminal_id, None)
+                await self._release_live_slot(terminal.terminal_id)
             raise
         async with self._capacity_lock:
             if already_live and started:
@@ -974,8 +1074,13 @@ class TerminalService:
         if not text:
             return
         await self._await_output_persistence_capacity()
-        # Coalesce=0 means immediate write path for tests/low-latency configs.
-        if self._output_coalesce_interval_ms <= 0:
+        config = self._config()
+        # An interval change must not let a new immediate chunk overtake an older batch.
+        if config.output_coalesce_interval_ms <= 0:
+            if (terminal_id, command_id) in self._inflight_output_flushes or any(
+                (terminal_id, command_id, kind) in self._pending_outputs for kind in TERMINAL_OUTPUT_STREAMS
+            ):
+                await self._flush_command_outputs(terminal_id, command_id)
             await self._persist_and_publish_output(
                 scope,
                 terminal_id=terminal_id,
@@ -1008,8 +1113,8 @@ class TerminalService:
             pending.pending_bytes += encoded_len
             pending_chars = sum(len(part) for part in pending.parts)
             should_flush_now = (
-                pending_chars >= self._output_coalesce_max_chars
-                or pending.chunk_count >= self._output_coalesce_max_chunks
+                pending_chars >= config.output_coalesce_max_chars
+                or pending.chunk_count >= config.output_coalesce_max_chunks
             )
             if should_flush_now:
                 if pending.flush_task is not None and not pending.flush_task.done():
@@ -1017,7 +1122,7 @@ class TerminalService:
                 pending.flush_task = None
             elif pending.flush_task is None or pending.flush_task.done():
                 pending.flush_task = asyncio.create_task(
-                    self._delayed_flush_pending_output(pending_key),
+                    self._delayed_flush_pending_output(pending_key, config.output_coalesce_interval_ms),
                     name=f"terminal-output-coalesce-{terminal_id}-{command_id}",
                 )
         if should_flush_now:
@@ -1135,18 +1240,27 @@ class TerminalService:
         exit_code: int | None,
         error_message: str | None,
     ) -> None:
-        terminal = await self._repo_get_terminal(terminal_id)
-        if terminal is None or terminal.status == TERMINAL_STATUS_DELETED:
-            self._wake_and_cleanup_terminal_wait_states(terminal_id)
-            await self._release_live_slot(terminal_id)
+        def owns_slot() -> bool:
+            return self._runtime_tokens.get(terminal_id) == runtime_token
+
+        if not owns_slot():
             return
-        if runtime_token is not None and self._runtime_tokens.get(terminal_id) != runtime_token:
+        try:
+            terminal = await self._repo_get_terminal(terminal_id)
+            if terminal is None or terminal.status == TERMINAL_STATUS_DELETED or not owns_slot():
+                return
+            await self._flush_terminal_outputs(terminal_id)
+        finally:
+            async with self._capacity_lock:
+                owned = owns_slot()
+                if owned:
+                    self._output_ring.clear_terminal(terminal_id)
+                    self._wake_and_cleanup_terminal_wait_states(terminal_id)
+                    self._runtime_tokens.pop(terminal_id, None)
+                    self._live_slots.pop(terminal_id, None)
+        if not owned:
             return
-        await self._flush_terminal_outputs(terminal_id)
-        self._wake_and_cleanup_terminal_wait_states(terminal_id)
         updated = terminal.mark_error() if error_message else terminal.mark_idle()
-        self._runtime_tokens.pop(terminal_id, None)
-        await self._release_live_slot(terminal_id)
         await self._repo_save_terminal(updated)
         await self._publish(
             scope,
@@ -1215,6 +1329,14 @@ class TerminalService:
             return None
         return command
 
+    async def _aget_read_command(self, terminal_id: str, command_id: str | None) -> TerminalCommand | None:
+        if command_id is None:
+            return None
+        command = await self._repo_get_command(command_id)
+        if command is None or command.terminal_id != terminal_id:
+            return None
+        return command
+
     def _lock_for(self, key: str) -> asyncio.Lock:
         lock = self._locks.get(key)
         if lock is None:
@@ -1242,13 +1364,23 @@ class TerminalService:
             self._locks.pop(key, None)
         self._output_ring.clear_terminal(terminal_id)
 
+    def _ring_limits(self) -> tuple[int, int]:
+        config = self._config()
+        return config.output_ring_max_chunks, config.output_ring_max_chars
+
+    def _watermarks(self) -> tuple[int | None, int | None]:
+        config = self._config()
+        high, low = config.output_pending_high_water_bytes, config.output_pending_low_water_bytes
+        return high, high // 2 if low is None and high is not None else low
+
     def output_persistence_snapshot(self) -> dict[str, Any]:
+        high, low = self._watermarks()
         snapshot_reader = getattr(self._repo, "output_persistence_snapshot", None)
         repository_snapshot = dict(snapshot_reader()) if callable(snapshot_reader) else {}
         return {
             **repository_snapshot,
-            "high_water_bytes": self._output_pending_high_water_bytes,
-            "low_water_bytes": self._output_pending_low_water_bytes,
+            "high_water_bytes": high,
+            "low_water_bytes": low,
             "backpressure_active": self._output_backpressure_active,
             "backpressure_waiters": self._output_backpressure_waiters,
             "backpressure_wait_count": self._output_backpressure_wait_count,
@@ -1268,16 +1400,11 @@ class TerminalService:
                 pending_bytes = int(snapshot.get("pending_bytes", 0))
                 count_limit = int(snapshot.get("pending_count_limit", 8192))
                 over_count = pending_count >= count_limit
-                over_bytes = (
-                    self._output_pending_high_water_bytes is not None
-                    and pending_bytes >= self._output_pending_high_water_bytes
-                )
+                high, low = self._watermarks()
+                over_bytes = high is not None and pending_bytes >= high
                 if self._output_backpressure_active:
                     count_resumed = pending_count < count_limit
-                    bytes_resumed = (
-                        self._output_pending_low_water_bytes is None
-                        or pending_bytes <= self._output_pending_low_water_bytes
-                    )
+                    bytes_resumed = low is None or pending_bytes <= low
                     if count_resumed and bytes_resumed:
                         self._output_backpressure_active = False
                         return
@@ -1299,6 +1426,12 @@ class TerminalService:
             if self._output_backpressure_waiters == 0:
                 self._output_backpressure_active = False
 
+    def capacity_snapshot(self) -> dict[str, int]:
+        config = self._config()
+        return dict(reserved=len(self._live_slots), peak_reserved=self._peak_slots,
+                    limit=config.max_live_terminals, per_agent_limit=config.max_live_terminals_per_agent,
+                    rejected_global=self._global_rejections, rejected_agent=self._agent_rejections)
+
     def live_terminal_count(self) -> int:
         return len(self._live_slots)
 
@@ -1308,28 +1441,31 @@ class TerminalService:
         return sum(1 for owner in self._live_slots.values() if owner == agent_instance_id)
 
     def _assert_can_admit_live(self, agent_instance_id: str | None) -> None:
+        config = self._config()
         global_current = len(self._live_slots)
-        if global_current >= self._max_live_terminals:
+        if global_current >= config.max_live_terminals:
+            self._global_rejections += 1
             raise TerminalCapacityExceededError(
                 (
-                    f"终端容量已满：Runtime 最多允许 {self._max_live_terminals} 个 live 终端，"
+                    f"终端容量已满：Runtime 最多允许 {config.max_live_terminals} 个 live 终端，"
                     f"当前已有 {global_current} 个。"
                 ),
                 scope="global",
-                limit=self._max_live_terminals,
+                limit=config.max_live_terminals,
                 current=global_current,
                 agent_instance_id=agent_instance_id,
             )
         if agent_instance_id:
             agent_current = self.live_terminal_count_for_agent(agent_instance_id)
-            if agent_current >= self._max_live_terminals_per_agent:
+            if agent_current >= config.max_live_terminals_per_agent:
+                self._agent_rejections += 1
                 raise TerminalCapacityExceededError(
                     (
                         f"终端容量已满：Agent {agent_instance_id} 最多允许 "
-                        f"{self._max_live_terminals_per_agent} 个 live 终端，当前已有 {agent_current} 个。"
+                        f"{config.max_live_terminals_per_agent} 个 live 终端，当前已有 {agent_current} 个。"
                     ),
                     scope="agent",
-                    limit=self._max_live_terminals_per_agent,
+                    limit=config.max_live_terminals_per_agent,
                     current=agent_current,
                     agent_instance_id=agent_instance_id,
                 )
@@ -1338,9 +1474,9 @@ class TerminalService:
         async with self._capacity_lock:
             self._live_slots.pop(terminal_id, None)
 
-    async def _delayed_flush_pending_output(self, pending_key: tuple[str, str, str]) -> None:
+    async def _delayed_flush_pending_output(self, pending_key: tuple[str, str, str], interval_ms: int) -> None:
         try:
-            await asyncio.sleep(self._output_coalesce_interval_ms / 1000)
+            await asyncio.sleep(interval_ms / 1000)
             await self._flush_pending_output(pending_key)
         except asyncio.CancelledError:
             # Best-effort flush if cancel interrupted sleep/append after parts were staged.
@@ -1519,10 +1655,30 @@ class TerminalService:
             completed = command.cancel(error_message)
         else:
             completed = command.fail(error_message)
-        await self._repo_save_command(completed)
+        interrupted = False
         if definite_no_write:
-            await self._repo_save_terminal(terminal.mark_idle())
+            # A second cancellation must not abandon an accepted DB write. Join just
+            # this transaction, not the publisher, the shell, or another command.
+            mutation = asyncio.create_task(
+                self._repo_finish_unwritten_command(completed), name=f"terminal-rollback-{command.command_id}",
+            )
+            while not mutation.done():
+                try:
+                    await asyncio.shield(mutation)
+                except asyncio.CancelledError:
+                    interrupted = True
+            changed = mutation.result()
+            key = (terminal.terminal_id, command.command_id)
+            self._byte_offsets.pop(key, None)
+            for stream in ("stdout", "stderr"):
+                self._stream_bytes.pop((*key, stream), None)
+            if not changed:
+                self._finish_registered_wait(*key)
+                if interrupted:
+                    raise asyncio.CancelledError
+                return
         else:
+            await self._repo_save_command(completed)
             try:
                 await self._process_manager.terminate_terminal(terminal.terminal_id)
             except Exception:
@@ -1537,26 +1693,30 @@ class TerminalService:
                 await self._repo_save_terminal(terminal.mark_idle())
             await self._release_live_slot(terminal.terminal_id)
             self._runtime_tokens.pop(terminal.terminal_id, None)
-        # Order: persist → publish → Event.set → cleanup wait registry.
-        await self._publish(
-            scope,
-            "terminal.session.completed",
-            {
-                "terminal_session_id": command.command_id,
-                "terminal_id": terminal.terminal_id,
-                "command_id": command.command_id,
-                "tool_call_id": scope.tool_call_id or command.command_id,
-                "exit_code": completed.exit_code,
-                "duration_ms": completed.duration_ms,
-                "stdout_bytes": completed.stdout_bytes,
-                "stderr_bytes": completed.stderr_bytes,
-                "error_message": completed.error_message,
-                "completed_at": completed.completed_at.isoformat() if completed.completed_at else None,
-            },
-            correlation_id=scope.tool_call_id,
-        )
-        self._signal_command_finished(command.command_id)
-        self._cleanup_command_wait_state(terminal.terminal_id, command.command_id)
+        # On successful delivery: persist → publish → wake. A cancelled delivery
+        # does not undo the durable outcome or leave a registered waiter behind.
+        try:
+            await self._publish(
+                scope,
+                "terminal.session.completed",
+                {
+                    "terminal_session_id": command.command_id,
+                    "terminal_id": terminal.terminal_id,
+                    "command_id": command.command_id,
+                    "tool_call_id": scope.tool_call_id or command.command_id,
+                    "exit_code": completed.exit_code,
+                    "duration_ms": completed.duration_ms,
+                    "stdout_bytes": completed.stdout_bytes,
+                    "stderr_bytes": completed.stderr_bytes,
+                    "error_message": completed.error_message,
+                    "completed_at": completed.completed_at.isoformat() if completed.completed_at else None,
+                },
+                correlation_id=scope.tool_call_id,
+            )
+        finally:
+            self._finish_registered_wait(terminal.terminal_id, command.command_id)
+        if interrupted:
+            raise asyncio.CancelledError
         logger.warning(
             "Terminal execute failed: terminal_id=%s command_id=%s error_type=%s error=%s task_id=%s agent_instance_id=%s duration_ms=%s",
             terminal.terminal_id,
@@ -1609,25 +1769,33 @@ class TerminalService:
         encoded = text.encode("utf-8", errors="replace")
         key = (terminal_id, command_id)
         byte_offset = self._byte_offsets.get(key, 0)
-        # 微批路径：索引分配 + 内存缓冲合并为一次线程跳（0 磁盘 IO），
-        # 磁盘落库由仓储后台写线程按时间窗口/条数阈值批量合并为单事务完成。
-        chunk_index = await monitored_to_thread(
-            self._repo.append_output_chunk_auto,
-            terminal_id=terminal_id,
-            command_id=command_id,
-            stream=stream,
-            text=text,
-            byte_offset=byte_offset,
-            operation="terminal.repo.append_output_chunk_auto",
-            caller="TerminalService._append_output_chunk",
-            pool=BlockingPool.DB_TRACE_LOG,
-            log=logger,
-            diagnostic_context={
-                "terminal_id": terminal_id,
-                "command_id": command_id,
-                "stream": stream,
-            },
-        )
+        aappend = getattr(self._repo, "aappend_output_chunk_auto", None)
+        if inspect.iscoroutinefunction(aappend):
+            chunk_index = await aappend(
+                terminal_id=terminal_id,
+                command_id=command_id,
+                stream=stream,
+                text=text,
+                byte_offset=byte_offset,
+            )
+        else:
+            chunk_index = await monitored_to_thread(
+                self._repo.append_output_chunk_auto,
+                terminal_id=terminal_id,
+                command_id=command_id,
+                stream=stream,
+                text=text,
+                byte_offset=byte_offset,
+                operation="terminal.repo.append_output_chunk_auto",
+                caller="TerminalService._append_output_chunk",
+                pool=BlockingPool.DB_TRACE_LOG,
+                log=logger,
+                diagnostic_context={
+                    "terminal_id": terminal_id,
+                    "command_id": command_id,
+                    "stream": stream,
+                },
+            )
         self._byte_offsets[key] = byte_offset + len(encoded)
         stream_key = (terminal_id, command_id, stream)
         self._stream_bytes[stream_key] = self._stream_bytes.get(stream_key, 0) + len(encoded)
@@ -1677,7 +1845,7 @@ class TerminalService:
         )
 
     def _resolve_shell(self, shell: str | None) -> str:
-        return resolve_supported_shell(shell or self._default_shell)
+        return resolve_supported_shell(shell or self._config().default_shell or _default_shell_name())
 
     async def _wait_for_read(
         self,
@@ -1775,6 +1943,11 @@ class TerminalService:
         self._command_output_versions[command_id] = 0
         self._terminal_wait_commands.setdefault(terminal_id, set()).add(command_id)
 
+    def _finish_registered_wait(self, terminal_id: str, command_id: str) -> None:
+        if command_id in self._command_finish_events:
+            self._signal_command_finished(command_id)
+        self._cleanup_command_wait_state(terminal_id, command_id)
+
     def _cleanup_command_wait_state(self, terminal_id: str, command_id: str) -> None:
         self._command_finish_events.pop(command_id, None)
         self._command_output_events.pop(command_id, None)
@@ -1816,6 +1989,9 @@ class TerminalService:
             old_event.set()
 
     async def _repo_get_command(self, command_id: str) -> TerminalCommand | None:
+        aget = getattr(self._repo, "aget_command", None)
+        if inspect.iscoroutinefunction(aget):
+            return await aget(command_id)
         return await monitored_to_thread(
             self._repo.get_command,
             command_id,
@@ -1827,6 +2003,9 @@ class TerminalService:
         )
 
     async def _repo_get_terminal(self, terminal_id: str) -> TerminalInstance | None:
+        aget = getattr(self._repo, "aget_terminal", None)
+        if inspect.iscoroutinefunction(aget):
+            return await aget(terminal_id)
         return await monitored_to_thread(
             self._repo.get_terminal,
             terminal_id,
@@ -1837,7 +2016,19 @@ class TerminalService:
             diagnostic_context={"terminal_id": terminal_id},
         )
 
+    async def _repo_finish_unwritten_command(self, completed: TerminalCommand) -> bool:
+        finish = getattr(self._repo, "afinish_unwritten_command", None)
+        if inspect.iscoroutinefunction(finish):
+            return await finish(completed)
+        return await monitored_to_thread(
+            self._repo.finish_unwritten_command, completed, operation="terminal.repo.finish_unwritten",
+            caller="TerminalService", pool=BlockingPool.DB_TRACE_LOG, log=logger,
+        )
+
     async def _repo_save_command(self, command: TerminalCommand) -> TerminalCommand:
+        asave = getattr(self._repo, "asave_command", None)
+        if inspect.iscoroutinefunction(asave):
+            return await asave(command)
         return await monitored_to_thread(
             self._repo.save_command,
             command,
@@ -1849,6 +2040,9 @@ class TerminalService:
         )
 
     async def _repo_save_terminal(self, terminal: TerminalInstance) -> TerminalInstance:
+        asave = getattr(self._repo, "asave_terminal", None)
+        if inspect.iscoroutinefunction(asave):
+            return await asave(terminal)
         return await monitored_to_thread(
             self._repo.save_terminal,
             terminal,
@@ -1857,6 +2051,64 @@ class TerminalService:
             pool=BlockingPool.DB_TRACE_LOG,
             log=logger,
             diagnostic_context={"terminal_id": terminal.terminal_id, "status": terminal.status},
+        )
+
+    async def _repo_delete_terminal_data(self, terminal_id: str) -> int:
+        adelete = getattr(self._repo, "adelete_terminal_data", None)
+        if inspect.iscoroutinefunction(adelete):
+            return await adelete(terminal_id)
+        return await monitored_to_thread(
+            self._repo.delete_terminal_data,
+            terminal_id,
+            operation="terminal.repo.delete_terminal_data",
+            caller="TerminalService",
+            pool=BlockingPool.DB_TRACE_LOG,
+            log=logger,
+            diagnostic_context={"terminal_id": terminal_id},
+        )
+
+    async def _repo_list_terminals_by_owner(self, owner_type: str, owner_id: str) -> list[TerminalInstance]:
+        alist = getattr(self._repo, "alist_terminals_by_owner", None)
+        if inspect.iscoroutinefunction(alist):
+            return await alist(owner_type, owner_id)
+        return await monitored_to_thread(
+            self._repo.list_terminals_by_owner,
+            owner_type,
+            owner_id,
+            operation="terminal.repo.list_terminals_by_owner",
+            caller="TerminalService",
+            pool=BlockingPool.DB_TRACE_LOG,
+            log=logger,
+            diagnostic_context={"owner_type": owner_type, "owner_id": owner_id},
+        )
+
+    async def _repo_list_terminals_by_task_id(self, task_id: str) -> list[TerminalInstance]:
+        alist = getattr(self._repo, "alist_terminals_by_task_id", None)
+        if inspect.iscoroutinefunction(alist):
+            return await alist(task_id)
+        return await monitored_to_thread(
+            self._repo.list_terminals_by_task_id,
+            task_id,
+            operation="terminal.repo.list_terminals_by_task_id",
+            caller="TerminalService",
+            pool=BlockingPool.DB_TRACE_LOG,
+            log=logger,
+            diagnostic_context={"task_id": task_id},
+        )
+
+    async def _repo_list_commands_by_terminal(self, terminal_id: str, *, limit: int = 100) -> list[TerminalCommand]:
+        alist = getattr(self._repo, "alist_commands_by_terminal", None)
+        if inspect.iscoroutinefunction(alist):
+            return await alist(terminal_id, limit=limit)
+        return await monitored_to_thread(
+            self._repo.list_commands_by_terminal,
+            terminal_id,
+            limit=limit,
+            operation="terminal.repo.list_commands_by_terminal",
+            caller="TerminalService",
+            pool=BlockingPool.DB_TRACE_LOG,
+            log=logger,
+            diagnostic_context={"terminal_id": terminal_id},
         )
 
     @staticmethod

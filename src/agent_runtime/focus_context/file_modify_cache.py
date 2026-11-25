@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import difflib
 from pathlib import Path
@@ -67,13 +69,59 @@ class FrozenSegmentFileModifyState:
         return bool(self.mergeable_entries and self.replaceable_tool_use_ids)
 
 
-_LOCK = RLock()
-# (conversation_id, problem_id) -> active segment_id
-_ACTIVE_SEGMENTS: dict[tuple[str, str], str] = {}
-# (conversation_id, segment_id) -> {normalized_file_path: FileModifyCacheEntry}
-_OPEN_SEGMENT_CACHES: dict[tuple[str, str], dict[str, FileModifyCacheEntry]] = {}
-# (conversation_id, segment_id) -> FrozenSegmentFileModifyState
-_FROZEN_SEGMENT_STATES: dict[tuple[str, str], FrozenSegmentFileModifyState] = {}
+@dataclass
+class _ConversationCache:
+    lock: RLock = field(default_factory=RLock)
+    users: int = 0
+    active: dict[str, str] = field(default_factory=dict)
+    opened: dict[str, dict[str, FileModifyCacheEntry]] = field(default_factory=dict)
+    frozen: dict[str, FrozenSegmentFileModifyState] = field(default_factory=dict)
+
+
+_REGISTRY_LOCK = RLock()
+_CONVERSATIONS: dict[str, _ConversationCache] = {}
+
+
+@contextmanager
+def _cache_reference(conv_id: str) -> Iterator[_ConversationCache]:
+    # Count both holders and waiters. The last reference alone can reap an empty
+    # cache; acquiring an owner's lock must never block the process registry.
+    with _REGISTRY_LOCK:
+        cache = _CONVERSATIONS.get(conv_id)
+        if cache is None:
+            cache = _CONVERSATIONS[conv_id] = _ConversationCache()
+        cache.users += 1
+    try:
+        yield cache
+    finally:
+        with _REGISTRY_LOCK:
+            cache.users -= 1
+            if not cache.users and not (cache.active or cache.opened or cache.frozen):
+                del _CONVERSATIONS[conv_id]
+
+
+@contextmanager
+def _conversation_cache(conv_id: str) -> Iterator[_ConversationCache]:
+    with _cache_reference(conv_id) as cache, cache.lock:
+        yield cache
+
+
+def has_bounded_diff_history(conv_id: str, problem_id: str, normalized_file_path: str) -> bool:
+    """Admission hint; never resolve a path, generate a diff or wait on an owner.
+
+    The workspace caller already owns the write turn for this exact file. Another
+    writer cannot install a larger baseline for it between this check and publish;
+    lifecycle operations can discard the old baseline, not enlarge it.
+    """
+    with _cache_reference(conv_id) as cache:
+        if not cache.lock.acquire(blocking=False):
+            return False
+        try:
+            segment = cache.active.get(problem_id, f'seg_auto_{problem_id}')
+            entry = cache.opened.get(segment, {}).get(normalized_file_path)
+            return entry is None or (len(entry.baseline_content) <= 4096 and entry.write_count < 64)
+        finally:
+            cache.lock.release()
 
 
 def normalize_cache_file_path(file_path: str) -> str:
@@ -141,9 +189,9 @@ def open_segment_file_modify_cache(
 ) -> None:
     """Register a newly opened problem segment for file_modify caching."""
     conv_id = conversation_id or "__default__"
-    with _LOCK:
-        _ACTIVE_SEGMENTS[(conv_id, problem_id)] = segment_id
-        _OPEN_SEGMENT_CACHES[(conv_id, segment_id)] = {}
+    with _conversation_cache(conv_id) as cache:
+        cache.active[problem_id] = segment_id
+        cache.opened[segment_id] = {}
 
 
 def record_file_modify_diff(
@@ -168,12 +216,12 @@ def record_file_modify_diff(
     conv_id = conversation_id or agent_instance_id or "__default__"
     raw_path = normalized_file_path or file_path or "file"
     norm_path = normalize_cache_file_path(raw_path)
-    with _LOCK:
-        segment_id = _ACTIVE_SEGMENTS.get((conv_id, problem_id))
+    with _conversation_cache(conv_id) as cache:
+        segment_id = cache.active.get(problem_id)
         if not segment_id:
             segment_id = f"seg_auto_{problem_id}"
-            _ACTIVE_SEGMENTS[(conv_id, problem_id)] = segment_id
-        seg_cache = _OPEN_SEGMENT_CACHES.setdefault((conv_id, segment_id), {})
+            cache.active[problem_id] = segment_id
+        seg_cache = cache.opened.setdefault(segment_id, {})
         existing = seg_cache.get(norm_path)
         baseline = before_content if existing is None else existing.baseline_content
         net_diff = make_unified_diff(baseline, written_content, norm_path)
@@ -231,15 +279,15 @@ def freeze_segment_file_modify_cache(
 ) -> FrozenSegmentFileModifyState:
     """Freeze a segment's file_modify cache at resolve time and evaluate per-file mergeability."""
     conv_id = conversation_id or "__default__"
-    with _LOCK:
-        if (conv_id, segment_id) in _FROZEN_SEGMENT_STATES:
-            return _FROZEN_SEGMENT_STATES[(conv_id, segment_id)]
-        active_seg = _ACTIVE_SEGMENTS.get((conv_id, problem_id))
+    with _conversation_cache(conv_id) as cache:
+        if segment_id in cache.frozen:
+            return cache.frozen[segment_id]
+        active_seg = cache.active.get(problem_id)
         if active_seg == segment_id:
-            _ACTIVE_SEGMENTS.pop((conv_id, problem_id), None)
-        seg_cache = _OPEN_SEGMENT_CACHES.pop((conv_id, segment_id), {})
+            cache.active.pop(problem_id, None)
+        seg_cache = cache.opened.pop(segment_id, {})
         if not seg_cache and active_seg and active_seg != segment_id:
-            seg_cache = _OPEN_SEGMENT_CACHES.pop((conv_id, active_seg), {})
+            seg_cache = cache.opened.pop(active_seg, {})
 
         mergeable_entries: list[FrozenFileModifyEntry] = []
         replaceable_tool_use_ids: list[str] = []
@@ -289,7 +337,7 @@ def freeze_segment_file_modify_cache(
             replaceable_call_ids=tuple(replaceable_call_ids),
             rendered_section=render_file_net_diff_section(mergeable_entries),
         )
-        _FROZEN_SEGMENT_STATES[(conv_id, segment_id)] = state
+        cache.frozen[segment_id] = state
         return state
 
 
@@ -298,22 +346,18 @@ def get_frozen_segment_file_modify_state(
     segment_id: str,
 ) -> FrozenSegmentFileModifyState | None:
     conv_id = conversation_id or "__default__"
-    with _LOCK:
-        return _FROZEN_SEGMENT_STATES.get((conv_id, segment_id))
+    with _conversation_cache(conv_id) as cache:
+        return cache.frozen.get(segment_id)
 
 
 def release_segment_file_modify_cache(conversation_id: str, segment_id: str) -> None:
     """Release open and frozen file_modify caches for a specific segment."""
     conv_id = conversation_id or "__default__"
-    with _LOCK:
-        _OPEN_SEGMENT_CACHES.pop((conv_id, segment_id), None)
-        _FROZEN_SEGMENT_STATES.pop((conv_id, segment_id), None)
-        to_remove = [
-            key for key, seg_id in _ACTIVE_SEGMENTS.items()
-            if key[0] == conv_id and seg_id == segment_id
-        ]
-        for key in to_remove:
-            _ACTIVE_SEGMENTS.pop(key, None)
+    with _conversation_cache(conv_id) as cache:
+        cache.opened.pop(segment_id, None)
+        cache.frozen.pop(segment_id, None)
+        for problem in [key for key, value in cache.active.items() if value == segment_id]:
+            del cache.active[problem]
 
 
 def reconcile_file_modify_cache_after_t2(conversation_id: str, messages: list[Message]) -> None:
@@ -329,27 +373,22 @@ def reconcile_file_modify_cache_after_t2(conversation_id: str, messages: list[Me
         for part in message.content if isinstance(part, ToolUsePart)
     }
     conv_id = conversation_id or "__default__"
-    with _LOCK:
-        for (owner, _segment), entries in _OPEN_SEGMENT_CACHES.items():
-            if owner != conv_id:
-                continue
+    with _conversation_cache(conv_id) as cache:
+        for entries in cache.opened.values():
             for path, entry in list(entries.items()):
                 if not set(entry.source_tool_use_ids).issubset(present):
                     del entries[path]
         # Closed segments have normally drained through T1 before T2 starts.
         # Invalidate an affected frozen record too, rather than resurrecting its diff.
-        for key, frozen in list(_FROZEN_SEGMENT_STATES.items()):
-            if key[0] == conv_id and not set(frozen.replaceable_tool_use_ids).issubset(present):
-                del _FROZEN_SEGMENT_STATES[key]
+        for key, frozen in list(cache.frozen.items()):
+            if not set(frozen.replaceable_tool_use_ids).issubset(present):
+                del cache.frozen[key]
 
 
 def clear_conversation_file_modify_cache(conversation_id: str) -> None:
     """Clear all open and frozen file_modify caches for a conversation (e.g., on end_task)."""
     conv_id = conversation_id or "__default__"
-    with _LOCK:
-        for key in [k for k in _ACTIVE_SEGMENTS if k[0] == conv_id]:
-            _ACTIVE_SEGMENTS.pop(key, None)
-        for key in [k for k in _OPEN_SEGMENT_CACHES if k[0] == conv_id]:
-            _OPEN_SEGMENT_CACHES.pop(key, None)
-        for key in [k for k in _FROZEN_SEGMENT_STATES if k[0] == conv_id]:
-            _FROZEN_SEGMENT_STATES.pop(key, None)
+    with _conversation_cache(conv_id) as cache:
+        cache.active.clear()
+        cache.opened.clear()
+        cache.frozen.clear()

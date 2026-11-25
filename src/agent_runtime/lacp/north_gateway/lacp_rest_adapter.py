@@ -5,6 +5,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.lacp.bridge import AgentRuntimeLacpBridge
 from agent_runtime.lacp.models import LacpClientStatus, LacpInstanceRegistration
 from agent_runtime.lacp.settings_repository import LacpSettingsRepository
@@ -93,35 +94,52 @@ def create_lacp_router(
     @router.put("/settings", response_model=LacpSettingsResponse)
     async def update_settings(body: LacpSettingsUpdateBody) -> LacpSettingsResponse:
         registry_url = body.registry_url.strip()
-        current = settings_repository.get_settings()
+        current = await monitored_to_thread(
+            settings_repository.get_settings,
+            operation="lacp.get_settings",
+            caller="lacp_rest_adapter.update_settings",
+            pool=BlockingPool.DB_CORE,
+        )
         next_api_key = current.api_key if body.api_key is None else body.api_key.strip()
         if body.enabled:
             if not registry_url:
                 raise HTTPException(status_code=400, detail="LACP registry URL is required when LACP is enabled.")
             if not next_api_key:
                 raise HTTPException(status_code=400, detail="LACP API key is required when LACP is enabled.")
+        auto_ids = (
+            body.auto_register_definition_ids
+            if body.auto_register_definition_ids is not None
+            else current.auto_register_definition_ids
+        )
         try:
-            settings_repository.save_settings(
-                enabled=body.enabled,
-                registry_url=registry_url,
-                api_key=next_api_key,
-                auto_register_definition_ids=(
-                    body.auto_register_definition_ids
-                    if body.auto_register_definition_ids is not None
-                    else current.auto_register_definition_ids
+            await monitored_to_thread(
+                lambda: settings_repository.save_settings(
+                    enabled=body.enabled,
+                    registry_url=registry_url,
+                    api_key=next_api_key,
+                    auto_register_definition_ids=auto_ids,
                 ),
+                operation="lacp.save_settings",
+                caller="lacp_rest_adapter.update_settings",
+                pool=BlockingPool.DB_CORE,
             )
             await bridge.reload_client_from_config()
         except HTTPException:
             raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"LACP settings update failed: {exc}") from exc
-        return _settings_response(settings_repository)
+        return await monitored_to_thread(
+            _settings_response,
+            settings_repository,
+            operation="lacp.settings_response",
+            caller="lacp_rest_adapter.update_settings",
+            pool=BlockingPool.DB_CORE,
+        )
 
     @router.get("/instances/{instance_id}/registration", response_model=LacpRegistrationResponse)
-    def get_instance_registration(instance_id: str) -> LacpRegistrationResponse:
+    async def get_instance_registration(instance_id: str) -> LacpRegistrationResponse:
         try:
-            return _registration_response(bridge.get_registration_view(instance_id))
+            return _registration_response(await bridge.aget_registration_view(instance_id))
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Agent instance not found: {instance_id}")
 
@@ -136,7 +154,7 @@ def create_lacp_router(
             raise HTTPException(status_code=404, detail=f"Agent instance not found: {instance_id}")
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-        return _registration_response(item or bridge.get_registration_view(instance_id))
+        return _registration_response(item or await bridge.aget_registration_view(instance_id))
 
     return router
 

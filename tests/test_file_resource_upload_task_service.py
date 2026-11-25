@@ -313,3 +313,67 @@ def test_sqlite_conversation_repository_automatically_binds_and_releases_file_re
             conv_repo.close()
             archive_repo.close()
 
+
+def test_cold_archive_compatibility_references_and_rollback(tmp_path):
+    from dataclasses import replace
+    import sqlite3
+    import pytest
+    from agent_runtime.file_resource.infrastructure import SqliteFileResourceArchiveRepository
+    from agent_runtime.file_resource.models import FileResourceArchive, PdfResourceMetadata
+    from agent_runtime.sqlite_engine import DatabaseTier, SqliteEngineFactory
+
+    root = tmp_path / 'archive'
+    archive = FileResourceArchive.create_new('rid', 'a' * 64, 'pdf', 'application/pdf', 8,
+                                              'preview.pdf', 'https://objects.invalid/rid', PdfResourceMetadata(2))
+    # Old installations already have rows and conversation bindings in this file.
+    legacy = SqliteFileResourceArchiveRepository(root)
+    assert not root.exists()
+    try:
+        legacy.save_archive(archive)
+        legacy.bind_conversation_resources('existing', [archive.resource_id])
+    finally:
+        legacy.close()
+
+    async def run():
+        engine = SqliteEngineFactory.create()
+        repo = SqliteFileResourceArchiveRepository(root, sqlite_engine=engine)
+        rebuilt = SqliteFileResourceArchiveRepository(root, sqlite_engine=engine)
+        try:
+            await repo.abind_conversation_resources('  ', ['rid'])
+            assert await repo.aget_archive_by_object_storage_url('') is None
+            assert not engine.list_databases()
+            assert await repo.aget_archive_by_content_hash(archive.resource_content_hash) == archive
+            assert await rebuilt.aget_archive_by_id('rid') == archive
+            db = engine.get_database('file_resource')
+            assert db.profile.tier == DatabaseTier.COLD and len(engine.list_databases()) == 1
+            assert await repo.aget_archive_by_object_storage_url(archive.object_storage_url) == archive
+            with pytest.raises(sqlite3.IntegrityError):
+                await repo.asave_archive(replace(archive, resource_id='duplicate-hash'))
+            assert await repo.aget_archive_by_id('duplicate-hash') is None
+
+            # Duplicate binds are idempotent. Exactly the last release sees an orphan.
+            await asyncio.gather(repo.abind_conversation_resources('child', [' rid ', 'rid']),
+                                 rebuilt.abind_conversation_resources('child', {'rid'}))
+            unbound = await asyncio.gather(repo.aunbind_conversation('existing'), rebuilt.aunbind_conversation('child'))
+            assert sorted(unbound) == [[], ['rid']]
+            assert not await repo.ahas_conversation_bindings('rid')
+            assert await rebuilt.aget_archive_by_id('rid') == archive
+
+            await repo.abind_conversation_resources('live', ['rid'])
+            await db.execute_write("CREATE TRIGGER fail_binding_delete BEFORE DELETE ON file_resource_conversation_bindings "
+                                   "BEGIN SELECT RAISE(ABORT, 'injected binding failure'); END")
+            with pytest.raises(sqlite3.IntegrityError, match='injected binding failure'):
+                await repo.adelete_archive('rid')
+            assert await repo.aget_archive_by_id('rid') == archive and await repo.ahas_conversation_bindings('rid')
+            await db.execute_write('DROP TRIGGER fail_binding_delete')
+            await repo.asave_archive(archive.with_object_storage_url(''))
+            assert await repo.aget_archive_by_object_storage_url(archive.object_storage_url) is None
+            repo.close()  # Borrower cannot shut down the other handle.
+            await rebuilt.adelete_archive('rid')
+            assert await rebuilt.aget_archive_by_id('rid') is None
+            assert not await rebuilt.ahas_conversation_bindings('rid')
+        finally:
+            await engine.aclose()
+
+    asyncio.run(run())
+

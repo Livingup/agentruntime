@@ -195,6 +195,45 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
         engine._skill_gateway = _SkillGateway(skills_dir)
         return engine
 
+    def test_request_parent_lookup_is_only_for_a_used_slot_or_to_find_an_ancestor_role(self) -> None:
+        async def check(cwd):
+            engine = self._engine_with_local_tools(skills_dir='')
+            reads = []
+
+            async def instance(key):
+                reads.append(key)
+                return SimpleNamespace(instance_id=key, agent_definition_id='role-' + key,
+                                       current_working_directory=cwd, task_id='t')
+
+            async def task(key):
+                reads.append(key)
+                return SimpleNamespace(parent_of={'child': 'root', 'root': None}.__getitem__)
+
+            engine._runtime_gateway = SimpleNamespace(aget_agent_instance=instance, aget_task=task)
+            engine._skill_gateway.list_skills = lambda: [SimpleNamespace(
+                skill_id='probe', directory_path=cwd, description='parent=[{{parent_agent_instance_id}}]',
+            )]
+
+            async def render(actor, role, skills=()):
+                reads.clear()
+                request = SimpleNamespace(communication_context=SimpleNamespace(metadata={'agent_instance_id': actor}),
+                                          render_options={'parent_agent_instance_id': 'not-from-runtime'})
+                definition = AgentDefinition(agent_id='role-' + role, skill_ids=skills,
+                                             system_prompt=(SystemPromptSegment(text='role={{agent_instance_id}}'),))
+                return await engine._render_request_agent_definition(definition, (), request, None)
+
+            self.assertIn('role=child', await render('child', 'child'))
+            self.assertEqual(reads, ['child'])
+            self.assertIn('parent=[root]', await render('child', 'child', ('probe',)))
+            self.assertEqual(reads, ['child', 't'])
+            self.assertIn('parent=[]', await render('root', 'root', ('probe',)))
+            self.assertEqual(reads, ['root', 't'])
+            self.assertIn('role=root', await render('child', 'root'))
+            self.assertEqual(reads, ['child', 't', 'root'])
+
+        with TemporaryDirectory() as cwd:
+            asyncio.run(check(cwd))
+
     def test_system_prompt_starts_with_communication_context_and_instance_id(self) -> None:
         engine = self._engine_with_local_tools(
             _local_tool("message_user", category="lifecycle"),

@@ -1,6 +1,8 @@
 """提示词模板服务依赖装配。"""
 from __future__ import annotations
 
+from typing import Any
+
 from agent_runtime.prompt_template.north_gateway.prompt_snippet_gateway import (
     PromptSnippetGateway,
 )
@@ -14,7 +16,7 @@ class PromptTemplateFactory:
     """提示词模板服务工厂。"""
 
     @staticmethod
-    def create() -> PromptSnippetGateway:
+    def create(*, sqlite_engine: Any | None = None, file_io_service: Any | None = None) -> PromptSnippetGateway:
         """创建提示词模板北向网关实例。
 
         配置通过访问器从 ConfigRegistry 实时读取，不存储配置副本。
@@ -28,13 +30,17 @@ class PromptTemplateFactory:
                 PostgresPromptSnippetRepository,
             )
 
-            store = PostgresUserConfigStore(
-                lambda: ConfigRegistry.instance().cloud_user_config_database,
+            config_accessor = lambda: ConfigRegistry.instance().cloud_user_config_database
+            store = (
+                PostgresUserConfigStore(config_accessor, sqlite_engine=sqlite_engine)
+                if sqlite_engine is not None
+                else PostgresUserConfigStore(config_accessor)
             )
             repo = PostgresPromptSnippetRepository(lambda: store)
         else:
             repo = YamlFileSnippetRepository(
                 snippets_dir_accessor=lambda: ConfigRegistry.instance().prompt_template.snippets_dir,
+                file_io_service=file_io_service,
             )
         service = PromptSnippetService(repo)
         gateway = PromptSnippetGateway(service)

@@ -1,6 +1,7 @@
 """Context usage estimates using tiktoken o200k_base with heuristic fallback."""
 from __future__ import annotations
 import json
+from collections.abc import Sequence
 from dataclasses import asdict, is_dataclass
 from typing import Any
 from .models import (
@@ -41,11 +42,18 @@ def estimate_full_context_tokens(
     for tool in tool_schemas or ():
         schema = getattr(tool, "schema", tool)
         total += _estimate_value_tokens(schema)
-    for message in conversation.messages:
-        total += _estimate_message_tokens(message)
-    total += math.ceil(conversation.state.audio_duration_seconds * _AUDIO_TOKENS_PER_SECOND)
-    total += math.ceil(conversation.state.video_duration_seconds * _VIDEO_TOKENS_PER_SECOND)
-    return total
+    return total + estimate_history_tokens(
+        conversation.messages, conversation.state.audio_duration_seconds, conversation.state.video_duration_seconds,
+    )
+
+
+def estimate_history_tokens(messages: Sequence[Message], audio_seconds: float, video_seconds: float) -> int:
+    """Count message content and the corresponding media durations, without reading a live conversation."""
+    return (
+        sum(_estimate_message_tokens(message) for message in messages)
+        + math.ceil(audio_seconds * _AUDIO_TOKENS_PER_SECOND)
+        + math.ceil(video_seconds * _VIDEO_TOKENS_PER_SECOND)
+    )
 
 
 def _estimate_message_tokens(message: Message) -> int:

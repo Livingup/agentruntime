@@ -38,13 +38,30 @@ class CommunicationGatewayImpl(CommunicationGateway):
             metadata=request.metadata,
         )
 
+    async def acreate_stream(self, request: CreateCommunicationStreamRequest) -> CommunicationStream:
+        """异步创建可订阅的逻辑通信流。"""
+        return await self._service.acreate_stream(
+            stream_id=request.stream_id,
+            topic=request.topic,
+            owner_id=request.owner_id,
+            metadata=request.metadata,
+        )
+
     def get_stream(self, stream_id: str) -> CommunicationStream:
         """按 stream_id 获取通信流。"""
         return self._service.get_stream(stream_id)
 
+    async def aget_stream(self, stream_id: str) -> CommunicationStream:
+        """异步按 stream_id 获取通信流。"""
+        return await self._service.aget_stream(stream_id)
+
     def close_stream(self, stream_id: str) -> CommunicationStream:
         """关闭通信流。"""
         return self._service.close_stream(stream_id)
+
+    async def aclose_stream(self, stream_id: str) -> CommunicationStream:
+        """异步关闭通信流。"""
+        return await self._service.aclose_stream(stream_id)
 
     async def publish_message(
         self,
@@ -74,6 +91,16 @@ class CommunicationGatewayImpl(CommunicationGateway):
         """读取某条通信流的历史消息。"""
         return self._service.list_messages(stream_id, after_seq=after_seq, limit=limit)
 
+    async def alist_messages(
+        self,
+        stream_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 500,
+    ) -> list[CommunicationMessage]:
+        """异步读取某条通信流的历史消息。"""
+        return await self._service.alist_messages(stream_id, after_seq=after_seq, limit=limit)
+
     def list_latest_messages(
         self,
         stream_id: str,
@@ -83,9 +110,22 @@ class CommunicationGatewayImpl(CommunicationGateway):
         """读取某条通信流最新一段历史消息，并按 seq 升序返回。"""
         return self._service.list_latest_messages(stream_id, limit=limit)
 
+    async def alist_latest_messages(
+        self,
+        stream_id: str,
+        *,
+        limit: int = 500,
+    ) -> list[CommunicationMessage]:
+        """异步读取某条通信流最新一段历史消息，并按 seq 升序返回。"""
+        return await self._service.alist_latest_messages(stream_id, limit=limit)
+
     def get_stream_diagnostics(self, stream_id: str) -> dict[str, object]:
         """读取通信流只读诊断快照。"""
         return self._service.get_stream_diagnostics(stream_id)
+
+    async def aget_stream_diagnostics(self, stream_id: str) -> dict[str, object]:
+        """异步读取通信流只读诊断快照。"""
+        return await self._service.aget_stream_diagnostics(stream_id)
 
     def event_hub_snapshot(self) -> dict[str, object]:
         """读取全局 SSE 事件推送背压快照。"""

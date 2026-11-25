@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timezone
 from contextlib import suppress
 from typing import Any
@@ -23,7 +24,9 @@ from agent_runtime.communication.north_gateway.communication_contracts import (
     CommunicationGateway,
     CreateCommunicationStreamRequest,
     PublishCommunicationMessageRequest,
+    call_communication_gateway_async,
 )
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.runtime_network_monitor import (
     new_network_trace_id,
     runtime_network_monitor,
@@ -45,7 +48,16 @@ COMMUNICATION_SSE_AUTH_INVALID_EVENT_TYPE = "communication.auth_invalid"
 COMMUNICATION_SSE_KEEPALIVE_SECONDS = 15
 COMMUNICATION_SSE_AUTH_RECHECK_SECONDS = 15
 
-CommunicationStreamAccessChecker = Callable[[Request], tuple[str, str] | None]
+_AccessFailure = tuple[str, str] | None
+CommunicationStreamAccessChecker = Callable[[Request], _AccessFailure | Awaitable[_AccessFailure]]
+
+
+async def _check_stream_access(checker: CommunicationStreamAccessChecker, request: Request) -> _AccessFailure:
+    if inspect.iscoroutinefunction(checker):
+        return await checker(request)
+    result = await monitored_to_thread(checker, request, caller='communication_sse',
+                                       operation='sse.access_check', pool=BlockingPool.DB_CORE)
+    return await result if inspect.isawaitable(result) else result
 
 
 class CommunicationStreamCreateBody(BaseModel):
@@ -110,41 +122,54 @@ def create_communication_router(
     router = APIRouter()
 
     @router.post("/streams", response_model=CommunicationStreamResponse, status_code=201)
-    def create_stream(body: CommunicationStreamCreateBody) -> CommunicationStreamResponse:
+    async def create_stream(body: CommunicationStreamCreateBody) -> CommunicationStreamResponse:
         """创建逻辑通信流。"""
         try:
-            stream = gateway.create_stream(
+            stream = await call_communication_gateway_async(
+                gateway,
+                "acreate_stream",
+                "create_stream",
                 CreateCommunicationStreamRequest(
                     stream_id=body.stream_id,
                     topic=body.topic,
                     owner_id=body.owner_id,
                     metadata=body.metadata,
-                )
+                ),
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
         return _stream_response(stream)
 
     @router.get("/streams/{stream_id}", response_model=CommunicationStreamResponse)
-    def get_stream(stream_id: str) -> CommunicationStreamResponse:
+    async def get_stream(stream_id: str) -> CommunicationStreamResponse:
         """读取逻辑通信流。"""
         try:
-            stream = gateway.get_stream(stream_id)
+            stream = await call_communication_gateway_async(
+                gateway,
+                "aget_stream",
+                "get_stream",
+                stream_id,
+            )
         except KeyError:
             raise HTTPException(status_code=404, detail=f"通信流不存在: {stream_id}")
         return _stream_response(stream)
 
     @router.post("/streams/{stream_id}/close", response_model=CommunicationStreamResponse)
-    def close_stream(stream_id: str) -> CommunicationStreamResponse:
+    async def close_stream(stream_id: str) -> CommunicationStreamResponse:
         """关闭逻辑通信流。"""
         try:
-            stream = gateway.close_stream(stream_id)
+            stream = await call_communication_gateway_async(
+                gateway,
+                "aclose_stream",
+                "close_stream",
+                stream_id,
+            )
         except KeyError:
             raise HTTPException(status_code=404, detail=f"通信流不存在: {stream_id}")
         return _stream_response(stream)
 
     @router.get("/streams/{stream_id}/messages", response_model=list[CommunicationMessageResponse])
-    def list_messages(
+    async def list_messages(
         stream_id: str,
         response: Response,
         after_seq: int = Query(default=0, ge=0),
@@ -158,9 +183,22 @@ def create_communication_router(
         try:
             # latest 用于聊天场景恢复：只取尾部消息窗口，但返回顺序仍保持 seq 升序，方便前端按事件顺序重放。
             messages = (
-                gateway.list_latest_messages(stream_id, limit=limit)
+                await call_communication_gateway_async(
+                    gateway,
+                    "alist_latest_messages",
+                    "list_latest_messages",
+                    stream_id,
+                    limit=limit,
+                )
                 if latest
-                else gateway.list_messages(stream_id, after_seq=after_seq, limit=limit)
+                else await call_communication_gateway_async(
+                    gateway,
+                    "alist_messages",
+                    "list_messages",
+                    stream_id,
+                    after_seq=after_seq,
+                    limit=limit,
+                )
             )
         except KeyError:
             raise HTTPException(status_code=404, detail=f"通信流不存在: {stream_id}")
@@ -205,7 +243,7 @@ def create_communication_router(
         trace_id = request.headers.get("x-network-trace-id") or request.query_params.get("network_trace_id") or new_network_trace_id("sse")
         started_at = time.perf_counter()
         try:
-            gateway.get_stream(stream_id)
+            await call_communication_gateway_async(gateway, "aget_stream", "get_stream", stream_id)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"通信流不存在: {stream_id}")
         effective_after_seq = _effective_after_seq(after_seq, request.headers.get("last-event-id"))
@@ -245,7 +283,7 @@ def create_communication_router(
                         and (time.monotonic() - last_access_check) >= COMMUNICATION_SSE_AUTH_RECHECK_SECONDS
                     ):
                         last_access_check = time.monotonic()
-                        check_result = stream_access_checker(request)
+                        check_result = await _check_stream_access(stream_access_checker, request)
                         if check_result is not None:
                             code, detail = check_result
                             close_reason = "auth_invalid"

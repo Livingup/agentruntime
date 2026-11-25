@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from agent_runtime.auth.auth_service import RuntimeAuthService
 from agent_runtime.auth.models import AuthenticatedRuntimeSession
 from agent_runtime.auth.rate_limiter import InMemoryFixedWindowRateLimiter
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 
 LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 8
 LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60
@@ -78,8 +79,8 @@ def create_runtime_auth_router(
     )
 
     @router.get("/status", response_model=RuntimeAuthStatusResponse)
-    def status() -> RuntimeAuthStatusResponse:
-        configured = auth_service.has_accounts()
+    async def status() -> RuntimeAuthStatusResponse:
+        configured = await auth_service.ahas_accounts()
         return RuntimeAuthStatusResponse(
             configured=configured,
             bootstrap_required=not configured,
@@ -87,14 +88,14 @@ def create_runtime_auth_router(
         )
 
     @router.post("/bootstrap", response_model=RuntimeAuthLoginResponse)
-    def bootstrap(body: RuntimeAuthRequestBody, request: Request) -> RuntimeAuthLoginResponse:
-        _enforce_rate_limit(
+    async def bootstrap(body: RuntimeAuthRequestBody, request: Request) -> RuntimeAuthLoginResponse:
+        await _enforce_rate_limit(
             bootstrap_rate_limiter,
             _rate_limit_key(request, "bootstrap", body.username),
             "初始化尝试过于频繁，请稍后重试。",
         )
         try:
-            session, token = auth_service.bootstrap(
+            session, token = await auth_service.abootstrap(
                 username=body.username,
                 password=body.password,
                 device_id=body.device_id,
@@ -106,14 +107,14 @@ def create_runtime_auth_router(
         return _login_response(session, token)
 
     @router.post("/login", response_model=RuntimeAuthLoginResponse)
-    def login(body: RuntimeAuthRequestBody, request: Request) -> RuntimeAuthLoginResponse:
-        _enforce_rate_limit(
+    async def login(body: RuntimeAuthRequestBody, request: Request) -> RuntimeAuthLoginResponse:
+        await _enforce_rate_limit(
             login_rate_limiter,
             _rate_limit_key(request, "login", body.username),
             "登录尝试过于频繁，请稍后重试。",
         )
         try:
-            session, token = auth_service.login(
+            session, token = await auth_service.alogin(
                 username=body.username,
                 password=body.password,
                 device_id=body.device_id,
@@ -125,16 +126,16 @@ def create_runtime_auth_router(
         return _login_response(session, token)
 
     @router.post("/logout", status_code=204)
-    def logout(
+    async def logout(
         authorization: Annotated[str | None, Header(alias="Authorization")] = None,
     ) -> None:
-        auth_service.revoke_token(_bearer_token(authorization))
+        await auth_service.arevoke_token(_bearer_token(authorization))
 
     @router.get("/me", response_model=RuntimeAuthMeResponse)
-    def me(
+    async def me(
         authorization: Annotated[str | None, Header(alias="Authorization")] = None,
     ) -> RuntimeAuthMeResponse:
-        result = auth_service.check_token(_bearer_token(authorization), renew=True)
+        result = await auth_service.acheck_token(_bearer_token(authorization), renew=True)
         if result.session is None:
             return RuntimeAuthMeResponse(
                 authenticated=False,
@@ -150,12 +151,13 @@ def create_runtime_auth_router(
     return router
 
 
-def _enforce_rate_limit(
+async def _enforce_rate_limit(
     limiter: InMemoryFixedWindowRateLimiter,
     key: str,
     detail: str,
 ) -> None:
-    decision = limiter.consume(key)
+    decision = await monitored_to_thread(limiter.consume, key, caller='runtime_auth',
+                                         operation='auth.rate_limit', pool=BlockingPool.CPU_RENDER)
     if decision.allowed:
         return
     raise HTTPException(

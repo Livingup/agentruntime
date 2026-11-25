@@ -31,7 +31,7 @@ def test_persistence_inventory_classifies_user_global_and_local_state() -> None:
     assert items["llm_model_registry"].storage_location.endswith("llm_model_registry.sqlite3")
     assert items["agent_definitions"].scope == USER_GLOBAL_REUSABLE_CONFIG
     assert items["prompt_snippets"].scope == USER_GLOBAL_REUSABLE_CONFIG
-    assert items["mcp_service_definitions"].sync_recommendation == "field_level_review"
+    assert items["mcp_service_definitions"].sync_recommendation == "server_sync_candidate"
 
     assert items["runtime_config_yaml"].scope == MACHINE_LOCAL_CONFIG
     assert items["browser_runtime_storage"].scope == MACHINE_LOCAL_CONFIG

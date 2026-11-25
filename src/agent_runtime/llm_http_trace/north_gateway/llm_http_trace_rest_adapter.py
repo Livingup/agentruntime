@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -132,8 +133,12 @@ def create_llm_http_trace_router(service: LlmHttpTraceService) -> APIRouter:
     router = APIRouter()
 
     @router.get("/{llm_request_id}", response_model=LlmHttpTraceResponse)
-    def get_llm_http_trace(llm_request_id: str) -> dict[str, Any]:
-        record = service.get(llm_request_id)
+    async def get_llm_http_trace(llm_request_id: str) -> dict[str, Any]:
+        aget = getattr(service, "aget", None)
+        if inspect.iscoroutinefunction(aget):
+            record = await aget(llm_request_id)
+        else:
+            record = service.get(llm_request_id)
         if record is None:
             raise HTTPException(status_code=404, detail=f"LLM HTTP 请求日志不存在: {llm_request_id}")
         return record_to_dict(record)

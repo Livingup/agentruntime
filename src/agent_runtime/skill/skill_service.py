@@ -21,6 +21,15 @@ class SkillService:
     def __init__(self, repo: SkillRepository) -> None:
         self._repo = repo
 
+    async def alist_skills(self) -> list[dict[str, Any]]:
+        return [self._to_dict(skill) for skill in await self._repo.alist_all()]
+
+    async def aget_skill(self, skill_id: str) -> dict[str, Any]:
+        return self._to_dict(await self._repo.aget_by_id(skill_id))
+
+    async def arefresh(self) -> None:
+        await self._repo.ascan()
+
     def list_skills(self) -> list[dict[str, Any]]:
         """列出所有 Skill 的完整信息。
 

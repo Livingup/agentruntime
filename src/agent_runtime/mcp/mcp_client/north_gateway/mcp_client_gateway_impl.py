@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.mcp.mcp_client.mcp_client_service import McpClientService
 from agent_runtime.mcp.mcp_client.mcp_service_definition import McpServiceDefinition
 from agent_runtime.mcp.mcp_client.mcp_transport_config import (
@@ -111,11 +112,38 @@ class McpClientGatewayImpl:
     # ══════════════════════════════════════════
 
     def list_services(self) -> list[McpServiceSummary]:
-        """列出所有已配置的 MCP 服务。"""
-        definitions = self._service.list_services()
+        return self._service_summaries(self._service.list_services())
+
+    async def alist_services(self) -> list[McpServiceSummary]:
+        alist = getattr(self._service, "alist_services", None)
+        if callable(alist):
+            definitions = await alist()
+        else:
+            definitions = await monitored_to_thread(
+                self._service.list_services,
+                operation="mcp.list_service_definitions",
+                caller="mcp.gateway",
+                pool=BlockingPool.DB_CORE,
+            )
+        return self._service_summaries(definitions)
+
+    async def _aget_service_definition(self, service_id: str) -> McpServiceDefinition:
+        aget = getattr(self._service, "aget_service", None)
+        if callable(aget):
+            return await aget(service_id)
+        return await monitored_to_thread(
+            self._service.get_service,
+            service_id,
+            operation="mcp.read_service_definition",
+            caller="mcp.gateway",
+            pool=BlockingPool.DB_CORE,
+        )
+
+    def _service_summaries(self, definitions) -> list[McpServiceSummary]:
         items: list[McpServiceSummary] = []
         for d in definitions:
-            status = self._service.get_connection_status(d.service_id)
+            # The definition came from this snapshot. Do not re-read it N times for status.
+            status = self._session_manager.get_connection_status(d.service_id)
             items.append(
                 McpServiceSummary(
                     service_id=d.service_id,
@@ -288,7 +316,7 @@ class McpClientGatewayImpl:
 
     async def get_service_detail(self, service_id: str) -> McpServiceDetailResult:
         """从内存缓存获取服务能力和 instructions。"""
-        definition = self._service.get_service(service_id)
+        definition = await self._aget_service_definition(service_id)
         snapshot = self._metadata_registry.get_snapshot(service_id)
         if snapshot is None:
             return McpServiceDetailResult(
@@ -308,7 +336,7 @@ class McpClientGatewayImpl:
 
     async def list_tools(self, service_id: str) -> list[McpToolSummaryDTO]:
         """从内存缓存列出指定服务的所有工具。"""
-        self._service.get_service(service_id)
+        await self._aget_service_definition(service_id)
         tools = self._metadata_registry.get_tool_summaries(service_id)
         return [
             McpToolSummaryDTO(name=t.name, description=t.description) for t in tools
@@ -318,7 +346,7 @@ class McpClientGatewayImpl:
         self, service_id: str, tool_names: list[str]
     ) -> list[McpToolInfoDTO]:
         """从内存缓存批量获取工具的 inputSchema。"""
-        self._service.get_service(service_id)
+        await self._aget_service_definition(service_id)
         tools = self._metadata_registry.get_tool_details(service_id, tool_names)
         return [
             McpToolInfoDTO(
@@ -343,7 +371,7 @@ class McpClientGatewayImpl:
 
     async def list_resources(self, service_id: str) -> list[McpResourceInfoDTO]:
         """从内存缓存列出指定服务的资源。"""
-        self._service.get_service(service_id)
+        await self._aget_service_definition(service_id)
         resources = self._metadata_registry.get_resources(service_id)
         return [
             McpResourceInfoDTO(

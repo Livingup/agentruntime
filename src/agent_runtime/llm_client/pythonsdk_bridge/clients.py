@@ -18,11 +18,13 @@ from pythonsdk import (
     ClientConfig,
     GeminiStreamClient,
     GeminiStreamRequest,
+    HttpInspector,
     OpenAIChatCompletionsClient,
     OpenAIChatCompletionsRequest,
     OpenAIResponsesClient,
     OpenAIResponsesRequest,
     RequestOptions,
+    ResponseHeadersWireContext,
     RetryPolicy,
     TransportTimeouts,
 )
@@ -46,7 +48,8 @@ from agent_runtime.llm_client.llm_protocol_clients import (
     LlmRequestCancelled,
     StreamEventHandler,
 )
-from agent_runtime.llm_client.settings_repository import resolve_llm_response_header_timeout_seconds
+from agent_runtime.llm_client.provider_admission import parse_retry_after_seconds
+from agent_runtime.llm_client.settings_repository import aresolve_llm_response_header_timeout_seconds
 from agent_runtime.llm_http_trace.models import LlmHttpTraceContext
 from agent_runtime.llm_http_trace.service import LlmHttpTraceService
 from agent_runtime.llm_model_registry.llm_model_registry_service import ResolvedLlmProviderModel
@@ -58,9 +61,9 @@ from .trace_inspector import RuntimeHttpTraceInspector
 logger = logging.getLogger(__name__)
 
 
-def _build_transport_timeouts() -> TransportTimeouts:
-    """按当前运行态设置与环境变量构造细粒度网络传输超时。"""
-    timeout_seconds = resolve_llm_response_header_timeout_seconds()
+async def _build_transport_timeouts() -> TransportTimeouts:
+    """按本次尝试的环境覆盖或异步读取的设置构造传输超时。"""
+    timeout_seconds = await aresolve_llm_response_header_timeout_seconds()
     timeout_ms = int(max(1.0, timeout_seconds) * 1000)
     return TransportTimeouts(
         connect_timeout_ms=15000,
@@ -82,6 +85,18 @@ async def _emit_stream_event(
         await res
 
 
+class _RetryAfterInspector(HttpInspector):
+    """Keep only the explicit Retry-After. SDK error hints can also originate from unrelated reset headers."""
+
+    def __init__(self) -> None:
+        self.seconds: float | None = None
+
+    def on_response_headers(self, ctx: ResponseHeadersWireContext) -> None:
+        if ctx.status >= 400:
+            header = next((value for name, value in ctx.headers.items() if name.lower() == "retry-after"), None)
+            self.seconds = parse_retry_after_seconds(header)
+
+
 async def _consume_sdk_stream(
     sdk_client: BaseProtocolClient[Any, Any, Any],
     sdk_request: Any,
@@ -93,10 +108,14 @@ async def _consume_sdk_stream(
     response_metadata: dict[str, Any] | None = None,
 ) -> tuple[Any, Any]:
     """统一消费 pythonsdk 流式生命周期事件，并映射为 agentruntime 内部语义流。"""
+    retry_after = _RetryAfterInspector()
+    inspectors: list[HttpInspector] = [retry_after]
+    if trace_inspector.enabled:
+        inspectors.append(trace_inspector)
     options = RequestOptions(
         cancel_token=cancel_bridge.token,
         custom_body_json=custom_body_json,
-        inspectors=[trace_inspector] if trace_inspector.enabled else None,
+        inspectors=inspectors,
         retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
     )
 
@@ -105,10 +124,12 @@ async def _consume_sdk_stream(
     final_output: Any = None
     final_usage: Any = None
     event_count = 0
+    stream = None
 
     try:
         cancel_bridge.check_and_cancel_if_needed()
-        async for ev in sdk_client.stream(sdk_request, options):
+        stream = sdk_client.stream(sdk_request, options)
+        async for ev in stream:
             cancel_bridge.check_and_cancel_if_needed()
             event_count += 1
 
@@ -217,8 +238,22 @@ async def _consume_sdk_stream(
             {"event_count": event_count},
         )
         return final_output, final_usage
+    except asyncio.CancelledError:
+        cancel_bridge.token.cancel("LLM stream consumer cancelled.")
+        try:
+            abort = getattr(stream_event_handler, "abort", None)
+            if abort is not None:
+                await abort()
+        finally:
+            close = getattr(stream, "aclose", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:
+                    logger.warning("Failed to close cancelled LLM stream", exc_info=True)
+        raise
     except Exception as exc:
-        mapped = map_sdk_error_to_runtime_error(exc)
+        mapped = map_sdk_error_to_runtime_error(exc, retry_after_seconds=retry_after.seconds)
         await _emit_stream_event(
             stream_event_handler,
             "llm.response.stream.failed",
@@ -283,7 +318,7 @@ class PythonSdkOpenAIChatCompletionsClient:
             api_key=api_key or "",
             base_url=base_url or None,
             custom_headers=resolved_model.custom_headers,
-            timeouts=_build_transport_timeouts(),
+            timeouts=await _build_transport_timeouts(),
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
         client = OpenAIChatCompletionsClient(config)
@@ -366,7 +401,7 @@ class PythonSdkZhipuChatCompletionsClient:
             api_key=api_key or "",
             base_url=base_url or None,
             custom_headers=resolved_model.custom_headers,
-            timeouts=_build_transport_timeouts(),
+            timeouts=await _build_transport_timeouts(),
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
         client = OpenAIChatCompletionsClient(config)
@@ -456,7 +491,7 @@ class PythonSdkClaudeMessagesClient:
             api_key=api_key or "",
             base_url=base_url or None,
             custom_headers=custom_headers,
-            timeouts=_build_transport_timeouts(),
+            timeouts=await _build_transport_timeouts(),
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
         client = ClaudeMessagesClient(config)
@@ -576,7 +611,7 @@ class PythonSdkGeminiStreamClient:
             api_key=api_key or "",
             base_url=base_url or None,
             custom_headers=resolved_model.custom_headers,
-            timeouts=_build_transport_timeouts(),
+            timeouts=await _build_transport_timeouts(),
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
         client = GeminiStreamClient(config)
@@ -699,7 +734,7 @@ class PythonSdkOpenAIResponsesClient:
             api_key=api_key or "",
             base_url=base_url or None,
             custom_headers=resolved_model.custom_headers,
-            timeouts=_build_transport_timeouts(),
+            timeouts=await _build_transport_timeouts(),
             retry_policy=RetryPolicy(max_attempts=1, retry_on_mid_stream_error=False),
         )
         client = OpenAIResponsesClient(config)

@@ -138,6 +138,33 @@ class SceneGateway(Protocol):
     所有 Project / Scene 相关方法都以 ``workspace_path`` 作为定位参数。
     """
 
+    # Native runtime operations. Sync storage methods below are for standalone clients.
+    async def aopen_or_create_project(self, request: OpenOrCreateProjectRequest) -> ProjectInfo: ...
+
+    async def aget_project_by_workspace_path(self, workspace_path: str) -> ProjectInfo: ...
+
+    async def alist_recent_workspaces(self) -> list[RecentWorkspaceInfo]: ...
+
+    async def aupdate_project(self, workspace_path: str, request: UpdateProjectRequest) -> ProjectInfo: ...
+
+    async def atouch_project_opened(self, workspace_path: str) -> ProjectInfo: ...
+
+    async def aforget_workspace(self, workspace_path: str) -> bool: ...
+
+    async def acreate_scene(self, request: CreateSceneRequest) -> SceneInfo: ...
+
+    async def aget_scene(self, workspace_path: str, scene_id: str) -> SceneInfo: ...
+
+    async def alist_scenes_by_project(self, workspace_path: str, project_id: str) -> list[SceneInfo]: ...
+
+    async def aupdate_scene(self, workspace_path: str, scene_id: str, request: UpdateSceneRequest) -> SceneInfo: ...
+
+    async def aset_bound_root_conversation_id(self, workspace_path: str, scene_id: str, conversation_id: str) -> SceneInfo: ...
+
+    async def atouch_scene_active(self, workspace_path: str, scene_id: str) -> SceneInfo: ...
+
+    async def adelete_scene(self, workspace_path: str, scene_id: str) -> bool: ...
+
     # ── Project ────────────────────────────────────────────────────
 
     def open_or_create_project(self, request: OpenOrCreateProjectRequest) -> ProjectInfo:
@@ -218,3 +245,13 @@ class SceneGateway(Protocol):
     def delete_scene(self, workspace_path: str, scene_id: str) -> bool:
         """删除场景；不存在返回 False。"""
         ...
+
+
+async def read_scene_async(gateway: SceneGateway, workspace_path: str, scene_id: str) -> SceneInfo:
+    """Prefer native async. Isolate explicitly sync-only embedding/test gateways."""
+    if callable(reader := getattr(gateway, 'aget_scene', None)):
+        return await reader(workspace_path, scene_id)
+    from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+
+    return await monitored_to_thread(gateway.get_scene, workspace_path, scene_id, caller='scene',
+                                     operation='scene.legacy_get', pool=BlockingPool.DB_CORE)

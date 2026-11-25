@@ -1,0 +1,9 @@
+{
+  "context_window": 32000,
+  "max_output_tokens": 32000,
+  "group": "image_generation",
+  "compression_threshold": null,
+  "supports_tool_calling": false,
+  "supports_structured_output": false,
+  "supported_input_modalities": ["text", "image"]
+}

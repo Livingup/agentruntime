@@ -1,74 +1,626 @@
 """SQLite metadata and reference configuration, live JSONL and append-only audit."""
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import sqlite3
+import sys
+import threading
 import uuid
-from dataclasses import asdict
+import weakref
+from collections import OrderedDict, deque
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, suppress
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import Any, TypeVar
 
-from ..message.models import Conversation, ConversationState, Message, ToolResultPart
+from agent_runtime.file_resource.north_gateway.resource_access_contracts import call_file_resource_async
+from agent_runtime.file_resource.shared_service import resolve_file_resource_service
+from agent_runtime.file_io.file_io_models import CallContext as FileIoCallContext
+from agent_runtime.file_io.file_io_models import Durability
+from agent_runtime.sqlite_engine import (
+    CallContext as SqliteCallContext,
+    DatabaseHandle,
+    DatabaseProfile,
+    DatabaseTier,
+    ReadLane,
+    SqliteEngineService,
+    WriteReceipt,
+)
+
 from ..message.message_codec import (
-    message_to_json_line, json_line_to_message, part_to_dict, part_from_dict,
- )
+    json_line_to_message,
+    message_to_json_line,
+    part_from_dict,
+    part_to_dict,
+)
+from ..message.models import (
+    Conversation,
+    ConversationState,
+    Message,
+    MessageHistory,
+    ToolResultPart,
+    conversation_resource_ids,
+)
 from ...infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from ...infrastructure.sqlite_maintenance import configure_sqlite_connection
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS conversations (
- id TEXT PRIMARY KEY, task_id TEXT NOT NULL, thread_id TEXT NOT NULL,
- agent_id TEXT NOT NULL, agent_instance_id TEXT NOT NULL
- );
-CREATE INDEX IF NOT EXISTS idx_conv_task ON conversations(task_id);
-CREATE INDEX IF NOT EXISTS idx_conv_thread ON conversations(thread_id);
-CREATE INDEX IF NOT EXISTS idx_conv_agent ON conversations(agent_id);
-CREATE INDEX IF NOT EXISTS idx_conv_agent_instance ON conversations(agent_instance_id);
-CREATE TABLE IF NOT EXISTS conversation_state (
- conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
- providers TEXT NOT NULL, vendors TEXT NOT NULL, modalities TEXT NOT NULL,
- image_count INTEGER NOT NULL, pdf_page_count INTEGER NOT NULL,
- audio_duration_seconds REAL NOT NULL DEFAULT 0, video_duration_seconds REAL NOT NULL DEFAULT 0,
- last_context_usage TEXT, focus_state TEXT
- );
-CREATE TABLE IF NOT EXISTS provider_state (
- conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
- provider TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(conversation_id, provider)
- );
-CREATE TABLE IF NOT EXISTS pending_tool_results (
- conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
- assistant_message_index INTEGER NOT NULL, tool_use_id TEXT NOT NULL, result_part TEXT NOT NULL,
- PRIMARY KEY(conversation_id, assistant_message_index, tool_use_id)
- );
-CREATE TABLE IF NOT EXISTS conversation_configuration (
- conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
- general_system_prompt_template_id TEXT NOT NULL, tool_ids TEXT NOT NULL
- );
-"""
+_T = TypeVar("_T")
+_AuditIndex = dict[str, str]
+_INDEX_BUDGET = 16 * 1024 * 1024  # Per projection: audit lines and decoded live facts.
+
+class _WeightedLRU:
+    def __init__(self, budget):
+        self.budget = budget
+        self.weight = 0
+        self._entries = OrderedDict()
+        self._guard = threading.Lock()
+
+    def get(self, key):
+        with self._guard:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+                return entry[0]
+        return None
+
+    def put(self, key, value, weight):
+        with self._guard:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self.weight -= old[1]
+            if weight > self.budget:
+                return
+            self._entries[key] = (value, weight)
+            self.weight += weight
+            while self.weight > self.budget:
+                _, (_, removed) = self._entries.popitem(last=False)
+                self.weight -= removed
+
+    def pop(self, key, default=None):
+        with self._guard:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self.weight -= old[1]
+                return old[0]
+        return default
+
+    def clear(self):
+        with self._guard:
+            self._entries.clear()
+            self.weight = 0
+
+_LIST_BY_FIELDS = frozenset({"task_id", "thread_id", "agent_id", "agent_instance_id"})
+
+_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        agent_instance_id TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_conv_task ON conversations(task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_conv_thread ON conversations(thread_id)",
+    "CREATE INDEX IF NOT EXISTS idx_conv_agent ON conversations(agent_id)",
+    "CREATE INDEX IF NOT EXISTS idx_conv_agent_instance ON conversations(agent_instance_id)",
+    """
+    CREATE TABLE IF NOT EXISTS conversation_state (
+        conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        providers TEXT NOT NULL,
+        vendors TEXT NOT NULL,
+        modalities TEXT NOT NULL,
+        image_count INTEGER NOT NULL,
+        pdf_page_count INTEGER NOT NULL,
+        audio_duration_seconds REAL NOT NULL DEFAULT 0,
+        video_duration_seconds REAL NOT NULL DEFAULT 0,
+        last_context_usage TEXT,
+        focus_state TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS provider_state (
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        state TEXT NOT NULL,
+        PRIMARY KEY(conversation_id, provider)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS pending_tool_results (
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        assistant_message_index INTEGER NOT NULL,
+        tool_use_id TEXT NOT NULL,
+        result_part TEXT NOT NULL,
+        PRIMARY KEY(conversation_id, assistant_message_index, tool_use_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_configuration (
+        conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        general_system_prompt_template_id TEXT NOT NULL,
+        tool_ids TEXT NOT NULL
+    )
+    """,
+)
+
+_SCHEMA = ";\n".join(stmt.strip() for stmt in _SCHEMA_STATEMENTS) + ";"
+
+
+def _init_conversation_schema(conn: sqlite3.Connection) -> None:
+    """Create conversation tables and indexes inside caller transaction."""
+    for stmt in _SCHEMA_STATEMENTS:
+        conn.execute(stmt)
+
+
+def _row_dict(columns: tuple[str, ...], row: tuple[Any, ...]) -> dict[str, Any]:
+    return {col: row[idx] for idx, col in enumerate(columns)}
+
+
+def _exec_upsert_state(conn: sqlite3.Connection, cid: str, state: ConversationState) -> None:
+    values = asdict(state)
+    for key in ("providers", "vendors", "modalities", "last_context_usage", "focus_state"):
+        values[key] = json.dumps(values[key], ensure_ascii=False) if values[key] is not None else None
+    keys = tuple(values)
+    columns = ",".join(("conversation_id", *keys))
+    placeholders = ",".join("?" for _ in range(len(keys) + 1))
+    conn.execute(
+        f"INSERT OR REPLACE INTO conversation_state({columns}) VALUES ({placeholders})",
+        (cid, *(values[key] for key in keys)),
+    )
+
+
+def _exec_save_configuration_and_providers(conn: sqlite3.Connection, conv: Conversation) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO conversation_configuration(conversation_id,general_system_prompt_template_id,tool_ids) "
+        "VALUES (?,?,?)",
+        (conv.id, conv.general_system_prompt_template_id, json.dumps(conv.tool_ids, ensure_ascii=False)),
+    )
+    conn.execute("DELETE FROM provider_state WHERE conversation_id=?", (conv.id,))
+    if conv.provider_state:
+        conn.executemany(
+            "INSERT INTO provider_state VALUES (?,?,?)",
+            [(conv.id, key, json.dumps(value, ensure_ascii=False)) for key, value in conv.provider_state.items()],
+        )
+
+
+def _exec_save_metadata(conn: sqlite3.Connection, conv: Conversation) -> None:
+    _exec_upsert_state(conn, conv.id, conv.state)
+    _exec_save_configuration_and_providers(conn, conv)
+
+
+def _exec_create_conversation(
+    conn: sqlite3.Connection,
+    conv: Conversation,
+    *,
+    task_id: str,
+    thread_id: str,
+    agent_id: str,
+    agent_instance_id: str,
+) -> None:
+    conn.execute(
+        "INSERT INTO conversations(id,task_id,thread_id,agent_id,agent_instance_id) VALUES (?,?,?,?,?)",
+        (conv.id, task_id, thread_id, agent_id, agent_instance_id),
+    )
+    _exec_save_metadata(conn, conv)
+
+
+def _exec_save_provider_state(conn: sqlite3.Connection, conversation_id: str, provider: str, state: Any) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO provider_state VALUES (?,?,?)",
+        (conversation_id, provider, json.dumps(state, ensure_ascii=False)),
+    )
+
+
+def _exec_save_pending_tool_result(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    assistant_message_index: int,
+    result_part: ToolResultPart,
+) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO pending_tool_results(conversation_id,assistant_message_index,tool_use_id,result_part) "
+        "VALUES (?,?,?,?)",
+        (
+            conversation_id,
+            assistant_message_index,
+            result_part.tool_use_id,
+            json.dumps(part_to_dict(result_part), ensure_ascii=False),
+        ),
+    )
+
+
+def _exec_clear_pending_tool_results(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    assistant_message_index: int,
+) -> None:
+    conn.execute(
+        "DELETE FROM pending_tool_results WHERE conversation_id=? AND assistant_message_index=?",
+        (conversation_id, assistant_message_index),
+    )
+
+
+def _build_conversation_from_rows(
+    conversation_id: str,
+    joined_row: dict[str, Any] | None,
+    provider_rows: list[tuple[str, str]],
+    messages: tuple[list[Message], object],
+) -> Conversation:
+    if joined_row is None:
+        raise KeyError(conversation_id)
+    if joined_row["cfg_id"] is None:
+        raise KeyError(f"Configuration missing for conversation: {conversation_id}")
+    if joined_row["st_id"] is None:
+        raise KeyError(f"State missing for conversation: {conversation_id}")
+    state_values = {
+        key: joined_row[key]
+        for key in (
+            "providers",
+            "vendors",
+            "modalities",
+            "image_count",
+            "pdf_page_count",
+            "audio_duration_seconds",
+            "video_duration_seconds",
+            "last_context_usage",
+            "focus_state",
+        )
+    }
+    for key in ("providers", "vendors", "modalities", "last_context_usage", "focus_state"):
+        state_values[key] = json.loads(state_values[key]) if state_values[key] is not None else None
+    facts, version = messages
+    conv = Conversation(
+        id=conversation_id,
+        general_system_prompt_template_id=joined_row["general_system_prompt_template_id"],
+        tool_ids=tuple(json.loads(joined_row["tool_ids"])),
+        messages=facts,
+        state=ConversationState(**state_values),
+        provider_state={provider: json.loads(raw_state) for provider, raw_state in provider_rows},
+    )
+    conv.messages.storage_base = version, len(facts)
+    return conv
+
+
+def _stamp(stat):
+    if stat is None:
+        return None
+    if isinstance(stat, os.stat_result):
+        return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino
+    return stat.size, stat.mtime_ns, stat.ctime_ns, stat.dev, stat.ino
+
+
+def _disk_stamp(path):
+    try:
+        return _stamp(path.stat())
+    except FileNotFoundError:
+        return None
+
+
+def _decode_live_file(data):
+    return [json_line_to_message(s) for line in data.decode('utf-8').split('\n') if (s := line.strip())]
+
+
+@dataclass(frozen=True, slots=True)
+class _Audit:
+    stamp: tuple | None
+    lines: _AuditIndex
+    weight: int
+    terminated: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class _Live:
+    stamp: tuple
+    audit_stamp: tuple | None
+    version: object
+    count: int
+    decoded: list[Message] | None = None
+    terminated: bool = True
+
+    @property
+    def weight(self):
+        # Conservative charge in serialized bytes plus object/container overhead.
+        return 512 + (8 * self.stamp[0] + 512 * self.count if self.decoded is not None else 0)
+
+
+@dataclass(slots=True)
+class _FileLog:
+    key: tuple[str, str]
+    path: Path
+    audit: _Audit
+    updates: _AuditIndex
+    weight: int
+    additions: bytes
+    previous: _Live | None
+    live_stamp: tuple | None
+    append: bool
+    data: bytes | None
+    suffix: bool
+    facts: tuple[Message, ...]
+    count: int
+    token: object
+    terminated: bool
+
+
+def _index_weight(lines):
+    return sum(128 + sys.getsizeof(k) + sys.getsizeof(v) for k, v in lines.items())
+
+
+def _encode_file_log(key, path, audit_stamp, audit, raw_audit, live, live_stamp, raw_live,
+                     suffix, facts, count, token):
+    # No published cache is mutated by a cancellable codec worker.
+    if audit is None:
+        base = {}
+        for line in raw_audit.decode('utf-8').split('\n'):
+            if line := line.strip():
+                value = json.loads(line)
+                identity = value['message_id']
+                previous = base.setdefault(identity, line)
+                if previous != line and json.loads(previous) != value:
+                    raise ValueError(f'Message identity reused for changed facts: {identity}')
+        audit = _Audit(audit_stamp, base, 512 + _index_weight(base), not raw_audit or raw_audit.endswith(b'\n'))
+    updates, lines, additions = {}, [], []
+    for msg in facts:
+        line = message_to_json_line(msg)
+        lines.append(line)
+        old = updates.get(msg.message_id) or audit.lines.get(msg.message_id)
+        if old is None:
+            updates[msg.message_id] = line
+            additions.append(line)
+        elif old != line and json.loads(old) != json.loads(line):
+            raise ValueError(f'Message identity reused for changed facts: {msg.message_id}')
+    append = suffix
+    if not suffix and raw_live is not None:
+        previous = [s for row in raw_live.decode('utf-8').split('\n') if (s := row.strip())]
+        if len(previous) <= len(lines) and previous == lines[:len(previous)]:
+            append = True
+            lines = lines[len(previous):]
+    terminated = (live.terminated if suffix else not raw_live or raw_live.endswith(b'\n'))
+    def encode(rows, prepend_separator=False):
+        return (('\n' if prepend_separator else '') + ''.join(line + '\n' for line in rows)).encode('utf-8')
+    data = None if append and not lines else encode(lines, append and not terminated)
+    audit_bytes = encode(additions, bool(additions) and not audit.terminated)
+    return _FileLog(key, path, audit, updates, audit.weight + _index_weight(updates), audit_bytes,
+                    live, live_stamp, append, data, suffix, facts, count, token, data is not None or terminated)
+
+
+async def _history_codec(operation: str, fn: Callable[..., _T], *args: Any) -> _T:
+    return await monitored_to_thread(fn, *args, operation=f'conversation_repo.{operation}',
+                                     caller='SqliteConversationRepository', pool=BlockingPool.CPU_RENDER)
+
+
+async def _finish_commit(awaitable) -> None:
+    """Cancellation may abandon preparation, but not an admitted SQL/audit/live write."""
+    commit = asyncio.create_task(awaitable)
+    try:
+        await asyncio.shield(commit)
+    except asyncio.CancelledError:
+        # A thread or queued append cannot be stopped by cancelling its awaiting task.
+        # Do not let the next lease observe/replay a partially committed pair of files.
+        while not commit.done():
+            try:
+                await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                continue
+        if not commit.cancelled():
+            commit.result()
+        raise
+
+
+class _AsyncRWLock:
+    """Loop-local FIFO lock: grant adjacent readers together, never past a writer."""
+
+    def __init__(self) -> None:
+        self._readers = 0
+        self._writer_active = False
+        self._waiting_writers = 0
+        self._waiters: deque[tuple[str, asyncio.Future[None]]] = deque()
+
+    async def acquire_read(self) -> None:
+        if not self._writer_active and self._waiting_writers == 0 and not self._waiters:
+            self._readers += 1
+            return
+        await self._wait("r")
+
+    async def acquire_write(self) -> None:
+        if not self._writer_active and self._readers == 0 and not self._waiters:
+            self._writer_active = True
+            return
+        await self._wait("w")
+
+    async def _wait(self, mode: str) -> None:
+        fut = asyncio.get_running_loop().create_future()
+        waiter = (mode, fut)
+        self._waiters.append(waiter)
+        if mode == "w":
+            self._waiting_writers += 1
+        try:
+            await fut
+        except asyncio.CancelledError:
+            if fut.done() and not fut.cancelled():
+                # Ownership was already reserved by _wake_next, before we resumed.
+                if mode == "r":
+                    self.release_read()
+                else:
+                    self.release_write()
+            else:
+                try:
+                    self._waiters.remove(waiter)
+                except ValueError:
+                    pass  # _wake_next already discarded this cancelled future.
+                else:
+                    if mode == "w":
+                        self._waiting_writers -= 1
+                self._wake_next()
+            raise
+
+    def _wake_next(self) -> None:
+        while self._waiters and not self._writer_active:
+            mode, fut = self._waiters[0]
+            if mode == "w" and self._readers and not fut.cancelled():
+                return
+            self._waiters.popleft()
+            if mode == "w":
+                self._waiting_writers -= 1
+            if fut.cancelled():
+                continue
+            if mode == "w":
+                self._writer_active = True
+            else:
+                self._readers += 1
+            fut.set_result(None)
+
+    def release_read(self) -> None:
+        if not self._readers:
+            raise RuntimeError("read lock not held")
+        self._readers -= 1
+        self._wake_next()
+
+    def release_write(self) -> None:
+        if not self._writer_active:
+            raise RuntimeError("write lock not held")
+        self._writer_active = False
+        self._wake_next()
+
+    @asynccontextmanager
+    async def read_lock(self) -> AsyncIterator[None]:
+        await self.acquire_read()
+        try:
+            yield
+        finally:
+            self.release_read()
+
+    @asynccontextmanager
+    async def write_lock(self) -> AsyncIterator[None]:
+        await self.acquire_write()
+        try:
+            yield
+        finally:
+            self.release_write()
 
 
 class SqliteConversationRepository:
-    def __init__(self, data_dir: str | Path, file_resource_service_getter: Any | None = None) -> None:
+    def __init__(
+        self,
+        data_dir: str | Path,
+        file_resource_service_getter: Any | None = None,
+        *,
+        sqlite_engine: SqliteEngineService | None = None,
+        file_io_service: Any | None = None,
+        db_id: str = "conversations",
+    ) -> None:
         self._data_dir = Path(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
+        self._db_path = (self._data_dir / "conversations.db").expanduser().resolve()
         self._lock = RLock()
-        self._conn = sqlite3.connect(str(self._data_dir / "conversations.db"), timeout=30, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        configure_sqlite_connection(self._conn)
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.executescript(_SCHEMA)
-        self._conn.commit()
-        self._message_log_seen: dict[tuple[str, str], dict[str, tuple[str, dict[str, Any] | None]]] = {}
-        self._messages_file_lines: dict[tuple[str, str], tuple[str, ...]] = {}
+        self._conv_locks_guard = threading.Lock()
+        self._conv_locks_by_loop: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop,
+            weakref.WeakValueDictionary[str, _AsyncRWLock],
+        ] = weakref.WeakKeyDictionary()
+        self._sqlite_engine = sqlite_engine
+        self._file_io_service = file_io_service
+        self._db: DatabaseHandle | None = None
+        self._conn: sqlite3.Connection | None = None
+        self._initialized = False
+        self._last_write_epoch = 0
+        self._message_log_seen = _WeightedLRU(_INDEX_BUDGET)
+        self._messages_file_lines = _WeightedLRU(_INDEX_BUDGET)
         self._file_resource_service_getter = file_resource_service_getter
+
+        if sqlite_engine is not None:
+            if db_id in sqlite_engine.list_databases():
+                if sqlite_engine.get_profile(db_id).resolved_path == self._db_path:
+                    self._db = sqlite_engine.get_database(db_id)
+                else:
+                    unique_id = f"{db_id}:{uuid.uuid4().hex[:8]}"
+                    self._db = sqlite_engine.register_database(
+                        DatabaseProfile(
+                            db_id=unique_id,
+                            path=self._db_path,
+                            tier=DatabaseTier.HOT,
+                            foreign_keys=True,
+                            schema_initializer=_init_conversation_schema,
+                        )
+                    )
+            else:
+                self._db = sqlite_engine.register_database(
+                    DatabaseProfile(
+                        db_id=db_id,
+                        path=self._db_path,
+                        tier=DatabaseTier.HOT,
+                        foreign_keys=True,
+                        schema_initializer=_init_conversation_schema,
+                    )
+                )
+        else:
+            conn = sqlite3.connect(str(self._db_path), timeout=30, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            configure_sqlite_connection(conn)
+            conn.execute("PRAGMA foreign_keys=ON")
+            _init_conversation_schema(conn)
+            conn.commit()
+            self._conn = conn
+            self._initialized = True
+
+    @staticmethod
+    def _sql_ctx(operation: str) -> SqliteCallContext:
+        return SqliteCallContext(caller_id="conversation_repository", operation_name=operation)
+
+    @staticmethod
+    def _fio_ctx() -> FileIoCallContext:
+        return FileIoCallContext(caller_id="conversation_repository")
+
+    def _record_write_receipt(self, receipt: WriteReceipt) -> None:
+        self._initialized = True
+        if receipt.write_epoch > self._last_write_epoch:
+            self._last_write_epoch = receipt.write_epoch
+
+    def _min_epoch(self) -> int | None:
+        return self._last_write_epoch or None
+
+    async def _ensure_initialized(self) -> None:
+        if self._db is not None and not self._initialized:
+            await self._db.ensure_initialized()
+            self._initialized = True
+
+    async def _run_write_tx(self, operation: str, fn: Callable[[sqlite3.Connection], _T]) -> _T:
+        assert self._db is not None
+        result, receipt = await self._db.write_transaction(fn, ctx=self._sql_ctx(operation))
+        self._record_write_receipt(receipt)
+        return result
+
+    async def _run_write_sql(self, operation: str, sql: str, params: tuple[Any, ...]) -> None:
+        assert self._db is not None
+        receipt = await self._db.execute_write(sql, params, ctx=self._sql_ctx(operation))
+        self._record_write_receipt(receipt)
+
+    def _conversation_lock(self, conversation_id: str) -> _AsyncRWLock:
+        loop = asyncio.get_running_loop()
+        with self._conv_locks_guard:
+            locks = self._conv_locks_by_loop.get(loop)
+            if locks is None:
+                locks = weakref.WeakValueDictionary()
+                self._conv_locks_by_loop[loop] = locks
+            lock = locks.get(conversation_id)
+            if lock is None:
+                lock = _AsyncRWLock()
+                locks[conversation_id] = lock
+            return lock
 
     def _resolve_file_resource_service(self) -> Any | None:
         getter = self._file_resource_service_getter
         if getter is None:
             try:
                 from agent_runtime.file_resource.shared_service import get_shared_file_resource_service
+
                 getter = get_shared_file_resource_service
             except Exception:
                 return None
@@ -78,7 +630,6 @@ class SqliteConversationRepository:
             return None
 
     def _bind_conversation_file_resources(self, conv: Conversation) -> None:
-        from agent_runtime.conversation_message.message.models import conversation_resource_ids
         resource_ids = conversation_resource_ids(conv)
         if not resource_ids:
             return
@@ -89,6 +640,21 @@ class SqliteConversationRepository:
             except Exception:
                 pass
 
+    async def _bind_conversation_file_resources_async(self, conv: Conversation) -> None:
+        ids = conversation_resource_ids(conv)
+        if ids:
+            await self._touch_resource_bindings('bind_conversation_resources', conv.id, ids)
+
+    async def _touch_resource_bindings(self, operation: str, conversation_id: str, *args: Any) -> None:
+        try:
+            service = await resolve_file_resource_service(self._file_resource_service_getter, caller='conversation_repository')
+            if service is not None:
+                await call_file_resource_async(service, operation, conversation_id, *args, caller='conversation_repository')
+        except Exception as exc:
+            # Ancillary bookkeeping is not part of the conversation transaction. Do not hide cancellation.
+            logging.getLogger(__name__).warning('会话资源引用更新失败: operation=%s conversation_id=%s error_type=%s',
+                                                operation, conversation_id, type(exc).__name__)
+
     def _release_conversation_file_resources(self, conversation_id: str) -> None:
         service = self._resolve_file_resource_service()
         if service is not None and hasattr(service, "release_conversation_resources"):
@@ -97,14 +663,336 @@ class SqliteConversationRepository:
             except Exception:
                 pass
 
+    async def _release_conversation_file_resources_async(self, conversation_id: str) -> None:
+        await self._touch_resource_bindings('release_conversation_resources', conversation_id)
+
     def close(self) -> None:
         with self._lock:
             self._message_log_seen.clear()
             self._messages_file_lines.clear()
-            self._conn.close()
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
-    def _create_sync(self, conv: Conversation, *, task_id: str, thread_id: str,
-                     agent_id: str, agent_instance_id: str) -> None:
+    async def aclose(self) -> None:
+        with self._lock:
+            self._message_log_seen.clear()
+            self._messages_file_lines.clear()
+        if self._db is not None:
+            return
+        if self._conn is not None:
+            await asyncio.to_thread(self.close)
+
+    # ── File I/O helpers (async via file_io or off-loop fallback) ───────────
+
+    def _msg_path(self, task_id: str, conversation_id: str) -> Path:
+        return self._data_dir / "messages" / task_id / f"{conversation_id}.jsonl"
+
+    def _msg_log_path(self, task_id: str, conversation_id: str) -> Path:
+        return self._data_dir / "messages_log" / task_id / f"{conversation_id}.jsonl"
+
+    async def _file_stamp(self, path):
+        try:
+            return _stamp(await self._file_io_service.stat(path, ctx=self._fio_ctx()))
+        except FileNotFoundError:
+            return None
+
+    def _live_at(self, key, stamp):
+        live = self._messages_file_lines.get(key)
+        return live if live is not None and live.stamp == stamp else None
+
+    def _cache_live(self, key, live):
+        if live.weight > self._messages_file_lines.budget:
+            live = _Live(live.stamp, live.audit_stamp, live.version, live.count, None, live.terminated)
+        self._messages_file_lines.put(key, live, live.weight)
+
+    def _remember_read(self, key, stamp, facts, terminated):
+        live = self._live_at(key, stamp)
+        version = live.version if live else object()
+        entry = _Live(stamp, live.audit_stamp if live else None, version, len(facts), facts, terminated)
+        self._cache_live(key, entry)
+        return facts, version
+
+    async def _read_messages_file_async(self, task_id: str, conversation_id: str):
+        if self._file_io_service is not None:
+            key = task_id, conversation_id
+            path = self._msg_path(*key)
+            live = self._live_at(key, await self._file_stamp(path))
+            if live is not None and live.decoded is not None:
+                return live.decoded, live.version
+            res = await self._file_io_service.read(path, use_cache=True, ctx=self._fio_ctx())
+            facts = await _history_codec('decode_live_file', _decode_live_file, res.data)
+            return self._remember_read(key, _stamp(res.stat), facts, not res.data or res.data.endswith(b'\n'))
+        return await monitored_to_thread(
+            self._read_messages_file,
+            task_id,
+            conversation_id,
+            operation="conversation_repo.read_messages_file",
+            caller="SqliteConversationRepository._read_messages_file_async",
+            pool=BlockingPool.FILE_RESOURCE,
+            diagnostic_context={"conversation_id": conversation_id, "task_id": task_id},
+        )
+
+    def _select_history(self, key, messages, audit_stamp, live_stamp):
+        audit = self._message_log_seen.get(key)
+        if audit is not None and audit.stamp != audit_stamp:
+            audit = None
+        live = self._live_at(key, live_stamp)
+        tracked = isinstance(messages, MessageHistory)
+        while True:
+            token = messages.prefix_token if tracked else None
+            count = len(messages)
+            suffix = bool(tracked and live and audit_stamp is not None and live.audit_stamp == audit_stamp
+                          and messages.storage_base == (live.version, live.count) and live.count <= count)
+            facts = tuple(messages[live.count:count] if suffix else messages[:count])
+            if not tracked or token is messages.prefix_token:
+                return audit, live, suffix, facts, count, token
+
+    def _prepare_message_log_sync(self, task_id, conversation_id, messages):
+        key = task_id, conversation_id
+        path, active = self._msg_log_path(*key), self._msg_path(*key)
+        a, b = _disk_stamp(path), _disk_stamp(active)
+        audit, live, suffix, facts, count, token = self._select_history(key, messages, a, b)
+        if suffix and not facts:
+            return None
+        raw = path.read_bytes() if a is not None and audit is None else b''
+        old = active.read_bytes() if b is not None and not suffix else None
+        return _encode_file_log(key, path, a, audit, raw, live, b, old, suffix, facts, count, token)
+
+    def _publish_audit(self, plan, stamp):
+        plan.audit.lines.update(plan.updates)
+        plan.audit = _Audit(stamp, plan.audit.lines, plan.weight, bool(plan.additions) or plan.audit.terminated)
+        self._message_log_seen.put(plan.key, plan.audit, plan.weight)
+
+    def _commit_message_log_sync(self, plan):
+        stamp = plan.audit.stamp
+        if plan.additions or stamp is None:
+            plan.path.parent.mkdir(parents=True, exist_ok=True)
+            with plan.path.open('ab') as handle:
+                handle.write(plan.additions)
+            stamp = _disk_stamp(plan.path)
+        self._publish_audit(plan, stamp)
+
+    async def _prepare_message_log_async(
+        self,
+        task_id: str,
+        conversation_id: str,
+        messages: list[Message],
+    ) -> _FileLog | None:
+        if self._file_io_service is None:
+            return await monitored_to_thread(
+                self._prepare_message_log_sync,
+                task_id,
+                conversation_id,
+                messages,
+                operation="conversation_repo.prepare_message_log",
+                caller="SqliteConversationRepository._prepare_message_log_async",
+                pool=BlockingPool.FILE_RESOURCE,
+                diagnostic_context={"conversation_id": conversation_id, "task_id": task_id},
+            )
+
+        key = task_id, conversation_id
+        path, active = self._msg_log_path(*key), self._msg_path(*key)
+        a, b = await asyncio.gather(self._file_stamp(path), self._file_stamp(active))
+        audit, live, suffix, facts, count, token = self._select_history(key, messages, a, b)
+        if suffix and not facts:
+            return None
+        raw, old = b'', None
+        if a is not None and audit is None:
+            res = await self._file_io_service.read(path, use_cache=False, ctx=self._fio_ctx())
+            raw = res.data
+        if b is not None and not suffix:
+            old = (await self._file_io_service.read(active, use_cache=False, ctx=self._fio_ctx())).data
+        return await _history_codec('encode_file_log', _encode_file_log, key, path, a, audit, raw,
+                                    live, b, old, suffix, facts, count, token)
+
+    async def _commit_message_log_async(self, prepared: _FileLog) -> None:
+        if self._file_io_service is None:
+            cache_key = prepared.key
+            await monitored_to_thread(
+                self._commit_message_log_sync,
+                prepared,
+                operation="conversation_repo.commit_message_log",
+                caller="SqliteConversationRepository._commit_message_log_async",
+                pool=BlockingPool.FILE_RESOURCE,
+                diagnostic_context={"conversation_id": cache_key[1], "task_id": cache_key[0]},
+            )
+            return
+
+        stamp = prepared.audit.stamp
+        if prepared.additions or stamp is None:
+            receipt = await self._file_io_service.append_bytes(
+                prepared.path, prepared.additions, durability=Durability.BUFFERED,
+                create_parents=True, ctx=self._fio_ctx(),
+            )
+            stamp = _stamp(receipt.stat)
+        self._publish_audit(prepared, stamp)
+
+    def _publish_live(self, plan, messages, stamp):
+        prior = plan.previous
+        version = prior.version if prior and plan.data is None else object()
+        decoded = None
+        if prior is not None and prior.decoded is not None:
+            if plan.suffix:
+                decoded = prior.decoded
+                decoded.extend(plan.facts)
+            elif plan.data is None:
+                decoded = prior.decoded
+        live = _Live(stamp, plan.audit.stamp, version, plan.count, decoded, plan.terminated)
+        self._cache_live(plan.key, live)
+        if isinstance(messages, MessageHistory) and messages.prefix_token is plan.token:
+            messages.storage_base = version, plan.count
+
+    async def _write_messages_file_async(
+        self, task_id: str, conversation_id: str, messages: list[Message], prepared: _FileLog,
+    ) -> None:
+        if self._file_io_service is None:
+            await monitored_to_thread(
+                self._write_messages_file,
+                messages,
+                prepared,
+                operation="conversation_repo.write_messages_file",
+                caller="SqliteConversationRepository._write_messages_file_async",
+                pool=BlockingPool.FILE_RESOURCE,
+                diagnostic_context={"conversation_id": conversation_id, "task_id": task_id},
+            )
+            return
+
+        path = self._msg_path(task_id, conversation_id)
+        stamp = prepared.live_stamp
+        if prepared.data is not None:
+            if prepared.append:
+                receipt = await self._file_io_service.append_bytes(
+                    path, prepared.data, durability=Durability.BUFFERED, create_parents=True, ctx=self._fio_ctx())
+            else:
+                receipt = await self._file_io_service.atomic_write(
+                    path, prepared.data, durability=Durability.STRICT_ATOMIC, create_parents=True, ctx=self._fio_ctx())
+            stamp = _stamp(receipt.stat)
+        self._publish_live(prepared, messages, stamp)
+
+    async def _delete_messages_file_async(self, task_id: str, conversation_id: str) -> None:
+        path = self._msg_path(task_id, conversation_id)
+        if self._file_io_service is not None:
+            await self._file_io_service.atomic_delete(path, ctx=self._fio_ctx())
+            return
+        await monitored_to_thread(
+            path.unlink,
+            missing_ok=True,
+            operation="conversation_repo.delete_messages_file",
+            caller="SqliteConversationRepository._delete_messages_file_async",
+            pool=BlockingPool.FILE_RESOURCE,
+            diagnostic_context={"conversation_id": conversation_id, "task_id": task_id},
+        )
+
+    # ── Async query helpers for sqlite_engine mode ──────────────────────────
+
+    async def _get_task_id_async(self, conversation_id: str) -> str | None:
+        assert self._db is not None
+        res = await self._db.query_one(
+            "SELECT task_id FROM conversations WHERE id=?",
+            (conversation_id,),
+            lane=ReadLane.FAST,
+            min_write_epoch=self._min_epoch(),
+            ctx=self._sql_ctx("conversation.get_task_id"),
+        )
+        return res.rows[0][0] if res.rows else None
+
+    async def _get_unlocked(self, conversation_id: str) -> Conversation:
+        assert self._db is not None
+        await self._ensure_initialized()
+        meta_res = await self._db.query_one(
+            """
+            SELECT
+                c.id AS conv_id,
+                c.task_id AS task_id,
+                cfg.conversation_id AS cfg_id,
+                cfg.general_system_prompt_template_id AS general_system_prompt_template_id,
+                cfg.tool_ids AS tool_ids,
+                st.conversation_id AS st_id,
+                st.providers AS providers,
+                st.vendors AS vendors,
+                st.modalities AS modalities,
+                st.image_count AS image_count,
+                st.pdf_page_count AS pdf_page_count,
+                st.audio_duration_seconds AS audio_duration_seconds,
+                st.video_duration_seconds AS video_duration_seconds,
+                st.last_context_usage AS last_context_usage,
+                st.focus_state AS focus_state
+            FROM conversations AS c
+            LEFT JOIN conversation_configuration AS cfg ON cfg.conversation_id = c.id
+            LEFT JOIN conversation_state AS st ON st.conversation_id = c.id
+            WHERE c.id = ?
+            """,
+            (conversation_id,),
+            lane=ReadLane.FAST,
+            min_write_epoch=self._min_epoch(),
+            ctx=self._sql_ctx("conversation.get_meta"),
+        )
+        if not meta_res.rows:
+            raise KeyError(conversation_id)
+        joined_row = _row_dict(meta_res.columns, meta_res.rows[0])
+        if joined_row["cfg_id"] is None:
+            raise KeyError(f"Configuration missing for conversation: {conversation_id}")
+        if joined_row["st_id"] is None:
+            raise KeyError(f"State missing for conversation: {conversation_id}")
+        task_id = joined_row["task_id"]
+        providers_res, messages = await asyncio.gather(
+            self._db.query_all(
+                "SELECT provider,state FROM provider_state WHERE conversation_id=?",
+                (conversation_id,),
+                lane=ReadLane.FAST,
+                min_write_epoch=self._min_epoch(),
+                ctx=self._sql_ctx("conversation.get_providers"),
+            ),
+            self._read_messages_file_async(task_id, conversation_id),
+        )
+        provider_rows = [(str(row[0]), str(row[1])) for row in providers_res.rows]
+        return await _history_codec('decode_conversation_state', _build_conversation_from_rows,
+                                    conversation_id, joined_row, provider_rows, messages)
+
+    async def _persist_prepared(self, operation, metadata_write, messages, plan, *, creating=False):
+        await self._run_write_tx(operation, metadata_write)
+        if plan is None:
+            return
+        task_id, conversation_id = plan.key
+        try:
+            await self._commit_message_log_async(plan)
+            await self._write_messages_file_async(task_id, conversation_id, messages, plan)
+        except BaseException:
+            self._messages_file_lines.pop(plan.key)
+            self._message_log_seen.pop(plan.key)
+            if creating:
+                with suppress(Exception):
+                    await self._run_write_sql('conversation.create_rollback',
+                                              'DELETE FROM conversations WHERE id=?', (conversation_id,))
+                with suppress(Exception):
+                    await self._delete_messages_file_async(task_id, conversation_id)
+            raise
+
+    async def _save_unlocked(self, conv: Conversation) -> None:
+        assert self._db is not None
+        await self._ensure_initialized()
+        task_id = await self._get_task_id_async(conv.id)
+        if task_id is None:
+            raise KeyError(conv.id)
+        messages = conv.messages
+        prepared = await self._prepare_message_log_async(task_id, conv.id, messages)
+        await _finish_commit(self._persist_prepared(
+            'conversation.save', lambda conn: _exec_save_metadata(conn, conv), messages, prepared,
+        ))
+
+    # ── Public async Repository API ─────────────────────────────────────────
+
+    def _create_sync(
+        self,
+        conv: Conversation,
+        *,
+        task_id: str,
+        thread_id: str,
+        agent_id: str,
+        agent_instance_id: str,
+    ) -> None:
+        assert self._conn is not None
         with self._lock:
             try:
                 self._conn.execute(
@@ -112,16 +1000,36 @@ class SqliteConversationRepository:
                     (conv.id, task_id, thread_id, agent_id, agent_instance_id),
                 )
                 self._save_metadata(conv)
-                self._append_message_log(task_id, conv.id, conv.messages)
-                self._write_messages_file(task_id, conv.id, conv.messages)
+                self._save_history_sync(task_id, conv)
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()
                 raise
         self._bind_conversation_file_resources(conv)
 
-    async def create(self, conv: Conversation, *, task_id: str, thread_id: str,
-                     agent_id: str, agent_instance_id: str) -> None:
+    async def create(
+        self,
+        conv: Conversation,
+        *,
+        task_id: str,
+        thread_id: str,
+        agent_id: str,
+        agent_instance_id: str,
+    ) -> None:
+        if self._db is not None:
+            async with self._conversation_lock(conv.id).write_lock():
+                await self._ensure_initialized()
+                messages = conv.messages
+                prepared = await self._prepare_message_log_async(task_id, conv.id, messages)
+                await _finish_commit(self._persist_prepared(
+                    'conversation.create', lambda conn: _exec_create_conversation(
+                        conn, conv, task_id=task_id, thread_id=thread_id, agent_id=agent_id,
+                        agent_instance_id=agent_instance_id,
+                    ), messages, prepared, creating=True,
+                ))
+            await self._bind_conversation_file_resources_async(conv)
+            return
+
         await monitored_to_thread(
             self._create_sync,
             conv,
@@ -136,6 +1044,7 @@ class SqliteConversationRepository:
         )
 
     def _get_sync(self, conversation_id: str) -> Conversation:
+        assert self._conn is not None
         with self._lock:
             task_id = self._get_task_id(conversation_id)
             if task_id is None:
@@ -157,18 +1066,25 @@ class SqliteConversationRepository:
             for key in ("providers", "vendors", "modalities", "last_context_usage", "focus_state"):
                 values[key] = json.loads(values[key]) if values[key] is not None else None
             providers = self._conn.execute(
-                "SELECT provider,state FROM provider_state WHERE conversation_id=?", (conversation_id,),
+                "SELECT provider,state FROM provider_state WHERE conversation_id=?",
+                (conversation_id,),
             ).fetchall()
-            return Conversation(
+            facts, version = self._read_messages_file(task_id, conversation_id)
+            conv = Conversation(
                 id=conversation_id,
                 general_system_prompt_template_id=config["general_system_prompt_template_id"],
                 tool_ids=tuple(json.loads(config["tool_ids"])),
-                messages=self._read_messages_file(task_id, conversation_id),
-                state=ConversationState(**values),
+                messages=facts, state=ConversationState(**values),
                 provider_state={r["provider"]: json.loads(r["state"]) for r in providers},
             )
+            conv.messages.storage_base = version, len(facts)
+            return conv
 
     async def get(self, conversation_id: str) -> Conversation:
+        if self._db is not None:
+            async with self._conversation_lock(conversation_id).read_lock():
+                return await self._get_unlocked(conversation_id)
+
         return await monitored_to_thread(
             self._get_sync,
             conversation_id,
@@ -179,14 +1095,14 @@ class SqliteConversationRepository:
         )
 
     def _save_sync(self, conv: Conversation) -> None:
+        assert self._conn is not None
         with self._lock:
             task_id = self._get_task_id(conv.id)
             if task_id is None:
                 raise KeyError(conv.id)
             try:
                 self._save_metadata(conv)
-                self._append_message_log(task_id, conv.id, conv.messages)
-                self._write_messages_file(task_id, conv.id, conv.messages)
+                self._save_history_sync(task_id, conv)
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()
@@ -194,6 +1110,12 @@ class SqliteConversationRepository:
         self._bind_conversation_file_resources(conv)
 
     async def save(self, conv: Conversation) -> None:
+        if self._db is not None:
+            async with self._conversation_lock(conv.id).write_lock():
+                await self._save_unlocked(conv)
+            await self._bind_conversation_file_resources_async(conv)
+            return
+
         await monitored_to_thread(
             self._save_sync,
             conv,
@@ -204,6 +1126,7 @@ class SqliteConversationRepository:
         )
 
     def _delete_sync(self, conversation_id: str) -> None:
+        assert self._conn is not None
         with self._lock:
             task_id = self._get_task_id(conversation_id)
             if task_id:
@@ -216,6 +1139,23 @@ class SqliteConversationRepository:
         self._release_conversation_file_resources(conversation_id)
 
     async def delete(self, conversation_id: str) -> None:
+        if self._db is not None:
+            async with self._conversation_lock(conversation_id).write_lock():
+                await self._ensure_initialized()
+                task_id = await self._get_task_id_async(conversation_id)
+                if task_id:
+                    cache_key = (task_id, conversation_id)
+                    self._message_log_seen.pop(cache_key, None)
+                    self._messages_file_lines.pop(cache_key, None)
+                    await self._delete_messages_file_async(task_id, conversation_id)
+                await self._run_write_sql(
+                    "conversation.delete",
+                    "DELETE FROM conversations WHERE id=?",
+                    (conversation_id,),
+                )
+            await self._release_conversation_file_resources_async(conversation_id)
+            return
+
         await monitored_to_thread(
             self._delete_sync,
             conversation_id,
@@ -235,6 +1175,14 @@ class SqliteConversationRepository:
             self._save_sync(conversation)
 
     async def append_message(self, conversation_id: str, msg: Message) -> None:
+        if self._db is not None:
+            async with self._conversation_lock(conversation_id).write_lock():
+                conv = await self._get_unlocked(conversation_id)
+                conv.append_message(msg)
+                await self._save_unlocked(conv)
+            await self._bind_conversation_file_resources_async(conv)
+            return
+
         await monitored_to_thread(
             self._append_message_sync,
             conversation_id,
@@ -246,11 +1194,20 @@ class SqliteConversationRepository:
         )
 
     def _save_state_sync(self, conversation_id: str, state: ConversationState) -> None:
+        assert self._conn is not None
         with self._lock:
             self._upsert_state(conversation_id, state)
             self._conn.commit()
 
     async def save_state(self, conversation_id: str, state: ConversationState) -> None:
+        if self._db is not None:
+            async with self._conversation_lock(conversation_id).write_lock():
+                await self._run_write_tx(
+                    "conversation.save_state",
+                    lambda conn: _exec_upsert_state(conn, conversation_id, state),
+                )
+            return
+
         await monitored_to_thread(
             self._save_state_sync,
             conversation_id,
@@ -262,12 +1219,20 @@ class SqliteConversationRepository:
         )
 
     def _save_provider_state_sync(self, conversation_id: str, provider: str, state: Any) -> None:
+        assert self._conn is not None
         with self._lock:
-            self._conn.execute("INSERT OR REPLACE INTO provider_state VALUES (?,?,?)",
-                               (conversation_id, provider, json.dumps(state, ensure_ascii=False)))
+            _exec_save_provider_state(self._conn, conversation_id, provider, state)
             self._conn.commit()
 
     async def save_provider_state(self, conversation_id: str, provider: str, state: Any) -> None:
+        if self._db is not None:
+            async with self._conversation_lock(conversation_id).write_lock():
+                await self._run_write_tx(
+                    "conversation.save_provider_state",
+                    lambda conn: _exec_save_provider_state(conn, conversation_id, provider, state),
+                )
+            return
+
         await monitored_to_thread(
             self._save_provider_state_sync,
             conversation_id,
@@ -279,18 +1244,35 @@ class SqliteConversationRepository:
             diagnostic_context={"conversation_id": conversation_id, "provider": provider},
         )
 
-    def _save_pending_tool_result_sync(self, conversation_id: str, assistant_message_index: int,
-                                       result_part: ToolResultPart) -> None:
+    def _save_pending_tool_result_sync(
+        self,
+        conversation_id: str,
+        assistant_message_index: int,
+        result_part: ToolResultPart,
+    ) -> None:
+        assert self._conn is not None
         with self._lock:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO pending_tool_results(conversation_id,assistant_message_index,tool_use_id,result_part) VALUES (?,?,?,?)",
-                (conversation_id, assistant_message_index, result_part.tool_use_id,
-                 json.dumps(part_to_dict(result_part), ensure_ascii=False)),
-            )
+            _exec_save_pending_tool_result(self._conn, conversation_id, assistant_message_index, result_part)
             self._conn.commit()
 
-    async def save_pending_tool_result(self, conversation_id: str, assistant_message_index: int,
-                                       result_part: ToolResultPart) -> None:
+    async def save_pending_tool_result(
+        self,
+        conversation_id: str,
+        assistant_message_index: int,
+        result_part: ToolResultPart,
+    ) -> None:
+        if self._db is not None:
+            await self._run_write_tx(
+                "conversation.save_pending_tool_result",
+                lambda conn: _exec_save_pending_tool_result(
+                    conn,
+                    conversation_id,
+                    assistant_message_index,
+                    result_part,
+                ),
+            )
+            return
+
         await monitored_to_thread(
             self._save_pending_tool_result_sync,
             conversation_id,
@@ -302,7 +1284,12 @@ class SqliteConversationRepository:
             diagnostic_context={"conversation_id": conversation_id, "tool_use_id": result_part.tool_use_id},
         )
 
-    def _list_pending_tool_results_sync(self, conversation_id: str, assistant_message_index: int) -> list[ToolResultPart]:
+    def _list_pending_tool_results_sync(
+        self,
+        conversation_id: str,
+        assistant_message_index: int,
+    ) -> list[ToolResultPart]:
+        assert self._conn is not None
         with self._lock:
             rows = self._conn.execute(
                 "SELECT result_part FROM pending_tool_results WHERE conversation_id=? AND assistant_message_index=?",
@@ -310,7 +1297,22 @@ class SqliteConversationRepository:
             ).fetchall()
             return [part_from_dict(json.loads(row[0])) for row in rows]
 
-    async def list_pending_tool_results(self, conversation_id: str, assistant_message_index: int) -> list[ToolResultPart]:
+    async def list_pending_tool_results(
+        self,
+        conversation_id: str,
+        assistant_message_index: int,
+    ) -> list[ToolResultPart]:
+        if self._db is not None:
+            await self._ensure_initialized()
+            res = await self._db.query_all(
+                "SELECT result_part FROM pending_tool_results WHERE conversation_id=? AND assistant_message_index=?",
+                (conversation_id, assistant_message_index),
+                lane=ReadLane.FAST,
+                min_write_epoch=self._min_epoch(),
+                ctx=self._sql_ctx("conversation.list_pending_tool_results"),
+            )
+            return [part_from_dict(json.loads(row[0])) for row in res.rows]
+
         return await monitored_to_thread(
             self._list_pending_tool_results_sync,
             conversation_id,
@@ -322,12 +1324,19 @@ class SqliteConversationRepository:
         )
 
     def _clear_pending_tool_results_sync(self, conversation_id: str, assistant_message_index: int) -> None:
+        assert self._conn is not None
         with self._lock:
-            self._conn.execute("DELETE FROM pending_tool_results WHERE conversation_id=? AND assistant_message_index=?",
-                               (conversation_id, assistant_message_index))
+            _exec_clear_pending_tool_results(self._conn, conversation_id, assistant_message_index)
             self._conn.commit()
 
     async def clear_pending_tool_results(self, conversation_id: str, assistant_message_index: int) -> None:
+        if self._db is not None:
+            await self._run_write_tx(
+                "conversation.clear_pending_tool_results",
+                lambda conn: _exec_clear_pending_tool_results(conn, conversation_id, assistant_message_index),
+            )
+            return
+
         await monitored_to_thread(
             self._clear_pending_tool_results_sync,
             conversation_id,
@@ -339,11 +1348,28 @@ class SqliteConversationRepository:
         )
 
     def _has_pending_tool_results_sync(self, conversation_id: str) -> bool:
+        assert self._conn is not None
         with self._lock:
-            return self._conn.execute("SELECT 1 FROM pending_tool_results WHERE conversation_id=? LIMIT 1",
-                                      (conversation_id,)).fetchone() is not None
+            return (
+                self._conn.execute(
+                    "SELECT 1 FROM pending_tool_results WHERE conversation_id=? LIMIT 1",
+                    (conversation_id,),
+                ).fetchone()
+                is not None
+            )
 
     async def has_pending_tool_results(self, conversation_id: str) -> bool:
+        if self._db is not None:
+            await self._ensure_initialized()
+            res = await self._db.query_one(
+                "SELECT 1 FROM pending_tool_results WHERE conversation_id=? LIMIT 1",
+                (conversation_id,),
+                lane=ReadLane.FAST,
+                min_write_epoch=self._min_epoch(),
+                ctx=self._sql_ctx("conversation.has_pending_tool_results"),
+            )
+            return bool(res.rows)
+
         return await monitored_to_thread(
             self._has_pending_tool_results_sync,
             conversation_id,
@@ -354,10 +1380,22 @@ class SqliteConversationRepository:
         )
 
     def _list_metadata_sync(self) -> list[dict[str, str]]:
+        assert self._conn is not None
         with self._lock:
             return [dict(r) for r in self._conn.execute("SELECT id,task_id,agent_instance_id FROM conversations")]
 
     async def list_metadata(self) -> list[dict[str, str]]:
+        if self._db is not None:
+            await self._ensure_initialized()
+            res = await self._db.query_all(
+                "SELECT id,task_id,agent_instance_id FROM conversations",
+                (),
+                lane=ReadLane.FAST,
+                min_write_epoch=self._min_epoch(),
+                ctx=self._sql_ctx("conversation.list_metadata"),
+            )
+            return [_row_dict(res.columns, row) for row in res.rows]
+
         return await monitored_to_thread(
             self._list_metadata_sync,
             operation="conversation_repo.list_metadata",
@@ -366,10 +1404,29 @@ class SqliteConversationRepository:
         )
 
     def _list_by(self, field: str, value: str) -> list[str]:
+        if field not in _LIST_BY_FIELDS:
+            raise ValueError(f"Unsupported conversation filter field: {field}")
+        assert self._conn is not None
         with self._lock:
             return [r[0] for r in self._conn.execute(f"SELECT id FROM conversations WHERE {field}=?", (value,))]
 
+    async def _alist_by(self, field: str, value: str, *, operation: str) -> list[str]:
+        if field not in _LIST_BY_FIELDS:
+            raise ValueError(f"Unsupported conversation filter field: {field}")
+        assert self._db is not None
+        await self._ensure_initialized()
+        res = await self._db.query_all(
+            f"SELECT id FROM conversations WHERE {field}=?",
+            (value,),
+            lane=ReadLane.FAST,
+            min_write_epoch=self._min_epoch(),
+            ctx=self._sql_ctx(operation),
+        )
+        return [str(row[0]) for row in res.rows]
+
     async def list_by_task(self, task_id: str) -> list[str]:
+        if self._db is not None:
+            return await self._alist_by("task_id", task_id, operation="conversation.list_by_task")
         return await monitored_to_thread(
             self._list_by,
             "task_id",
@@ -381,6 +1438,8 @@ class SqliteConversationRepository:
         )
 
     async def list_by_thread(self, thread_id: str) -> list[str]:
+        if self._db is not None:
+            return await self._alist_by("thread_id", thread_id, operation="conversation.list_by_thread")
         return await monitored_to_thread(
             self._list_by,
             "thread_id",
@@ -392,6 +1451,8 @@ class SqliteConversationRepository:
         )
 
     async def list_by_agent(self, agent_id: str) -> list[str]:
+        if self._db is not None:
+            return await self._alist_by("agent_id", agent_id, operation="conversation.list_by_agent")
         return await monitored_to_thread(
             self._list_by,
             "agent_id",
@@ -403,6 +1464,12 @@ class SqliteConversationRepository:
         )
 
     async def list_by_agent_instance(self, agent_instance_id: str) -> list[str]:
+        if self._db is not None:
+            return await self._alist_by(
+                "agent_instance_id",
+                agent_instance_id,
+                operation="conversation.list_by_agent_instance",
+            )
         return await monitored_to_thread(
             self._list_by,
             "agent_instance_id",
@@ -413,101 +1480,57 @@ class SqliteConversationRepository:
             diagnostic_context={"agent_instance_id": agent_instance_id},
         )
 
+    # ── Legacy sync connection/file helpers (also used as fallback) ─────────
+
     def _get_task_id(self, conversation_id: str) -> str | None:
+        assert self._conn is not None
         row = self._conn.execute("SELECT task_id FROM conversations WHERE id=?", (conversation_id,)).fetchone()
         return row[0] if row else None
 
-    def _msg_path(self, task_id: str, conversation_id: str) -> Path:
-        return self._data_dir / "messages" / task_id / f"{conversation_id}.jsonl"
+    def _read_messages_file(self, task_id, conversation_id):
+        key = task_id, conversation_id
+        path = self._msg_path(*key)
+        stamp = _disk_stamp(path)
+        live = self._live_at(key, stamp)
+        if live is not None and live.decoded is not None:
+            return live.decoded, live.version
+        with path.open('rb') as handle:
+            data = handle.read()
+            facts = _decode_live_file(data)
+            stamp = _stamp(os.fstat(handle.fileno()))
+        return self._remember_read(key, stamp, facts, not data or data.endswith(b'\n'))
 
-    def _read_messages_file(self, task_id: str, conversation_id: str) -> list[Message]:
-        with self._msg_path(task_id, conversation_id).open(encoding="utf-8") as handle:
-            raw_lines = [line.strip() for line in handle if line.strip()]
-        self._messages_file_lines[(task_id, conversation_id)] = tuple(line + "\n" for line in raw_lines)
-        return [json_line_to_message(line) for line in raw_lines]
+    def _save_history_sync(self, task_id, conv):
+        messages = conv.messages
+        plan = self._prepare_message_log_sync(task_id, conv.id, messages)
+        if plan is not None:
+            self._commit_message_log_sync(plan)
+            self._write_messages_file(messages, plan)
 
-    def _append_message_log(self, task_id: str, conversation_id: str, messages: list[Message]) -> None:
-        path = self._data_dir / "messages_log" / task_id / f"{conversation_id}.jsonl"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        cache_key = (task_id, conversation_id)
-        cached_seen = self._message_log_seen.get(cache_key) if path.exists() else None
-        if cached_seen is None:
-            seen: dict[str, tuple[str, dict[str, Any] | None]] = {}
-            if path.exists():
-                with path.open(encoding="utf-8") as handle:
-                    for raw_line in handle:
-                        stripped = raw_line.strip()
-                        if stripped:
-                            record = json.loads(stripped)
-                            seen[record["message_id"]] = (stripped, record)
-        else:
-            seen = dict(cached_seen)
-        additions: list[str] = []
-        for message in messages:
-            line = message_to_json_line(message)
-            existing = seen.get(message.message_id)
-            if existing is not None:
-                existing_line, existing_record = existing
-                if existing_line != line:
-                    parsed_existing = existing_record if existing_record is not None else json.loads(existing_line)
-                    parsed_current = json.loads(line)
-                    if parsed_existing != parsed_current:
-                        raise ValueError(f"Message identity reused for changed facts: {message.message_id}")
+    def _write_messages_file(self, messages, plan):
+        path = self._msg_path(*plan.key)
+        if plan.data is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if plan.append:
+                with path.open('ab') as handle:
+                    handle.write(plan.data)
             else:
-                additions.append(line + "\n")
-                seen[message.message_id] = (line, None)
-        if additions or not path.exists():
-            with path.open("a", encoding="utf-8") as handle:
-                if additions:
-                    handle.writelines(additions)
-                handle.flush()
-        self._message_log_seen[cache_key] = seen
-
-    def _write_messages_file(self, task_id: str, conversation_id: str, messages: list[Message]) -> None:
-        path = self._msg_path(task_id, conversation_id)
-        cache_key = (task_id, conversation_id)
-        serialized_lines = tuple(message_to_json_line(message) + "\n" for message in messages)
-        if self._messages_file_lines.get(cache_key) == serialized_lines and path.exists():
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        prev_lines = self._messages_file_lines.get(cache_key)
-        # Fast path: the active message list only grew at the tail (no T1/T2 compression
-        # or history rewrite). Append new lines in-place instead of rewriting the whole
-        # multi-MB file and forcing two physical fsyncs on every agent step.
-        if prev_lines is not None and len(serialized_lines) > len(prev_lines) and serialized_lines[: len(prev_lines)] == prev_lines and path.exists():
-            with path.open("a", encoding="utf-8") as handle:
-                handle.writelines(serialized_lines[len(prev_lines) :])
-                handle.flush()
-            self._messages_file_lines[cache_key] = serialized_lines
-            return
-        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-        try:
-            with tmp.open("w", encoding="utf-8") as handle:
-                handle.writelines(serialized_lines)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, path)
-            self._messages_file_lines[cache_key] = serialized_lines
-        finally:
-            tmp.unlink(missing_ok=True)
+                tmp = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
+                try:
+                    with tmp.open('wb') as handle:
+                        handle.write(plan.data)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp, path)
+                finally:
+                    tmp.unlink(missing_ok=True)
+        self._publish_live(plan, messages, _disk_stamp(path))
 
     def _upsert_state(self, cid: str, state: ConversationState) -> None:
-        values = asdict(state)
-        for key in ("providers", "vendors", "modalities", "last_context_usage", "focus_state"):
-            values[key] = json.dumps(values[key], ensure_ascii=False) if values[key] is not None else None
-        keys = tuple(values)
-        columns = ','.join(('conversation_id', *keys))
-        placeholders = ','.join('?' for _ in range(len(keys) + 1))
-        self._conn.execute(f"INSERT OR REPLACE INTO conversation_state({columns}) VALUES ({placeholders})",
-                           (cid, *(values[key] for key in keys)))
+        assert self._conn is not None
+        _exec_upsert_state(self._conn, cid, state)
 
     def _save_metadata(self, conv: Conversation) -> None:
+        assert self._conn is not None
         self._upsert_state(conv.id, conv.state)
-        self._conn.execute(
-            "INSERT OR REPLACE INTO conversation_configuration(conversation_id,general_system_prompt_template_id,tool_ids) VALUES (?,?,?)",
-            (conv.id, conv.general_system_prompt_template_id, json.dumps(conv.tool_ids, ensure_ascii=False)),
-        )
-        self._conn.execute("DELETE FROM provider_state WHERE conversation_id=?", (conv.id,))
-        self._conn.executemany("INSERT INTO provider_state VALUES (?,?,?)",
-                               [(conv.id, key, json.dumps(value, ensure_ascii=False))
-                                for key, value in conv.provider_state.items()])
+        _exec_save_configuration_and_providers(self._conn, conv)

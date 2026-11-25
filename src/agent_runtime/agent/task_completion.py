@@ -19,7 +19,10 @@ from agent_runtime.agent.agent_trace_recorder import (
     AgentTraceIdentity,
     AgentTraceRecorder,
 )
-from agent_runtime.agent.north_gateway.agent_runtime_contracts import AgentRuntimeGateway
+from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
+    AgentRuntimeGateway,
+    call_runtime_gateway_async,
+)
 from agent_runtime.communication.runtime_event_publisher import (
     RuntimeCommunicationContext,
     RuntimeEventPublisher,
@@ -110,7 +113,12 @@ class AgentTaskCompletionCoordinator:
         先扫描所有历史任务的现存实例防御残留 busy，再按 current task 状态矩阵决定结果。
         """
         async with self._operation_gate.hold_key(self._operation_gate.key_for_scene(scene_id)):
-            tasks = self._runtime_gateway.list_scene_tasks(scene_id)
+            tasks = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "alist_scene_tasks",
+                "list_scene_tasks",
+                scene_id,
+            )
             if not tasks:
                 return SceneTaskCompletionResult(
                     outcome="task_not_started",
@@ -129,7 +137,15 @@ class AgentTaskCompletionCoordinator:
                     [historical_task.task_id for historical_task in tasks[1:] if not historical_task.is_terminal],
                 )
             instances_by_task = [
-                (scene_task, self._runtime_gateway.list_task_agent_instances(scene_task.task_id))
+                (
+                    scene_task,
+                    await call_runtime_gateway_async(
+                        self._runtime_gateway,
+                        "alist_task_agent_instances",
+                        "list_task_agent_instances",
+                        scene_task.task_id,
+                    ),
+                )
                 for scene_task in tasks
             ]
             if any(self._task_is_busy(instances) for _scene_task, instances in instances_by_task):
@@ -145,7 +161,12 @@ class AgentTaskCompletionCoordinator:
                     message=TASK_ENDED_MESSAGE,
                 )
 
-            root_instance = self._runtime_gateway.get_agent_instance(task.root_agent_instance_id)
+            root_instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                task.root_agent_instance_id,
+            )
             if root_instance.task_id != task.task_id:
                 raise ValueError(
                     "Scene 当前 Task 与长期 root Agent 实例绑定不一致，不能结束 Task 会话。"
@@ -196,14 +217,29 @@ class AgentTaskCompletionCoordinator:
         completion_summary: str,
     ) -> bool:
         """保留 root Agent 在自身运行循环中调用 end_task 的完成语义。"""
-        initial_task = self._runtime_gateway.get_task(task_id)
+        initial_task = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_task",
+            "get_task",
+            task_id,
+        )
         async with self._operation_gate.hold_key(self._operation_gate.key_for_task(initial_task)):
-            task = self._runtime_gateway.get_task(task_id)
+            task = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_task",
+                "get_task",
+                task_id,
+            )
             if task.is_terminal:
                 return False
             if task.root_agent_instance_id != root_instance_id:
                 raise ValueError("只有 Task root Agent 可以完成整个 Task。")
-            root_instance = self._runtime_gateway.get_agent_instance(root_instance_id)
+            root_instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                root_instance_id,
+            )
             return await self._complete_root_task(
                 task=task,
                 root_instance=root_instance,
@@ -226,13 +262,23 @@ class AgentTaskCompletionCoordinator:
         completion_summary: str,
     ) -> bool:
         """唯一不可逆完成提交路径；调用方必须已经持有 operation gate。"""
-        current_task = self._runtime_gateway.get_task(task.task_id)
+        current_task = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aget_task",
+            "get_task",
+            task.task_id,
+        )
         if current_task.is_terminal:
             return False
         if current_task.root_agent_instance_id != root_instance.instance_id:
             raise ValueError("Agent 实例不是当前 Task 的 root Agent。")
 
-        live_instances = self._runtime_gateway.list_task_agent_instances(current_task.task_id)
+        live_instances = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "alist_task_agent_instances",
+            "list_task_agent_instances",
+            current_task.task_id,
+        )
         for instance in live_instances:
             self._release_pause_timeout(instance.instance_id, "task_completed")
 
@@ -245,13 +291,26 @@ class AgentTaskCompletionCoordinator:
             },
         )
         if current_task.scene_id is not None:
-            self._runtime_gateway.complete_scene_task_and_reset_root_agent_instance(
+            await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "acomplete_scene_task_and_reset_root_agent_instance",
+                "complete_scene_task_and_reset_root_agent_instance",
                 current_task.task_id,
                 root_instance.instance_id,
             )
         else:
-            self._runtime_gateway.complete_agent_instance(root_instance.instance_id)
-            self._runtime_gateway.complete_task(current_task.task_id)
+            await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "acomplete_agent_instance",
+                "complete_agent_instance",
+                root_instance.instance_id,
+            )
+            await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "acomplete_task",
+                "complete_task",
+                current_task.task_id,
+            )
 
         await self._delete_task_terminals(current_task.task_id)
         self._trace_recorder.record_completed(trace_path)

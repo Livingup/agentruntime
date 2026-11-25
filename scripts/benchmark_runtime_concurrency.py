@@ -185,6 +185,51 @@ def _benchmark_terminal(args: argparse.Namespace) -> dict[str, Any]:
             repository.close()
 
 
+async def _benchmark_registry(workers: int) -> dict[str, Any]:
+    """Exercise targeted cancellation and natural draining under load, not Agent throughput."""
+    from agent_runtime.infrastructure.runtime_task_registry import RuntimeTaskRegistry
+
+    registry = RuntimeTaskRegistry(completed_task_retention=workers)
+    release = asyncio.Event()
+    entered = set()
+
+    async def worker(index: int) -> None:
+        entered.add(index)
+        await release.wait()
+
+    tasks = []
+    started = time.perf_counter()
+    try:
+        for i in range(workers):
+            tasks.append(registry.create_task(worker(i), task_name=f'probe-{i}', owner_type='benchmark',
+                                              owner_id='left' if i % 2 == 0 else 'right', task_class='probe'))
+        await asyncio.sleep(0)
+        peak = registry.snapshot(include_completed=False)['active_count']
+        ready = time.perf_counter()
+        stopped = await registry.shutdown(owner_type='benchmark', owner_id='left', task_class='probe', timeout=5)
+        cancelled = time.perf_counter()
+        survivors = sum(not t.done() for t in tasks[1::2])
+        asyncio.get_running_loop().call_soon(release.set)
+        drained = await registry.shutdown(owner_type='benchmark', owner_id='right', task_class='probe',
+                                          timeout=5, cancel=False)
+        await asyncio.gather(*tasks, return_exceptions=True)
+        elapsed = time.perf_counter()
+        final = registry.snapshot()
+        left, right = (workers + 1) // 2, workers // 2
+        if not (peak == len(entered) == workers and survivors == right
+                and stopped['requested'] == stopped['done'] == left and not stopped['pending']
+                and drained['requested'] == drained['done'] == right and not drained['pending']
+                and sum(t.cancelled() for t in tasks[::2]) == left
+                and final['active_count'] == 0 and final['by_status'].get('completed', 0) == right):
+            raise RuntimeError('registry lost a worker, cancelled a different owner or failed to drain')
+        return {'workers': workers, 'peak_active_coroutines': peak, 'registered_and_started_ms': round(1000 * (ready-started), 3),
+                'cancel_and_wait_ms': round(1000 * (cancelled-ready), 3), 'natural_drain_ms': round(1000 * (elapsed-cancelled), 3),
+                'cancelled': left, 'completed': right, 'active_after_drain': final['active_count']}
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--events", type=int, default=20_000)
@@ -197,6 +242,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--drain-timeout-seconds", type=float, default=30.0)
     parser.add_argument("--skip-event-hub", action="store_true")
     parser.add_argument("--skip-terminal", action="store_true")
+    parser.add_argument("--registry-workers", type=int, default=0, help="可选：登记并分组取消/排空 N 个协程；0 表示不运行。")
     parser.add_argument("--output", type=Path, help="可选 JSON 输出路径；默认只写 stdout。")
     return parser
 
@@ -216,6 +262,10 @@ def main() -> int:
         "platform": sys.platform,
         "source_root": str(BENCHMARK_SOURCE_ROOT),
     }
+    if not 0 <= args.registry_workers <= 1024:
+        raise SystemExit('registry-workers 必须在 0..1024 范围内。')
+    if args.registry_workers:
+        results['task_registry'] = asyncio.run(_benchmark_registry(args.registry_workers))
     if not args.skip_event_hub:
         results["event_hub"] = asyncio.run(_benchmark_event_hub(args))
     if not args.skip_terminal:

@@ -104,9 +104,9 @@ def create_skill_router(gateway: SkillGateway) -> APIRouter:
     router = APIRouter()
 
     @router.get("", response_model=list[dict[str, Any]])
-    def list_skills(summary: bool = False) -> list[dict[str, Any]]:
+    async def list_skills(summary: bool = False) -> list[dict[str, Any]]:
         """列出所有已发现的 Skill；summary=true 时仅返回摘要元数据。"""
-        skills = gateway.list_skills()
+        skills = (await gateway.acatalog_snapshot(include_skills=True)).skills
         if summary:
             return [
                 {
@@ -134,36 +134,36 @@ def create_skill_router(gateway: SkillGateway) -> APIRouter:
         ]
 
     @router.get("/settings", response_model=SkillSettingsResponse)
-    def get_settings() -> SkillSettingsResponse:
-        settings = gateway.get_settings()
+    async def get_settings() -> SkillSettingsResponse:
+        settings = await gateway.aget_settings()
         return SkillSettingsResponse(
             skills_dir=settings.skills_dir,
-            db_path=str(gateway.settings_db_path()),
+            db_path=str(settings.db_path),
             updated_at=settings.updated_at,
         )
 
     @router.put("/settings", response_model=SkillSettingsResponse)
-    def update_settings(body: SkillSettingsUpdateBody) -> SkillSettingsResponse:
+    async def update_settings(body: SkillSettingsUpdateBody) -> SkillSettingsResponse:
         try:
-            settings = gateway.save_settings(skills_dir=body.skills_dir)
+            settings = await gateway.asave_settings(skills_dir=body.skills_dir)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return SkillSettingsResponse(
             skills_dir=settings.skills_dir,
-            db_path=str(gateway.settings_db_path()),
+            db_path=str(settings.db_path),
             updated_at=settings.updated_at,
         )
 
     @router.get("/builtin-installation", response_model=list[SkillInstallationResponse])
-    def get_builtin_skill_installation() -> list[dict[str, Any]]:
+    async def get_builtin_skill_installation() -> list[dict[str, Any]]:
         """诊断内置 Skill 在当前用户 Skill 仓库中的安装/跳过状态。"""
-        return [result.to_dict() for result in gateway.ensure_builtin_skills()]
+        return [result.to_dict() for result in await gateway.aensure_builtin_skills()]
 
     @router.get("/{skill_id}", response_model=SkillInfoResponse)
-    def get_skill(skill_id: str) -> dict[str, Any]:
+    async def get_skill(skill_id: str) -> dict[str, Any]:
         """读取指定 Skill 的元数据详情。"""
         try:
-            skill = gateway.get_skill(skill_id)
+            skill = await gateway.aget_skill(skill_id)
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
         return {
@@ -179,16 +179,16 @@ def create_skill_router(gateway: SkillGateway) -> APIRouter:
         }
 
     @router.patch("/{skill_id}/group", response_model=StatusResponse)
-    def set_skill_group(skill_id: str, body: SetGroupBody) -> dict[str, Any]:
+    async def set_skill_group(skill_id: str, body: SetGroupBody) -> dict[str, Any]:
         """设置指定 Skill 的应用层分组。"""
-        gateway.set_skill_group(skill_id, body.group)
+        await gateway.aset_skill_group(skill_id, body.group)
         return {"status": "success", "message": f"已设置 Skill '{skill_id}' 分组为 '{body.group}'"}
 
     @router.get("/{skill_id}/content", response_model=SkillContentResponse)
-    def get_skill_content(skill_id: str) -> dict[str, Any]:
+    async def get_skill_content(skill_id: str) -> dict[str, Any]:
         """读取指定 Skill 的 SKILL.md 正文内容（去除 frontmatter）。"""
         try:
-            content = gateway.get_skill_content(skill_id)
+            content = await gateway.aget_skill_content(skill_id)
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
         except FileNotFoundError as e:
@@ -196,10 +196,10 @@ def create_skill_router(gateway: SkillGateway) -> APIRouter:
         return {"skill_id": skill_id, "content": content}
 
     @router.post("/refresh", response_model=RefreshResponse)
-    def refresh_skills() -> dict[str, Any]:
+    async def refresh_skills() -> dict[str, Any]:
         """内部/诊断兜底：强制重新扫描 Skill 仓库目录。公共 CLI 不依赖该接口。"""
-        gateway.refresh()
-        skills = gateway.list_skills()
+        await gateway.arefresh()
+        skills = (await gateway.acatalog_snapshot(include_skills=True)).skills
         return {"message": "Skill 仓库已重新扫描", "count": len(skills)}
 
     return router

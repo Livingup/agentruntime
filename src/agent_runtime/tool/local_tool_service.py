@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 import inspect
 import logging
 import time
@@ -49,7 +51,10 @@ class LocalToolService:
         repository: LocalToolRepository,
         schema_cache: ToolSchemaCache,
         execution_loop_logger: Any | None = None,
+        *,
+        async_handlers: Mapping[str, Callable[..., Awaitable[BaseToolResult]]] | None = None,
     ) -> None:
+        self._async_handlers = dict(async_handlers or {})
         self._repo = repository
         self._schema_cache = schema_cache
         self._execution_loop_logger = execution_loop_logger
@@ -88,6 +93,12 @@ class LocalToolService:
         return grouped
 
     # ── 业务用例 2：按名称查询工具 ────────────────────────────────────
+
+    def get_tool_summary(self, tool_name: str) -> dict[str, Any]:
+        return self._build_tool_summary(self._repo.get_by_name(tool_name))
+
+    def get_tool_schema(self, tool_name: str, platform: str) -> dict[str, Any]:
+        return self._schema_cache.get_schema(self._repo.get_by_name(tool_name), platform)
 
     def get_tool(self, tool_name: str) -> dict[str, Any]:
         """按名称查询工具完整信息（不受 public 限制）。
@@ -134,6 +145,10 @@ class LocalToolService:
             KeyError: 工具不存在。
         """
         tool_def = self._repo.get_by_name(tool_name)
+        handler = self._async_handlers.get(tool_name)
+        if handler is not None:
+            tool_def = replace(tool_def, fn=handler, execution_mode='direct', blocking_pool=None,
+                               blocking_operation=None, blocking_slow_execution_seconds=None)
         started_at = time.perf_counter()
         instance_id = runtime_context.agent_instance_id if runtime_context is not None else None
         request_id = runtime_context.request_id if runtime_context is not None else None

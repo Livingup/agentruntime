@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from agent_runtime.mcp.mcp_client.mcp_client_service import McpClientService
 from agent_runtime.mcp.mcp_client.infrastructure.mcp_session_manager import (
@@ -34,7 +35,12 @@ class McpClientFactory:
     """
 
     @staticmethod
-    def create() -> McpClientGatewayImpl:
+    def create(
+        *,
+        sqlite_engine: Any | None = None,
+        file_io_service: Any | None = None,
+        hydrate_metadata: bool = True,
+    ) -> McpClientGatewayImpl:
         """创建 MCP 客户端北向网关实例。
 
         配置通过访问器从 ConfigRegistry 实时读取，不存储配置副本。
@@ -44,29 +50,34 @@ class McpClientFactory:
         """
         from agent_runtime.config import ConfigRegistry
 
-        local_repository = YamlMcpServiceRepository(
-            config_dir_accessor=lambda: ConfigRegistry.instance().mcp_client.config_dir,
-        )
         if ConfigRegistry.instance().cloud_user_config_database.is_postgresql_enabled:
             from agent_runtime.cloud_user_config.postgres_store import PostgresUserConfigStore
             from agent_runtime.mcp.mcp_client.infrastructure.postgres_mcp_service_repository import (
                 PostgresMcpServiceRepository,
             )
 
-            store = PostgresUserConfigStore(
-                lambda: ConfigRegistry.instance().cloud_user_config_database,
+            config_accessor = lambda: ConfigRegistry.instance().cloud_user_config_database
+            store = (
+                PostgresUserConfigStore(config_accessor, sqlite_engine=sqlite_engine)
+                if sqlite_engine is not None
+                else PostgresUserConfigStore(config_accessor)
             )
             repository = PostgresMcpServiceRepository(lambda: store)
         else:
-            repository = local_repository
+            repository = YamlMcpServiceRepository(
+                config_dir_accessor=lambda: ConfigRegistry.instance().mcp_client.config_dir,
+                file_io_service=file_io_service,
+            )
 
         metadata_repository = JsonMcpMetadataSnapshotRepository(
             cache_dir_accessor=lambda: str(
                 Path(ConfigRegistry.instance().mcp_client.config_dir).expanduser() / "metadata-cache"
             ),
+            file_io_service=file_io_service,
         )
         metadata_registry = global_mcp_metadata_registry()
-        metadata_registry.hydrate(metadata_repository.load_all())
+        if hydrate_metadata:
+            metadata_registry.hydrate(metadata_repository.load_all())
 
         session_manager = McpSessionManager()
         service = McpClientService(repository, session_manager)

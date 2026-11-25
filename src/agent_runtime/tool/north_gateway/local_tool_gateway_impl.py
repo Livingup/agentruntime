@@ -51,6 +51,12 @@ class LocalToolGatewayImpl:
             # result 是 list[dict]
             return [self._to_summary(i) for i in result]
 
+    def get_tool_summary(self, tool_name: str) -> ToolSummary:
+        return self._to_summary(self._service.get_tool_summary(tool_name))
+
+    def get_tool_schema(self, tool_name: str, platform: str) -> dict[str, Any]:
+        return self._service.get_tool_schema(tool_name, platform)
+
     def get_tool(self, tool_name: str) -> ToolDetail:
         """按名称查询工具完整信息。"""
         info = self._service.get_tool(tool_name)

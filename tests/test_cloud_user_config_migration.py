@@ -74,7 +74,7 @@ class _FakePostgresUserConfigStore:
     items: dict[tuple[str, str], dict[str, Any]] = {}
     last_instance: _FakePostgresUserConfigStore | None = None
 
-    def __init__(self, config_accessor):
+    def __init__(self, config_accessor, *, bootstrap_only: bool = False):
         self._config_accessor = config_accessor
         type(self).last_instance = self
 

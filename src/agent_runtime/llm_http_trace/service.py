@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import logging
 import re
 import urllib.parse
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from agent_runtime.llm_http_trace.config import LlmHttpTraceConfig
@@ -24,6 +26,19 @@ from agent_runtime.llm_http_trace.models import (
 from agent_runtime.llm_http_trace.repository import LlmHttpTraceRepository
 
 logger = logging.getLogger(__name__)
+
+
+def trace_storage_overview(directory: Path) -> dict[str, Any]:
+    from agent_runtime.llm_http_trace.infrastructure.sqlite_llm_http_trace_repository import TraceShardCatalog
+
+    return TraceShardCatalog(directory).overview()
+
+
+def clean_trace_storage(directory: Path, ended_tasks_in_scope: frozenset[str], *, execute: bool) -> tuple[int, int]:
+    from agent_runtime.llm_http_trace.infrastructure.sqlite_llm_http_trace_repository import TraceShardCatalog
+
+    return TraceShardCatalog(directory).cleanup_scope(ended_tasks_in_scope, execute=execute)
+
 
 _SENSITIVE_HEADERS = {
     "authorization",
@@ -217,6 +232,24 @@ class LlmHttpTraceService:
 
     def get(self, llm_request_id: str) -> LlmHttpTraceRecord | None:
         return self._repository.get(llm_request_id)
+
+    async def aget(self, llm_request_id: str) -> LlmHttpTraceRecord | None:
+        aget = getattr(self._repository, "aget", None)
+        if inspect.iscoroutinefunction(aget):
+            return await aget(llm_request_id)
+        return self._repository.get(llm_request_id)
+
+    def close(self) -> None:
+        close_fn = getattr(self._repository, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    async def aclose(self) -> None:
+        aclose = getattr(self._repository, "aclose", None)
+        if inspect.iscoroutinefunction(aclose):
+            await aclose()
+            return
+        self.close()
 
     def record_upstream_attempts(
         self,

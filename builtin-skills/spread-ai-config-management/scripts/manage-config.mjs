@@ -10,12 +10,18 @@ const RESOURCE_PATHS = Object.freeze({
   "llm-model": "/api/llm-registry/models",
   "llm-provider": "/api/llm-registry/providers",
   "llm-policy": "/api/llm-registry/execution-policies",
+  "image-model": "/api/image-generation/llm-registry/models",
+  "image-provider": "/api/image-generation/llm-registry/providers",
+  "image-policy": "/api/image-generation/llm-registry/execution-policies",
+  "image-settings": "/api/image-generation/settings",
   prompt: "/api/prompt-snippets/",
   skill: "/api/skills",
   tool: "/api/tools/",
 })
 
 const RESOURCES = new Set(Object.keys(RESOURCE_PATHS))
+const REGISTRY_SAVE_RESOURCES = new Set(["llm-model", "llm-provider", "llm-policy", "image-model", "image-provider", "image-policy"])
+const RESOLVABLE_POLICY_RESOURCES = new Set(["llm-policy", "image-policy"])
 const ACTIONS = new Set([
   "list",
   "get",
@@ -152,7 +158,7 @@ function ensureSupportedNodeVersion() {
 function helpText() {
   return [
     "Usage: node scripts/manage-config.mjs <resource> <action> [options]",
-    "Resources: agent, mcp, llm-model, llm-provider, llm-policy, prompt, skill, tool",
+    "Resources: agent, mcp, llm-model, llm-provider, llm-policy, image-model, image-provider, image-policy, image-settings, prompt, skill, tool",
     "Actions: list, get, create, update, patch, delete, enable, disable, resolved, reorder, edit-content (or edit)",
     "Read-only metadata: skill list/get and tool list/get. Tool execution is not exposed.",
     "Options: --id <id> --sub-path <path> --file <path|-> --runtime-url <url> --login-file <path> --token-file <path> --token-stdin --auth-file <path>",
@@ -202,20 +208,27 @@ async function execute(args) {
 
 async function buildRequest(args) {
   const { resource, action, id, subPath } = args
+  if (resource === "image-settings") {
+    return buildImageSettingsRequest(args)
+  }
   if (resource === "tool") {
     return buildToolReadRequest(args)
   }
   switch (action) {
     case "list":
-      return { method: "GET", relativePath: id ? relativePath(id, subPath) : "?summary=true", body: null }
+      return {
+        method: "GET",
+        relativePath: id ? relativePath(id, subPath) : (resource.startsWith("image-") ? "" : "?summary=true"),
+        body: null,
+      }
     case "get":
       requireId(id, "get")
       return { method: "GET", relativePath: relativePath(id, subPath), body: null }
     case "create": {
       rejectSkillWrite(resource)
       let method = "POST"
-      if (resource.startsWith("llm-") && !subPath) {
-        requireId(id, "LLM create/save")
+      if (REGISTRY_SAVE_RESOURCES.has(resource) && !subPath) {
+        requireId(id, "Registry create/save")
         method = "PUT"
       }
       return { method, relativePath: relativePath(id, subPath), body: await readPayload(args.file) }
@@ -245,8 +258,8 @@ async function buildRequest(args) {
       requireId(id, "disable")
       return { method: "POST", relativePath: relativePath(id, "disable"), body: null }
     case "resolved":
-      if (resource !== "llm-policy") {
-        throw new ConfigClientError("resolved is only supported for llm-policy.")
+      if (!RESOLVABLE_POLICY_RESOURCES.has(resource)) {
+        throw new ConfigClientError("resolved is only supported for llm-policy and image-policy.")
       }
       requireId(id, "resolved")
       return { method: "GET", relativePath: relativePath(id, "resolved"), body: null }
@@ -272,6 +285,22 @@ async function buildRequest(args) {
       return { method: "POST", relativePath: relativePath(id, "content/edits"), body: await readPayload(args.file) }
     default:
       throw new ConfigClientError(`Unsupported action: ${action}`)
+  }
+}
+
+async function buildImageSettingsRequest(args) {
+  const { action, id, subPath } = args
+  if (id || subPath) {
+    throw new ConfigClientError("image-settings is a singleton and does not accept --id or --sub-path.")
+  }
+  switch (action) {
+    case "list":
+    case "get":
+      return { method: "GET", relativePath: "", body: null }
+    case "update":
+      return { method: "PUT", relativePath: "", body: await readPayload(args.file) }
+    default:
+      throw new ConfigClientError("image-settings supports only list, get, and update.")
   }
 }
 

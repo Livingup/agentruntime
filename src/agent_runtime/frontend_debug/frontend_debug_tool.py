@@ -7,6 +7,7 @@ from agent_runtime.frontend_debug.north_gateway.frontend_debug_contracts import 
     CreateFrontendDebugSessionRequest,
 )
 from agent_runtime.tool import BaseToolRequest, BaseToolResult, FrontendMessage, ReadProblemScopedToolRequest, tool
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool
 from agent_runtime.tool.tool_execution_models import ToolRuntimeContext
 
 
@@ -31,6 +32,9 @@ class FrontendDebugOpenToolRequest(ReadProblemScopedToolRequest):
     ),
     group="frontend_debug",
     category="business",
+    execution_mode="blocking",
+    blocking_pool=BlockingPool.NETWORK,
+    blocking_operation="tool.frontend_debug.open",
 )
 def frontend_debug_open(request: FrontendDebugOpenToolRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
     """创建前端调试代理会话。"""

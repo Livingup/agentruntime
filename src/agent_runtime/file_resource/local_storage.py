@@ -7,8 +7,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
+from agent_runtime.file_io import CallContext, FileIoClosedError, FileIoService
 from agent_runtime.file_resource.models import MIME_TYPE_TO_EXTENSION
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+
+_CTX = CallContext(caller_id="file_resource")
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,6 +22,7 @@ class LocalStoredResourceContent:
 
     # 资源本地存储绝对路径。
     local_storage_path: str
+    created: bool = True
 
 
 class LocalResourceStorage:
@@ -31,9 +37,9 @@ class LocalResourceStorage:
     - hash.ext: 完整内容哈希作为文件名 + 原始扩展名（便于运维识别）
     """
 
-    def __init__(self, local_storage_root_path: str) -> None:
-        # 本地资源存储根目录。所有统一文件资源的本地副本都会存放在该目录下的分类子目录中。
+    def __init__(self, local_storage_root_path: str, *, file_io_service: FileIoService | None = None) -> None:
         self._local_storage_root_path = Path(local_storage_root_path)
+        self._file_io = file_io_service  # Borrowed; its owner drains and closes it.
 
     def build_local_storage_path(
         self,
@@ -57,6 +63,13 @@ class LocalResourceStorage:
         )
         return str(local_path)
 
+    def _should_bridge_sync(self) -> bool:
+        if self._file_io is None:
+            return False
+        if self._file_io.is_closed:
+            raise FileIoClosedError("FileIoService is closed.")
+        return bool(self._file_io.has_running_loop)
+
     def store_resource_content(
         self,
         resource_category: str,
@@ -72,6 +85,16 @@ class LocalResourceStorage:
           防止写入过程中断导致产生损坏文件。
         - 自动建目录：父目录不存在时自动递归创建。
         """
+        if self._should_bridge_sync():
+            assert self._file_io is not None
+            return self._file_io.run_on_loop_sync(
+                lambda: self.astore_resource_content(
+                    resource_category,
+                    resource_content_hash,
+                    resource_mime_type,
+                    resource_content,
+                )
+            )
 
         local_storage_path = self.build_local_storage_path(
             resource_category=resource_category,
@@ -80,20 +103,73 @@ class LocalResourceStorage:
         )
         target_path = Path(local_storage_path)
 
-        if target_path.exists():
-            return LocalStoredResourceContent(local_storage_path=local_storage_path)
+        if target_path.is_file():
+            return LocalStoredResourceContent(local_storage_path, created=False)
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target_path.with_suffix(f"{target_path.suffix}.tmp")
-        tmp_path.write_bytes(resource_content)
-        tmp_path.replace(target_path)
-        return LocalStoredResourceContent(local_storage_path=local_storage_path)
+        temporary = NamedTemporaryFile(dir=target_path.parent, suffix=".tmp", delete=False)
+        tmp_path = Path(temporary.name)
+        try:
+            with temporary:
+                temporary.write(resource_content)
+            tmp_path.replace(target_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return LocalStoredResourceContent(local_storage_path)
+
+    async def astore_resource_content(self, category: str, digest: str, mime: str, content: bytes) -> LocalStoredResourceContent:
+        if self._file_io is None:
+            return await monitored_to_thread(self.store_resource_content, category, digest, mime, content,
+                                             caller='file_resource', operation='preview.store', pool=BlockingPool.FILE_RESOURCE)
+        path = self.build_local_storage_path(category, digest, mime)
+        try:
+            stat = await self._file_io.stat(path, ctx=_CTX)
+        except FileNotFoundError:
+            await self._file_io.atomic_write(path, content, ctx=_CTX)
+            return LocalStoredResourceContent(path)
+        if not stat.is_file:
+            raise IsADirectoryError(path)
+        return LocalStoredResourceContent(path, created=False)
+
+    async def aread_resource_content(self, path: str) -> bytes:
+        if self._file_io is not None:
+            return (await self._file_io.read(path, use_cache=False, ctx=_CTX)).data
+        return await monitored_to_thread(self.read_resource_content, path, caller='file_resource',
+                                         operation='preview.read', pool=BlockingPool.FILE_RESOURCE)
+
+    async def adelete_resource_content(self, path: str) -> None:
+        if self._file_io is not None:
+            await self._file_io.atomic_delete(path, ctx=_CTX)
+        else:
+            await monitored_to_thread(self.delete_resource_content, path, caller='file_resource',
+                                      operation='preview.delete', pool=BlockingPool.FILE_RESOURCE)
+
+    async def aread_local_file(self, local_file_path: str | Path) -> bytes:
+        """从本地文件系统读取待建档源文件二进制内容。"""
+        if self._file_io is not None:
+            return (await self._file_io.read(local_file_path, use_cache=False, ctx=_CTX)).data
+        return await monitored_to_thread(
+            lambda: Path(local_file_path).read_bytes(),
+            caller="file_resource",
+            operation="ingest.read_local_file",
+            pool=BlockingPool.FILE_RESOURCE,
+        )
+
+    def read_local_file(self, local_file_path: str | Path) -> bytes:
+        """同步读取待建档本地源文件；宿主环境下经 FileIoService 闭环执行。"""
+        if self._should_bridge_sync():
+            assert self._file_io is not None
+            return self._file_io.run_on_loop_sync(lambda: self.aread_local_file(local_file_path))
+        return Path(local_file_path).read_bytes()
 
     def read_resource_content(self, local_storage_path: str) -> bytes:
         """从本地文件系统读取资源二进制内容。
 
         调用方提供资源档案中记录的本地存储路径，服务直接读取并返回完整二进制内容。
         """
+        if self._should_bridge_sync():
+            assert self._file_io is not None
+            return self._file_io.run_on_loop_sync(lambda: self.aread_resource_content(local_storage_path))
 
         return Path(local_storage_path).read_bytes()
 
@@ -102,6 +178,10 @@ class LocalResourceStorage:
 
         文件不存在时静默返回，不抛出异常，保证删除操作的幂等性。
         """
+        if self._should_bridge_sync():
+            assert self._file_io is not None
+            self._file_io.run_on_loop_sync(lambda: self.adelete_resource_content(local_storage_path))
+            return
 
         Path(local_storage_path).unlink(missing_ok=True)
 

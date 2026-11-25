@@ -41,17 +41,17 @@ def create_lan_access_router(service: LanAccessService) -> APIRouter:
     router = APIRouter()
 
     @router.get('/lan-access', response_model=LanAccessSettingsResponse)
-    def get_lan_access_settings() -> LanAccessSettingsResponse:
-        return _to_response(service.get_settings())
+    async def get_lan_access_settings() -> LanAccessSettingsResponse:
+        return _to_response(await service.aget_settings())
 
     @router.put('/lan-access', response_model=LanAccessSettingsResponse)
-    def update_lan_access_settings(
+    async def update_lan_access_settings(
         body: LanAccessSettingsUpdateBody,
         request: Request,
     ) -> LanAccessSettingsResponse:
         _ensure_local_request(request)
         try:
-            settings = service.set_enabled(body.enabled)
+            settings = await service.aset_enabled(body.enabled)
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         return _to_response(settings)

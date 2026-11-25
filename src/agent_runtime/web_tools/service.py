@@ -9,6 +9,7 @@ from typing import Any
 
 from agent_runtime.conversation_message.message.models import TextPart, TextPartMeta, ThinkingPart
 from agent_runtime.conversation_message.message.operations import create_conversation
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.llm_client.llm_protocol_clients import LlmRequestCancelled
 from agent_runtime.llm_client.llm_request_models import LlmPromptRequest
 from agent_runtime.llm_client.llm_request_service import (
@@ -176,7 +177,10 @@ class WebToolsService:
         operation: WebToolOperation,
         request: WebSearchRequest | ReadUrlContextRequest,
     ) -> WebToolResult:
-        resolved_candidates = self._resolve_enabled_candidates()
+        resolved_candidates = await monitored_to_thread(
+            self._resolve_enabled_candidates, pool=BlockingPool.DB_CORE,
+            operation="web_tools.resolve_candidates", caller=operation,
+        )
         last_error: Exception | None = None
         for candidate_index, item in enumerate(resolved_candidates):
             resolved = item.resolved_model

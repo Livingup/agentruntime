@@ -345,6 +345,8 @@ def test_runtime_concurrency_health_snapshot_is_bounded_sanitized_and_diagnostic
         "anyio_thread_pool",
         "provider_admission",
         "terminal_output_persistence",
+        "storage",
+        "perf_monitor",
         "runtime_tasks",
         "network",
         "limits",
@@ -1378,6 +1380,8 @@ def test_stage8_agent_execution_background_task_is_registry_managed(monkeypatch)
         engine = object.__new__(AgentExecutionEngine)
         engine._runtime_gateway = RuntimeGateway()
         engine._communication_gateway = None
+        engine._stopping = False
+        engine._open_entries = set()
         engine._background_tasks = set()
         engine._active_instance_ids = set()
         engine._active_execution_handles = {}

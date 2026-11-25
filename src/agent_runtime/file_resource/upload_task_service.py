@@ -1,20 +1,30 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import logging
 import threading
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
 from agent_runtime.file_resource.north_gateway.resource_create_contracts import Base64CreateRequest
-from agent_runtime.file_resource.service import FileResourceCancelledError, FileResourceProgressCallback, FileResourceService
+from agent_runtime.file_resource.service import FileResourceCancelledError, FileResourceService
+from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 
 logger = logging.getLogger(__name__)
 
 TERMINAL_UPLOAD_STATUSES = {"completed", "failed", "cancelled"}
+
+
+class UploadCapacityError(RuntimeError):
+    pass
+
+
+class UploadServiceClosedError(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,20 +86,82 @@ class FileResourceUploadTask:
 
 
 class FileResourceUploadTaskService:
-    def __init__(self, file_resource_service: FileResourceService, *, max_retained_events: int = 500) -> None:
-        self._file_resource_service = file_resource_service
-        self._max_retained_events = max_retained_events
+    """Process-local job snapshots. Creation and closing belong to the owning application loop."""
+
+    def __init__(
+        self, file_resource_service: FileResourceService | None = None, *,
+        service_getter: Callable[[], FileResourceService] | None = None, max_retained_events: int = 500,
+        max_in_flight: int = 128, max_completed_tasks: int = 256,
+    ) -> None:
+        if (service_getter is None) == (file_resource_service is None):
+            raise ValueError('Attach exactly one resource service or service getter.')
+        if min(max_retained_events, max_in_flight, max_completed_tasks) < 1:
+            raise ValueError('Upload task limits must be positive.')
+        self._service = file_resource_service
+        self._service_getter = service_getter
+        self._max_retained_events = min(500, max_retained_events)
+        self._max_in_flight = max_in_flight
+        self._max_completed_tasks = max_completed_tasks
         self._tasks: dict[str, FileResourceUploadTask] = {}
         self._tasks_lock = threading.RLock()
+        self._completed: deque[str] = deque()
+        self._workers: dict[str, asyncio.Task[None]] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._closed = False
 
     def create_task(self, *, resources: list[Base64CreateRequest], names: list[str | None]) -> FileResourceUploadTask:
+        loop = asyncio.get_running_loop()
+        if self._closed:
+            raise UploadServiceClosedError('上传服务正在关闭。')
+        if self._loop is not None and self._loop is not loop:
+            raise RuntimeError('Upload jobs must be submitted on the owning event loop.')
+        if len(self._workers) >= self._max_in_flight:
+            raise UploadCapacityError('上传处理中任务已达上限，请稍后重试。')
+        self._loop = loop
+        service = self._service_getter() if self._service_getter is not None else self._service
+        assert service is not None
         task = FileResourceUploadTask(task_id=f"file-upload-{uuid4().hex}", resources=resources, names=names)
+        self._publish(task, status="queued", phase="queued", message="等待上传处理。", progress_percent=0)
+        worker = get_runtime_task_registry().create_task(
+            self._run_task(task, service), task_name=task.task_id, owner_type='file_resource_upload',
+            owner_id=task.task_id, task_class='upload',
+        )
         with self._tasks_lock:
             self._tasks[task.task_id] = task
-        self._publish(task, status="queued", phase="queued", message="等待上传处理。", progress_percent=0)
-        worker = threading.Thread(target=self._run_task, args=(task,), daemon=True, name=f"file-upload-{task.task_id}")
-        worker.start()
+        self._workers[task.task_id] = worker
+        worker.add_done_callback(lambda finished: self._retire(task, finished))
         return task
+
+    def _retire(self, task: FileResourceUploadTask, worker: asyncio.Task[None]) -> None:
+        # A registered task can be cancelled by its owner before its first instruction.
+        if worker.cancelled():
+            self._publish(task, status='cancelled', phase='cancelled', message='上传已取消。', progress_percent=task.progress_percent)
+        with task.lock:
+            task.resources = []  # Never keep raw Base64 in completed status/SSE history.
+            task.names = []
+        self._workers.pop(task.task_id, None)
+        with self._tasks_lock:
+            self._completed.append(task.task_id)
+            if len(self._completed) > self._max_completed_tasks:
+                self._tasks.pop(self._completed.popleft(), None)
+
+    async def aclose(self) -> None:
+        if self._loop is not None and self._loop is not asyncio.get_running_loop():
+            raise RuntimeError('Close upload jobs on the owning event loop.')
+        self._closed = True
+        pending = set(self._workers.values())
+        for task_id in tuple(self._workers):
+            self.cancel_task(task_id)
+        # Cooperative stops let an in-progress SDK call or SQL commit settle. In
+        # particular, caller cancellation is not proof a blocking worker exited.
+        interrupted = None
+        while pending:
+            try:
+                _, pending = await asyncio.wait(pending)
+            except asyncio.CancelledError as exc:
+                interrupted = exc
+        if interrupted is not None:
+            raise interrupted
 
     def get_task(self, task_id: str) -> FileResourceUploadTask | None:
         with self._tasks_lock:
@@ -99,9 +171,9 @@ class FileResourceUploadTaskService:
         task = self.get_task(task_id)
         if task is None:
             return None
-        task.cancel_event.set()
         with task.lock:
-            if task.status not in TERMINAL_UPLOAD_STATUSES:
+            if task.status not in TERMINAL_UPLOAD_STATUSES and not task.cancel_event.is_set():
+                task.cancel_event.set()
                 self._publish_locked(task, status="cancelling", phase=task.phase, message="正在取消上传。", progress_percent=task.progress_percent)
         return task
 
@@ -137,7 +209,7 @@ class FileResourceUploadTaskService:
         future: asyncio.Future[bool] = loop.create_future()
         waiter_id = uuid4().hex
         with task.lock:
-            if any(event.seq > after_seq for event in task.events):
+            if task.status in TERMINAL_UPLOAD_STATUSES or any(event.seq > after_seq for event in task.events):
                 return True
             task.async_waiters[waiter_id] = _AsyncUploadTaskWaiter(
                 after_seq=after_seq,
@@ -156,17 +228,11 @@ class FileResourceUploadTaskService:
             if not future.done():
                 future.cancel()
 
-    def _run_task(self, task: FileResourceUploadTask) -> None:
+    async def _run_task(self, task: FileResourceUploadTask, service: FileResourceService) -> None:
         try:
             self._ensure_not_cancelled(task)
-            self._publish(task, status="running", phase="decoding", message="正在解码文件内容。", progress_percent=5)
-            decoded_sizes = self._decoded_sizes(task.resources)
-            total_bytes = sum(decoded_sizes)
-            self._ensure_not_cancelled(task)
-            self._publish(task, status="running", phase="processing", message="正在校验并写入本地缓存。", progress_percent=15, total_bytes=total_bytes)
 
             def progress_callback(phase: str, message: str, progress_percent: int, uploaded_bytes: int | None, total_bytes: int | None) -> None:
-                self._ensure_not_cancelled(task)
                 self._publish(
                     task,
                     status="running",
@@ -177,33 +243,26 @@ class FileResourceUploadTaskService:
                     total_bytes=total_bytes,
                 )
 
-            created = self._file_resource_service.create_resources_from_base64_contents(
-                task.resources,
-                progress_callback=progress_callback,
-                cancel_checker=task.cancel_event.is_set,
+            created = await service.acreate_resources_from_base64_contents(
+                task.resources, progress_callback=progress_callback, cancel_checker=task.cancel_event.is_set,
             )
-            self._ensure_not_cancelled(task)
-            resolved = self._file_resource_service.get_resources([item.resource_id for item in created])
+            # After the last commit wins, publish its durable result rather than losing its ID to a late stop.
+            resolved = await service.aget_resource_metadata_batch([item.resource_id for item in created])
             resources = []
             for index, resource in enumerate(resolved):
                 if resource is None:
                     continue
                 resources.append(_resource_dict(resource, name=task.names[index] if index < len(task.names) else None))
-            task.result_resources = resources
             self._publish(task, status="completed", phase="completed", message="上传完成。", progress_percent=100, resources=resources)
-        except FileResourceCancelledError:
+        except (FileResourceCancelledError, asyncio.CancelledError):
             task.cancel_event.set()
             self._publish(task, status="cancelled", phase="cancelled", message="上传已取消。", progress_percent=task.progress_percent)
+            raise asyncio.CancelledError from None
         except Exception as exc:
             logger.exception("文件资源上传任务失败: task_id=%s", task.task_id)
-            task.error_message = str(exc) or exc.__class__.__name__
-            self._publish(task, status="failed", phase="failed", message="上传失败。", progress_percent=task.progress_percent, error_message=task.error_message)
-
-    def _decoded_sizes(self, resources: list[Base64CreateRequest]) -> list[int]:
-        sizes: list[int] = []
-        for resource in resources:
-            sizes.append(len(base64.b64decode(resource.resource_base64_content)))
-        return sizes
+            self._publish(task, status="failed", phase="failed", message="上传失败。", progress_percent=task.progress_percent,
+                          error_message=str(exc) or exc.__class__.__name__)
+            raise
 
     def _ensure_not_cancelled(self, task: FileResourceUploadTask) -> None:
         if task.cancel_event.is_set():
@@ -248,6 +307,8 @@ class FileResourceUploadTaskService:
         resources: list[dict[str, Any]] | None = None,
         error_message: str | None = None,
     ) -> None:
+        if task.status in TERMINAL_UPLOAD_STATUSES or (task.status == 'cancelling' and status == 'running'):
+            return
         event = FileResourceUploadTaskEvent(
             task_id=task.task_id,
             seq=(task.events[-1].seq + 1) if task.events else 1,
@@ -302,7 +363,7 @@ def _resource_dict(resource, *, name: str | None) -> dict[str, Any]:
         "resource_id": resource.resource_id,
         "name": name,
         "mime_type": resource.resource_mime_type,
-        "size_in_bytes": len(base64.b64decode(resource.resource_base64_content)),
+        "size_in_bytes": resource.resource_size_in_bytes,
         "object_storage_url": resource.object_storage_url,
         "local_storage_path": resource.local_storage_path,
         "width": metadata_dict.get("width"),

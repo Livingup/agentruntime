@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from threading import RLock
+from typing import Any
 
 from agent_runtime.agent.agent_runtime_config import AgentRuntimeStateConfig
 from agent_runtime.chat_bubble.chat_bubble_service import ChatBubbleService
@@ -23,19 +24,51 @@ class ChatBubbleFactory:
     _lock = RLock()
     _service: ChatBubbleService | None = None
     _config_signature: tuple[str] | None = None
+    _sqlite_engine: Any | None = None
 
     @classmethod
-    def create(cls) -> ChatBubbleService:
+    def create(cls, *, sqlite_engine: Any | None = None) -> ChatBubbleService:
         """创建或返回进程内共享的 Chat Bubble 服务。"""
         with cls._lock:
             config = cls._read_config()
             signature = (config.data_dir,)
-            if cls._service is None or cls._config_signature != signature:
+            engine_closed = bool(
+                cls._sqlite_engine is not None and getattr(cls._sqlite_engine, "is_closed", False)
+            )
+            if (
+                cls._service is None
+                or cls._config_signature != signature
+                or (sqlite_engine is not None and sqlite_engine is not cls._sqlite_engine)
+                or engine_closed
+            ):
+                if cls._service is not None:
+                    repo = getattr(cls._service, "_repository", None)
+                    close_fn = getattr(repo, "close", None)
+                    if callable(close_fn):
+                        close_fn()
                 data_dir_accessor = cls._build_data_dir_accessor(config)
-                repository = SqliteChatBubbleRepository(data_dir_accessor=data_dir_accessor)
+                repository = SqliteChatBubbleRepository(
+                    data_dir_accessor=data_dir_accessor,
+                    sqlite_engine=sqlite_engine,
+                )
                 cls._service = ChatBubbleService(repository)
                 cls._config_signature = signature
+                cls._sqlite_engine = sqlite_engine
             return cls._service
+
+    @classmethod
+    def reset(cls) -> None:
+        """重置进程内缓存服务，关闭非托管 SQLite 连接（供测试与生命周期切换调用）。"""
+        with cls._lock:
+            service = cls._service
+            cls._service = None
+            cls._config_signature = None
+            cls._sqlite_engine = None
+            if service is not None:
+                repo = getattr(service, "_repository", None)
+                close_fn = getattr(repo, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
     @staticmethod
     def _read_config() -> AgentRuntimeStateConfig:

@@ -14,7 +14,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
+from agent_runtime.file_io import CallContext, FileIoClosedError, FileIoError, FileUpdatePlan
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.machine_network.lan_access_definition import (
     LAN_ACCESS_HOST_KEY,
     LAN_ACCESS_PORT_KEY,
@@ -41,8 +44,14 @@ class RuntimeYamlHostEntry:
 class RuntimeYamlServiceHostRepository:
     """只读写主配置 service_host 一行的仓储实现。"""
 
-    def __init__(self, config_path_accessor: Callable[[], str]) -> None:
+    def __init__(
+        self,
+        config_path_accessor: Callable[[], str],
+        *,
+        file_io_service: Any | None = None,
+    ) -> None:
         self._config_path_accessor = config_path_accessor
+        self._file_io_service = file_io_service
 
     def config_path(self) -> Path:
         return Path(self._config_path_accessor()).expanduser()
@@ -50,36 +59,114 @@ class RuntimeYamlServiceHostRepository:
     def read_entry(self) -> RuntimeYamlHostEntry:
         path = self.config_path()
         raw_text = path.read_text(encoding='utf-8')
-        lines = raw_text.splitlines(keepends=True)
-        section_span = _locate_section_span(lines, LAN_ACCESS_SECTION, path)
-        host_location = _find_key_in_span(lines, section_span, LAN_ACCESS_HOST_KEY, path)
-        if host_location is None:
-            raise ValueError('主配置缺少 service_host 行，无法读写局域网访问设置。')
-        host_line_index, host_match = host_location
-        port_location = _find_key_in_span(
-            lines, section_span, LAN_ACCESS_PORT_KEY, path, required=False,
-        )
-        port_match = port_location[1] if port_location is not None else None
-        return RuntimeYamlHostEntry(
-            raw_text=raw_text,
-            host_token=host_match.group('value').strip(),
-            port_token=port_match.group('value').strip() if port_match is not None else '',
-            host_line_index=host_line_index,
+        return _parse_entry_from_text(raw_text, path)
+
+    async def aread_entry(self) -> RuntimeYamlHostEntry:
+        path = self.config_path()
+        file_io = self._file_io_service
+        if file_io is None:
+            return await monitored_to_thread(
+                self.read_entry,
+                caller='machine_network.lan_access',
+                operation='lan_access.read_entry',
+                pool=BlockingPool.FILE_RESOURCE,
+            )
+        if file_io.is_closed:
+            raise FileIoClosedError('FileIoService is closed.')
+        return await file_io.read_decoded(
+            path,
+            lambda raw: _parse_entry_from_text(raw.decode('utf-8'), path),
+            ctx=CallContext(caller_id='machine_network.lan_access.read_entry'),
         )
 
     def write_host(self, host: str) -> RuntimeYamlHostEntry:
-        entry = self.read_entry()
-        lines = entry.raw_text.splitlines(keepends=True)
-        line = lines[entry.host_line_index]
-        match = _KEY_LINE_PATTERN.match(line.rstrip('\r\n'))
-        if match is None:
-            raise ValueError('主配置中的 service_host 行无法解析，请检查 YAML 格式。')
-        new_token = _build_host_token(entry.host_token, host)
-        value_start = match.start('value')
-        value_end = match.end('value')
-        lines[entry.host_line_index] = f'{line[:value_start]}{new_token}{line[value_end:]}'
-        _atomic_write_text(self.config_path(), ''.join(lines))
+        path = self.config_path()
+        raw_text = path.read_text(encoding='utf-8')
+        updated_text, _ = _rewrite_host_text(raw_text, host, path)
+        _atomic_write_text(path, updated_text)
         return self.read_entry()
+
+    async def awrite_host(self, host: str) -> RuntimeYamlHostEntry:
+        path = self.config_path()
+        file_io = self._file_io_service
+        if file_io is None:
+            return await monitored_to_thread(
+                self.write_host,
+                host,
+                caller='machine_network.lan_access',
+                operation='lan_access.write_host',
+                pool=BlockingPool.FILE_RESOURCE,
+            )
+        if file_io.is_closed:
+            raise FileIoClosedError('FileIoService is closed.')
+
+        def _transform(raw: bytes | None) -> FileUpdatePlan[RuntimeYamlHostEntry]:
+            if raw is None:
+                raise FileNotFoundError(str(path))
+            updated_text, entry = _rewrite_host_text(raw.decode('utf-8'), host, path)
+            return FileUpdatePlan(result=entry, replacement=updated_text.encode('utf-8'))
+
+        return await file_io.atomic_update_bytes(
+            path,
+            _transform,
+            ctx=CallContext(caller_id='machine_network.lan_access.write_host'),
+        )
+
+    async def aread_updated_at(self) -> str | None:
+        path = self.config_path()
+        file_io = self._file_io_service
+        if file_io is None:
+            return await monitored_to_thread(
+                read_updated_at,
+                path,
+                caller='machine_network.lan_access',
+                operation='lan_access.stat_updated_at',
+                pool=BlockingPool.FILE_RESOURCE,
+            )
+        if file_io.is_closed:
+            raise FileIoClosedError('FileIoService is closed.')
+        try:
+            st = await file_io.stat(
+                path,
+                ctx=CallContext(caller_id='machine_network.lan_access.stat_updated_at'),
+            )
+            return datetime.fromtimestamp(st.mtime_ns / 1_000_000_000, tz=timezone.utc).isoformat()
+        except (OSError, FileIoError):
+            return None
+
+
+def _parse_entry_from_text(raw_text: str, path: Path) -> RuntimeYamlHostEntry:
+    lines = raw_text.splitlines(keepends=True)
+    section_span = _locate_section_span(lines, LAN_ACCESS_SECTION, path)
+    host_location = _find_key_in_span(lines, section_span, LAN_ACCESS_HOST_KEY, path)
+    if host_location is None:
+        raise ValueError('主配置缺少 service_host 行，无法读写局域网访问设置。')
+    host_line_index, host_match = host_location
+    port_location = _find_key_in_span(
+        lines, section_span, LAN_ACCESS_PORT_KEY, path, required=False,
+    )
+    port_match = port_location[1] if port_location is not None else None
+    return RuntimeYamlHostEntry(
+        raw_text=raw_text,
+        host_token=host_match.group('value').strip(),
+        port_token=port_match.group('value').strip() if port_match is not None else '',
+        host_line_index=host_line_index,
+    )
+
+
+def _rewrite_host_text(raw_text: str, host: str, path: Path) -> tuple[str, RuntimeYamlHostEntry]:
+    entry = _parse_entry_from_text(raw_text, path)
+    lines = entry.raw_text.splitlines(keepends=True)
+    line = lines[entry.host_line_index]
+    match = _KEY_LINE_PATTERN.match(line.rstrip('\r\n'))
+    if match is None:
+        raise ValueError('主配置中的 service_host 行无法解析，请检查 YAML 格式。')
+    new_token = _build_host_token(entry.host_token, host)
+    value_start = match.start('value')
+    value_end = match.end('value')
+    lines[entry.host_line_index] = f'{line[:value_start]}{new_token}{line[value_end:]}'
+    updated_text = ''.join(lines)
+    return updated_text, _parse_entry_from_text(updated_text, path)
 
 
 def resolve_service_host_token(token: str) -> str:

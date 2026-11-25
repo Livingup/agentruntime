@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 import threading
@@ -165,6 +166,48 @@ class CommunicationService:
             self._stream_cache[created.stream_id] = created
         return created
 
+    async def acreate_stream(
+        self,
+        *,
+        topic: str,
+        owner_id: str | None = None,
+        stream_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> CommunicationStream:
+        """异步创建一条可订阅的逻辑通信流。"""
+        _require_non_blank(topic, "topic")
+        actual_stream_id = stream_id or _new_id("stream")
+        _require_non_blank(actual_stream_id, "stream_id")
+        if self._is_memory_mode():
+            return self.create_stream(
+                topic=topic,
+                owner_id=owner_id,
+                stream_id=actual_stream_id,
+                metadata=metadata,
+            )
+        stream = CommunicationStream(
+            stream_id=actual_stream_id,
+            topic=topic,
+            owner_id=owner_id,
+            metadata=dict(metadata or {}),
+        )
+        acreate_fn = getattr(self._repository, "acreate_stream", None)
+        if inspect.iscoroutinefunction(acreate_fn):
+            created = await acreate_fn(stream)
+        else:
+            created = await monitored_to_thread(
+                self._repository.create_stream,
+                stream,
+                operation="communication.create_stream",
+                caller="CommunicationService.acreate_stream",
+                pool=BlockingPool.COMMUNICATION,
+                log=logger,
+                diagnostic_context={"stream_id": actual_stream_id, "topic": topic},
+            )
+        with self._stream_cache_lock:
+            self._stream_cache[created.stream_id] = created
+        return created
+
     def get_stream(self, stream_id: str) -> CommunicationStream:
         """按 stream_id 获取通信流。"""
         _require_non_blank(stream_id, "stream_id")
@@ -181,6 +224,34 @@ class CommunicationService:
             self._stream_cache[stream_id] = stream
         return stream
 
+    async def aget_stream(self, stream_id: str) -> CommunicationStream:
+        """异步按 stream_id 获取通信流。"""
+        _require_non_blank(stream_id, "stream_id")
+        with self._stream_cache_lock:
+            cached = self._stream_cache.get(stream_id)
+        if cached is not None:
+            return cached
+        if self._is_memory_mode():
+            raise KeyError(f"通信流不存在: {stream_id}")
+        aget_fn = getattr(self._repository, "aget_stream", None)
+        if inspect.iscoroutinefunction(aget_fn):
+            stream = await aget_fn(stream_id)
+        else:
+            stream = await monitored_to_thread(
+                self._repository.get_stream,
+                stream_id,
+                operation="communication.get_stream",
+                caller="CommunicationService.aget_stream",
+                pool=BlockingPool.COMMUNICATION,
+                log=logger,
+                diagnostic_context={"stream_id": stream_id},
+            )
+        if stream is None:
+            raise KeyError(f"通信流不存在: {stream_id}")
+        with self._stream_cache_lock:
+            self._stream_cache[stream_id] = stream
+        return stream
+
     def close_stream(self, stream_id: str) -> CommunicationStream:
         """关闭通信流。"""
         stream = self.get_stream(stream_id)
@@ -190,6 +261,31 @@ class CommunicationService:
                 self._stream_cache[closed.stream_id] = closed
             return closed
         saved = self._repository.save_stream(closed)
+        with self._stream_cache_lock:
+            self._stream_cache[saved.stream_id] = saved
+        return saved
+
+    async def aclose_stream(self, stream_id: str) -> CommunicationStream:
+        """异步关闭通信流。"""
+        stream = await self.aget_stream(stream_id)
+        closed = stream.close()
+        if self._is_memory_mode():
+            with self._stream_cache_lock:
+                self._stream_cache[closed.stream_id] = closed
+            return closed
+        asave_fn = getattr(self._repository, "asave_stream", None)
+        if inspect.iscoroutinefunction(asave_fn):
+            saved = await asave_fn(closed)
+        else:
+            saved = await monitored_to_thread(
+                self._repository.save_stream,
+                closed,
+                operation="communication.close_stream",
+                caller="CommunicationService.aclose_stream",
+                pool=BlockingPool.COMMUNICATION,
+                log=logger,
+                diagnostic_context={"stream_id": stream_id},
+            )
         with self._stream_cache_lock:
             self._stream_cache[saved.stream_id] = saved
         return saved
@@ -247,49 +343,68 @@ class CommunicationService:
                     trace_id=trace_id,
                     operation=operation,
                 )
-            to_thread_submitted_at = time.perf_counter()
-            saved = await monitored_to_thread(
-                self._append_message_sync_with_diagnostics,
-                operation="communication.publish_message.append",
-                caller="CommunicationService.publish_message",
-                pool=BlockingPool.COMMUNICATION,
-                log=logger,
-                diagnostic_context={
-                    "trace_id": trace_id,
-                    "stream_id": stream_id,
-                    "event_type": message_type,
-                    "correlation_id": correlation_id,
-                    "message_id": message_id,
-                },
-                stream_id=stream_id,
-                message_type=message_type,
-                payload=payload,
-                topic=topic,
-                source=source,
-                actor_id=actor_id,
-                correlation_id=correlation_id,
-                parent_message_id=parent_message_id,
-                metadata=metadata,
-                message_id=message_id,
-                diagnostics_trace_id=trace_id,
-                diagnostics_task_name=task_name,
-                diagnostics_submitted_at=to_thread_submitted_at,
-            )
-            to_thread_duration_ms = _duration_ms_since(to_thread_submitted_at)
-            _log_publish_diagnostic(
-                logging.DEBUG,
-                "Communication message append thread await completed",
-                trace_id=trace_id,
-                stream_id=stream_id,
-                event_type=message_type,
-                operation=operation,
-                phase="to_thread.await_completed",
-                task_name=task_name,
-                duration_ms=to_thread_duration_ms,
-                correlation_id=correlation_id,
-                message_id=saved.message_id,
-                seq=saved.seq,
-            )
+            aappend_fn = getattr(self._repository, "aappend_message", None)
+            if inspect.iscoroutinefunction(aappend_fn):
+                stream = await self.aget_stream(stream_id)
+                stream.ensure_active()
+                pending_message = CommunicationMessage(
+                    message_id=message_id or _new_id("message"),
+                    stream_id=stream.stream_id,
+                    seq=0,
+                    type=message_type,
+                    topic=topic or stream.topic,
+                    source=source,
+                    actor_id=actor_id,
+                    correlation_id=correlation_id,
+                    parent_message_id=parent_message_id,
+                    payload=dict(payload or {}),
+                    metadata=dict(metadata or {}),
+                )
+                saved = await aappend_fn(pending_message)
+            else:
+                to_thread_submitted_at = time.perf_counter()
+                saved = await monitored_to_thread(
+                    self._append_message_sync_with_diagnostics,
+                    operation="communication.publish_message.append",
+                    caller="CommunicationService.publish_message",
+                    pool=BlockingPool.COMMUNICATION,
+                    log=logger,
+                    diagnostic_context={
+                        "trace_id": trace_id,
+                        "stream_id": stream_id,
+                        "event_type": message_type,
+                        "correlation_id": correlation_id,
+                        "message_id": message_id,
+                    },
+                    stream_id=stream_id,
+                    message_type=message_type,
+                    payload=payload,
+                    topic=topic,
+                    source=source,
+                    actor_id=actor_id,
+                    correlation_id=correlation_id,
+                    parent_message_id=parent_message_id,
+                    metadata=metadata,
+                    message_id=message_id,
+                    diagnostics_trace_id=trace_id,
+                    diagnostics_task_name=task_name,
+                    diagnostics_submitted_at=to_thread_submitted_at,
+                )
+                to_thread_duration_ms = _duration_ms_since(to_thread_submitted_at)
+                _log_publish_diagnostic(
+                    logging.DEBUG,
+                    "Communication message append thread await completed",
+                    trace_id=trace_id,
+                    stream_id=stream_id,
+                    event_type=message_type,
+                    operation=operation,
+                    phase="to_thread.await_completed",
+                    task_name=task_name,
+                    duration_ms=to_thread_duration_ms,
+                    correlation_id=correlation_id,
+                    message_id=saved.message_id,
+                    seq=saved.seq,
+                )
 
             hub_started_at = time.perf_counter()
             _log_publish_diagnostic(
@@ -444,6 +559,40 @@ class CommunicationService:
             limit=max(min(limit, 5000), 1),
         )
 
+    async def alist_messages(
+        self,
+        stream_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 500,
+    ) -> list[CommunicationMessage]:
+        """异步读取某条通信流中的历史消息。"""
+        _require_non_blank(stream_id, "stream_id")
+        await self.aget_stream(stream_id)
+        effective_after = max(after_seq, 0)
+        effective_limit = max(min(limit, 5000), 1)
+        if self._is_memory_mode():
+            return self._event_hub.list_messages(
+                stream_id,
+                after_seq=effective_after,
+                limit=effective_limit,
+                enforce_contiguous_gap=True,
+            )
+        alist_fn = getattr(self._repository, "alist_messages", None)
+        if inspect.iscoroutinefunction(alist_fn):
+            return await alist_fn(stream_id, after_seq=effective_after, limit=effective_limit)
+        return await monitored_to_thread(
+            self._repository.list_messages,
+            stream_id,
+            after_seq=effective_after,
+            limit=effective_limit,
+            operation="communication.list_messages",
+            caller="CommunicationService.alist_messages",
+            pool=BlockingPool.COMMUNICATION,
+            log=logger,
+            diagnostic_context={"stream_id": stream_id},
+        )
+
     def list_latest_messages(
         self,
         stream_id: str,
@@ -467,15 +616,39 @@ class CommunicationService:
             limit=max(min(limit, 5000), 1),
         )
 
-    def get_stream_diagnostics(self, stream_id: str) -> dict[str, Any]:
+    async def alist_latest_messages(
+        self,
+        stream_id: str,
+        *,
+        limit: int = 500,
+    ) -> list[CommunicationMessage]:
+        """异步读取某条通信流最新一段历史消息。"""
         _require_non_blank(stream_id, "stream_id")
-        stream = self.get_stream(stream_id)
+        await self.aget_stream(stream_id)
+        effective_limit = max(min(limit, 5000), 1)
         if self._is_memory_mode():
-            latest_messages = self._event_hub.list_latest_messages(stream_id, limit=1)
-        else:
-            latest_messages = self._repository.list_latest_messages(stream_id, limit=1)
+            return self._event_hub.list_latest_messages(stream_id, limit=effective_limit)
+        alist_latest_fn = getattr(self._repository, "alist_latest_messages", None)
+        if inspect.iscoroutinefunction(alist_latest_fn):
+            return await alist_latest_fn(stream_id, limit=effective_limit)
+        return await monitored_to_thread(
+            self._repository.list_latest_messages,
+            stream_id,
+            limit=effective_limit,
+            operation="communication.list_latest_messages",
+            caller="CommunicationService.alist_latest_messages",
+            pool=BlockingPool.COMMUNICATION,
+            log=logger,
+            diagnostic_context={"stream_id": stream_id},
+        )
+
+    def _build_stream_diagnostics_payload(
+        self,
+        stream: CommunicationStream,
+        latest_messages: list[CommunicationMessage],
+    ) -> dict[str, Any]:
         latest_message = latest_messages[-1] if latest_messages else None
-        hub_diagnostics = self._event_hub.get_stream_diagnostics(stream_id)
+        hub_diagnostics = self._event_hub.get_stream_diagnostics(stream.stream_id)
         return {
             "stream_id": stream.stream_id,
             "topic": stream.topic,
@@ -492,12 +665,66 @@ class CommunicationService:
             **hub_diagnostics,
         }
 
+    def get_stream_diagnostics(self, stream_id: str) -> dict[str, Any]:
+        _require_non_blank(stream_id, "stream_id")
+        stream = self.get_stream(stream_id)
+        if self._is_memory_mode():
+            latest_messages = self._event_hub.list_latest_messages(stream_id, limit=1)
+        else:
+            latest_messages = self._repository.list_latest_messages(stream_id, limit=1)
+        return self._build_stream_diagnostics_payload(stream, latest_messages)
+
+    async def aget_stream_diagnostics(self, stream_id: str) -> dict[str, Any]:
+        _require_non_blank(stream_id, "stream_id")
+        stream = await self.aget_stream(stream_id)
+        if self._is_memory_mode():
+            latest_messages = self._event_hub.list_latest_messages(stream_id, limit=1)
+        else:
+            alist_latest_fn = getattr(self._repository, "alist_latest_messages", None)
+            if inspect.iscoroutinefunction(alist_latest_fn):
+                latest_messages = await alist_latest_fn(stream_id, limit=1)
+            else:
+                latest_messages = await monitored_to_thread(
+                    self._repository.list_latest_messages,
+                    stream_id,
+                    limit=1,
+                    operation="communication.get_stream_diagnostics",
+                    caller="CommunicationService.aget_stream_diagnostics",
+                    pool=BlockingPool.COMMUNICATION,
+                    log=logger,
+                    diagnostic_context={"stream_id": stream_id},
+                )
+        return self._build_stream_diagnostics_payload(stream, latest_messages)
+
     def event_hub_snapshot(self) -> dict[str, Any]:
         """全局 SSE 事件推送背压快照：订阅队列水位、拥塞流与 publish→yield 延迟分位数。"""
         hub = getattr(self, "_event_hub", None)
         if hub is None:
             return {}
         return hub.snapshot()
+
+    async def _list_replay_batch(
+        self,
+        stream_id: str,
+        *,
+        after_seq: int,
+        limit: int,
+        operation: str,
+    ) -> list[CommunicationMessage]:
+        alist_fn = getattr(self._repository, "alist_messages", None)
+        if inspect.iscoroutinefunction(alist_fn):
+            return await alist_fn(stream_id, after_seq=after_seq, limit=limit)
+        return await monitored_to_thread(
+            self._repository.list_messages,
+            stream_id,
+            operation=operation,
+            caller="CommunicationService.subscribe_messages",
+            pool=BlockingPool.COMMUNICATION,
+            log=logger,
+            diagnostic_context={"stream_id": stream_id, "cursor": after_seq, "limit": limit},
+            after_seq=after_seq,
+            limit=limit,
+        )
 
     async def _iter_live_gap_messages(
         self,
@@ -509,21 +736,11 @@ class CommunicationService:
         """从 durable log 分页补齐到指定 live seq，禁止跨越缺口推进 cursor。"""
         cursor = max(after_seq, 0)
         while cursor < live_seq:
-            gap_messages = await monitored_to_thread(
-                self._repository.list_messages,
+            gap_messages = await self._list_replay_batch(
                 stream_id,
-                operation="communication.subscribe.gap_messages",
-                caller="CommunicationService.subscribe_messages",
-                pool=BlockingPool.COMMUNICATION,
-                log=logger,
-                diagnostic_context={
-                    "stream_id": stream_id,
-                    "cursor": cursor,
-                    "live_seq": live_seq,
-                    "limit": 5000,
-                },
                 after_seq=cursor,
                 limit=5000,
+                operation="communication.subscribe.gap_messages",
             )
             if not gap_messages:
                 raise RuntimeError(
@@ -566,55 +783,47 @@ class CommunicationService:
             subscription = self._event_hub.subscribe(stream_id, after_seq=cursor)
             try:
                 async for message in subscription:
-                    if message.seq <= cursor:
-                        continue
-                    cursor = message.seq
-                    yield message
+                    if message.seq == 0:
+                        yield message
+                    elif message.seq > cursor:
+                        cursor = message.seq
+                        yield message
+                    del message
             finally:
                 await subscription.aclose()
             return
 
-        await monitored_to_thread(
-            self.get_stream,
-            stream_id,
-            operation="communication.subscribe.get_stream",
-            caller="CommunicationService.subscribe_messages",
-            pool=BlockingPool.COMMUNICATION,
-            log=logger,
-            diagnostic_context={"stream_id": stream_id, "after_seq": after_seq},
-        )
+        await self.aget_stream(stream_id)
         cursor = max(after_seq, 0)
         subscription = self._event_hub.subscribe(stream_id, after_seq=cursor)
         # Request-local helper task: subscribe_messages owns cancellation/aclose so replay, gap-fill,
         # and disconnect cleanup remain ordered inside the consuming SSE/request coroutine.
         next_live_message = asyncio.create_task(anext(subscription))
-        await asyncio.sleep(0)
         try:
+            await asyncio.sleep(0)
             while True:
-                replay_messages = await monitored_to_thread(
-                    self._repository.list_messages,
+                replay_messages = await self._list_replay_batch(
                     stream_id,
-                    operation="communication.subscribe.replay_messages",
-                    caller="CommunicationService.subscribe_messages",
-                    pool=BlockingPool.COMMUNICATION,
-                    log=logger,
-                    diagnostic_context={"stream_id": stream_id, "cursor": cursor, "limit": 5000},
                     after_seq=cursor,
                     limit=5000,
+                    operation="communication.subscribe.replay_messages",
                 )
                 if not replay_messages:
                     break
                 for message in replay_messages:
-                    if message.seq <= cursor:
-                        continue
-                    cursor = message.seq
-                    yield message
+                    if message.seq > cursor:
+                        cursor = message.seq
+                        yield message
+                    del message
                 if len(replay_messages) < 5000:
                     break
+            del replay_messages
             while True:
                 message = await next_live_message
                 next_live_message = asyncio.create_task(anext(subscription))
-                if message.seq <= cursor:
+                if message.seq == 0:
+                    yield message
+                    del message
                     continue
                 if message.seq > cursor + 1:
                     async for gap_message in self._iter_live_gap_messages(
@@ -624,10 +833,11 @@ class CommunicationService:
                     ):
                         cursor = gap_message.seq
                         yield gap_message
-                    if message.seq <= cursor:
-                        continue
-                cursor = message.seq
-                yield message
+                        del gap_message
+                if message.seq > cursor:
+                    cursor = message.seq
+                    yield message
+                del message
         finally:
             if not next_live_message.done():
                 next_live_message.cancel()

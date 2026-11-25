@@ -20,6 +20,9 @@ from .snapshot_builder import (
     render_t1_extractor_instruction,
 )
 from .unit_slicer import arguments
+from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
+    call_runtime_gateway_async,
+)
 from agent_runtime.conversation_message.message.json_value import thaw_json
 from agent_runtime.conversation_message.message.models import (
     AgentDefinitionMessage,
@@ -120,13 +123,7 @@ class InnerBrainRunner:
         self.settings = settings_repository
         self.repository = repository
 
-    def resolve_model(self, job: FocusJob):
-        """Follow the current Agent's model policy (never use a separate custom compression policy)."""
-        if self.runtime is None or self.registry is None:
-            raise ValueError('T1 compaction requires runtime_gateway and llm_registry_gateway')
-        instance = self.runtime.get_agent_instance(job.agent_instance_id)
-        if instance is None:
-            raise ValueError(f'Agent instance not found: {job.agent_instance_id}')
+    def _resolve_model_from_instance(self, instance):
         policy_id = getattr(instance, 'llm_policy_group_id', None)
         if policy_id:
             policy = self.registry.resolve_execution_policy(policy_id)
@@ -140,6 +137,34 @@ class InnerBrainRunner:
         if provider_id:
             return self.registry.resolve_default_model(provider_id)
         raise ValueError('Current Agent has no LLM execution policy or provider configured')
+
+    def resolve_model(self, job: FocusJob):
+        """Follow the current Agent's model policy (never use a separate custom compression policy)."""
+        if self.runtime is None or self.registry is None:
+            raise ValueError('T1 compaction requires runtime_gateway and llm_registry_gateway')
+        instance = self.runtime.get_agent_instance(job.agent_instance_id)
+        if instance is None:
+            raise ValueError(f'Agent instance not found: {job.agent_instance_id}')
+        return self._resolve_model_from_instance(instance)
+
+    async def aresolve_model(self, job: FocusJob):
+        """Async variant following the current Agent's model policy off synchronous SQLite."""
+        instance_override = self.__dict__.get('resolve_model')
+        if callable(instance_override):
+            return instance_override(job)
+        if type(self).resolve_model is not InnerBrainRunner.resolve_model:
+            return self.resolve_model(job)
+        if self.runtime is None or self.registry is None:
+            raise ValueError('T1 compaction requires runtime_gateway and llm_registry_gateway')
+        instance = await call_runtime_gateway_async(
+            self.runtime,
+            'aget_agent_instance',
+            'get_agent_instance',
+            job.agent_instance_id,
+        )
+        if instance is None:
+            raise ValueError(f'Agent instance not found: {job.agent_instance_id}')
+        return self._resolve_model_from_instance(instance)
 
     def _all_tool_ids(self) -> tuple[str, ...]:
         if self.tools is not None and hasattr(self.tools, 'list_tools'):
@@ -158,6 +183,22 @@ class InnerBrainRunner:
             return job.agent_instance_id
         try:
             instance = self.runtime.get_agent_instance(job.agent_instance_id)
+        except Exception:
+            instance = None
+        if instance is None:
+            return job.agent_instance_id
+        return getattr(instance, 'agent_definition_id', None) or job.agent_instance_id
+
+    async def _atarget_agent_name(self, job: FocusJob) -> str:
+        if self.runtime is None:
+            return job.agent_instance_id
+        try:
+            instance = await call_runtime_gateway_async(
+                self.runtime,
+                'aget_agent_instance',
+                'get_agent_instance',
+                job.agent_instance_id,
+            )
         except Exception:
             instance = None
         if instance is None:
@@ -183,13 +224,32 @@ class InnerBrainRunner:
             },
         )
 
+    async def _arender_system_prompt(self, job: FocusJob, snapshot: Snapshot) -> str:
+        p = snapshot.problem
+        return render_prompt_template(
+            CONTEXT_READ_EXTRACTOR_PROMPT,
+            {
+                'target_agent_name': await self._atarget_agent_name(job),
+                'target_instance_id': job.agent_instance_id,
+                'problem_id': p.problem_id,
+                'problem_title': p.title or '(无)',
+                'segment_id': snapshot.segment_id or p.problem_id,
+                'focus_tool_use_id': snapshot.focus_call_id or '(未知)',
+                'resolve_tool_use_id': snapshot.resolve_call_id or '(未知)',
+                'outcome': p.outcome or '(无)',
+                'conclusion': snapshot.conclusion or p.conclusion or '(无)',
+                'read_records_index': build_t1_read_records_index(snapshot),
+                'available_resources_table': build_t1_available_resources_table(snapshot),
+            },
+        )
+
     async def run(self, job: FocusJob, snapshot: Snapshot, resolved_model=None) -> Patch:
         # Deterministic fast path: if segment has no candidate read calls or HostedToolParts,
         # skip LLM invocation and build write-only / cleanup T1 patch immediately.
         if snapshot.units and not snapshot.replaced_read_tool_use_ids and not snapshot.replaced_hosted_call_ids:
             return build_t1_patch_from_extraction(snapshot, job.job_id, action='skip')
 
-        model = resolved_model or self.resolve_model(job)
+        model = resolved_model or await self.aresolve_model(job)
         conversation = Conversation(
             id='conv_t1_' + uuid.uuid4().hex,
             general_system_prompt_template_id=DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID,
@@ -231,7 +291,7 @@ class InnerBrainRunner:
                             'id': 'context_read_extractor',
                             'name': 'context_read_extractor',
                             'description': 'T1 问题段读结果提炼助手',
-                            'system_prompt': self._render_system_prompt(job, snapshot),
+                            'system_prompt': await self._arender_system_prompt(job, snapshot),
                             'allowed_tools': ('submit_read_extraction',),
                         }
                     }
@@ -287,7 +347,7 @@ class InnerBrainRunner:
                     except Exception as exc:
                         output, success = str(exc), False
                     if self.repository is not None:
-                        self.repository.append_edit_log(
+                        await self.repository.aappend_edit_log(
                             job,
                             request_round,
                             call.name,

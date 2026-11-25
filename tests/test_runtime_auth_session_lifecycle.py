@@ -347,3 +347,147 @@ def test_runtime_auth_operation_preserves_errors_and_safe_diagnostics(monkeypatc
     }
     assert "secret-token" not in str(captured["diagnostic_context"])
     assert request.state.runtime_request_phases_ms["runtime_auth.test"] >= 0
+
+
+def test_engine_auth_uses_current_root_and_committed_session_times(tmp_path, monkeypatch) -> None:
+    from agent_runtime.sqlite_engine import SqliteEngineFactory
+
+    clock = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
+    monkeypatch.setattr('agent_runtime.auth.auth_service._now', lambda: clock[0])
+    root = [tmp_path / 'a']
+    caller = threading.get_ident()
+
+    def data_dir():
+        assert threading.get_ident() != caller
+        return str(root[0])
+
+    async def run():
+        engine = SqliteEngineFactory.create()
+        try:
+            svc = RuntimeAuthService(SqliteRuntimeAuthRepository(data_dir, sqlite_engine=engine))
+            start = clock[0]
+            original, token = await svc.abootstrap(username='local', password='RuntimeTest12!',
+                                                   device_id='test', client_kind='test', user_agent=None)
+            db = engine.get_database('runtime_auth')
+            for days in (25, 50, 75):
+                clock[0] = start + timedelta(days=days)
+                result = await svc.acheck_token(token, renew=True)
+                assert result.session is not None
+                assert result.session.session.expires_at == min(clock[0] + timedelta(days=30),
+                                                                start + timedelta(days=90)).isoformat()
+                assert (await svc.acheck_token(token, renew=False)).session == result.session
+            writes = db.metrics_snapshot().writes_total
+            root[0] = tmp_path / 'b'
+            assert not await svc.ahas_accounts()
+            assert (await svc.acheck_token(token, renew=False)).failure_reason is RuntimeAuthFailureReason.TOKEN_INVALID
+            root[0] = tmp_path / 'a'
+            rebuilt = RuntimeAuthService(SqliteRuntimeAuthRepository(data_dir, sqlite_engine=engine))
+            assert (await rebuilt.acheck_token(token, renew=False)).session.account == original.account
+            assert len(engine.list_databases()) == 2
+            clock[0] = start + timedelta(days=90)
+            assert (await rebuilt.acheck_token(token, renew=True)).failure_reason is RuntimeAuthFailureReason.SESSION_EXPIRED
+            assert db.metrics_snapshot().writes_total == writes
+        finally:
+            await engine.aclose()
+
+    asyncio.run(run())
+
+
+def test_queued_renewal_checks_expiry_at_write_time(tmp_path, monkeypatch):
+    from agent_runtime.sqlite_engine import SqliteEngineFactory
+
+    clock = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
+    monkeypatch.setattr('agent_runtime.auth.auth_service._now', lambda: clock[0])
+
+    async def run():
+        engine = SqliteEngineFactory.create()
+        release = threading.Event()
+        entered = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        pending = []
+        try:
+            repo = SqliteRuntimeAuthRepository(lambda: str(tmp_path), sqlite_engine=engine)
+            svc = RuntimeAuthService(repo)
+            original, token = await svc.abootstrap(username='local', password='RuntimeTest12!',
+                                                   device_id='one', client_kind='test', user_agent=None)
+            db = engine.get_database('runtime_auth')
+
+            def hold_writer(conn):
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(8), 'the event loop did not release the writer'
+
+            clock[0] += timedelta(hours=1)  # renewal is due before it queues, but may expire in the queue
+            pending.append(asyncio.create_task(db.write_transaction(hold_writer)))
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            pending.append(asyncio.create_task(svc.acheck_token(token, renew=True)))
+            async with asyncio.timeout(3):
+                while db.metrics_snapshot().write_queue_depth == 0:
+                    await asyncio.sleep(.005)
+                # A read-only check still sees the committed row while renewal waits for its writer.
+                assert (await svc.acheck_token(token, renew=False)).session == original
+            assert not pending[1].done()
+            clock[0] = datetime.fromisoformat(original.session.expires_at)
+            release.set()
+            _, checked = await asyncio.gather(*pending)
+            assert checked.session is None and checked.failure_reason is RuntimeAuthFailureReason.SESSION_EXPIRED
+            row = await db.query_one('SELECT last_seen_at, expires_at FROM runtime_device_sessions')
+            assert row.rows == ((original.session.last_seen_at, original.session.expires_at),)
+        finally:
+            release.set()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await engine.aclose()
+
+    asyncio.run(run())
+
+
+def test_engine_bootstrap_rolls_back_both_rows_and_serializes_first_account(tmp_path, monkeypatch):
+    import agent_runtime.auth.auth_service as auth_module
+    from agent_runtime.sqlite_engine import SqliteEngineFactory
+
+    kwargs = dict(password='RuntimeTest12!', device_id='one', client_kind='test', user_agent=None)
+    loop_thread = threading.get_ident()
+    for name in ('_hash_password', '_verify_password'):
+        original = getattr(auth_module, name)
+
+        def off_loop(*args, fn=original, **kw):
+            assert threading.get_ident() != loop_thread
+            return fn(*args, **kw)
+
+        monkeypatch.setattr(auth_module, name, off_loop)
+
+    async def run():
+        engine = SqliteEngineFactory.create()
+        try:
+            repo = SqliteRuntimeAuthRepository(lambda: str(tmp_path), sqlite_engine=engine)
+            svc = RuntimeAuthService(repo)
+            assert not await svc.ahas_accounts()
+            db = engine.get_database('runtime_auth')
+            await db.execute_write("CREATE TRIGGER test_fail_session BEFORE INSERT ON runtime_device_sessions "
+                                   "BEGIN SELECT RAISE(ABORT, 'injected session write failure'); END")
+            with pytest.raises(sqlite3.IntegrityError, match='injected session write failure'):
+                await svc.abootstrap(username='first', **kwargs)
+            assert not await svc.ahas_accounts()
+            await db.execute_write('DROP TRIGGER test_fail_session')
+
+            # Both callers must reach the final create after passing the read-only pre-check.
+            create = repo.acreate_first_account
+            rendezvous = asyncio.Barrier(2)
+
+            async def together(account, session):
+                await asyncio.wait_for(rendezvous.wait(), timeout=5)
+                await create(account, session)
+
+            monkeypatch.setattr(repo, 'acreate_first_account', together)
+            results = await asyncio.gather(*(svc.abootstrap(username=name, **kwargs)
+                                           for name in ('first', 'second')), return_exceptions=True)
+            assert sum(isinstance(item, ValueError) for item in results) == 1
+            winner, _ = next(item for item in results if isinstance(item, tuple))
+            counts = await db.query_one('SELECT (SELECT COUNT(*) FROM runtime_accounts), '
+                                        '(SELECT COUNT(*) FROM runtime_device_sessions)')
+            assert counts.rows == ((1, 1),)
+            logged_in, _ = await svc.alogin(username=winner.account.username, **kwargs)
+            assert logged_in.account == winner.account and logged_in.session != winner.session
+        finally:
+            await engine.aclose()
+
+    asyncio.run(run())

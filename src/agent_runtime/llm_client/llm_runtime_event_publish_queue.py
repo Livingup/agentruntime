@@ -394,6 +394,21 @@ class LlmRuntimeEventPublishQueue:
                 self._closed_event.set()
         await self._closed_event.wait()
 
+    async def abort(self) -> None:
+        """Stop admission and discard outstanding work when the producing attempt exits."""
+        async with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+            drain = self._drain_task
+            if drain is not None and not drain.done() and not drain.cancelling():
+                self._task_registry.cancel(drain, message="LLM stream attempt aborted")
+        if drain is not None:
+            await asyncio.shield(asyncio.gather(drain, return_exceptions=True))
+        if not self._closed_event.is_set():
+            # A task cancelled before its first step never enters _drain's finally.
+            await self._release_queued_after_drain_exit()
+            self._closed_event.set()
+
     async def wait_closed(self) -> None:
         await self._closed_event.wait()
 

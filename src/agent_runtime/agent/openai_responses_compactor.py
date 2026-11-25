@@ -68,40 +68,24 @@ def split_messages_for_openai_responses_compaction(
 
     返回: (to_compress_messages, preserved_messages)
     """
-    msg_list = list(messages)
-    if not msg_list or max_preserved_llm_requests <= 0:
-        return msg_list, []
-
-    msg_tokens = [_estimate_message_tokens(m) for m in msg_list]
-
-    assistant_indices = [
-        i for i, m in enumerate(msg_list) if m.TYPE == ROLE_ASSISTANT
-    ]
-
-    if not assistant_indices:
-        return msg_list, []
-
-    last_assistant_idx = assistant_indices[-1]
-    last_assistant_suffix_tokens = sum(msg_tokens[last_assistant_idx:])
-
-    if last_assistant_suffix_tokens > max_preserved_tokens:
-        return msg_list, []
-
-    # 候选 assistant 消息：从最后一条 assistant 往前最多寻找 max_preserved_llm_requests 条
-    # 例如如果有 15 条 assistant，仅考虑后 10 条（assistant_indices[-10:]），绝不超过 10 次 LLM 请求
-    candidate_assistant_indices = assistant_indices[-max_preserved_llm_requests:]
-
-    best_cut_idx = last_assistant_idx
-    for idx in reversed(candidate_assistant_indices[:-1]):
-        suffix_tokens = sum(msg_tokens[idx:])
-        if suffix_tokens <= max_preserved_tokens:
-            best_cut_idx = idx
-        else:
+    cut = len(messages)
+    remaining = max_preserved_tokens
+    kept_turns = 0
+    # Look for a legal start before counting its turn. A leading user-only
+    # prefix can never be retained, even when there is spare token budget.
+    for idx in range(len(messages) - 1, -1, -1):
+        if kept_turns >= max_preserved_llm_requests:
             break
-
-    to_compress = msg_list[:best_cut_idx]
-    preserved = msg_list[best_cut_idx:]
-    return to_compress, preserved
+        if messages[idx].TYPE != ROLE_ASSISTANT:
+            continue
+        for pos in range(cut - 1, idx - 1, -1):
+            remaining -= _estimate_message_tokens(messages[pos])
+            if remaining < 0:
+                # Every earlier legal suffix includes this over-budget turn.
+                return list(messages[:cut]), list(messages[cut:])
+        cut = idx
+        kept_turns += 1
+    return list(messages[:cut]), list(messages[cut:])
 
 
 async def execute_openai_responses_compaction(
@@ -226,6 +210,7 @@ async def execute_openai_responses_compaction(
                         tools=definitions.tools,
                         request_params={"store": False, "stream": True},
                         api_key=key_str,
+                        api_key_index=key_index,
                         prompt_cache_key=cache_key,
                     )
 

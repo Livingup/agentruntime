@@ -6,21 +6,41 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
+from itertools import islice
 from pathlib import Path
 from threading import RLock
-from typing import Callable
+from typing import TypeVar
 
 import yaml
 
+from agent_runtime.file_io import CallContext, DirEntryInfo, FileIoService, NotRegularFileError, PathPolicyViolationError
 from agent_runtime.skill.skill_definition import SkillDefinition
 
 logger = logging.getLogger(__name__)
 
 # SKILL.md 文件名（大小写敏感）。
 _SKILL_MD = "SKILL.md"
+_INDEX_IO = CallContext('skill_index')
+_INDEX_BATCH_SIZE = 16  # Do not fill the shared FileIo admission queues with a large catalog.
+_Entry = tuple[str, bool, int | None, int | None]
+_T = TypeVar('_T')
+_R = TypeVar('_R')
+
+
+async def _scan_in_order(work: Callable[[_T], Awaitable[_R]], items: Iterable[_T]) -> AsyncIterator[_R]:
+    it = iter(items)
+    while batch := tuple(islice(it, _INDEX_BATCH_SIZE)):
+        results = await asyncio.gather(*(work(item) for item in batch), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+            yield result
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +52,7 @@ class _SkillDirectorySnapshot:
 
     skills_dir: str
     root_state: str
-    entries: tuple[tuple[str, bool, int | None, int | None], ...]
+    entries: tuple[_Entry, ...]
 
 
 class FilesystemSkillRepository:
@@ -48,7 +68,12 @@ class FilesystemSkillRepository:
         *,
         auto_refresh_enabled_accessor: Callable[[], bool] | None = None,
         snapshot_check_interval_seconds_accessor: Callable[[], float] | None = None,
+        file_io_service: FileIoService | None = None,
     ) -> None:
+        self._file_io = file_io_service
+        self._refresh_lock = asyncio.Lock()
+        self._active_refresh: asyncio.Event | None = None
+        self._revision = 0
         self._skills_dir_accessor = skills_dir_accessor
         self._auto_refresh_enabled_accessor = auto_refresh_enabled_accessor
         self._snapshot_check_interval_seconds_accessor = snapshot_check_interval_seconds_accessor
@@ -57,7 +82,81 @@ class FilesystemSkillRepository:
         self._snapshot: _SkillDirectorySnapshot | None = None
         self._last_snapshot_checked_at = 0.0
         self._lock = RLock()
-        self.scan()
+        if file_io_service is None:
+            self.scan()
+
+    def _standalone(self) -> None:
+        if self._file_io is not None:
+            raise RuntimeError('Hosted Skill catalog access requires the async API.')
+
+    async def alist_all(self) -> list[SkillDefinition]:
+        await self._refresh_hosted(force=False)
+        return list(self._skills)
+
+    async def aget_by_id(self, skill_id: str) -> SkillDefinition:
+        await self._refresh_hosted(force=False)
+        published = self._active_refresh
+        if published is not None and skill_id not in self._skills_by_id:
+            # A forced refresh may already be discovering this ID in the same root.
+            await published.wait()
+        try:
+            return self._skills_by_id[skill_id]
+        except KeyError as exc:
+            raise KeyError(f"Skill '{skill_id}' 不存在") from exc
+
+    async def ascan(self) -> None:
+        await self._refresh_hosted(force=True)
+
+    def _hosted_snapshot_is_fresh(self) -> bool:
+        return self._snapshot is not None and (
+            not self._auto_refresh_enabled()
+            or time.monotonic() - self._last_snapshot_checked_at < self._snapshot_check_interval_seconds()
+        )
+
+    async def _refresh_hosted(self, *, force: bool) -> None:
+        files = self._file_io
+        if files is None:
+            raise RuntimeError('Skill catalog has no injected file service.')
+        if not force and self._hosted_snapshot_is_fresh():
+            return
+        revision = self._revision
+        async with self._refresh_lock:
+            if not force and (revision != self._revision or self._hosted_snapshot_is_fresh()):
+                return
+            published = self._active_refresh = asyncio.Event()
+            try:
+                snapshot = await self._catalog_snapshot(files, self._skills_dir_accessor())
+                if force or snapshot != self._snapshot:
+                    found: dict[str, SkillDefinition] = {}
+                    entries = (Path(directory) for directory, exists, _, _ in snapshot.entries if exists)
+                    async for skill in _scan_in_order(partial(_read_index_entry, files), entries):
+                        if skill is not None:
+                            _add_distinct(found, skill)
+                    self._skills, self._skills_by_id = list(found.values()), found
+                    self._snapshot = snapshot
+                self._last_snapshot_checked_at = time.monotonic()
+                self._revision += 1
+            finally:
+                self._active_refresh = None
+                published.set()
+
+    @staticmethod
+    async def _catalog_snapshot(files: FileIoService, root: str) -> _SkillDirectorySnapshot:
+        try:
+            base = await files.stat(root, ctx=_INDEX_IO)
+        except FileNotFoundError:
+            return _SkillDirectorySnapshot(root, 'missing', ())
+        except OSError:
+            return _SkillDirectorySnapshot(root, 'unreadable', ())
+        if not base.is_dir:
+            return _SkillDirectorySnapshot(base.path, 'not_dir', ())
+        children = [
+            item async for batch in files.iter_dir(base.path, max_depth=0, ctx=_INDEX_IO)
+            for item in batch if item.is_dir or item.is_symlink
+        ]
+        candidates = [candidate async for candidate in _scan_in_order(partial(_probe_index_entry, files), children)
+                      if candidate is not None]
+        return _SkillDirectorySnapshot(base.path, 'directory', tuple(row for _, row in sorted(candidates)))
 
     @property
     def _skills_dir(self) -> Path:
@@ -66,12 +165,14 @@ class FilesystemSkillRepository:
 
     def list_all(self) -> list[SkillDefinition]:
         """列出所有已发现的 Skill；返回前自动检查仓库元数据是否需要刷新。"""
+        self._standalone()
         self._ensure_fresh()
         with self._lock:
             return list(self._skills)
 
     def get_by_id(self, skill_id: str) -> SkillDefinition:
         """根据 skill_id 获取 Skill；返回前自动检查仓库元数据是否需要刷新。"""
+        self._standalone()
         self._ensure_fresh()
         with self._lock:
             try:
@@ -90,6 +191,7 @@ class FilesystemSkillRepository:
         5. 校验失败的 Skill 跳过并记录警告
         6. 若多个目录声明同一 frontmatter name/skill_id，保留排序最靠前目录并跳过后续重复项
         """
+        self._standalone()
         skills_dir = self._skills_dir
         snapshot = self._build_snapshot(skills_dir)
         with self._lock:
@@ -134,7 +236,9 @@ class FilesystemSkillRepository:
             logger.warning("读取 Skill 快照检查间隔配置失败，默认使用 1 秒。", exc_info=True)
             return 1.0
 
-    def _build_snapshot(self, skills_dir: Path) -> _SkillDirectorySnapshot:
+    def _build_snapshot(
+        self, skills_dir: Path, check_child: Callable[[Path], Path] | None = None,
+    ) -> _SkillDirectorySnapshot:
         resolved_dir = str(skills_dir.resolve())
         if not skills_dir.exists():
             return _SkillDirectorySnapshot(resolved_dir, "missing", tuple())
@@ -150,17 +254,17 @@ class FilesystemSkillRepository:
 
         for entry in children:
             try:
-                if not entry.is_dir():
+                directory = check_child(entry) if check_child else entry
+                if not directory.is_dir():
                     continue
-            except OSError:
+            except (OSError, PathPolicyViolationError):
                 continue
 
             skill_md = entry / _SKILL_MD
             try:
-                stat_result = skill_md.stat()
-            except FileNotFoundError:
-                entries.append((entry.name, False, None, None))
-            except OSError:
+                checked = check_child(skill_md) if check_child else skill_md
+                stat_result = checked.stat()
+            except (OSError, PathPolicyViolationError):
                 entries.append((entry.name, False, None, None))
             else:
                 entries.append((entry.name, True, stat_result.st_mtime_ns, stat_result.st_size))
@@ -204,7 +308,6 @@ class FilesystemSkillRepository:
         self._last_snapshot_checked_at = time.monotonic()
 
     def _scan_directory(self, skills_dir: Path) -> list[SkillDefinition]:
-        discovered: list[SkillDefinition] = []
         discovered_by_id: dict[str, SkillDefinition] = {}
         for entry in sorted(skills_dir.iterdir(), key=lambda item: item.name):
             if not entry.is_dir():
@@ -218,20 +321,55 @@ class FilesystemSkillRepository:
             try:
                 skill = _parse_skill_md(skill_md, entry)
                 skill.validate()
-                existing = discovered_by_id.get(skill.skill_id)
-                if existing is not None:
-                    logger.warning(
-                        "发现重复 Skill ID '%s'：保留目录 %s，跳过目录 %s",
-                        skill.skill_id,
-                        existing.directory_path,
-                        skill.directory_path,
-                    )
-                    continue
-                discovered_by_id[skill.skill_id] = skill
-                discovered.append(skill)
+                _add_distinct(discovered_by_id, skill)
             except Exception:
                 logger.warning("解析 Skill '%s' 失败，已跳过", entry.name, exc_info=True)
-        return discovered
+        return list(discovered_by_id.values())
+
+
+async def _probe_index_entry(files: FileIoService, item: DirEntryInfo) -> tuple[str, _Entry] | None:
+    directory = item.path
+    if item.is_symlink:
+        try:
+            target = await files.stat(item.path, ctx=_INDEX_IO)
+        except (OSError, PathPolicyViolationError):
+            return None
+        if not target.is_dir:
+            return None
+        directory = target.path
+    try:
+        document = await files.stat(Path(directory) / _SKILL_MD, ctx=_INDEX_IO)
+    except (OSError, PathPolicyViolationError):
+        document = None
+    if document is None or not document.is_file:
+        return item.name, (directory, False, None, None)
+    return item.name, (directory, True, document.mtime_ns, document.size)
+
+
+async def _read_index_entry(files: FileIoService, entry: Path) -> SkillDefinition | None:
+    try:
+        return await files.read_decoded(entry / _SKILL_MD, partial(_parse_index_entry, entry), ctx=_INDEX_IO)
+    except (OSError, NotRegularFileError, PathPolicyViolationError) as exc:
+        logger.warning('无法读取 Skill %s: %s', entry.name, type(exc).__name__)
+        return None
+
+
+def _add_distinct(found: dict[str, SkillDefinition], skill: SkillDefinition) -> None:
+    existing = found.setdefault(skill.skill_id, skill)
+    if existing is not skill:
+        logger.warning("发现重复 Skill ID '%s'：保留目录 %s，跳过目录 %s",
+                       skill.skill_id, existing.directory_path, skill.directory_path)
+
+
+def _parse_index_entry(directory: Path, raw: bytes) -> SkillDefinition | None:
+    try:
+        content = raw.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+        skill = _from_text(content, directory / _SKILL_MD, directory)
+        skill.validate()
+        return skill
+    except Exception:
+        logger.warning("解析 Skill '%s' 失败，已跳过", directory.name, exc_info=True)
+        return None
 
 
 def _parse_skill_md(skill_md: Path, skill_dir: Path) -> SkillDefinition:
@@ -247,7 +385,10 @@ def _parse_skill_md(skill_md: Path, skill_dir: Path) -> SkillDefinition:
     Raises:
         ValueError: frontmatter 格式无效或缺少必填字段。
     """
-    content = skill_md.read_text(encoding="utf-8")
+    return _from_text(skill_md.read_text(encoding='utf-8'), skill_md, skill_dir.resolve())
+
+
+def _from_text(content: str, skill_md: Path, skill_dir: Path) -> SkillDefinition:
     frontmatter = _extract_frontmatter(content)
     if frontmatter is None:
         raise ValueError(f"{skill_md} 中未找到有效的 YAML frontmatter")
@@ -275,7 +416,7 @@ def _parse_skill_md(skill_md: Path, skill_dir: Path) -> SkillDefinition:
         skill_id=name,
         name=name,
         description=str(description),
-        directory_path=str(skill_dir.resolve()),
+        directory_path=str(skill_dir),
         license=_opt_str(data.get("license")),
         compatibility=_opt_str(data.get("compatibility")),
         metadata=metadata,

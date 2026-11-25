@@ -12,6 +12,7 @@ import logging
 from contextlib import suppress
 from typing import Any
 
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.mcp.mcp_client.mcp_service_definition import McpServiceDefinition
 from agent_runtime.mcp.mcp_client.mcp_service_repository import McpServiceRepository
 from agent_runtime.mcp.mcp_client.mcp_value_objects import (
@@ -51,21 +52,22 @@ class McpClientService:
         """更新 mtime 快照为当前值（本进程写操作后调用，避免触发不必要的 reconcile）。"""
         self._last_config_mtime = self._repository.config_dir_mtime()
 
-    def _is_config_changed(self) -> bool:
-        """检查配置目录 mtime 是否发生变化（外部进程修改了 YAML 文件）。"""
-        current_mtime = self._repository.config_dir_mtime()
-        return current_mtime != self._last_config_mtime
+    async def _config_mtime(self) -> float:
+        return await monitored_to_thread(
+            self._repository.config_dir_mtime, operation='mcp.config_mtime',
+            caller='mcp.service', pool=BlockingPool.DB_CORE,
+        )
 
     async def reconcile_if_config_changed(self) -> None:
         """若配置目录 mtime 变化，则 reconcile 连接池。
 
-        懒检测：仅在被调用时检查 mtime，无额外线程。
+        仅在被调用时经既有配置工作池检查 mtime。
         用于 REST 进程感知 CLI / 手动编辑导致的配置变更。
         """
-        if self._is_config_changed():
+        if await self._config_mtime() != self._last_config_mtime:
             logger.info("检测到 MCP 配置目录变更（mtime 变化），执行 reconcile…")
             await self.reconcile_connections()
-            self._snapshot_mtime()
+            self._last_config_mtime = await self._config_mtime()
 
     # ══════════════════════════════════════════
     # 配置管理用例
@@ -85,6 +87,19 @@ class McpClientService:
         if definition is None:
             raise KeyError(f"MCP 服务 '{service_id}' 不存在")
         return definition
+
+    async def aget_service(self, service_id: str) -> McpServiceDefinition:
+        """Fresh definition, not a cached capability; never move the session manager off-loop."""
+        return await monitored_to_thread(
+            self.get_service, service_id, operation='mcp.read_service_definition',
+            caller='mcp.service', pool=BlockingPool.DB_CORE,
+        )
+
+    async def alist_services(self) -> list[McpServiceDefinition]:
+        return await monitored_to_thread(
+            self.list_services, operation='mcp.list_service_definitions',
+            caller='mcp.service', pool=BlockingPool.DB_CORE,
+        )
 
     def add_service(self, definition: McpServiceDefinition) -> None:
         """添加 MCP 服务配置。
@@ -152,12 +167,27 @@ class McpClientService:
         Raises:
             KeyError: 服务不存在。
         """
-        if not self._repository.contains(service_id):
+        exists = await monitored_to_thread(
+            self._repository.contains,
+            service_id,
+            operation="mcp_client.remove_service.contains",
+            caller="McpClientService.remove_service",
+            pool=BlockingPool.DB_CORE,
+            diagnostic_context={"service_id": service_id},
+        )
+        if not exists:
             raise KeyError(f"MCP 服务 '{service_id}' 不存在")
 
         await self._session_manager.mark_disabled(service_id)
-        self._repository.delete(service_id)
-        self._snapshot_mtime()
+        await monitored_to_thread(
+            self._repository.delete,
+            service_id,
+            operation="mcp_client.remove_service.delete",
+            caller="McpClientService.remove_service",
+            pool=BlockingPool.DB_CORE,
+            diagnostic_context={"service_id": service_id},
+        )
+        self._last_config_mtime = await self._config_mtime()
 
     # ══════════════════════════════════════════
     # 启动连接
@@ -165,7 +195,7 @@ class McpClientService:
 
     async def connect_all_enabled(self) -> dict[str, str | None]:
         results: dict[str, str | None] = {}
-        definitions = self._repository.find_all()
+        definitions = await self.alist_services()
 
         for definition in definitions:
             if not definition.enabled:
@@ -175,7 +205,7 @@ class McpClientService:
             status = self._session_manager.get_connection_status(definition.service_id)
             results[definition.service_id] = status.last_error
 
-        self._snapshot_mtime()
+        self._last_config_mtime = await self._config_mtime()
         return results
 
     async def reconcile_connections(self) -> None:
@@ -187,7 +217,7 @@ class McpClientService:
 
         用于配置文件被外部修改后（CLI / 手动编辑 YAML）自动恢复一致性。
         """
-        definitions = {d.service_id: d for d in self._repository.find_all()}
+        definitions = {d.service_id: d for d in await self.alist_services()}
         known_ids = self._session_manager.known_service_ids()
 
         for sid in known_ids:
@@ -217,7 +247,7 @@ class McpClientService:
         if self._session_manager.is_connected(service_id):
             return
 
-        definition = self.get_service(service_id)
+        definition = await self.aget_service(service_id)
         if not definition.enabled:
             raise ValueError(f"MCP 服务 '{service_id}' 已禁用")
 
@@ -228,7 +258,7 @@ class McpClientService:
             raise
 
     async def connect_service(self, service_id: str) -> None:
-        definition = self.get_service(service_id)
+        definition = await self.aget_service(service_id)
         if not definition.enabled:
             raise ValueError(f"MCP 服务 '{service_id}' 已禁用")
         try:
@@ -241,11 +271,11 @@ class McpClientService:
         self.get_service(service_id)
         return self._session_manager.get_connection_status(service_id)
 
-    def get_metadata_refresh_defer_reason(self, service_id: str) -> str | None:
+    async def get_metadata_refresh_defer_reason(self, service_id: str) -> str | None:
         """若目标服务未连接且处于重连退避冷却期或正在连接中，返回跳过周期性主动刷新的原因。"""
         if self._session_manager.is_connected(service_id):
             return None
-        definition = self.get_service(service_id)
+        definition = await self.aget_service(service_id)
         if not definition.enabled:
             return None
         reason = self._session_manager.get_reconnect_backoff_reason(service_id)
@@ -265,7 +295,7 @@ class McpClientService:
             KeyError: 服务不存在。
             ConnectionError: 连接或初始化失败。
         """
-        definition = self.get_service(service_id)
+        definition = await self.aget_service(service_id)
 
         # 使用独立的 session manager 做临时连接
         temp_manager = McpSessionManager()
@@ -290,7 +320,7 @@ class McpClientService:
             }
         """
         await self.ensure_connected(service_id)
-        definition = self.get_service(service_id)
+        definition = await self.aget_service(service_id)
         capabilities = self._session_manager.get_capabilities(service_id)
 
         if capabilities is None:
@@ -309,12 +339,25 @@ class McpClientService:
             "instructions": instructions,
         }
 
+    async def list_tool_infos(self, service_id: str) -> list[McpToolInfo]:
+        """Collect tool summaries and schemas together for a metadata refresh."""
+        await self.ensure_connected(service_id)
+        try:
+            return await self._session_manager.list_tool_infos(service_id)
+        except (TimeoutError, asyncio.CancelledError):
+            raise
+        except Exception as e:
+            await self._handle_protocol_failure(service_id, e)
+            raise ConnectionError(f"MCP 服务 '{service_id}' 工具列表获取失败: {e}") from e
+
     async def list_tools(self, service_id: str) -> list[McpToolSummary]:
         """列出指定服务的所有工具（名称 + 描述）。"""
         await self.ensure_connected(service_id)
         try:
             return await self._session_manager.list_tools(service_id)
-        except (Exception, asyncio.CancelledError) as e:
+        except (TimeoutError, asyncio.CancelledError):
+            raise
+        except Exception as e:
             await self._handle_protocol_failure(service_id, e)
             raise ConnectionError(f"MCP 服务 '{service_id}' 工具列表获取失败: {e}") from e
 
@@ -325,7 +368,9 @@ class McpClientService:
         await self.ensure_connected(service_id)
         try:
             return await self._session_manager.get_tool_detail(service_id, tool_names)
-        except (Exception, asyncio.CancelledError) as e:
+        except (TimeoutError, asyncio.CancelledError):
+            raise
+        except Exception as e:
             await self._handle_protocol_failure(service_id, e)
             raise ConnectionError(f"MCP 服务 '{service_id}' 工具详情获取失败: {e}") from e
 
@@ -333,7 +378,7 @@ class McpClientService:
         self, service_id: str, tool_name: str, arguments: dict[str, Any]
     ) -> McpToolResult:
         """执行 MCP 工具。"""
-        definition = self.get_service(service_id)
+        definition = await self.aget_service(service_id)
         if not definition.enabled:
             raise ValueError(f"MCP 服务 '{service_id}' 已禁用")
 
@@ -343,10 +388,12 @@ class McpClientService:
                 self._session_manager.schedule_reconnect(definition)
             raise ConnectionError(self._build_unavailable_message(service_id, status))
 
+        generation = self._session_manager.connection_generation(service_id)
         try:
             return await self._session_manager.call_tool(service_id, tool_name, arguments)
-        except (Exception, asyncio.CancelledError) as e:
-            self._handle_protocol_failure_nowait(service_id, e)
+        except Exception as e:
+            # Caller cancellation is not a failure of the shared connection.
+            await self._handle_protocol_failure(service_id, e, tool_generation=generation)
             raise ConnectionError(f"MCP 服务 '{service_id}' 工具执行失败: {e}") from e
 
     async def list_resources(self, service_id: str) -> list[McpResourceInfo]:
@@ -354,7 +401,9 @@ class McpClientService:
         await self.ensure_connected(service_id)
         try:
             return await self._session_manager.list_resources(service_id)
-        except (Exception, asyncio.CancelledError) as e:
+        except (TimeoutError, asyncio.CancelledError):
+            raise
+        except Exception as e:
             await self._handle_protocol_failure(service_id, e)
             raise ConnectionError(f"MCP 服务 '{service_id}' 资源列表获取失败: {e}") from e
 
@@ -401,16 +450,23 @@ class McpClientService:
             message = f"{message} {'；'.join(details)}。"
         return message
 
-    async def _handle_protocol_failure(self, service_id: str, error: BaseException) -> None:
+    async def _handle_protocol_failure(
+        self, service_id: str, error: BaseException, *, tool_generation: int | None = None,
+    ) -> None:
+        manager = self._session_manager
+        if tool_generation is not None and manager.connection_generation(service_id) != tool_generation:
+            return
+        state = manager.get_connection_status(service_id)
         with suppress(KeyError):
-            definition = self.get_service(service_id)
-            await self._session_manager.mark_connection_lost(service_id, str(error))
+            definition = await self.aget_service(service_id)
+            # The configuration read may yield to a disconnect, disable, or replacement.
+            if manager.get_connection_status(service_id) != state:
+                return
+            if tool_generation is None:
+                await manager.mark_connection_lost(service_id, str(error))
+            elif manager.connection_generation(service_id) == tool_generation:
+                manager.mark_connection_lost_nowait(service_id, str(error))
+            else:
+                return
             if definition.enabled:
-                self._session_manager.schedule_reconnect(definition)
-
-    def _handle_protocol_failure_nowait(self, service_id: str, error: BaseException) -> None:
-        with suppress(KeyError):
-            definition = self.get_service(service_id)
-            self._session_manager.mark_connection_lost_nowait(service_id, str(error))
-            if definition.enabled:
-                self._session_manager.schedule_reconnect(definition)
+                manager.schedule_reconnect(definition)

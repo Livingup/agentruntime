@@ -14,6 +14,7 @@ Scene 详情数据持久化到全局统一 SQLite 数据库（``SceneConfig.scen
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Protocol
 
 from agent_runtime.scene.scene import Scene
@@ -63,6 +64,20 @@ class SceneRepository(Protocol):
             True 表示有场景被删除；False 表示场景不存在（幂等）。
         """
         ...
+
+    def mutate_scene(self, scene_id: str, change: Callable[[Scene], Scene]) -> Scene | None:
+        """Apply a pure change to the latest row atomically, or return None if missing."""
+        ...
+
+    async def aensure_initialized(self) -> None: ...
+
+    async def acreate_scene(self, scene: Scene) -> Scene: ...
+
+    async def aget_scene(self, scene_id: str) -> Scene | None: ...
+
+    async def alist_scenes_by_project(self, project_id: str) -> list[Scene]: ...
+
+    async def amutate_scene(self, scene_id: str, change: Callable[[Scene], Scene]) -> Scene | None: ...
 
     def close(self) -> None:
         """关闭底层连接（进程退出时由组合根调用）。"""
