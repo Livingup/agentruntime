@@ -93,7 +93,7 @@ from agent_runtime.conversation_message.message.models import (
 from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
 from agent_runtime.conversation_message.message.operations import create_conversation
 from agent_runtime.conversation_message.message.json_value import thaw_json
-from agent_runtime.prompt_template.runtime_templates import GENERAL_TEMPLATE_ID
+from agent_runtime.prompt_template.runtime_templates import resolve_conversation_general_prompt_ref
 from agent_runtime.llm_client.request_definitions import RequestDefinitionResolver
 from agent_runtime.conversation_message.message.context_token_estimator import estimate_history_tokens
 from agent_runtime.focus_context.inner_brain_tools import COMPACTION_HELPER_TOOL_NAMES, INNER_BRAIN_TOOL_NAMES
@@ -3905,7 +3905,20 @@ class AgentExecutionEngine:
         """加载已有会话或为当前 Agent 实例创建新会话。"""
         if request.conversation_id:
             return await self._conversation_repository.get(request.conversation_id)
-        conversation = create_conversation(GENERAL_TEMPLATE_ID, await self._conversation_tool_ids())
+        definition = None
+        if self._agent_definition_gateway is not None:
+            try:
+                definition = await _read_catalog(
+                    self._agent_definition_gateway.get_agent_definition,
+                    instance.agent_definition_id,
+                    operation='agent.conversation_general_prompt',
+                )
+            except KeyError:
+                definition = None
+        conversation = create_conversation(
+            resolve_conversation_general_prompt_ref(definition),
+            await self._conversation_tool_ids(),
+        )
         conversation.append_message(AgentDefinitionMessage(agent_definition_id=instance.agent_definition_id))
         await self._conversation_repository.create(
             conversation,

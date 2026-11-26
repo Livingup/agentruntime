@@ -599,7 +599,13 @@ class FocusContextService:
             )
         problem = by_id.get(problem_id) if isinstance(problem_id, str) else None
         if problem is None:
-            reason = f'problem_id={problem_id!r} 不存在。'
+            if isinstance(problem_id, str) and re.fullmatch(r'[PAECFR]\d+', problem_id.strip()):
+                reason = (
+                    f'problem_id={problem_id!r} 不存在（看起来像是 task_orchestration 宏观白板短号，'
+                    '宏观节点请填在 node_id 等业务参数中，顶层 problem_id 必须填写当前 focus 焦点 ID）。'
+                )
+            else:
+                reason = f'problem_id={problem_id!r} 不存在。'
         elif problem.state == 'shelved':
             reason = f'problem_id={problem_id!r} 当前处于已挂起(shelved)状态，请先用 focus(problem_id={problem_id!r}) 恢复焦点。'
         elif problem.state != 'open':

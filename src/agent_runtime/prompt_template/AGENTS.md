@@ -48,9 +48,9 @@ system_prompt:
       你是一个代码审查助手。
 ```
 
-请求时定义解析器按引用读取当前片段，结合 Agent 定义与运行环境拼接提示词；会话只保存定义引用，不保存正文快照。会话的通用基础模板只渲染为顶层 `instructions`；Agent 定义中再次引用同一 `general_system_prompt_template_id` 时，该重复片段被跳过，其他自定义文本与业务模板片段正常保留。
+请求时定义解析器按引用读取当前片段，结合当前业务 Agent 定义的两层系统提示词（`general_system_prompt` 与 `system_prompt`）及运行环境拼接提示词；会话只保存定义引用（若 `general_system_prompt` 为直接明文则仅持久化 `@agent_definition:<agent_id>` 引用），不保存正文快照。顶层通用提示词只渲染为顶层 `instructions`；第二层 `system_prompt` 中与当前顶层 `instructions` 同模板 ID 或同明文的重复片段会被跳过，其他自定义文本与业务模板片段正常保留。
 
-内置运行时模板在缺失时安装；其中 `runtime.general` 与 `runtime.inner_brain` 在已有正文与内置正文不一致时会同步更新，其他内置模板保留已有同名正文。请求时始终按模板引用读取当前正文。
+内置运行时模板在缺失时安装；其中 `runtime.general`、`runtime.inner_brain` 与 `runtime.task_orchestrator` 在已有正文与内置正文不一致时会同步更新，其他内置模板保留已有同名正文。根会话与子会话创建时均通过 `resolve_conversation_general_prompt_ref(definition)` 按当前 `AgentDefinition.general_system_prompt` 解析顶层提示词引用（不在代码中硬编码 `agent_id` 判断，缺省回退 `runtime.general`），T0/T1/T2 旁路会话跟随来源会话引用以保持前缀缓存一致。请求时始终按引用读取当前正文。
 
 ## 提示词变量与占位符规范
 

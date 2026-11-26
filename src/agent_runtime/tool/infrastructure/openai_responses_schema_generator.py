@@ -8,12 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from openai import pydantic_function_tool
-
 from agent_runtime.llm_api_protocol import API_FORMAT_CODEX_RESPONSES, API_FORMAT_OPENAI_RESPONSES
-from agent_runtime.tool.infrastructure._pydantic_model_builder import (
-    build_pydantic_model,
-)
+from agent_runtime.tool.infrastructure.openai_schema_generator import openai_chat_tool_schema
 from agent_runtime.tool.local_tool_definition import LocalToolDefinition
 
 
@@ -44,12 +40,7 @@ class OpenAIResponsesSchemaGenerator:
             Responses API 扁平结构字典：
             {"type": "function", "name": ..., "description": ..., "parameters": ..., "strict": false}
         """
-        model = build_pydantic_model(tool_def.fn)
-        chat_schema = pydantic_function_tool(
-            model,
-            name=tool_def.tool_name,
-            description=tool_def.description,
-        )
+        chat_schema = openai_chat_tool_schema(tool_def)
         # pydantic_function_tool 返回:
         # {"type": "function", "function": {"name": ..., "description": ..., "parameters": ..., "strict": ...}}
         # Responses API 需要扁平结构，将 function 子对象展平到顶层。

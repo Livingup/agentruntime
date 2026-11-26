@@ -7,6 +7,7 @@
     "agent_id",
     "name",
     "description",
+    "general_system_prompt",
     "system_prompt",
     "default_llm_policy_group_id"
   ],
@@ -28,9 +29,23 @@
       "default": "default",
       "description": "Agent 分组（例如 super, coding, assistant, computer-use, default）"
     },
+    "general_system_prompt": {
+      "type": "object",
+      "description": "第一层：顶层通用系统提示词（运行环境 instructions）。支持 {\"template_id\": \"runtime.general\"} 模板引用或 {\"text\": \"...\"} 直接明文二选一；新建缺省时后端自动填充 {\"template_id\": \"runtime.general\"}",
+      "properties": {
+        "template_id": {
+          "type": "string",
+          "description": "引用的顶层通用系统提示词模板 ID（如 runtime.general、runtime.task_orchestrator）"
+        },
+        "text": {
+          "type": "string",
+          "description": "直接编写的顶层通用系统提示词文本（与 template_id 二选一）"
+        }
+      }
+    },
     "system_prompt": {
       "type": "array",
-      "description": "系统提示词模板引用有序列表。严格使用模板引用对象，禁止在定义中硬编码提示词文本快照",
+      "description": "第二层：Agent 专属系统提示词模板引用有序列表。严格使用模板引用对象，禁止在定义中硬编码大段提示词文本快照",
       "items": {
         "type": "object",
         "required": ["template_id"],

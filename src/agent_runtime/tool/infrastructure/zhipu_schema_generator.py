@@ -8,12 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from openai import pydantic_function_tool
-
 from agent_runtime.llm_api_protocol import API_FORMAT_ZHIPU_CHAT_COMPLETIONS
-from agent_runtime.tool.infrastructure._pydantic_model_builder import (
-    build_pydantic_model,
-)
+from agent_runtime.tool.infrastructure.openai_schema_generator import openai_chat_tool_schema
 from agent_runtime.tool.local_tool_definition import LocalToolDefinition
 
 
@@ -39,9 +35,4 @@ class ZhipuChatCompletionsSchemaGenerator:
         Returns:
             Chat Completions Function Calling 格式字典（嵌套 function 结构）。
         """
-        model = build_pydantic_model(tool_def.fn)
-        return pydantic_function_tool(
-            model,
-            name=tool_def.tool_name,
-            description=tool_def.description,
-        )
+        return openai_chat_tool_schema(tool_def)

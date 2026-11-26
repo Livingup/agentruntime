@@ -16,6 +16,16 @@ from agent_runtime.tool.infrastructure._pydantic_model_builder import (
 from agent_runtime.tool.local_tool_definition import LocalToolDefinition
 
 
+def openai_chat_tool_schema(tool_def: LocalToolDefinition) -> dict[str, Any]:
+    model = build_pydantic_model(tool_def.fn)
+    if getattr(model, 'preserve_optional_tool_fields', False):
+        # The SDK strict helper forces every property into required, even when
+        # used with strict=False afterwards. Keep action-specific fields omittable.
+        return {'type': 'function', 'function': {'name': tool_def.tool_name, 'description': tool_def.description,
+                                                 'parameters': model.model_json_schema(), 'strict': False}}
+    return pydantic_function_tool(model, name=tool_def.tool_name, description=tool_def.description)
+
+
 class OpenAIChatCompletionsSchemaGenerator:
     """OpenAI Chat Completions 协议工具 Schema 生成器。
 
@@ -40,9 +50,4 @@ class OpenAIChatCompletionsSchemaGenerator:
         Returns:
             Chat Completions Function Calling 格式字典（ChatCompletionToolParam）。
         """
-        model = build_pydantic_model(tool_def.fn)
-        return pydantic_function_tool(
-            model,
-            name=tool_def.tool_name,
-            description=tool_def.description,
-        )
+        return openai_chat_tool_schema(tool_def)

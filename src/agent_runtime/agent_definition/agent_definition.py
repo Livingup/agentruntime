@@ -24,6 +24,9 @@ _WINDOWS_RESERVED_FILE_NAMES = {
     *(f"LPT{i}" for i in range(1, 10)),
 }
 
+# 历史 Agent 定义或新建请求未显式指定顶层通用系统提示词时默认引用的模板 ID。
+DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID = "runtime.general"
+
 
 @dataclass(frozen=True, slots=True)
 class SystemPromptSegment:
@@ -67,6 +70,11 @@ class SystemPromptSegment:
     def from_dict(cls, data: dict[str, Any]) -> SystemPromptSegment:
         """从 YAML 字典创建系统提示词片段。"""
         return cls(text=data.get("text"), template_id=data.get("template_id"))
+
+
+def default_general_system_prompt() -> SystemPromptSegment:
+    """默认顶层通用系统提示词引用，与存量内置 runtime.general 对齐。"""
+    return SystemPromptSegment(template_id=DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID)
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +137,12 @@ class AgentDefinition:
     # Agent 用途说明。用于帮助用户或其他 Agent 判断“什么时候应该使用该 Agent”。
     description: str | None = None
 
-    # 系统提示词片段序列。运行时按数组顺序拼接 text 片段与 template_id 引用片段。
+    # 第一层：顶层通用系统提示词（运行环境 / 协作协议 / 工具规则），渲染为顶层 instructions。
+    # 允许引用 prompt_template 片段或直接明文；Python 内部直构未传时默认 None（运行时回退会话默认模板），
+    # 从 YAML/PG 加载或通过北向创建接口新建未传时统一填充 runtime.general。
+    general_system_prompt: SystemPromptSegment | None = None
+
+    # 第二层：当前 Agent 专属系统提示词片段序列，按数组顺序拼接 text 片段与 template_id 引用片段。
     system_prompt: tuple[SystemPromptSegment, ...] = field(default_factory=tuple)
 
     # 当前 Agent 被允许使用的本地工具 ID 列表，对应 tool 模块的 tool_name。
@@ -162,6 +175,10 @@ class AgentDefinition:
         _validate_agent_id(self.agent_id)
         _validate_optional_text(self.name, "Agent 展示名")
         _validate_optional_text(self.description, "Agent 用途说明")
+        if self.general_system_prompt is not None and not isinstance(
+            self.general_system_prompt, SystemPromptSegment
+        ):
+            raise ValueError("顶层通用系统提示词必须是有效的 SystemPromptSegment。")
         _validate_group(self.group)
         _ensure_unique_non_empty_ids(self.tool_ids, "本地工具 ID")
         _ensure_unique_non_empty_ids(self.skill_ids, "Skill ID")
@@ -185,6 +202,9 @@ class AgentDefinition:
         data: dict[str, Any] = {
             "agent_id": self.agent_id,
             "group": self.group,
+            "general_system_prompt": (
+                self.general_system_prompt or default_general_system_prompt()
+            ).to_dict(),
             "system_prompt": [segment.to_dict() for segment in self.system_prompt],
             "tool_ids": list(self.tool_ids),
             "mcp_tools": [binding.to_dict() for binding in self.mcp_tools],
@@ -216,6 +236,14 @@ class AgentDefinition:
                 f"Agent 定义文件名 ID '{agent_id}' 与 YAML 内 agent_id '{yaml_agent_id}' 不一致。"
             )
 
+        raw_general_prompt = data.get("general_system_prompt")
+        general_prompt = (
+            SystemPromptSegment.from_dict(
+                _require_dict(raw_general_prompt, "general_system_prompt")
+            )
+            if raw_general_prompt is not None
+            else default_general_system_prompt()
+        )
         prompt_items = data.get("system_prompt", []) or []
         if not isinstance(prompt_items, list):
             raise ValueError("system_prompt 必须是数组。")
@@ -228,6 +256,7 @@ class AgentDefinition:
             name=data.get("name"),
             description=data.get("description"),
             group=str(data.get("group", "default")),
+            general_system_prompt=general_prompt,
             system_prompt=tuple(
                 SystemPromptSegment.from_dict(_require_dict(item, "system_prompt 元素"))
                 for item in prompt_items

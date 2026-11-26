@@ -13,6 +13,7 @@ from agent_runtime.agent_definition.agent_definition import (
     AgentDefinition,
     McpToolBinding,
     SystemPromptSegment,
+    default_general_system_prompt,
 )
 
 
@@ -34,6 +35,11 @@ class AgentDefinitionCreateRequest:
 
     # Agent 管理分组。用于按业务域组织 Agent 定义。
     group: str = "default"
+
+    # 第一层：顶层通用系统提示词，新建未显式指定时默认引用 runtime.general。
+    general_system_prompt: SystemPromptSegment = field(
+        default_factory=default_general_system_prompt
+    )
 
     # 系统提示词片段序列，支持 text 与 template_id 交叉混合。
     system_prompt: tuple[SystemPromptSegment, ...] = field(default_factory=tuple)
@@ -67,6 +73,7 @@ class AgentDefinitionCreateRequest:
             name=self.name,
             description=self.description,
             group=self.group,
+            general_system_prompt=self.general_system_prompt,
             system_prompt=self.system_prompt,
             tool_ids=self.tool_ids,
             mcp_tools=self.mcp_tools,
@@ -86,6 +93,9 @@ class AgentDefinitionCreateRequest:
             name=definition.name,
             description=definition.description,
             group=definition.group,
+            general_system_prompt=(
+                definition.general_system_prompt or default_general_system_prompt()
+            ),
             system_prompt=definition.system_prompt,
             tool_ids=definition.tool_ids,
             mcp_tools=definition.mcp_tools,
@@ -113,6 +123,9 @@ class AgentDefinitionUpdateRequest:
 
     # 新分组。None 表示不修改。
     group: str | None = None
+
+    # 新顶层通用系统提示词。None 表示不修改。
+    general_system_prompt: SystemPromptSegment | None = None
 
     # 新系统提示词片段序列。None 表示不修改，空元组表示清空系统提示词。
     system_prompt: tuple[SystemPromptSegment, ...] | None = None
@@ -149,6 +162,11 @@ class AgentDefinitionUpdateRequest:
                 current.description if self.description is None else self.description
             ),
             group=current.group if self.group is None else self.group,
+            general_system_prompt=(
+                current.general_system_prompt
+                if self.general_system_prompt is None
+                else self.general_system_prompt
+            ),
             system_prompt=(
                 current.system_prompt if self.system_prompt is None else self.system_prompt
             ),

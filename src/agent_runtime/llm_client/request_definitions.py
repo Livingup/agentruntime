@@ -12,7 +12,12 @@ from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monit
 from agent_runtime.conversation_message.message.models import AgentDefinitionMessage
 from agent_runtime.conversation_message.message.projection import supports_developer
 from agent_runtime.prompt_template.prompt_variables import render_prompt_variables
-from agent_runtime.prompt_template.runtime_templates import ROLE_SECTION_A1, ROLE_SECTION_A2
+from agent_runtime.prompt_template.runtime_templates import (
+    AGENT_DEFINITION_GENERAL_PROMPT_PREFIX,
+    GENERAL_TEMPLATE_ID,
+    ROLE_SECTION_A1,
+    ROLE_SECTION_A2,
+)
 from agent_runtime.tool.local_tool_definition import is_tool_default_enabled_category
 
 
@@ -64,27 +69,14 @@ class RequestDefinitionResolver:
             if template_id not in templates:
                 templates[template_id] = self.prompt_gateway.get_snippet(template_id).text
             return templates[template_id]
-        template = template_text(general_template_id)
-        variables = {
-            "frontend_channel": options.get("channel", options.get("frontend_channel", "unknown")),
-            "preferred_text_format": options.get("preferred_text_format", "html"),
-            "supported_text_formats": options.get("supported_text_formats", "html"),
-            "role_section": ROLE_SECTION_A1 if supports_developer(target, options) else ROLE_SECTION_A2,
-        }
-        instructions = render_prompt_variables(template, variables)
-        tools_list = []
-        for name in tool_ids:
-            if name == "runtime.web.native":
-                from agent_runtime.web_tools.adapters import WebNativeToolAdapterRegistry
-                native = WebNativeToolAdapterRegistry().get(target).build_request_overrides(
-                    operation=options["web_operation"], request=options["web_request"])
-                tools_list.extend(deepcopy(native["tools"]))
-            else:
-                tools_list.append(deepcopy(self.tool_gateway.get_tool(name).schemas[target]))
-        tools = tuple(tools_list)
-        from agent_runtime.focus_context.inner_brain_tools import INNER_BRAIN_TOOL_NAMES
-        defaults = [item.tool_name for item in self.tool_gateway.list_tools(public_only=False, group_by=False)
-                    if is_tool_default_enabled_category(item.category) and item.tool_name not in INNER_BRAIN_TOOL_NAMES]
+        loaded_definitions = {}
+        def get_definition(agent_id):
+            if agent_id not in loaded_definitions:
+                loaded_definitions[agent_id] = (
+                    self.agent_gateway.get_agent_definition(agent_id)
+                    if self.agent_gateway is not None else None
+                )
+            return loaded_definitions[agent_id]
         from agent_runtime.focus_context.inner_brain_prompt import (
             CONTEXT_EXTRACTOR_PROMPT,
             CONTEXT_READ_EXTRACTOR_PROMPT,
@@ -107,6 +99,60 @@ class RequestDefinitionResolver:
             },
         }
         helper_defs = {**builtin_helpers, **(options.get("helper_agent_definitions") or {})}
+        business_agent_ids = [aid for aid in agent_ids if aid not in helper_defs]
+        active_business_agent_id = business_agent_ids[-1] if business_agent_ids else None
+
+        general_spec = None
+        if active_business_agent_id is not None:
+            owner_def = get_definition(active_business_agent_id)
+            general_spec = getattr(owner_def, "general_system_prompt", None) if owner_def is not None else None
+        elif isinstance(general_template_id, str) and general_template_id.startswith(AGENT_DEFINITION_GENERAL_PROMPT_PREFIX):
+            owner_id = general_template_id[len(AGENT_DEFINITION_GENERAL_PROMPT_PREFIX):].strip()
+            if owner_id:
+                try:
+                    owner_def = get_definition(owner_id)
+                except KeyError:
+                    owner_def = None
+                general_spec = getattr(owner_def, "general_system_prompt", None) if owner_def is not None else None
+
+        effective_general_template_id: str | None = None
+        effective_general_text: str | None = None
+        if general_spec is not None and getattr(general_spec, "template_id", None):
+            effective_general_template_id = general_spec.template_id
+            template = template_text(effective_general_template_id)
+        elif general_spec is not None and getattr(general_spec, "text", None) is not None:
+            effective_general_text = general_spec.text
+            template = effective_general_text
+        else:
+            fallback_id = (
+                GENERAL_TEMPLATE_ID
+                if isinstance(general_template_id, str)
+                and general_template_id.startswith(AGENT_DEFINITION_GENERAL_PROMPT_PREFIX)
+                else general_template_id
+            )
+            effective_general_template_id = fallback_id
+            template = template_text(fallback_id)
+
+        variables = {
+            "frontend_channel": options.get("channel", options.get("frontend_channel", "unknown")),
+            "preferred_text_format": options.get("preferred_text_format", "html"),
+            "supported_text_formats": options.get("supported_text_formats", "html"),
+            "role_section": ROLE_SECTION_A1 if supports_developer(target, options) else ROLE_SECTION_A2,
+        }
+        instructions = render_prompt_variables(template, variables)
+        tools_list = []
+        for name in tool_ids:
+            if name == "runtime.web.native":
+                from agent_runtime.web_tools.adapters import WebNativeToolAdapterRegistry
+                native = WebNativeToolAdapterRegistry().get(target).build_request_overrides(
+                    operation=options["web_operation"], request=options["web_request"])
+                tools_list.extend(deepcopy(native["tools"]))
+            else:
+                tools_list.append(deepcopy(self.tool_gateway.get_tool(name).schemas[target]))
+        tools = tuple(tools_list)
+        from agent_runtime.focus_context.inner_brain_tools import INNER_BRAIN_TOOL_NAMES
+        defaults = [item.tool_name for item in self.tool_gateway.list_tools(public_only=False, group_by=False)
+                    if is_tool_default_enabled_category(item.category) and item.tool_name not in INNER_BRAIN_TOOL_NAMES]
         definitions = {}
         pending = []
         for agent_id in agent_ids:
@@ -119,15 +165,18 @@ class RequestDefinitionResolver:
                 h_body = str(h_info.get("system_prompt") or "")
                 definitions[agent_id] = _with_permissions(h_body, h_allowed)
                 continue
-            definition = self.agent_gateway.get_agent_definition(agent_id)
+            definition = get_definition(agent_id)
             allowed = tuple(name for name in dict.fromkeys((*definition.tool_ids, *defaults))
                             if name in tool_ids) if not definition.disabled else ()
             from agent_runtime.agent_definition.agent_definition import SystemPromptSegment
-            # 通用模板已由顶层 instructions 提供；同一模板引用不在 Agent 定义中重复渲染。
+            # 通用系统提示词已由顶层 instructions 提供；第二层中与之完全一致的片段不再重复渲染。
             rendered_definition = replace(definition, system_prompt=tuple(
                 SystemPromptSegment(text=segment.text if segment.text is not None else template_text(segment.template_id))
                 for segment in definition.system_prompt
-                if segment.template_id != general_template_id
+                if not (
+                    (effective_general_template_id is not None and segment.template_id == effective_general_template_id)
+                    or (effective_general_text is not None and segment.text == effective_general_text)
+                )
             ))
             if not has_renderer:
                 body = "\n\n".join(segment.text for segment in rendered_definition.system_prompt)

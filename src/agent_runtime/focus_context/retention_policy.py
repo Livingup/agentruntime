@@ -39,6 +39,7 @@ FIXED_READ_TOOLS = frozenset({
     'frontend_debug_open',
     'web_search',
     'read_url_context',
+    'orchestration_get_digest', 'orchestration_search',
 })
 
 FIXED_WRITE_TOOLS = frozenset({
@@ -49,6 +50,8 @@ FIXED_WRITE_TOOLS = frozenset({
     'image_save',
     'generate_image',
     'terminal_create',
+    'orchestration_manage_charter', 'orchestration_mutate_plan',
+    'orchestration_bind_assignment', 'orchestration_adjudicate',
 })
 
 DUAL_NATURE_TOOLS = frozenset({
@@ -86,13 +89,15 @@ LOCKED = frozenset({
     'message_user', 'send_agent_message', 'create_subagent', 'end_subagent',
     'file_create', 'file_modify', 'file_delete', 'file_move', 'generate_image',
     'image_save', 'focus', 'end_task', 'fail_task', 'pause_task',
+    'orchestration_manage_charter', 'orchestration_mutate_plan',
+    'orchestration_bind_assignment', 'orchestration_adjudicate',
 })
 FREE = frozenset({
     'file_read', 'file_read_line_slice', 'text_search', 'file_name_search',
     'directory_explore', 'web_search', 'read_url_context', 'image_read',
     'terminal_read_output', 'terminal_list', 'get_agent_status', 'list_subagents',
     'mcp_get_service_detail', 'mcp_get_tool_detail', 'mcp_list_resources', 'mcp_read_resource',
-    'context_document_discover', 'frontend_debug_open',
+    'context_document_discover', 'frontend_debug_open', 'orchestration_get_digest', 'orchestration_search',
 })
 RETENTION_TABLE: dict[str, Retention] = {
     **dict.fromkeys(LOCKED, 'locked'),

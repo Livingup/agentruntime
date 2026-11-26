@@ -79,7 +79,8 @@ Agent 定义属于纯逻辑元数据定义，其 JSON Payload 必须严格遵循
 - `name`（必填）：中文或用户友好名称。
 - `description`（必填）：详细描述该 Agent 的业务职责与派发时机。
 - `group`：分组标签（如 `coding`, `assistant`, `computer-use`, `super`, `default`）。
-- `system_prompt`（必填）：**必须是模板引用列表** `[{"template_id": "xxx"}]`。
+- `general_system_prompt`（两层第一层，顶层通用系统提示词 / `instructions`）：支持 `{"template_id": "runtime.general"}` 或 `{"text": "..."}` 二选一；缺省默认 `"runtime.general"`（中枢大脑应设为 `{"template_id": "runtime.task_orchestrator"}`）。
+- `system_prompt`（必填，两层第二层）：**必须是模板引用列表** `[{"template_id": "xxx"}]`。
   > [!WARNING]
   > 严禁在 `system_prompt` 中硬编码大段提示词正文快照！会话运行时会根据 `template_id` 动态装配最新提示词。
 - `tool_ids`：允许调用的系统内置工具 ID 列表。

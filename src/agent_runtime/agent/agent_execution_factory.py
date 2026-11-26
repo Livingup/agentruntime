@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from agent_runtime.focus_context.focus_context_factory import create_focus_context_service
 from agent_runtime.agent.agent_execution_engine import AgentExecutionEngine
 from agent_runtime.agent.agent_runtime_factory import AgentRuntimeFactory
 from agent_runtime.agent.agent_trace_recorder import AgentTraceRecorder
@@ -112,6 +111,7 @@ class AgentExecutionFactory:
         file_io_service: Any | None = None,
         sqlite_engine: Any | None = None,
         runtime_gateway: Any | None = None,
+        task_orchestration_service=None,
         conversation_repository: Any | None = None,
         communication_gateway: Any | None = None,
         file_resource_service_getter: Callable[[], Any] | None = None,
@@ -151,9 +151,16 @@ class AgentExecutionFactory:
                 registration_registry=LacpFactory.create_registry(file_io_service=file_io_service),
             ),
         )
+        from agent_runtime.focus_context.focus_context_factory import create_focus_context_service
+        from agent_runtime.task_orchestration.task_orchestration_factory import TaskOrchestrationFactory
+        runtime_gateway = runtime_gateway or AgentRuntimeFactory.create(
+            sqlite_engine=sqlite_engine, file_resource_service_getter=file_resource_service_getter,
+        )
+        if task_orchestration_service is None:
+            task_orchestration_service = TaskOrchestrationFactory.create(sqlite_engine=sqlite_engine, runtime_gateway=runtime_gateway)
         local_tool_gateway = LocalToolFactory.create(
             execution_loop_logger=execution_loop_logger, file_io_service=file_io_service,
-            file_resource_service_getter=file_resource_service_getter,
+            file_resource_service_getter=file_resource_service_getter, task_orchestration_service=task_orchestration_service,
         )
         mcp_gateway = mcp_client_gateway or McpClientFactory.create(
             sqlite_engine=sqlite_engine,
@@ -162,9 +169,6 @@ class AgentExecutionFactory:
         from agent_runtime.mcp.mcp_meta_tools import mcp_meta_tools
 
         mcp_meta_tools.configure(mcp_gateway)
-        runtime_gateway = runtime_gateway or AgentRuntimeFactory.create(
-            sqlite_engine=sqlite_engine, file_resource_service_getter=file_resource_service_getter,
-        )
         resource_resolver = _LazyFileResourceResolver(file_resource_service_getter)
         media_ingestion = FileResourceMediaIngestion(current_service=file_resource_service_getter)
         llm_request_service = LlmClientFactory.create(

@@ -243,7 +243,14 @@ class InnerBrainRunner:
             },
         )
 
-    async def run(self, job: FocusJob, snapshot: Snapshot, resolved_model=None) -> Patch:
+    async def run(
+        self,
+        job: FocusJob,
+        snapshot: Snapshot,
+        resolved_model=None,
+        *,
+        general_system_prompt_template_id: str | None = None,
+    ) -> Patch:
         # Deterministic fast path: if segment has no candidate read calls or HostedToolParts,
         # skip LLM invocation and build write-only / cleanup T1 patch immediately.
         if snapshot.units and not snapshot.replaced_read_tool_use_ids and not snapshot.replaced_hosted_call_ids:
@@ -252,7 +259,9 @@ class InnerBrainRunner:
         model = resolved_model or await self.aresolve_model(job)
         conversation = Conversation(
             id='conv_t1_' + uuid.uuid4().hex,
-            general_system_prompt_template_id=DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID,
+            general_system_prompt_template_id=(
+                general_system_prompt_template_id or DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID
+            ),
             tool_ids=self._all_tool_ids(),
         )
         for message in deepcopy(snapshot.prefix):

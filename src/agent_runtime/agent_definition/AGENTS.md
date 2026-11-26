@@ -22,6 +22,8 @@ agent_id: coding-agent
 name: 编程 Agent
 description: 负责代码阅读、修改、测试和提交
 group: development
+general_system_prompt:
+  template_id: runtime.general
 system_prompt:
   - text: 你是一个严格遵循项目架构规范的编程 Agent。
   - template_id: common-development-rules
@@ -53,7 +55,8 @@ disabled: false
 | `name` | Agent 展示名，可选。 |
 | `description` | Agent 用途说明，可选。 |
 | `group` | Agent 分组，默认 `default`。 |
-| `system_prompt` | 系统提示词片段数组，支持 `text` 与 `template_id` 交叉混合。 |
+| `general_system_prompt` | 第一层：顶层通用系统提示词（渲染为 `instructions`），单个 `{template_id}` 或 `{text}` 二选一；加载与创建未指定时默认 `{template_id: runtime.general}`。 |
+| `system_prompt` | 第二层：Agent 专属系统提示词片段数组，支持 `text` 与 `template_id` 交叉混合。 |
 | `tool_ids` | 本地业务工具授权列表，对应 tool 模块的 `tool_name`；`category="business"` 的本地工具必须写入此列表才可见/可调，`lifecycle` 与 `system` 工具默认可见，不需要写入。 |
 | `mcp_tools` | MCP 工具绑定，记录 `service_id` 和该服务下允许使用的 `tool_ids`；本地 MCP 元工具默认可见不代表放宽这里的远端服务/工具白名单。 |
 | `skill_ids` | Skill ID 列表，对应 skill 模块的 `skill_id`。 |

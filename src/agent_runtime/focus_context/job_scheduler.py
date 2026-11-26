@@ -84,7 +84,14 @@ class FocusJobScheduler:
                 model_ver = 'deterministic/write_only'
             await self.repository.asave_snapshot(job.job_id, snapshot, model_ver)
             await self._publish(job, 'compaction_started')
-            patch = await self.runner.run(job, snapshot, model)
+            patch = await self.runner.run(
+                job,
+                snapshot,
+                model,
+                general_system_prompt_template_id=getattr(
+                    conversation, 'general_system_prompt_template_id', None
+                ),
+            )
             await self.repository.asave_patch(patch)
         except asyncio.CancelledError:
             await self.repository.aupdate_job(job.job_id, 'aborted', 'Inner-brain job cancelled')

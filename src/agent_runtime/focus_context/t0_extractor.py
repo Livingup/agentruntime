@@ -163,6 +163,7 @@ async def run_t0_parent_context_extractor(
     target_agent_name: str,
     target_agent_description: str,
     initial_prompt: str,
+    parent_general_system_prompt_template_id: str = DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID,
     task_id: str | None = None,
     parent_agent_instance_id: str | None = None,
     parent_agent_name: str = '',
@@ -176,7 +177,9 @@ async def run_t0_parent_context_extractor(
     all_media_ids, _ = collect_media_parts_from_messages(parent_messages)
     forked = Conversation(
         id='conv_t0_' + uuid.uuid4().hex,
-        general_system_prompt_template_id=DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID,
+        general_system_prompt_template_id=(
+            parent_general_system_prompt_template_id or DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID
+        ),
         tool_ids=tuple(parent_tool_ids) if parent_tool_ids else tuple(sorted(COMPACTION_HELPER_TOOL_NAMES)),
     )
     for msg in deepcopy(list(parent_messages)):

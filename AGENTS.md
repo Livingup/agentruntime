@@ -99,7 +99,7 @@ python scripts/build_desktop_runtime.py --output ..\agent-frontend\build-resourc
 
 ### 提示词模板服务（prompt_template）
 
-负责提示词可复用片段的增删改查管理。启用云端 PostgreSQL 时以云端仓储为权威；非云端模式使用配置指定的 YAML 目录。Agent 定义通过 `template_id` 引用片段唯一描述名，请求时解析当前正文；内置运行时模板仅在缺失时安装，不覆盖已有用户模板。
+负责提示词可复用片段的增删改查管理。启用云端 PostgreSQL 时以云端仓储为权威；非云端模式使用配置指定的 YAML 目录。Agent 定义通过 `template_id` 引用片段唯一描述名，请求时解析当前正文；内置运行时模板在缺失时安装，其中核心受控模板 `runtime.general`、`runtime.inner_brain` 与 `runtime.task_orchestrator` 在正文变化时随版本同步更新，其余内置工具模板保留已有用户正文。根/子会话创建按自身 Agent 定义的顶层通用系统提示词配置（`general_system_prompt`，缺省 `runtime.general`）经 `resolve_conversation_general_prompt_ref` 解析顶层运行模板或内联文本引用。
 
 ### 统一工具模块（tool）
 
@@ -127,7 +127,7 @@ Skill 发现与元数据管理。扫描用户配置的 Skill 仓库目录，解�
 
 ### Agent 定义模块（agent_definition）
 
-负责 Agent 静态模板数据管理。每个 Agent 定义一个 YAML 文件，文件名即 `agent_id`，默认存储在 `~/.spread-ai/agents/` 下，配置项为 `agent_definition.definitions_dir`。定义字段包括系统提示词混合数组、本地工具 ID、MCP 服务工具绑定、Skill ID、可用子 Agent ID、默认/允许 LLM 执行策略等。对外管理入口是 REST `/api/agents` CRUD + enable/disable；list 支持 `summary=true` 供内置配置管理 Skill 低噪声查询。
+负责 Agent 静态模板数据管理。每个 Agent 定义一个 YAML 文件，文件名即 `agent_id`，默认存储在 `~/.spread-ai/agents/` 下，配置项为 `agent_definition.definitions_dir`。定义字段包括两层系统提示词（顶层通用系统提示词片段 `general_system_prompt` 与角色专属系统提示词混合数组 `system_prompt`）、本地工具 ID、MCP 服务工具绑定、Skill ID、可用子 Agent ID、默认/允许 LLM 执行策略等。对外管理入口是 REST `/api/agents` CRUD + enable/disable 与 `/general-system-prompt`；list 支持 `summary=true` 供内置配置管理 Skill 低噪声查询。
 
 ### Agent 运行时实例与任务管理模块（agent）
 
@@ -142,6 +142,10 @@ Skill 发现与元数据管理。扫描用户配置的 Skill 仓库目录，解�
 本地工具可见性由当前 `AgentDefinition.tool_ids` 与 `category` 决定，`lifecycle`/`system` 默认可见，`always_enabled` 是派生展示字段。`AgentDefinition.mcp_tools` 同时约束提示词摘要与实际远端调用权限，不把远端 MCP 工具展开为 LLM 顶层工具；Agent 经 `mcp_get_service_detail`、`mcp_list_resources`、`mcp_read_resource`、`mcp_get_tool_detail`、`mcp_call_tool` 访问 MCP。工具派发再次读取当前定义，不能把请求时 Schema 当作执行授权。
 
 每个 Agent 实例由 `AgentTraceRecorder` 单独写 Markdown 到 `agent_runtime.trace_dir/{task_id}/`，文件名包含 `agent_definition_id`、时间戳、`instance_id`、`trace_id` 和随机后缀。Trace 记录定义及运行标识、用户消息、assistant 消息、工具结果和完成/失败事件，不记录系统提示词、工具 Schema、工具清单、API Key 或请求头。
+
+### 任务级问题编排模块（task_orchestration）
+
+负责跨轮复杂任务的持久化作战白板与决策账本（按 `task_id` 隔离，与 Agent 内部单焦点 `focus/resolve` 严格正交解耦）：维护《任务宪章》、`start/finish` 双事件动态演化问题 DAG（短编号 `P1..Pn` 与 `node_id` 命名隔离）、解题路线 `Approach`、证据血缘 `Claim` / `Artifact`、在途派单绑定 `ProblemAssignment` 与工人亲和画像 `WorkerProfile`，并在写事务内物化 $\le 6000$ UTF-8 字节的实时 `TurnDigest` 投影（含告警、`unmet_acceptance`、`hard_invariants`、活跃 `VERIFIED Claim` 与在途待指导清单）。通过 `LazyDatabaseBinding` 复用共享 `sqlite_engine`（`DatabaseTier.HOT`，`task_orchestration.db`）并同步维护 FTS5/关键词检索索引；对外通过 `LocalToolFactory` 注册 6 个非 strict 参数投影的 `business` 本地工具（`orchestration_get_digest`、`orchestration_search`、`orchestration_manage_charter`、`orchestration_mutate_plan`、`orchestration_bind_assignment`、`orchestration_adjudicate`，不改写普通 Agent 默认工具列表）并在 `/api/task-orchestration` 提供只读诊断端点。
 
 ### 本地工具设计与校验规范（tool）
 

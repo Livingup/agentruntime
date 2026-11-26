@@ -15,6 +15,7 @@ from agent_runtime.agent_definition.agent_definition import (
     AgentDefinition,
     McpToolBinding,
     SystemPromptSegment,
+    default_general_system_prompt,
 )
 from agent_runtime.agent_definition.north_gateway.agent_definition_contracts import (
     AgentDefinitionCreateRequest,
@@ -74,6 +75,9 @@ class AgentDefinitionResponse(BaseModel):
     name: str | None = None
     description: str | None = None
     group: str = "default"
+    general_system_prompt: dict[str, str] = Field(
+        default_factory=lambda: default_general_system_prompt().to_dict()
+    )
     system_prompt: list[dict[str, str]] = Field(default_factory=list)
     tool_ids: list[str] = Field(default_factory=list)
     mcp_tools: list[dict[str, Any]] = Field(default_factory=list)
@@ -92,6 +96,7 @@ class AgentDefinitionCreateBody(BaseModel):
     name: str | None = None
     description: str | None = None
     group: str = "default"
+    general_system_prompt: SystemPromptSegmentBody | None = None
     system_prompt: list[SystemPromptSegmentBody] = Field(default_factory=list)
     tool_ids: list[str] = Field(default_factory=list)
     mcp_tools: list[McpToolBindingBody] = Field(default_factory=list)
@@ -112,6 +117,7 @@ class AgentDefinitionUpdateBody(BaseModel):
     name: str | None = None
     description: str | None = None
     group: str | None = None
+    general_system_prompt: SystemPromptSegmentBody | None = None
     system_prompt: list[SystemPromptSegmentBody] | None = None
     tool_ids: list[str] | None = None
     mcp_tools: list[McpToolBindingBody] | None = None
@@ -216,6 +222,24 @@ def create_agent_definition_router(
     ) -> AgentDefinitionResponse:
         """部分更新 Agent 定义；语义与 PUT 保持一致。"""
         return update_agent_definition(agent_id, body)
+
+    @router.get("/{agent_id}/general-system-prompt", response_model=dict[str, str])
+    def get_general_system_prompt(agent_id: str) -> dict[str, str]:
+        """读取 Agent 顶层通用系统提示词配置。"""
+        definition = _get_definition_or_404(gateway, agent_id)
+        return (definition.general_system_prompt or default_general_system_prompt()).to_dict()
+
+    @router.put("/{agent_id}/general-system-prompt", response_model=AgentDefinitionResponse)
+    def set_general_system_prompt(
+        agent_id: str,
+        body: SystemPromptSegmentBody,
+    ) -> AgentDefinitionResponse:
+        """更新 Agent 顶层通用系统提示词配置。"""
+        return _update_definition_or_400(
+            gateway,
+            agent_id,
+            AgentDefinitionUpdateRequest(general_system_prompt=_body_to_prompt_segment(body)),
+        )
 
     @router.get("/{agent_id}/system-prompt", response_model=list[dict[str, str]])
     def list_system_prompt_segments(agent_id: str) -> list[dict[str, str]]:
@@ -462,6 +486,11 @@ def _body_to_create_request(
         name=body.name,
         description=body.description,
         group=body.group,
+        general_system_prompt=(
+            _body_to_prompt_segment(body.general_system_prompt)
+            if body.general_system_prompt is not None
+            else default_general_system_prompt()
+        ),
         system_prompt=tuple(
             SystemPromptSegment(text=item.text, template_id=item.template_id)
             for item in body.system_prompt
@@ -489,6 +518,10 @@ def _body_to_update_request(
         name=body.name,
         description=body.description,
         group=body.group,
+        general_system_prompt=(
+            _body_to_prompt_segment(body.general_system_prompt)
+            if body.general_system_prompt is not None else None
+        ),
         system_prompt=(
             tuple(SystemPromptSegment(text=item.text, template_id=item.template_id) for item in body.system_prompt)
             if body.system_prompt is not None else None

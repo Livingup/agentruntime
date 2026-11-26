@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from agent_runtime.task_orchestration.task_orchestration_service import TaskOrchestrationService
     from agent_runtime.file_io import FileIoService
     from agent_runtime.file_resource import FileResourceService
 
@@ -47,6 +48,7 @@ class LocalToolFactory:
         execution_loop_logger: Any | None = None,
         *,
         file_io_service: FileIoService | None = None,
+        task_orchestration_service: TaskOrchestrationService | None = None,
         file_resource_service_getter: Callable[[], FileResourceService] | None = None,
     ) -> LocalToolGatewayImpl:
         """创建本地工具北向网关实例。
@@ -102,6 +104,8 @@ class LocalToolFactory:
             }
             if file_resource_service_getter is not None:
                 async_handlers['image_save'] = HostImageSaveTool(file_io_service, file_resource_service_getter).save
+        from agent_runtime.task_orchestration.task_orchestration_tool import TaskOrchestrationTools
+        async_handlers.update(TaskOrchestrationTools(task_orchestration_service).handlers())
         service = LocalToolService(
             repository=repository,
             schema_cache=schema_cache,

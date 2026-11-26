@@ -1814,7 +1814,10 @@ class T2CompactorRunner:
             )
         forked = Conversation(
             id='conv_t2_' + uuid.uuid4().hex,
-            general_system_prompt_template_id=DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID,
+            general_system_prompt_template_id=(
+                conversation.general_system_prompt_template_id
+                or DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID
+            ),
             tool_ids=(
                 tuple(dict.fromkeys((*conversation.tool_ids, *T2_HELPER_TOOL_NAMES)))
                 if conversation.tool_ids else self._all_tool_ids()

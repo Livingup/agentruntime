@@ -168,6 +168,9 @@ Desktop.ini
 !/tests/test_image_file_tools.py
 !/tests/test_web_sources_regression.py
 !/tests/test_focus_context.py
+!/tests/test_task_orchestration_graph.py
+!/tests/test_task_orchestration_service_and_tools.py
+!/tests/test_orchestrator_runtime_template.py
 !/tests/test_agent_execution_prompt_tool_usage.py
 !/tests/test_agent_response_usage.py
 !/tests/test_local_tool_gateway_multimodal_output.py

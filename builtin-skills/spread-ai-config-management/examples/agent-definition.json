@@ -3,6 +3,9 @@
   "name": "软件建造师",
   "description": "面向长期演进的软件工程建造师，遵循“代码与工程约束记忆同等重要”核心理念，自主完成需求五维召回、UI视觉与切图沉淀、高质量全栈架构编码及记忆回写闭环",
   "group": "coding",
+  "general_system_prompt": {
+    "template_id": "runtime.general"
+  },
   "system_prompt": [
     {
       "template_id": "General-purpose self-learning agent"

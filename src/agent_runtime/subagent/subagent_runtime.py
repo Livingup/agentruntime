@@ -28,6 +28,7 @@ from agent_runtime.conversation_message.message.models import (
     Message,
 )
 from agent_runtime.conversation_message.message.operations import create_conversation
+from agent_runtime.prompt_template.runtime_templates import resolve_conversation_general_prompt_ref
 from agent_runtime.file_resource.north_gateway.resource_access_contracts import call_file_resource_async
 from agent_runtime.file_resource.north_gateway.resource_create_contracts import RemoteUrlCreateRequest
 from agent_runtime.file_resource.shared_service import get_file_resource_service, resolve_file_resource_service
@@ -635,7 +636,16 @@ class SubagentRuntime:
                 "conversation_history_copy_message_count 超出父会话消息数量，不能复制完整父会话: "
                 f"copy_count={conversation_history_copy_message_count} parent_message_count={parent_message_count}"
             )
-        child_conversation = create_conversation(parent_conversation.general_system_prompt_template_id, parent_conversation.tool_ids)
+        resolved_child_definition = child_definition
+        if resolved_child_definition is None and self._agent_definition_gateway is not None:
+            try:
+                resolved_child_definition = await self._definition(child_agent_definition_id)
+            except KeyError:
+                resolved_child_definition = None
+        child_conversation = create_conversation(
+            resolve_conversation_general_prompt_ref(resolved_child_definition),
+            parent_conversation.tool_ids,
+        )
         copied_messages = parent_conversation.messages[:conversation_history_copy_message_count]
         from agent_runtime.conversation_message.message.tool_pairing import ToolPairIndex
         ToolPairIndex(copied_messages)
@@ -756,6 +766,7 @@ class SubagentRuntime:
         return await run_t0_parent_context_extractor(
             parent_messages=copied_messages,
             parent_tool_ids=parent_conversation.tool_ids,
+            parent_general_system_prompt_template_id=parent_conversation.general_system_prompt_template_id,
             resolved_model=resolved_model,
             llm_request_service=llm_service,
             local_tool_gateway=tool_gateway,

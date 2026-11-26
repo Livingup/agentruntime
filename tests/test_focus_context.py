@@ -104,6 +104,8 @@ PROBLEM_SCOPED_TOOLS = (
     'terminal_create','terminal_execute_command','terminal_read_output','terminal_write_input','terminal_list',
     'web_search','read_url_context','create_subagent','send_agent_message','get_agent_status','end_subagent','list_subagents',
     'mcp_get_service_detail','mcp_get_tool_detail','mcp_list_resources','mcp_read_resource','mcp_call_tool','message_user',
+    'orchestration_get_digest','orchestration_search','orchestration_manage_charter','orchestration_mutate_plan',
+    'orchestration_bind_assignment','orchestration_adjudicate',
 )
 UNSCOPED_TOOLS = ('focus','resolve','pause_task','end_task','fail_task')
 

@@ -185,6 +185,9 @@ def create_app(
         create_agent_runtime_router,
     )
     from agent_runtime.agent.agent_execution_factory import AgentExecutionFactory
+    from agent_runtime.task_orchestration.task_orchestration_factory import TaskOrchestrationFactory
+    from agent_runtime.task_orchestration.north_gateway.task_orchestration_gateway_impl import TaskOrchestrationGatewayImpl
+    from agent_runtime.task_orchestration.north_gateway.task_orchestration_rest_adapter import create_task_orchestration_router
     from agent_runtime.agent.execution_loop_logger import AgentExecutionLoopLogger
     from agent_runtime.file_io import FileIoFactory
     from agent_runtime.llm_model_registry.llm_model_registry_factory import (
@@ -373,10 +376,6 @@ def create_app(
     )
     file_resource_service = app_resources.service
     current_resources = app_resources.current
-    tool_gateway = LocalToolFactory.create(
-        execution_loop_logger=execution_loop_logger, file_io_service=file_io_service,
-        file_resource_service_getter=current_resources,
-    )
     upload_task_service = app_resources.uploads
     media_ingestion = FileResourceMediaIngestion(current_service=current_resources)
     conversation_repository = SqliteConversationRepository(
@@ -399,6 +398,14 @@ def create_app(
         communication_gateway=communication_gateway,
         sqlite_engine=sqlite_engine,
         file_resource_service_getter=current_resources,
+    )
+    def _new_orchestration_service():
+        return TaskOrchestrationFactory.create(sqlite_engine=sqlite_engine, runtime_gateway=agent_runtime_gateway)
+
+    orchestration = _SwitchableRuntimeComponent(_new_orchestration_service())
+    tool_gateway = LocalToolFactory.create(
+        execution_loop_logger=execution_loop_logger, file_io_service=file_io_service,
+        file_resource_service_getter=current_resources, task_orchestration_service=orchestration,
     )
     llm_model_registry_gateway = _SwitchableRuntimeComponent(LlmModelRegistryFactory.create(sqlite_engine=sqlite_engine))
     image_generation_registry_gateway = _SwitchableRuntimeComponent(
@@ -450,6 +457,7 @@ def create_app(
             file_io_service=file_io_service,
             sqlite_engine=sqlite_engine,
             runtime_gateway=agent_runtime_gateway,
+            task_orchestration_service=orchestration,
             conversation_repository=conversation_repository,
             communication_gateway=communication_gateway,
             file_resource_service_getter=current_resources,
@@ -594,6 +602,7 @@ def create_app(
                 llm_request_service=LlmClientFactory.create(media_ingestion=media_ingestion),
             )
         )
+        orchestration.set_target(_new_orchestration_service())
         agent_execution_engine.set_target(_new_execution_engine())
         lacp_client = LacpFactory.create_client(sqlite_engine=sqlite_engine, file_io_service=file_io_service)
         lacp_bridge.set_target(
@@ -1652,6 +1661,10 @@ def create_app(
         ),
         prefix="/api/file-resources",
         tags=["统一文件资源"],
+    )
+    app.include_router(
+        create_task_orchestration_router(TaskOrchestrationGatewayImpl(orchestration)),
+        prefix="/api/task-orchestration", tags=["任务编排诊断"],
     )
     from agent_runtime.focus_context.north_gateway.focus_context_rest_adapter import create_focus_context_router
     app.include_router(
