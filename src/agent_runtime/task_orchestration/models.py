@@ -5,18 +5,18 @@ from dataclasses import dataclass
 from typing import Literal
 
 NodeKind = Literal['GOAL', 'INVESTIGATION', 'DESIGN', 'IMPLEMENTATION', 'DIAGNOSIS', 'VERIFICATION', 'MEMORY_SYNC', 'DECISION']
-NodeStatus = Literal['PENDING', 'READY', 'IN_PROGRESS', 'BLOCKED', 'VERIFYING', 'READY_TO_CLOSE', 'NEEDS_RECHECK', 'SOLVED', 'ABANDONED', 'MERGED']
+NodeStatus = Literal['TODO', 'DOING', 'BLOCKED', 'DONE', 'CANCELLED']
 Relation = Literal['BLOCKS', 'SOFT_REQUIRES', 'CONFLICTS_WITH']
 CompletionRule = Literal['ALL_CHILDREN', 'ANY_CHILD']
 ClaimKind = Literal['FACT', 'DECISION', 'HYPOTHESIS', 'PITFALL']
 ClaimStatus = Literal['TENTATIVE', 'VERIFIED', 'SUPERSEDED', 'INVALIDATED']
 ArtifactKind = Literal['CODE_DIFF', 'REPORT', 'SPEC', 'DATA', 'TEST_LOG', 'IMAGE', 'MEMORY_DOC']
 Role = Literal['EXECUTE', 'VERIFY']
-Definition = Literal['problem-worker', 'Scout']
+Definition = str
 Verdict = Literal['SOLVED', 'VERIFYING', 'BLOCKED', 'PARTIAL', 'REJECT_RETRY']
 Ids = tuple[str, ...]
-RETIRED = frozenset({'ABANDONED', 'MERGED'})
-TERMINAL = RETIRED | {'SOLVED'}
+RETIRED = frozenset({'CANCELLED'})
+TERMINAL = frozenset({'DONE', 'CANCELLED'})
 INVALID = frozenset({'SUPERSEDED', 'INVALIDATED'})
 MAX_CHARTER_TITLE = 200
 MAX_PARALLEL_RUNS = 32
@@ -89,6 +89,11 @@ class Node:
     # A verdict/manual hold must not disappear when an unrelated edge is recomputed.
     manual_block: bool = False
     amended_event_seq: int = 0
+    revision: int = 1
+    needs_recheck: bool = False
+    awaiting_verification: bool = False
+    assignee_instance_id: str | None = None
+    assignee_definition_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +172,14 @@ class Assignment:
     updated_at: str
     owner_instance_id: str
 
+    def __post_init__(self):
+        _validate_definition(self.agent_definition_id)
+
+
+def _validate_definition(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError('agent_definition_id must be a non-empty string')
+
 
 @dataclass(frozen=True, slots=True)
 class WorkerProfile:
@@ -230,6 +243,12 @@ class NodeBrief:
     priority: int
     statement: str
     owned_paths: Ids = ()
+    revision: int = 1
+    needs_recheck: bool = False
+    awaiting_verification: bool = False
+    assignee_instance_id: str | None = None
+    assignee_definition_id: str | None = None
+    can_close: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,16 +269,17 @@ class TurnDigest:
     inbox_alerts: Inbox
     needs_recheck: Ids
     blocked: Ids
-    ready_to_close: Ids
-    tree: tuple[NodeBrief, ...]
-    ready_candidates: tuple[NodeBrief, ...]
-    running: tuple[RunRef, ...]
-    max_parallel_runs: int
-    worker_profiles: tuple[WorkerProfile, ...]
+    ready_to_close: Ids = ()  # Legacy field, not a state/queue.
+    tree: tuple[NodeBrief, ...] = ()
+    ready_candidates: tuple[NodeBrief, ...] = ()
+    running: tuple[RunRef, ...] = ()
+    max_parallel_runs: int = 4
+    worker_profiles: tuple[WorkerProfile, ...] = ()
     digest_markdown: str = ''
     unmet_acceptance: tuple[CriterionBrief, ...] = ()
     hard_invariants: tuple[str, ...] = ()
     active_claims: tuple[ClaimBrief, ...] = ()
+    running_total: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +329,9 @@ class WriteResult:
     running_assignments_requiring_steer: tuple[RunRef, ...] = ()
     impacted_running_assignments: tuple[Impact, ...] = ()
     circuit_breaker_tripped: bool = False
+    warnings: tuple[str, ...] = ()
+    cancelled_assignment_ids: Ids = ()
+    invalidated_claim_ids: Ids = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -335,11 +358,17 @@ class NodeDraft:
     priority: int | None = None
     assumed_claim_ids: Ids | None = None
     temp_ref: str | None = None
+    status: NodeStatus | None = None
+    resolution_summary: str | None = None
+    needs_recheck: bool | None = None
+    awaiting_verification: bool | None = None
+    assignee_instance_id: str | None = None
+    assignee_definition_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PlanOp(NodeDraft):
-    op_type: Literal['CREATE', 'SPLIT', 'AMEND', 'LINK', 'UNLINK', 'PIVOT_APPROACH', 'ABANDON', 'MERGE', 'REOPEN']
+    op_type: Literal['CREATE', 'SPLIT', 'AMEND', 'LINK', 'UNLINK', 'PIVOT_APPROACH', 'ABANDON', 'MERGE', 'REOPEN', 'REVISE']
     node_id: str | None = None
     parent_node_id: str | None = None
     target_node_id: str | None = None
@@ -352,7 +381,13 @@ class PlanOp(NodeDraft):
     strategy_summary: str | None = None
     completion_rule: CompletionRule | None = None
     children: tuple[NodeDraft, ...] = ()
-    allow_amend_while_running: bool = False
+    allow_amend_while_running: bool = False  # Accepted for compatibility; no gate.
+    expected_revision: int | None = None
+    execution_mode: Literal['steer', 'restart'] = 'steer'
+    invalidate_verification: bool = False
+    invalidate_claim_ids: Ids = ()
+    # The wire adapter distinguishes explicit null from an omitted assignee.
+    clear_assignee_fields: tuple[Literal['assignee_instance_id', 'assignee_definition_id'], ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -375,7 +410,11 @@ class BindCommand:
     owned_paths: Ids | None = None
     extra_instructions: str = ''
     reason: str = ''
-    node_next_status: Literal['READY', 'BLOCKED', 'ABANDONED'] = 'READY'
+    node_next_status: Literal['TODO', 'BLOCKED', 'CANCELLED', 'READY', 'ABANDONED'] = 'TODO'
+
+    def __post_init__(self):
+        if self.agent_definition_id is not None:
+            _validate_definition(self.agent_definition_id)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -398,7 +437,7 @@ class ArtifactDraft:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AdjudicateCommand:
-    action: Literal['SETTLE_ASSIGNMENT', 'MANAGE_CLAIM', 'CLOSE_PARENT']
+    action: Literal['SETTLE_ASSIGNMENT', 'MANAGE_CLAIM', 'CLOSE_PARENT', 'REQUEST_CHANGES']
     assignment_id: str | None = None
     node_id: str | None = None
     verdict: Verdict | None = None
@@ -413,6 +452,9 @@ class AdjudicateCommand:
     superseded_by_claim_id: str | None = None
     promoted_claim_ids: Ids = ()
     mark_acceptance_criteria_ids: Ids = ()
+    invalidate_verification: bool = True
+    invalidate_claim_ids: Ids = ()
+    expected_revision: int | None = None
 
 
 Command = CharterCommand | PlanCommand | BindCommand | AdjudicateCommand

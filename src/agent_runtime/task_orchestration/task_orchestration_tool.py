@@ -68,6 +68,12 @@ class OrchestrationManageCharterRequest(_WriteRequest):
 
 
 class NodeInput(Input):
+    status: m.NodeStatus | None = None
+    resolution_summary: str | None = Field(default=None, max_length=8192)
+    needs_recheck: bool | None = None
+    awaiting_verification: bool | None = None
+    assignee_instance_id: Key | None = None
+    assignee_definition_id: Key | None = None
     statement: Text | None = None
     kind: m.NodeKind | None = None
     why_it_matters: Text | None = None
@@ -84,8 +90,12 @@ class ChildNodeSpecInput(NodeInput):
 
 
 class PlanMutationOpInput(NodeInput):
-    op_type: Literal['CREATE', 'SPLIT', 'AMEND', 'LINK', 'UNLINK', 'PIVOT_APPROACH', 'ABANDON', 'MERGE', 'REOPEN'] = Field(
-        description='CREATE: parent_node_id + statement; SPLIT: node_id + children; AMEND: node_id + changed fields; '
+    expected_revision: int | None = Field(default=None, ge=1)
+    execution_mode: Literal['steer', 'restart'] = 'steer'
+    invalidate_verification: bool = False
+    invalidate_claim_ids: list[Key] = Field(default_factory=list)
+    op_type: Literal['CREATE', 'SPLIT', 'AMEND', 'LINK', 'UNLINK', 'PIVOT_APPROACH', 'ABANDON', 'MERGE', 'REOPEN', 'REVISE'] = Field(
+        description='CREATE: parent_node_id + statement; SPLIT: node_id + children; AMEND/REVISE: node_id + patch or reason; '
                     'LINK/UNLINK: from_node_id, to_node_id, relation (UNLINK also accepts edge_id); '
                     'PIVOT_APPROACH: node_id + abandon_reason; MERGE: node_id + target_node_id; ABANDON/REOPEN: node_id.')
     node_id: Key | None = None
@@ -119,8 +129,9 @@ class PlanMutationOpInput(NodeInput):
                 required(self.abandon_reason, 'abandon_reason')
             if self.op_type == 'MERGE':
                 required(self.target_node_id, 'target_node_id')
-            if self.op_type == 'AMEND' and not any(getattr(self, k) is not None for k in NodeInput.model_fields if k != 'temp_ref'):
-                raise ValueError('AMEND requires at least one changed node field')
+            if (self.op_type == 'AMEND' and not self.model_fields_set.intersection(NodeInput.model_fields.keys() - {'temp_ref'})
+                    and not (self.reason or self.invalidate_verification or self.invalidate_claim_ids or self.execution_mode == 'restart')):
+                raise ValueError('AMEND requires a node patch, restart, invalidation or reason')
         return self
 
 
@@ -133,11 +144,11 @@ class OrchestrationBindAssignmentRequest(_WriteRequest):
     action: Literal['BIND', 'ATTACH_INSTANCE', 'MARK_SYNCED', 'CANCEL'] = Field(
         description='BIND: node_id, role, agent_definition_id; omit child_agent_instance_id to reserve first. '
                     'ATTACH_INSTANCE: assignment_id + child_agent_instance_id. MARK_SYNCED: assignment_id after sending updates. '
-                    'CANCEL: assignment_id + reason; optional node_next_status defaults to READY.')
+                    'CANCEL: assignment_id + reason; optional node_next_status defaults to TODO.')
     node_id: Key | None = None
     assignment_id: Key | None = None
     child_agent_instance_id: Key | None = None
-    agent_definition_id: m.Definition | None = None
+    agent_definition_id: Key | None = None
     role: m.Role | None = None
     claim_ids: list[Key] = Field(default_factory=list)
     artifact_ids: list[Key] = Field(default_factory=list)
@@ -145,7 +156,7 @@ class OrchestrationBindAssignmentRequest(_WriteRequest):
     owned_paths: list[Key] | None = None
     extra_instructions: str = Field(default='', max_length=8192)
     reason: str = Field(default='', max_length=8192)
-    node_next_status: Literal['READY', 'BLOCKED', 'ABANDONED'] = 'READY'
+    node_next_status: Literal['TODO', 'BLOCKED', 'CANCELLED', 'READY', 'ABANDONED'] = 'TODO'
 
     @model_validator(mode='after')
     def check_action(self):
@@ -178,10 +189,14 @@ class ArtifactCreateInput(Input):
 
 
 class OrchestrationAdjudicateRequest(_WriteRequest):
-    action: Literal['SETTLE_ASSIGNMENT', 'MANAGE_CLAIM', 'CLOSE_PARENT'] = Field(
+    expected_revision: int | None = Field(default=None, ge=1)
+    invalidate_verification: bool = True
+    invalidate_claim_ids: list[Key] = Field(default_factory=list)
+    action: Literal['SETTLE_ASSIGNMENT', 'MANAGE_CLAIM', 'CLOSE_PARENT', 'REQUEST_CHANGES'] = Field(
         description='SETTLE_ASSIGNMENT: assignment_id + verdict; resolution_summary is optional; REJECT_RETRY requires reject_reason. '
                     'MANAGE_CLAIM: claim_op plus claim or claims_to_record for CREATE, claim_id otherwise; SUPERSEDE also needs superseded_by_claim_id. '
-                    'CLOSE_PARENT: node_id, resolution_summary, optional promoted_claim_ids and mark_acceptance_criteria_ids.')
+                    'CLOSE_PARENT: node_id, resolution_summary, optional promoted_claim_ids and mark_acceptance_criteria_ids; '
+                    'REQUEST_CHANGES: node_id or assignment_id + reject_reason (or rationale).')
     assignment_id: Key | None = None
     node_id: Key | None = None
     verdict: m.Verdict | None = None
@@ -199,7 +214,10 @@ class OrchestrationAdjudicateRequest(_WriteRequest):
 
     @model_validator(mode='after')
     def check_action(self):
-        if self.action == 'CLOSE_PARENT':
+        if self.action == 'REQUEST_CHANGES':
+            required(self.node_id or self.assignment_id, 'node_id or assignment_id')
+            required(self.reject_reason.strip() or self.rationale.strip(), 'reject_reason or rationale')
+        elif self.action == 'CLOSE_PARENT':
             required(self.node_id, 'node_id')
             required(self.resolution_summary, 'resolution_summary')
         elif self.action == 'SETTLE_ASSIGNMENT':
@@ -259,7 +277,12 @@ class TaskOrchestrationTools:
         return self._service
 
     async def _write(self, request, ctx):
-        command = COMMANDS[type(request)].validate_python(request.model_dump(exclude={'problem_id', 'type', 'call_id'}))
+        payload = request.model_dump(exclude={'problem_id', 'type', 'call_id'})
+        if isinstance(request, OrchestrationMutatePlanRequest):
+            for op, data in zip(request.ops, payload['ops']):
+                data['clear_assignee_fields'] = [k for k in ('assignee_instance_id', 'assignee_definition_id')
+                                                if k in op.model_fields_set and data[k] is None]
+        command = COMMANDS[type(request)].validate_python(payload)
         value = await self.service.apply(required(ctx.task_id, 'task_id'), required(ctx.agent_instance_id, 'agent_instance_id'), command)
         return BaseToolResult(output=asdict(value))
 
@@ -306,7 +329,9 @@ class TaskOrchestrationTools:
                     '- 若复杂需求已明确、进入正式多步骤或子 Agent 协同编排阶段：请调用 orchestration_manage_charter(action="INIT", ...) 初始化任务宪章与根节点 P1。'
                 ),
             })
-        return BaseToolResult(output={'charter_initialized': True, **asdict(digest)})
+        projection = asdict(digest)
+        projection.pop('ready_to_close', None)
+        return BaseToolResult(output={'charter_initialized': True, **projection})
 
     @tool(name='orchestration_search', description='Search task-local node, claim and artifact text, exact IDs or tags.', **TOOL)
     async def search(self, request: OrchestrationSearchRequest, ctx: ToolRuntimeContext) -> BaseToolResult:

@@ -661,6 +661,7 @@ def _build_agent_runtime_state_config(data: dict[str, Any]) -> AgentRuntimeState
         repository_type=str(data.get("repository_type", "sqlite")),
         data_dir=str(data.get("data_dir", "~/.spread-ai/agent-runtime")),
         trace_dir=str(data.get("trace_dir", "~/.spread-ai/agent-traces")),
+        orchestrator_log_dir=data.get("orchestrator_log_dir"),
     )
 
 

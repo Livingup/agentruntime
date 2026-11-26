@@ -58,6 +58,10 @@ class Graph:
         self.profiles: dict[str, m.WorkerProfile] = {}
         self.counters: dict[str, int] = {}
         self.events: list[m.Event] = []
+        self.warnings: list[str] = []
+        self.cancelled: list[str] = []
+        self.invalidated: list[str] = []
+        self.versioned: set[str] = set()
 
     def allocate(self, prefix):
         number = self.counters.get(prefix, 1)
@@ -71,19 +75,13 @@ class Graph:
         return self.seq
 
     def apply(self, command: m.Command) -> m.WriteResult:
+        previous = {nid: n.status for nid, n in self.nodes.items()}
         if isinstance(command, m.CharterCommand):
-            return self.manage_charter(command)
-        if self.charter is None:
+            result = self.manage_charter(command)
+        elif self.charter is None:
             raise ValueError('Initialize the task charter first')
-        if isinstance(command, m.PlanCommand):
-            previous = {nid: n.status for nid, n in self.nodes.items()}
+        elif isinstance(command, m.PlanCommand):
             result = self.mutate_plan(command)
-            self.recompute()
-            changes = tuple(m.NodeStatusChange(nid, previous.get(nid), n.status) for nid, n in self.nodes.items()
-                            if previous.get(nid) != n.status)
-            return replace(result, status_changes=changes,
-                           newly_ready_node_ids=tuple(c.node_id for c in changes if c.status == 'READY'),
-                           newly_ready_to_close_node_ids=tuple(c.node_id for c in changes if c.status == 'READY_TO_CLOSE'))
         elif isinstance(command, m.BindCommand):
             result = self.bind(command)
         elif isinstance(command, m.AdjudicateCommand):
@@ -91,7 +89,11 @@ class Graph:
         else:
             raise TypeError('Unknown orchestration command')
         self.recompute()
-        return result
+        changes = tuple(m.NodeStatusChange(nid, previous.get(nid), n.status) for nid, n in self.nodes.items()
+                        if previous.get(nid) != n.status)
+        return replace(result, status_changes=changes, newly_ready_node_ids=tuple(c.node_id for c in changes if c.status == 'TODO'),
+                       warnings=unique(self.warnings), cancelled_assignment_ids=unique(self.cancelled),
+                       invalidated_claim_ids=unique(self.invalidated))
 
     def manage_charter(self, c):
         old = self.charter
@@ -106,7 +108,8 @@ class Graph:
                 and 1 <= g.max_attempts_before_circuit_break <= m.MAX_ATTEMPTS):
             raise ValueError('Invalid charter guardrails')
         if c.action == 'INIT' and old:
-            raise ValueError('Charter exists; use AMEND')
+            self.warnings.append('Charter exists; use AMEND to change it (no changes applied)')
+            return m.WriteResult(version=old.version, node_ids=('P1',))
         if c.action == 'AMEND' and not old:
             raise ValueError('Initialize the task charter first')
         for items in (c.acceptance_criteria, c.invariants):
@@ -119,22 +122,30 @@ class Graph:
                          for i in c.acceptance_criteria)
         if old and (len(self.running()) > c.guardrails.max_parallel_runs or
                     any(n.depth > c.guardrails.max_problem_depth for n in self.nodes.values() if n.status not in m.RETIRED)):
-            raise ValueError('Guardrails would exclude existing work')
+            self.warnings.append('Existing work exceeds the amended guardrails')
         self.charter = m.TaskCharter(self.task_id, old.version + 1 if old else 1, c.title, c.objective, c.in_scope,
                                     c.out_of_scope, c.invariants, criteria, c.guardrails,
                                     old.created_at if old else self.now, self.now)
         if not old:
             root = self.allocate('P')
             self.nodes[root] = m.Node(root, None, None, 0, (), 'GOAL', c.objective, '', '', (), (), 100,
-                                      'READY', self.now, self.now)
+                                      'TODO', self.now, self.now)
             self.new_approach(root, 'Default approach', 'ALL_CHILDREN')
         else:
             self.update_node('P1', statement=c.objective)
         self.event('CHARTER_AMENDED' if old else 'CHARTER_INIT', 'P1', c.rationale)
         return m.WriteResult(version=self.charter.version, node_ids=('P1',))
 
-    def update_node(self, nid, **changes):
-        self.nodes[nid] = replace(self.nodes[nid], updated_at=self.now, **changes)
+    def update_node(self, nid, *, touch=False, **changes):
+        node = self.node(nid)
+        if touch or any(getattr(node, key) != value for key, value in changes.items()):
+            self.nodes[nid] = replace(node, revision=node.revision + int(nid not in self.versioned), updated_at=self.now, **changes)
+            self.versioned.add(nid)
+
+    @staticmethod
+    def check_revision(node, expected):
+        if expected is not None and expected != node.revision:
+            raise ValueError(f'Revision conflict on {node.node_id}: expected {expected}, current revision={node.revision}')
 
     def node(self, nid):
         return lookup(self.nodes, nid, 'node')
@@ -150,18 +161,9 @@ class Graph:
     def active_approach(self, nid):
         return next((a for a in self.approaches.values() if a.node_id == nid and a.status == 'ACTIVE'), None)
 
-    def route_children(self, nid, *, include_abandoned=False):
+    def route_children(self, nid):
         route = self.active_approach(nid)
-        excluded = {'MERGED'} if include_abandoned else m.RETIRED
-        return [n for n in self.nodes.values() if route and n.parent_node_id == nid and n.approach_id == route.approach_id and n.status not in excluded]
-
-    @staticmethod
-    def can_close(rule, states):
-        if not states:
-            return False
-        if rule == 'ALL_CHILDREN':
-            return all(s == 'SOLVED' for s in states)
-        return 'SOLVED' in states and not {'IN_PROGRESS', 'VERIFYING', 'NEEDS_RECHECK'}.intersection(states)
+        return [n for n in self.nodes.values() if route and n.approach_id == route.approach_id and n.status not in m.RETIRED]
 
     def blocked_by_edge(self, node):
         branch = {*node.ancestor_path, node.node_id}
@@ -171,17 +173,20 @@ class Graph:
         for cid in ids:
             claim = lookup(self.claims, cid, 'claim')
             if usable and claim.status in m.INVALID:
-                raise ValueError(f'{cid} is no longer a usable claim')
+                self.warnings.append(f'{cid} is no longer a usable claim ({claim.status})')
 
     def check_artifacts(self, ids):
         for fid in ids:
             lookup(self.artifacts, fid, 'artifact')
 
     def create_node(self, parent, draft, refs):
-        if parent.status in m.TERMINAL or parent.depth + 1 > self.charter.guardrails.max_problem_depth:
-            raise ValueError('Cannot add a child to a terminal node or exceed max_problem_depth')
-        if any(r.node_id == parent.node_id for r in self.running()):
-            raise ValueError('Settle or cancel the parent assignment before adding children')
+        if parent.depth + 1 > self.charter.guardrails.max_problem_depth:
+            self.warnings.append(f'Child of {parent.node_id} exceeds max_problem_depth')
+        active = [r.assignment_id for r in self.running() if r.node_id == parent.node_id]
+        if active:
+            self.warnings.append(f'Parent node {parent.node_id} still has running assignment(s): {", ".join(active)}')
+        if self.node(parent.node_id).status != 'DOING':
+            self.set_status(parent.node_id, 'DOING')
         required(draft.statement, 'statement')
         self.check_claims(draft.assumed_claim_ids or (), usable=True)
         if draft.temp_ref is not None and (not draft.temp_ref.startswith('$') or len(draft.temp_ref) < 2 or draft.temp_ref in refs):
@@ -192,7 +197,12 @@ class Graph:
         self.nodes[nid] = m.Node(nid, parent.node_id, aid, parent.depth + 1, parent.ancestor_path + (parent.node_id,),
                                  draft.kind or 'INVESTIGATION', draft.statement, draft.why_it_matters or '',
                                  draft.done_definition or '', draft.scope_tags or (), draft.owned_paths or (),
-                                 draft.priority or 50, 'PENDING', self.now, self.now, assumed_claim_ids=draft.assumed_claim_ids or ())
+                                 draft.priority or 50, draft.status or 'TODO', self.now, self.now,
+                                 assumed_claim_ids=draft.assumed_claim_ids or (), resolution_summary=draft.resolution_summary or '',
+                                 manual_block=draft.status == 'BLOCKED', needs_recheck=bool(draft.needs_recheck) and draft.status != 'DONE',
+                                 awaiting_verification=bool(draft.awaiting_verification) and draft.status != 'DONE',
+                                 assignee_instance_id=draft.assignee_instance_id, assignee_definition_id=draft.assignee_definition_id)
+        self.versioned.add(nid)
         if draft.temp_ref:
             refs[draft.temp_ref] = nid
         return nid
@@ -201,26 +211,35 @@ class Graph:
         self.assignments[run.assignment_id] = replace(run, status='CANCELLED', outcome='CANCELLED',
                                                       result_summary=reason, finished_at=self.now, updated_at=self.now)
         self.event('RUN_CANCELLED', run.assignment_id, reason)
+        self.cancelled.append(run.assignment_id)
+        self.warnings.append(f'Cancelled assignment {run.assignment_id} on {run.node_id}: {reason}')
 
     def abandon(self, nid, reason):
-        retired = set()
-        for n in tuple(self.nodes.values()):
-            if (n.node_id == nid or nid in n.ancestor_path) and n.status not in m.TERMINAL:
-                self.update_node(n.node_id, status='ABANDONED', resolution_summary=reason)
-                retired.add(n.node_id)
+        if nid == 'P1':
+            raise ValueError('Cannot abandon charter root P1')
+        branch = {n.node_id for n in self.nodes.values() if nid == n.node_id or nid in n.ancestor_path}
+        retired = {k for k in branch if k == nid or self.node(k).status not in m.TERMINAL}
+        for k in sorted(retired):
+            self.update_node(k, status='CANCELLED', resolution_summary=reason, manual_block=False, awaiting_verification=False)
         for run in self.running():
-            if run.node_id in retired:
+            if run.node_id in branch:
                 self.cancel_run(run, reason)
+        for e in tuple(self.edges.values()):
+            if e.from_node_id in retired and e.status == 'ACTIVE' and e.relation == 'BLOCKS':
+                self.waive_block(e)
         for a in tuple(self.approaches.values()):
             if a.node_id in retired and a.status == 'ACTIVE':
                 self.approaches[a.approach_id] = replace(a, status='ABANDONED', abandon_reason=reason, updated_at=self.now)
 
+    def waive_block(self, edge, reason='source cancelled'):
+        self.edges[edge.edge_id] = replace(edge, status='WAIVED', updated_at=self.now)
+        self.warnings.append(f'Waived BLOCKS {edge.edge_id}: {edge.from_node_id} -> {edge.to_node_id}')
+        self.event('BLOCK_WAIVED', edge.edge_id, reason)
+
     def link(self, source, dest, relation, reason):
-        if source.node_id == dest.node_id:
-            raise ValueError('Self-edge is forbidden')
-        if source.status in m.RETIRED or dest.status in m.RETIRED:
-            raise ValueError('Cannot link retired nodes')
-        status = 'SATISFIED' if relation == 'BLOCKS' and source.status == 'SOLVED' else 'ACTIVE'
+        if source.node_id == dest.node_id and relation == 'BLOCKS':
+            raise ValueError('Cycle: self-blocking dependency')
+        status = 'SATISFIED' if relation == 'BLOCKS' and source.status == 'DONE' else 'ACTIVE'
         key = (source.node_id, dest.node_id, relation)
         existing = next((e for e in self.edges.values() if (e.from_node_id, e.to_node_id, e.relation) == key), None)
         eid = existing.edge_id if existing else self.allocate('E')
@@ -228,16 +247,21 @@ class Graph:
         return eid
 
     def merge(self, node, target):
-        if node.node_id == target.node_id or node.status in m.TERMINAL or target.status in m.RETIRED:
-            raise ValueError('Invalid merge endpoints')
-        if not node.parent_node_id or node.node_id in target.ancestor_path:
-            raise ValueError('Cannot merge the charter root or merge into a descendant')
-        live_children = self.route_children(node.node_id)
-        if any(r.node_id in {node.node_id, target.node_id} or node.node_id in self.node(r.node_id).ancestor_path for r in self.running()):
-            raise ValueError('Cancel running work in the affected subtree before merging')
+        if not node.parent_node_id:
+            raise ValueError('Cannot merge charter root P1')
+        if node.node_id == target.node_id or node.node_id in target.ancestor_path:
+            raise ValueError('Cycle: cannot merge into self or descendant')
+        live_children = [n for n in self.nodes.values() if n.parent_node_id == node.node_id and n.status not in m.TERMINAL]
+        if target.status in m.TERMINAL:
+            self.warnings.append(f'MERGE reopened target {target.node_id} ({target.status})')
+        for run in self.running():
+            if run.node_id in {node.node_id, target.node_id} or node.node_id in self.node(run.node_id).ancestor_path:
+                self.warnings.append(f'MERGE involves running assignment {run.assignment_id} on {run.node_id}')
+                if run.node_id == node.node_id:
+                    self.cancel_run(run, f'merged into {target.node_id}')
+        self.set_status(target.node_id, 'DOING')
+        target = self.node(target.node_id)
         if live_children:
-            if target.status == 'SOLVED':
-                raise ValueError('Reopen target before moving children into a solved node')
             route = self.active_approach(target.node_id)
             aid = route.approach_id if route else self.new_approach(target.node_id, 'Merged work', 'ALL_CHILDREN')
             moved = {n.node_id for n in live_children}
@@ -246,7 +270,7 @@ class Graph:
                     continue
                 path = (*target.ancestor_path, target.node_id, *child.ancestor_path[node.depth + 1:])
                 if len(path) > self.charter.guardrails.max_problem_depth:
-                    raise ValueError('Merged subtree exceeds max_problem_depth')
+                    self.warnings.append(f'Merged node {child.node_id} exceeds max_problem_depth')
                 self.update_node(child.node_id, depth=len(path), ancestor_path=path,
                                  parent_node_id=target.node_id if child.node_id in moved else child.parent_node_id,
                                  approach_id=aid if child.node_id in moved else child.approach_id)
@@ -256,33 +280,37 @@ class Graph:
         for e in tuple(self.edges.values()):
             if e.status != 'ACTIVE' or node.node_id not in (e.from_node_id, e.to_node_id):
                 continue
-            self.edges[e.edge_id] = replace(e, status='WAIVED', updated_at=self.now)
             source = target if e.from_node_id == node.node_id else self.node(e.from_node_id)
             dest = target if e.to_node_id == node.node_id else self.node(e.to_node_id)
-            if source != dest:
+            if source.node_id == dest.node_id and e.relation == 'BLOCKS':
+                self.waive_block(e, f'endpoints merged into {target.node_id}')
+                continue
+            self.edges[e.edge_id] = replace(e, status='WAIVED', updated_at=self.now)
+            if source.node_id != dest.node_id:
                 self.link(source, dest, e.relation, e.reason)
-        self.update_node(node.node_id, status='MERGED', merged_into_node_id=target.node_id)
+        self.update_node(node.node_id, status='CANCELLED', merged_into_node_id=target.node_id, manual_block=False, awaiting_verification=False)
 
-    def reopen(self, node):
-        if node.status not in {'SOLVED', 'NEEDS_RECHECK', 'ABANDONED'}:
-            raise ValueError('REOPEN requires a SOLVED, NEEDS_RECHECK or ABANDONED node')
-        if any(self.node(k).status in m.RETIRED for k in node.ancestor_path):
-            raise ValueError('Reopen retired ancestors first; merged ancestors cannot be reopened')
-        if any(r.node_id == node.node_id for r in self.running()):
-            raise ValueError('Settle or cancel the running assignment before REOPEN')
-        if node.depth > self.charter.guardrails.max_problem_depth:
-            raise ValueError('Reopened node exceeds max_problem_depth')
-        chain = (node.node_id, *reversed(node.ancestor_path))
-        self.update_node(node.node_id, status='READY', manual_block=False)
-        for nid in chain[1:]:
-            if self.node(nid).status == 'SOLVED':
-                self.update_node(nid, status='IN_PROGRESS')
+    def set_status(self, nid, status):
+        node = self.node(nid)
+        if status == 'DONE':
+            self.solve(nid, node.resolution_summary)
+            return
+        self.update_node(nid, status=status, manual_block=status == 'BLOCKED')
+        if status not in {'TODO', 'DOING'}:
+            return
+        self.update_node(nid, merged_into_node_id=None)
+        chain = (*node.ancestor_path, nid)
+        for k in chain:
+            if k != nid and self.node(k).status != 'DONE':
+                continue
+            if k != nid:
+                self.update_node(k, status='DOING', manual_block=False)
+            if not self.active_approach(k):
+                route = next((a for a in reversed(tuple(self.approaches.values())) if a.node_id == k and a.status == 'SUCCEEDED'), None)
+                if route:
+                    self.approaches[route.approach_id] = replace(route, status='ACTIVE', updated_at=self.now)
+            self.dirty(self.unfreeze_downstream(k))
         for nid in chain:
-            for a in tuple(self.approaches.values()):
-                if a.node_id == nid and a.status == 'SUCCEEDED':
-                    self.approaches[a.approach_id] = replace(a, status='ACTIVE', updated_at=self.now)
-            self.dirty(self.unfreeze_downstream(nid))
-        for nid in reversed(chain):
             n = self.node(nid)
             if n.parent_node_id and self.approaches[n.approach_id].status != 'ACTIVE':
                 route = self.active_approach(n.parent_node_id)
@@ -294,26 +322,54 @@ class Graph:
         outputs = set(self.node(nid).output_claim_ids)
         targets = {n.node_id for n in self.nodes.values() if outputs.intersection(n.assumed_claim_ids)}
         for e in tuple(self.edges.values()):
-            if e.from_node_id == nid and e.relation == 'BLOCKS' and e.status == 'SATISFIED':
-                self.edges[e.edge_id] = replace(e, status='ACTIVE', updated_at=self.now)
+            if e.from_node_id == nid and e.relation == 'BLOCKS' and e.status != 'WAIVED':
+                if e.status == 'SATISFIED':
+                    self.edges[e.edge_id] = replace(e, status='ACTIVE', updated_at=self.now)
                 targets.add(e.to_node_id)
-        return [k for k in targets if self.node(k).status == 'SOLVED']
+        return targets
 
     def dirty(self, node_ids):
-        pending, seen = deque(node_ids), set()
-        while pending:
-            nid = pending.popleft()
-            n = self.node(nid)
-            if nid in seen or n.status in m.RETIRED:
-                continue
-            seen.add(nid)
-            self.update_node(nid, status='NEEDS_RECHECK')
-            if n.status == 'SOLVED':
-                for a in tuple(self.approaches.values()):
-                    if a.node_id == nid and a.status == 'SUCCEEDED':
-                        self.approaches[a.approach_id] = replace(a, status='ACTIVE', updated_at=self.now)
-                pending.extend(self.unfreeze_downstream(nid))
-            pending.extend(k for k in n.ancestor_path if self.node(k).status == 'SOLVED')
+        for nid in set(node_ids):
+            self.update_node(nid, needs_recheck=True)
+            for ancestor in self.node(nid).ancestor_path:
+                if self.node(ancestor).status == 'DONE':
+                    self.update_node(ancestor, needs_recheck=True)
+
+    def revise(self, node, op, rationale):
+        nid = node.node_id
+        active = [r for r in self.running() if r.node_id == nid]
+        if node.merged_into_node_id is not None:
+            self.warnings.append(f'{nid} was previously merged into {node.merged_into_node_id}')
+        self.check_claims(op.assumed_claim_ids or (), usable=True)
+        changes = {f.name: getattr(op, f.name) for f in fields(m.NodeDraft)
+                   if f.name not in {'temp_ref', 'status'} and getattr(op, f.name) is not None}
+        changes.update(dict.fromkeys(op.clear_assignee_fields))
+        self.update_node(nid, touch=True, **changes)
+        status = op.status
+        if op.execution_mode == 'restart':
+            for run in active:
+                self.cancel_run(run, op.reason or rationale)
+            self.update_node(nid, awaiting_verification=False, manual_block=False)
+            status = status or 'TODO'
+        elif op.op_type == 'REVISE' and not active and status is None:
+            status = 'TODO'
+            self.update_node(nid, awaiting_verification=False)
+        if op.invalidate_verification or op.invalidate_claim_ids:
+            self.invalidate_outputs(node, op.invalidate_claim_ids, op.reason or rationale)
+        if status:
+            self.set_status(nid, status)
+        seq = self.event(op.op_type, nid, op.reason or rationale, (f'r{self.node(nid).revision}',))
+        if not active or op.execution_mode != 'steer':
+            return ()
+        self.update_node(nid, amended_event_seq=seq)
+        for run in active:
+            paths = unique((*run.owned_paths, *(op.owned_paths or ())))
+            if run.role == 'EXECUTE' and any(other.assignment_id != run.assignment_id and other.role == 'EXECUTE'
+                                             and paths_overlap(paths, other.owned_paths) for other in self.running()):
+                self.warnings.append(f'Conflict with running assignment owned_paths: {run.assignment_id}')
+            self.assignments[run.assignment_id] = replace(run, owned_paths=paths, updated_at=self.now,
+                watch_scope_tags=unique((*run.watch_scope_tags, *(op.scope_tags or ()))))
+        return tuple(run_ref(run) for run in active)
 
     def mutate_plan(self, command):
         if not 1 <= len(command.ops) <= 50:
@@ -323,15 +379,20 @@ class Graph:
         def node(key):
             return self.node(refs.get(key, key))
         for op in command.ops:
+            self.versioned.clear()
             kind = op.op_type
             if kind == 'CREATE':
-                nid = self.create_node(node(op.parent_node_id), op, refs)
+                parent = node(op.parent_node_id)
+                self.check_revision(parent, op.expected_revision)
+                nid = self.create_node(parent, op, refs)
                 added.append(nid)
             elif kind in {'LINK', 'UNLINK'}:
                 if kind == 'UNLINK' and op.edge_id:
                     edge = lookup(self.edges, op.edge_id, 'edge')
+                    self.check_revision(node(edge.from_node_id), op.expected_revision)
                 else:
                     source, dest = node(op.from_node_id), node(op.to_node_id)
+                    self.check_revision(source, op.expected_revision)
                     relation = required(op.relation, 'relation')
                     if kind == 'LINK':
                         eid = self.link(source, dest, relation, op.reason or command.rationale)
@@ -347,41 +408,20 @@ class Graph:
             else:
                 n = node(op.node_id)
                 nid = n.node_id
-                amended_live = False
-                if kind == 'AMEND':
-                    active = [r for r in self.running() if r.node_id == nid]
-                    if active and not op.allow_amend_while_running:
-                        raise ValueError('Set allow_amend_while_running to steer live work')
-                    self.check_claims(op.assumed_claim_ids or (), usable=True)
-                    changes = {f.name: getattr(op, f.name) for f in fields(m.NodeDraft)
-                               if f.name != 'temp_ref' and getattr(op, f.name) is not None}
-                    if active:
-                        amended_live = True
-                        other_exec_paths = tuple(
-                            path for run in self.running() if run.node_id != nid and run.role == 'EXECUTE'
-                            for path in run.owned_paths
-                        )
-                        for run in active:
-                            new_paths = unique((*run.owned_paths, *op.owned_paths)) if op.owned_paths is not None else run.owned_paths
-                            if op.owned_paths is not None and run.role == 'EXECUTE' and paths_overlap(new_paths, other_exec_paths):
-                                raise ValueError('Conflict with running assignment owned_paths')
-                            new_tags = unique((*run.watch_scope_tags, *op.scope_tags)) if op.scope_tags is not None else run.watch_scope_tags
-                            if new_paths != run.owned_paths or new_tags != run.watch_scope_tags:
-                                updated_run = replace(run, owned_paths=new_paths, watch_scope_tags=new_tags, updated_at=self.now)
-                                self.assignments[run.assignment_id] = updated_run
-                                run = updated_run
-                            steer[run.assignment_id] = run_ref(run)
-                    self.update_node(nid, **changes)
+                self.check_revision(n, op.expected_revision)
+                if kind in {'AMEND', 'REVISE'}:
+                    for ref in self.revise(n, op, command.rationale):
+                        steer[ref.assignment_id] = ref
+                    continue
                 elif kind in {'SPLIT', 'PIVOT_APPROACH'}:
-                    if n.status in m.TERMINAL or any(r.node_id == nid for r in self.running()):
-                        raise ValueError('Settle or reopen the node before changing approach')
+                    self.update_node(nid, touch=True)
                     route = self.active_approach(nid)
                     if kind == 'PIVOT_APPROACH':
                         reason = required(op.abandon_reason, 'abandon_reason')
                         if route:
                             self.approaches[route.approach_id] = replace(route, status='ABANDONED', abandon_reason=reason, updated_at=self.now)
                             for child in tuple(self.nodes.values()):
-                                if child.approach_id == route.approach_id:
+                                if child.approach_id == route.approach_id and child.status not in m.TERMINAL:
                                     self.abandon(child.node_id, reason)
                         pitfalls.append(self.record_claim(m.ClaimDraft(claim_type='PITFALL', statement=reason, rationale=command.rationale,
                                                                       scope_tags=n.scope_tags, status='VERIFIED'), nid, None))
@@ -395,18 +435,18 @@ class Graph:
                                                                      strategy_summary=op.strategy_summary or route.strategy_summary, updated_at=self.now)
                     added.extend(self.create_node(n, draft, refs) for draft in op.children)
                 elif kind == 'ABANDON':
-                    if n.status in m.TERMINAL or not n.parent_node_id:
-                        raise ValueError('Cannot abandon terminal node or charter root')
                     self.abandon(nid, op.abandon_reason or command.rationale)
                 elif kind == 'MERGE':
                     self.merge(n, node(op.target_node_id))
                 elif kind == 'REOPEN':
-                    self.reopen(n)
-            event_seq = self.event(kind, nid, command.rationale)
-            if kind == 'AMEND' and amended_live:
-                self.update_node(nid, amended_event_seq=event_seq)
-        return m.WriteResult(node_ids=tuple(added), approach_ids=tuple(approaches), claim_ids=tuple(pitfalls),
-                             ref_map=refs, running_assignments_requiring_steer=tuple(steer.values()))
+                    for run in self.running():
+                        if run.node_id == nid:
+                            self.warnings.append(f'{nid} still has running assignment {run.assignment_id}; consider REVISE with restart')
+                    self.set_status(nid, 'TODO')
+                    self.update_node(nid, touch=True, awaiting_verification=False, needs_recheck=False)
+            self.event(kind, nid, command.rationale)
+        return m.WriteResult(node_ids=tuple(added), approach_ids=tuple(approaches), claim_ids=tuple(pitfalls), ref_map=refs,
+            running_assignments_requiring_steer=tuple(ref for rid, ref in steer.items() if self.assignments[rid].status == 'RUNNING'))
 
     def recompute(self):
         # A parent starts before its children, and finishes after them. Collapsing
@@ -418,7 +458,7 @@ class Graph:
         active_routes = {a.node_id: a for a in self.approaches.values() if a.status == 'ACTIVE'}
         for n in self.nodes.values():
             parent_route = active_routes.get(n.parent_node_id)
-            if n.status != 'MERGED' and parent_route and n.approach_id == parent_route.approach_id:
+            if n.status not in m.RETIRED and parent_route and n.approach_id == parent_route.approach_id:
                 children[n.parent_node_id].append(n.node_id)
             if n.status in m.RETIRED:
                 continue
@@ -430,7 +470,8 @@ class Graph:
             if e.relation != 'BLOCKS' or e.status != 'ACTIVE' or self.node(e.to_node_id).status in m.RETIRED:
                 continue
             if self.node(e.from_node_id).status in m.RETIRED:
-                raise ValueError('Active BLOCKS would strand a dependent; UNLINK in the same batch')
+                self.waive_block(e)
+                continue
             successors[e.from_node_id, 1].add((e.to_node_id, 0))
             blocked.add(e.to_node_id)
         for neighbors in successors.values():
@@ -438,7 +479,6 @@ class Graph:
                 indegree[target] += 1
         queue = deque(k for k, d in indegree.items() if d == 0)
         visited = 0
-        running = {r.node_id for r in self.running()}
         while queue:
             vertex = queue.popleft()
             visited += 1
@@ -450,16 +490,8 @@ class Graph:
             raise ValueError('Cycle in start/finish dependency graph')
         for n in sorted(self.nodes.values(), key=lambda item: -item.depth):
             nid = n.node_id
-            if n.status not in m.TERMINAL | {'NEEDS_RECHECK', 'VERIFYING'} and nid not in running:
-                status = 'READY'
-                if not blocked.isdisjoint((*n.ancestor_path, nid)) or n.manual_block:
-                    status = 'BLOCKED'
-                elif children[nid]:
-                    states = [self.node(k).status for k in children[nid]]
-                    route = active_routes[nid]
-                    status = 'READY_TO_CLOSE' if self.can_close(route.completion_rule, states) else 'IN_PROGRESS'
-                if status != n.status:
-                    self.update_node(nid, status=status)
+            if not children[nid] and n.status in {'TODO', 'BLOCKED'} and not n.manual_block:
+                self.update_node(nid, status='TODO' if blocked.isdisjoint((*n.ancestor_path, nid)) else 'BLOCKED')
 
     def conflicts(self, nid, role, paths, running):
         others = {r.node_id for r in running}
@@ -475,10 +507,10 @@ class Graph:
         if not instance:
             return
         if any(r.assignment_id != run.assignment_id and r.child_agent_instance_id == instance for r in self.running()):
-            raise ValueError('Instance already owns a running assignment')
+            self.warnings.append(f'Instance {instance} already owns a running assignment')
         if run.role == 'VERIFY' and any(r.node_id == run.node_id and r.role == 'EXECUTE' and r.child_agent_instance_id == instance
                                         for r in self.assignments.values()):
-            raise ValueError('VERIFY must be independent of every historical EXECUTE instance')
+            self.warnings.append(f'VERIFY on {run.node_id} is not independent of historical EXECUTE instance {instance}')
 
     def bind(self, c):
         self.check_claims(c.claim_ids, usable=True)
@@ -487,18 +519,19 @@ class Graph:
             n = self.node(c.node_id)
             role = required(c.role, 'role')
             definition = required(c.agent_definition_id, 'agent_definition_id')
-            if self.blocked_by_edge(n):
-                raise ValueError('Unresolved blocking dependency')
-            if role == 'EXECUTE' and (n.status not in {'READY', 'NEEDS_RECHECK'} or self.route_children(n.node_id)):
-                raise ValueError('EXECUTE requires a READY or NEEDS_RECHECK leaf')
-            if role == 'VERIFY' and n.status not in {'READY', 'VERIFYING'}:
-                raise ValueError('VERIFY requires a READY or VERIFYING node')
+            if n.status == 'CANCELLED':
+                self.warnings.append(f'{n.node_id} is CANCELLED: REOPEN before BIND; no assignment created')
+                return m.WriteResult(node_ids=(n.node_id,))
+            if n.status == 'BLOCKED' or self.blocked_by_edge(n):
+                self.warnings.append(f'{n.node_id} is blocked; dispatching anyway')
+            if self.route_children(n.node_id):
+                self.warnings.append(f'BIND on non-leaf {n.node_id}')
             running = self.running()
             if len(running) >= self.charter.guardrails.max_parallel_runs:
-                raise ValueError('max_parallel_runs reached')
+                self.warnings.append('max_parallel_runs reached; dispatching anyway')
             paths = unique((*n.owned_paths, *(c.owned_paths or ())))
             if self.conflicts(n.node_id, role, paths, running):
-                raise ValueError('Conflict with running assignment (node or owned_paths)')
+                self.warnings.append(f'Conflict with running assignment (node, CONFLICTS_WITH or owned_paths) on {n.node_id}')
             claims = unique((*n.assumed_claim_ids, *c.claim_ids))
             self.check_claims(claims, usable=True)
             rid = self.allocate('R')
@@ -507,34 +540,45 @@ class Graph:
             run = m.Assignment(rid, n.node_id, c.child_agent_instance_id, definition, role, 'RUNNING', tags, claims,
                                c.artifact_ids, paths, text, self.watermark, None, '', '', self.now, None, self.now, self.actor)
             self.check_instance(run, c.child_agent_instance_id)
-            self.update_node(n.node_id, status='IN_PROGRESS' if role == 'EXECUTE' else 'VERIFYING')
+            self.set_status(n.node_id, 'DOING')
+            self.update_node(n.node_id, assignee_instance_id=c.child_agent_instance_id, assignee_definition_id=definition,
+                             awaiting_verification=role == 'VERIFY')
         else:
-            run = lookup(self.assignments, c.assignment_id, 'assignment')
-            if run.status != 'RUNNING' or run.owner_instance_id != self.actor:
-                raise ValueError('Expected an owned RUNNING assignment')
+            run = self.owned_assignment(c.assignment_id)
             rid = run.assignment_id
+            if c.action == 'CANCEL' and run.node_id == 'P1':
+                raise ValueError('Cannot CANCEL charter root P1')
+            if run.status != 'RUNNING':
+                self.warnings.append(f'{rid} already {run.status}; historical assignment unchanged')
+                return m.WriteResult(assignment_id=rid, assignment=run)
             if c.action == 'ATTACH_INSTANCE':
-                if run.child_agent_instance_id:
-                    raise ValueError('Already attached')
+                if run.child_agent_instance_id and run.child_agent_instance_id != c.child_agent_instance_id:
+                    self.warnings.append(f'Replacing attached instance on {rid}')
                 if c.agent_definition_id is not None and c.agent_definition_id != run.agent_definition_id:
                     raise ValueError('Worker definition mismatch')
                 self.check_instance(run, required(c.child_agent_instance_id, 'child_agent_instance_id'))
                 run = replace(run, child_agent_instance_id=c.child_agent_instance_id, updated_at=self.now)
+                self.update_node(run.node_id, assignee_instance_id=c.child_agent_instance_id, assignee_definition_id=run.agent_definition_id)
             elif c.action == 'MARK_SYNCED':
                 run = replace(run, last_synced_event_seq=self.watermark, injected_claim_ids=unique((*run.injected_claim_ids, *c.claim_ids)),
                               injected_artifact_ids=unique((*run.injected_artifact_ids, *c.artifact_ids)), updated_at=self.now)
             else:
                 self.cancel_run(run, required(c.reason, 'reason'))
-                if c.node_next_status == 'ABANDONED':
-                    if not self.node(run.node_id).parent_node_id:
-                        raise ValueError('Cannot abandon charter root')
+                if c.node_next_status in {'CANCELLED', 'ABANDONED'}:
                     self.abandon(run.node_id, c.reason)
                 else:
-                    self.update_node(run.node_id, status=c.node_next_status, manual_block=c.node_next_status == 'BLOCKED')
+                    self.set_status(run.node_id, 'TODO' if c.node_next_status == 'READY' else c.node_next_status)
+                    self.update_node(run.node_id, awaiting_verification=False)
                 return m.WriteResult(assignment_id=rid, assignment=self.assignments[rid])
         self.assignments[rid] = run
         self.event(c.action, rid, c.reason, (run.node_id,))
         return m.WriteResult(assignment_id=rid, assignment=run, work_order_markdown=run.work_order_markdown)
+
+    def owned_assignment(self, rid):
+        run = lookup(self.assignments, rid, 'assignment')
+        if run.owner_instance_id != self.actor:
+            raise ValueError(f'Unknown assignment for this owner: {rid}')
+        return run
 
     def work_order(self, rid, n, role, claims, artifacts, paths, instructions):
         lines = [f'# 工单 {rid} · {n.node_id} · {role}', f'总目标：{self.charter.objective}',
@@ -594,14 +638,27 @@ class Graph:
             return
         self.check_claims(evidence)
         verified = unique(i for i in evidence if self.claims[i].status == 'VERIFIED')
-        if not verified or not set(ids) <= {item.id for item in self.charter.acceptance_criteria}:
-            raise ValueError('Known acceptance criteria and VERIFIED claim evidence required')
+        unknown = set(ids) - {item.id for item in self.charter.acceptance_criteria}
+        if unknown:
+            raise ValueError(f'Unknown acceptance criteria: {", ".join(sorted(unknown))}')
+        if not verified:
+            self.warnings.append(f'{", ".join(ids)} 未点亮：缺少 VERIFIED 证据')
+            return
         criteria = tuple(replace(i, status='MET', evidence_claim_ids=unique((*i.evidence_claim_ids, *verified)))
                          if i.id in ids else i for i in self.charter.acceptance_criteria)
         self.charter = replace(self.charter, acceptance_criteria=criteria, updated_at=self.now)
 
     def solve(self, nid, summary):
-        self.update_node(nid, status='SOLVED', resolution_summary=summary, manual_block=False)
+        if self.blocked_by_edge(self.node(nid)):
+            self.warnings.append(f'{nid} is still blocked by an upstream dependency')
+        for child in self.nodes.values():
+            if child.parent_node_id == nid and child.status != 'DONE':
+                self.warnings.append(f'Unfinished child {child.node_id} ({child.status}) under {nid}')
+        for run in self.running():
+            if nid == run.node_id or nid in self.node(run.node_id).ancestor_path:
+                self.warnings.append(f'Running assignment {run.assignment_id} on {run.node_id} while closing {nid}')
+        self.update_node(nid, status='DONE', resolution_summary=summary, manual_block=False,
+                         needs_recheck=False, awaiting_verification=False)
         route = self.active_approach(nid)
         if route:
             self.approaches[route.approach_id] = replace(route, status='SUCCEEDED', updated_at=self.now)
@@ -612,27 +669,15 @@ class Graph:
     def adjudicate(self, c):
         if c.action == 'MANAGE_CLAIM':
             return self.manage_claim(c)
+        if c.action == 'REQUEST_CHANGES':
+            return self.request_changes(c)
         if c.action == 'CLOSE_PARENT':
             n = self.node(c.node_id)
+            self.check_revision(n, c.expected_revision)
             route = self.active_approach(n.node_id)
-            children = self.route_children(n.node_id, include_abandoned=True)
-            root_children_solved = n.node_id == 'P1' and n.status == 'IN_PROGRESS' and children and all(ch.status == 'SOLVED' for ch in children)
-            if not route or not children:
-                raise ValueError(
-                    f'Parent is not ready to close: {n.node_id} has no child nodes under its active approach '
-                    '(conversational replies should not initialize a charter; orchestrated nodes must split into children or execute via BIND + SETTLE_ASSIGNMENT)'
-                )
-            if ((n.status != 'READY_TO_CLOSE' and not root_children_solved) or n.manual_block or self.blocked_by_edge(n)
-                    or any(n.node_id in (*self.node(r.node_id).ancestor_path, r.node_id) for r in self.running())
-                    or not self.can_close(route.completion_rule, [child.status for child in children])):
-                raise ValueError(
-                    f'Parent is not ready to close: {n.node_id} (status={n.status}) still has unconverged children, '
-                    'active blocks, or running assignments'
-                )
-            if route.completion_rule == 'ANY_CHILD':
-                for child in children:
-                    if child.status != 'SOLVED':
-                        self.abandon(child.node_id, 'sibling_satisfied_any_child')
+            children = self.route_children(n.node_id)
+            if not children:
+                self.warnings.append(f'Parent is not ready to close automatically: {n.node_id} has no child nodes; closed explicitly')
             summary = required(c.resolution_summary, 'resolution_summary')
             promoted = unique(c.promoted_claim_ids)
             self.check_claims(promoted, usable=True)
@@ -642,72 +687,136 @@ class Graph:
             self.acceptance(c.mark_acceptance_criteria_ids, evidence)
             self.update_node(n.node_id, output_claim_ids=unique((*self.node(n.node_id).output_claim_ids, *evidence)))
             self.solve(n.node_id, summary)
+            if route and route.completion_rule == 'ANY_CHILD' and any(ch.status == 'DONE' for ch in children):
+                for ch in children:
+                    if ch.status == 'TODO' and not any(ch.node_id in (*self.node(r.node_id).ancestor_path, r.node_id) for r in self.running()):
+                        self.abandon(ch.node_id, 'sibling_satisfied_any_child')
             self.event(c.action, n.node_id, summary, (*evidence, *fids))
             return m.WriteResult(node_ids=(n.node_id,), claim_ids=evidence, artifact_ids=tuple(fids),
                                  impacted_running_assignments=self.impacted())
-        run = lookup(self.assignments, c.assignment_id, 'assignment')
-        if run.status != 'RUNNING' or run.owner_instance_id != self.actor:
-            raise ValueError('Expected an owned RUNNING assignment')
+        run = self.owned_assignment(c.assignment_id)
         verdict = required(c.verdict, 'verdict')
-        if not run.child_agent_instance_id:
-            raise ValueError('Attach the worker instance before settlement')
         n = self.node(run.node_id)
+        self.check_revision(n, c.expected_revision)
+        historical = run.status != 'RUNNING'
+        if historical and verdict not in {'REJECT_RETRY', 'PARTIAL', 'BLOCKED'}:
+            self.warnings.append(f'{run.assignment_id} already {run.status}; historical verdict unchanged')
+            return m.WriteResult(assignment_id=run.assignment_id, assignment=run)
+        if historical:
+            self.warnings.append(f'{run.assignment_id} 原工单已终结，已在原节点应用修订并可随时重新 BIND 新工单')
+        elif not run.child_agent_instance_id:
+            self.warnings.append(f'Settling unattached reservation {run.assignment_id}')
         fids = self.record_artifacts(n.node_id, run.assignment_id, c.artifacts_to_record)
         cids = tuple(self.record_claim(item, n.node_id, run.assignment_id) for item in c.claims_to_record)
         if verdict == 'REJECT_RETRY':
             required(c.reject_reason, 'reject_reason')
         summary = c.resolution_summary or (c.reject_reason if verdict == 'REJECT_RETRY' else '')
-        self.assignments[run.assignment_id] = replace(run, status='ADJUDICATED', outcome=verdict, result_summary=summary,
-                                                      reject_reason=c.reject_reason, updated_at=self.now, finished_at=self.now)
+        if not historical:
+            self.finish_run(run, verdict, summary, c.reject_reason)
         if verdict == 'SOLVED':
-            if self.blocked_by_edge(n):
-                raise ValueError('Cannot settle a blocked node as SOLVED')
             self.solve(n.node_id, summary)
         else:
-            status = {'VERIFYING': 'VERIFYING', 'BLOCKED': 'BLOCKED', 'PARTIAL': 'READY', 'REJECT_RETRY': 'READY'}[verdict]
-            self.update_node(n.node_id, status=status, resolution_summary=summary, manual_block=verdict == 'BLOCKED',
+            status = {'VERIFYING': 'DOING', 'BLOCKED': 'BLOCKED', 'PARTIAL': 'TODO', 'REJECT_RETRY': 'TODO'}[verdict]
+            self.set_status(n.node_id, status)
+            self.update_node(n.node_id, touch=True, resolution_summary=summary, awaiting_verification=verdict == 'VERIFYING',
                              attempt_count=n.attempt_count + int(verdict == 'REJECT_RETRY'))
         self.acceptance(c.mark_acceptance_criteria_ids, cids)
-        p = self.profiles.get(run.child_agent_instance_id) or m.WorkerProfile(run.child_agent_instance_id, run.agent_definition_id)
-        success, rejected = verdict in {'SOLVED', 'VERIFYING'}, verdict == 'REJECT_RETRY'
-        self.profiles[p.child_agent_instance_id] = replace(p, completed_runs=p.completed_runs + success, rejected_runs=p.rejected_runs + rejected,
-            consecutive_failures=0 if success else p.consecutive_failures + rejected, recent_node_ids=unique((n.node_id, *p.recent_node_ids))[:8],
-            recent_scope_tags=unique((*n.scope_tags, *p.recent_scope_tags))[:12], updated_at=self.now)
-        self.event(verdict, run.assignment_id, summary or c.reject_reason, (n.node_id, *cids, *fids))
+        rejected = verdict == 'REJECT_RETRY'
+        self.event('HISTORICAL_FEEDBACK' if historical else verdict, run.assignment_id, summary or c.reject_reason, (n.node_id, *cids, *fids))
         return m.WriteResult(assignment_id=run.assignment_id, assignment=self.assignments[run.assignment_id], claim_ids=cids, artifact_ids=tuple(fids),
                              impacted_running_assignments=self.impacted(), circuit_breaker_tripped=rejected and
                              self.node(n.node_id).attempt_count >= self.charter.guardrails.max_attempts_before_circuit_break)
+
+    def finish_run(self, run, verdict, summary, reason):
+        self.assignments[run.assignment_id] = replace(run, status='ADJUDICATED', outcome=verdict, result_summary=summary,
+                                                      reject_reason=reason, updated_at=self.now, finished_at=self.now)
+        if run.child_agent_instance_id:
+            n = self.node(run.node_id)
+            p = self.profiles.get(run.child_agent_instance_id) or m.WorkerProfile(run.child_agent_instance_id, run.agent_definition_id)
+            success, rejected = verdict in {'SOLVED', 'VERIFYING'}, verdict == 'REJECT_RETRY'
+            self.profiles[p.child_agent_instance_id] = replace(p, completed_runs=p.completed_runs + success, rejected_runs=p.rejected_runs + rejected,
+                consecutive_failures=0 if success else p.consecutive_failures + rejected, recent_node_ids=unique((n.node_id, *p.recent_node_ids))[:8],
+                recent_scope_tags=unique((*n.scope_tags, *p.recent_scope_tags))[:12], updated_at=self.now)
+
+    def request_changes(self, c):
+        reason = required(c.reject_reason.strip() or c.rationale.strip(), 'reject_reason or rationale')
+        run = self.owned_assignment(c.assignment_id) if c.assignment_id else None
+        node = self.node(c.node_id or (run.node_id if run else None))
+        if run and run.node_id != node.node_id:
+            raise ValueError('assignment_id and node_id must refer to the same node')
+        self.check_revision(node, c.expected_revision)
+        # Snapshot and invalidate first: fresh feedback (even VERIFIED) is never swept up.
+        self.invalidate_outputs(node, c.invalidate_claim_ids, reason, include_outputs=c.invalidate_verification)
+        fids = self.record_artifacts(node.node_id, run.assignment_id if run else '', c.artifacts_to_record)
+        cids = tuple(self.record_claim(d, node.node_id, run.assignment_id if run else None) for d in c.claims_to_record)
+        for r in ([run] if run else [a for a in self.running() if a.node_id == node.node_id]):
+            if r.status != 'RUNNING':
+                self.warnings.append(f'{r.assignment_id} 原工单已终结，已在原节点应用修订并可随时重新 BIND 新工单')
+            elif r.child_agent_instance_id:
+                self.finish_run(r, 'REJECT_RETRY', reason, reason)
+                self.event('REJECT_RETRY', r.assignment_id, reason, (node.node_id,))
+            else:
+                self.cancel_run(r, reason)
+        self.set_status(node.node_id, 'TODO')
+        self.update_node(node.node_id, touch=True, resolution_summary=reason, awaiting_verification=False, attempt_count=node.attempt_count + 1)
+        self.event('REQUEST_CHANGES', node.node_id, reason, (*cids, *fids))
+        self.acceptance(c.mark_acceptance_criteria_ids, cids)
+        return m.WriteResult(node_ids=(node.node_id,), assignment_id=run.assignment_id if run else None,
+            assignment=self.assignments[run.assignment_id] if run else None, claim_ids=cids, artifact_ids=tuple(fids),
+            impacted_running_assignments=self.impacted())
+
+    def invalidate_outputs(self, node, ids, reason, *, include_outputs=True):
+        if include_outputs or ids:
+            self.dirty(e.to_node_id for e in self.edges.values() if e.from_node_id == node.node_id
+                       and e.relation == 'BLOCKS' and e.status != 'WAIVED')
+        for cid in unique((*(node.output_claim_ids if include_outputs else ()), *ids)):
+            claim = lookup(self.claims, cid, 'claim')
+            if claim.status not in m.INVALID:
+                self.change_claim_status(claim, 'INVALIDATED', None, reason)
+
+    def change_claim_status(self, claim, status, target, rationale):
+        seq = self.event('CLAIM_' + status, claim.claim_id, rationale, (target,) if target else ())
+        self.claims[claim.claim_id] = replace(claim, status=status, superseded_by_claim_id=target, updated_at=self.now,
+            verified_seq=seq if status == 'VERIFIED' else claim.verified_seq, status_event_seq=seq)
+        if status not in m.INVALID:
+            return
+        self.invalidated.append(claim.claim_id)
+        self.dirty(n.node_id for n in self.nodes.values() if claim.claim_id in (*n.assumed_claim_ids, *n.output_claim_ids))
+        if claim.source_node_id:
+            self.dirty(e.to_node_id for e in self.edges.values() if e.from_node_id == claim.source_node_id
+                       and e.relation == 'BLOCKS' and e.status != 'WAIVED')
+        criteria = tuple(replace(i, status='UNMET') if i.status == 'MET' and not any(
+            self.claims[cid].status == 'VERIFIED' for cid in i.evidence_claim_ids) else i for i in self.charter.acceptance_criteria)
+        self.charter = replace(self.charter, acceptance_criteria=criteria, updated_at=self.now)
 
     def manage_claim(self, c):
         action = required(c.claim_op, 'claim_op')
         if action == 'CREATE':
             nid = self.node(c.node_id or 'P1').node_id
+            self.check_revision(self.node(nid), c.expected_revision)
             drafts = (c.claim,) if c.claim else c.claims_to_record
             if not drafts:
                 raise ValueError('claim is required')
             ids = tuple(self.record_claim(draft, nid, None) for draft in drafts)
         else:
             claim = lookup(self.claims, c.claim_id, 'claim')
+            if c.expected_revision is not None:
+                self.check_revision(self.node(c.node_id or claim.source_node_id or 'P1'), c.expected_revision)
             if claim.status in m.INVALID:
-                raise ValueError('Claim is no longer current')
+                self.warnings.append(f'{claim.claim_id} is no longer current; retained historical status')
+                return m.WriteResult(claim_ids=(claim.claim_id,))
             status = {'VERIFY': 'VERIFIED', 'SUPERSEDE': 'SUPERSEDED', 'INVALIDATE': 'INVALIDATED'}[action]
             target = None
             if action == 'SUPERSEDE':
                 target = required(c.superseded_by_claim_id, 'superseded_by_claim_id')
                 self.check_claims((target,), usable=True)
                 if target == claim.claim_id:
-                    raise ValueError('A claim cannot supersede itself')
+                    self.warnings.append(f'{target} cannot supersede itself; claim unchanged')
+                    return m.WriteResult(claim_ids=(target,))
             if status == 'VERIFIED' and claim.status == status:
-                raise ValueError('Claim already verified')
-            seq = self.event('CLAIM_' + status, claim.claim_id, c.rationale, (target,) if target else ())
-            self.claims[claim.claim_id] = replace(claim, status=status, superseded_by_claim_id=target, updated_at=self.now,
-                                                  verified_seq=seq if status == 'VERIFIED' else claim.verified_seq, status_event_seq=seq)
-            if status in m.INVALID:
-                self.dirty(n.node_id for n in self.nodes.values() if claim.claim_id in n.assumed_claim_ids)
-                # Do not display MET if the last verified basis has been invalidated.
-                criteria = tuple(replace(i, status='UNMET') if i.status == 'MET' and not any(
-                    self.claims[cid].status == 'VERIFIED' for cid in i.evidence_claim_ids) else i for i in self.charter.acceptance_criteria)
-                self.charter = replace(self.charter, acceptance_criteria=criteria, updated_at=self.now)
+                self.warnings.append(f'{claim.claim_id} already verified')
+            else:
+                self.change_claim_status(claim, status, target, c.rationale)
             ids = (claim.claim_id,)
         return m.WriteResult(claim_ids=ids, impacted_running_assignments=self.impacted())
 
@@ -716,12 +825,15 @@ class Graph:
         nodes = sorted(self.nodes.values(), key=lambda n: (-n.priority, int(n.node_id[1:])))
         active = {a.approach_id for a in self.approaches.values() if a.status == 'ACTIVE'}
         parents = {n.parent_node_id for n in nodes if n.approach_id in active and n.status not in m.RETIRED}
+        unfinished_parents = {n.parent_node_id for n in nodes if n.approach_id in active and n.status != 'DONE'}
+        closable = parents - unfinished_parents
         threshold = self.charter.guardrails.max_attempts_before_circuit_break
         def brief(n):
-            text = n.resolution_summary if n.status == 'SOLVED' and n.resolution_summary else n.statement
-            return m.NodeBrief(n.node_id, n.parent_node_id, n.depth, n.status, n.priority, text[:96], n.owned_paths[:3])
-        def queue(status):
-            return tuple(islice((n.node_id for n in nodes if n.status == status), 15))
+            text = n.resolution_summary if n.status == 'DONE' and n.resolution_summary else n.statement
+            return m.NodeBrief(n.node_id, n.parent_node_id, n.depth, n.status, n.priority, text[:96], n.owned_paths[:3],
+                               revision=n.revision, needs_recheck=n.needs_recheck, awaiting_verification=n.awaiting_verification,
+                               assignee_instance_id=n.assignee_instance_id, assignee_definition_id=n.assignee_definition_id,
+                               can_close=n.status == 'DOING' and n.node_id in closable)
         busy = {r.node_id for r in running}
         unavailable = busy.copy()
         for e in self.edges.values():
@@ -731,15 +843,15 @@ class Graph:
                 if e.to_node_id in busy:
                     unavailable.add(e.from_node_id)
         reserved_paths = tuple(path for run in running if run.role == 'EXECUTE' for path in run.owned_paths)
-        ready = tuple(islice((brief(n) for n in nodes if n.status == 'READY' and n.node_id not in parents
+        ready = tuple(islice((brief(n) for n in nodes if n.status == 'TODO' and n.node_id not in parents
                               and n.node_id not in unavailable and n.attempt_count < threshold
                               and not paths_overlap(n.owned_paths, reserved_paths)), 15))
         impacts = tuple(replace(i, invalid_claim_ids=i.invalid_claim_ids[:8], new_verified_claim_ids=i.new_verified_claim_ids[:8])
-                        for i in self.impacted())
-        pending_steer = tuple(run_ref(r) for r in running if self.nodes[r.node_id].amended_event_seq > r.last_synced_event_seq)
+                        for i in self.impacted()[:m.MAX_PARALLEL_RUNS])
+        pending_steer = tuple(islice((run_ref(r) for r in running if self.nodes[r.node_id].amended_event_seq > r.last_synced_event_seq), m.MAX_PARALLEL_RUNS))
         inbox = m.Inbox((), impacts, tuple(islice((n.node_id for n in nodes if n.attempt_count >= threshold and n.status not in m.TERMINAL), 15)), pending_steer)
-        tree = tuple(islice((brief(n) for n in sorted(nodes, key=lambda n: (n.depth, int(n.node_id[1:])))
-                             if n.depth <= 2 and n.status not in m.RETIRED and (not n.approach_id or n.approach_id in active)
+        tree = tuple(islice((brief(n) for n in sorted(nodes, key=lambda n: (n.status in m.RETIRED, n.depth, int(n.node_id[1:])))
+                             if n.depth <= 2 and (not n.approach_id or n.approach_id in active)
                              and not any(self.node(k).status in m.TERMINAL for k in n.ancestor_path)), 24))
         profiles = tuple(sorted(self.profiles.values(), key=lambda p: (p.updated_at, p.child_agent_instance_id), reverse=True)[:8])
         unmet_acceptance = tuple(m.CriterionBrief(i.id, i.description[:96]) for i in self.charter.acceptance_criteria if i.status != 'MET')[:12]
@@ -752,8 +864,10 @@ class Graph:
         active_claims = tuple(m.ClaimBrief(c.claim_id, c.claim_type, c.statement[:110], c.scope_tags[:3]) for c in verified_claims)
         return m.TurnDigest(self.charter.title[:120], self.charter.objective[:160], self.charter.version,
                             sum(i.status == 'MET' for i in self.charter.acceptance_criteria), len(self.charter.acceptance_criteria),
-                            inbox, queue('NEEDS_RECHECK'), queue('BLOCKED'), queue('READY_TO_CLOSE'), tree, ready,
-                            tuple(run_ref(r) for r in running), self.charter.guardrails.max_parallel_runs, profiles,
+                            inbox, tuple(islice((n.node_id for n in nodes if n.needs_recheck), 15)),
+                            tuple(islice((n.node_id for n in nodes if n.status == 'BLOCKED'), 15)), tree=tree, ready_candidates=ready,
+                            running=tuple(run_ref(r) for r in running[:m.MAX_PARALLEL_RUNS]), running_total=len(running),
+                            max_parallel_runs=self.charter.guardrails.max_parallel_runs, worker_profiles=profiles,
                             unmet_acceptance=unmet_acceptance, hard_invariants=hard_invariants, active_claims=active_claims)
 
 
@@ -770,15 +884,24 @@ def render_digest(d: m.TurnDigest, awaiting: tuple[m.RunRef, ...]) -> m.TurnDige
     )))
     header_lines = [
         f'# {d.title} · charter v{d.charter_version}', d.objective, f'Acceptance: {d.acceptance_met}/{d.acceptance_total}',
-        f'In flight: {len(d.running)}/{d.max_parallel_runs}',
+        f'In flight: {d.running_total if d.running_total is not None else len(d.running)}/{d.max_parallel_runs}',
         'Awaiting adjudication/released: ' + ', '.join(r.assignment_id for r in awaiting),
         'Steer: ' + ', '.join(steer_ids),
         'Circuit breakers: ' + ', '.join(inbox.circuit_breaker_nodes),
-        'Recheck: ' + ', '.join(d.needs_recheck), 'Blocked: ' + ', '.join(d.blocked), 'Close: ' + ', '.join(d.ready_to_close),
+        'Recheck: ' + ', '.join(d.needs_recheck), 'Blocked: ' + ', '.join(d.blocked),
         'Worker affinity: ' + '; '.join(f'{p.child_agent_instance_id}: {",".join(p.recent_scope_tags[:3])}' for p in d.worker_profiles),
         'Dispatch: ' + ', '.join(_format_dispatch_brief(n) for n in d.ready_candidates),
     ]
-    tree_lines = ['## Tree (depth ≤ 2)', *('  ' * n.depth + f'- {n.node_id} [{n.status}] {n.statement}' for n in d.tree)]
+    tree_lines = ['## Tree (depth ≤ 2)']
+    for n in d.tree:
+        tags = [n.status, f'r{n.revision}']
+        if n.needs_recheck:
+            tags.append('需复核')
+        if n.awaiting_verification:
+            tags.append('待验收')
+        if n.assignee_instance_id:
+            tags.append('@' + n.assignee_instance_id)
+        tree_lines.append('  ' * n.depth + f'- {n.node_id} [{" ".join(tags)}] {n.statement}' + (' [可收口]' if n.can_close else ''))
     # Reserve budget for header + tree first so supplemental whiteboard sections never crowd out the active tree.
     base_bytes = len('\n'.join((*header_lines, *tree_lines)).encode('utf-8'))
     remaining = max(0, 6000 - base_bytes - 32)

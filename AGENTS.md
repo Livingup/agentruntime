@@ -145,7 +145,7 @@ Skill 发现与元数据管理。扫描用户配置的 Skill 仓库目录，解�
 
 ### 任务级问题编排模块（task_orchestration）
 
-负责跨轮复杂任务的持久化作战白板与决策账本（按 `task_id` 隔离，与 Agent 内部单焦点 `focus/resolve` 严格正交解耦）：维护《任务宪章》、`start/finish` 双事件动态演化问题 DAG（短编号 `P1..Pn` 与 `node_id` 命名隔离）、解题路线 `Approach`、证据血缘 `Claim` / `Artifact`、在途派单绑定 `ProblemAssignment` 与工人亲和画像 `WorkerProfile`，并在写事务内物化 $\le 6000$ UTF-8 字节的实时 `TurnDigest` 投影（含告警、`unmet_acceptance`、`hard_invariants`、活跃 `VERIFIED Claim` 与在途待指导清单）。通过 `LazyDatabaseBinding` 复用共享 `sqlite_engine`（`DatabaseTier.HOT`，`task_orchestration.db`）并同步维护 FTS5/关键词检索索引；对外通过 `LocalToolFactory` 注册 6 个非 strict 参数投影的 `business` 本地工具（`orchestration_get_digest`、`orchestration_search`、`orchestration_manage_charter`、`orchestration_mutate_plan`、`orchestration_bind_assignment`、`orchestration_adjudicate`，不改写普通 Agent 默认工具列表）并在 `/api/task-orchestration` 提供只读诊断端点。
+负责跨轮复杂任务的极简 5 态自由流转作战白板与决策账本（按 `task_id` 隔离，与 Agent 内部单焦点 `focus/resolve` 严格正交解耦）：采用 `TODO / DOING / BLOCKED / DONE / CANCELLED` 5 态全自由转换，辅以乐观锁 `revision`、`needs_recheck`/`awaiting_verification`/`assignee_*` 非阻塞字段及「4 条硬底线 + `warnings` 告警代替硬拦截」机制，支持 `REVISE`、`REQUEST_CHANGES` 与对历史工单无锁死原节点返工；维护《任务宪章》、活动问题 DAG、解题路线 `Approach`、证据血缘 `Claim` / `Artifact`、在途派单绑定 `Assignment` 与工人亲和画像 `WorkerProfile`，并在写事务内物化 $\le 6000$ UTF-8 字节的 `TurnDigest` 投影。通过 `LazyDatabaseBinding` 复用共享 `sqlite_engine`（`DatabaseTier.HOT`，`task_orchestration.db`），初始化时在 SAVEPOINT 内自动将旧 10 态表/索引/摘要无损迁移至 5 态；保持 6 个非 strict `business` 本地工具与 `/api/task-orchestration` 只读诊断端点（含只读 `GET /tasks/{task_id}/process-log` 流式读取 `OrchestratorProcessLogger` 按任务持续追加的去 JSON、凭据脱敏叙事过程日志）。
 
 ### 本地工具设计与校验规范（tool）
 

@@ -88,23 +88,107 @@ INDEXES = {
 }
 
 
+_NODE_COLUMNS = {
+    'amended_event_seq': 'INTEGER NOT NULL DEFAULT 0',
+    'revision': 'INTEGER NOT NULL DEFAULT 1',
+    'needs_recheck': 'INTEGER NOT NULL DEFAULT 0',
+    'awaiting_verification': 'INTEGER NOT NULL DEFAULT 0',
+    'assignee_instance_id': 'TEXT',
+    'assignee_definition_id': 'TEXT',
+}
+_OLD_STATUS = {
+    'PENDING': 'TODO', 'READY': 'TODO', 'NEEDS_RECHECK': 'TODO',
+    'IN_PROGRESS': 'DOING', 'VERIFYING': 'DOING', 'READY_TO_CLOSE': 'DOING',
+    'SOLVED': 'DONE', 'ABANDONED': 'CANCELLED', 'MERGED': 'CANCELLED',
+}
+
+
+_LEGACY_CHECK = re.compile(r'''['"](?:''' + '|'.join(_OLD_STATUS) + r''')['"]''', re.I)
+_V2_CHECK = re.compile(r'''['"]TODO['"]''', re.I)
+
+
+def _rebuild_table(conn, table, expressions):
+    # These task-local entity tables reference only task_charters (never each other).
+    # Create/copy/drop/rename under the caller's savepoint; indexes follow the copy.
+    name = table.name
+    tmp = f'{name}_v2_migration'
+    conn.execute(table.ddl.replace(f'IF NOT EXISTS {name}(', f'{tmp}(', 1))
+    select = ','.join(expressions.get(col, col) for col in table.cols)
+    conn.execute(f'INSERT INTO {tmp}(task_id,{table.select}) SELECT task_id,{select} FROM {name}')
+    conn.execute(f'DROP TABLE {name}')
+    conn.execute(f'ALTER TABLE {tmp} RENAME TO {name}')
+
+
+def _migrate_v2(conn):
+    ddl = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE name IN "
+                            "('problem_nodes','problem_assignments','worker_instance_profiles')"))
+    columns = {r[1] for r in conn.execute('PRAGMA table_info(problem_nodes)')}
+    missing = _NODE_COLUMNS.keys() - columns
+    legacy = bool(_LEGACY_CHECK.search(ddl[NODES.name])) or not _V2_CHECK.search(ddl[NODES.name])
+    mapped_status = 'CASE status ' + ' '.join(f"WHEN '{k}' THEN '{v}'" for k, v in _OLD_STATUS.items()) + ' ELSE status END'
+    if legacy:
+        expr = {c: ('NULL' if c.startswith('assignee_') else '1' if c == 'revision' else '0') for c in missing}
+        expr['status'] = mapped_status
+        for flag, old in (('needs_recheck', 'NEEDS_RECHECK'), ('awaiting_verification', 'VERIFYING')):
+            expr[flag] = f"CASE WHEN status='{old}' THEN 1 ELSE {expr.get(flag, flag)} END"
+        _rebuild_table(conn, NODES, expr)
+    else:
+        for name in sorted(missing):
+            conn.execute(f'ALTER TABLE problem_nodes ADD COLUMN {name} {_NODE_COLUMNS[name]}')
+    # The old Definition Literal also generated a CHECK on assignments and profiles.
+    for key in ('assignments', 'profiles'):
+        table = TABLES[key]
+        if 'problem-worker' in ddl[table.name]:
+            _rebuild_table(conn, table, {})
+    if not legacy and not missing:
+        return
+    conn.execute('''WITH live AS (
+        SELECT a.*, row_number() OVER (PARTITION BY task_id,node_id ORDER BY started_at DESC,length(assignment_id) DESC,assignment_id DESC) AS rn
+        FROM problem_assignments a WHERE status='RUNNING'
+    ) UPDATE problem_nodes AS n SET assignee_instance_id=coalesce(n.assignee_instance_id,a.child_agent_instance_id),
+        assignee_definition_id=coalesce(n.assignee_definition_id,a.agent_definition_id)
+        FROM live a WHERE a.rn=1 AND a.task_id=n.task_id AND a.node_id=n.node_id
+        AND (n.assignee_instance_id IS NULL OR n.assignee_definition_id IS NULL)''')
+    conn.execute(f'''UPDATE orchestration_search_docs AS d SET status=coalesce((
+        SELECT n.status FROM problem_nodes n WHERE n.task_id=d.task_id AND n.node_id=d.entity_id
+    ), {mapped_status}) WHERE d.entity_kind='NODE' ''')
+    for task, in conn.execute('SELECT task_id FROM orchestration_digests').fetchall():
+        graph = _load_graph(conn, task, '', '', 0)
+        if graph.charter is not None:
+            conn.execute('UPDATE orchestration_digests SET payload=? WHERE task_id=?', (DIGEST.dump_json(graph.digest()).decode(), task))
+        else:
+            conn.execute('DELETE FROM orchestration_digests WHERE task_id=?', (task,))
+
+
 def _init_task_orchestration_schema(conn: sqlite3.Connection):
+    # Works both inside the shared engine schema transaction and on a standalone
+    # sqlite3 connection (legacy sqlite3 transaction control does not wrap DDL).
+    conn.execute('SAVEPOINT orchestration_schema')
+    try:
+        _ensure_schema(conn)
+    except BaseException:
+        conn.execute('ROLLBACK TO orchestration_schema')
+        conn.execute('RELEASE orchestration_schema')
+        raise
+    conn.execute('RELEASE orchestration_schema')
+
+
+def _ensure_schema(conn):
     for table in (CHARTER, *TABLES.values()):
         conn.execute(table.ddl)
     conn.execute('CREATE TABLE IF NOT EXISTS orchestration_id_counters(task_id TEXT,entity_prefix TEXT,next_val INTEGER NOT NULL,PRIMARY KEY(task_id,entity_prefix))')
     conn.execute('CREATE TABLE IF NOT EXISTS orchestration_events(seq INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT NOT NULL,timestamp TEXT NOT NULL,actor TEXT NOT NULL,event_type TEXT NOT NULL,entity_id TEXT NOT NULL,delta_json TEXT NOT NULL,rationale TEXT NOT NULL)')
     conn.execute('CREATE TABLE IF NOT EXISTS orchestration_digests(task_id TEXT PRIMARY KEY,payload TEXT NOT NULL)')
     conn.execute('CREATE TABLE IF NOT EXISTS orchestration_search_docs(task_id TEXT NOT NULL,entity_kind TEXT,entity_id TEXT,scope_tags TEXT,body_text TEXT,status TEXT,summary TEXT,UNIQUE(task_id,entity_kind,entity_id))')
-    for name, indexes in INDEXES.items():
-        for i, cols in enumerate(indexes):
-            conn.execute(f'CREATE INDEX IF NOT EXISTS ix_{name}_{i} ON {name}(task_id,{cols})')
     if 'status_event_seq' not in {r[1] for r in conn.execute('PRAGMA table_info(knowledge_claims)')}:
         conn.execute('ALTER TABLE knowledge_claims ADD COLUMN status_event_seq INTEGER NOT NULL DEFAULT 0')
         conn.execute('''UPDATE knowledge_claims SET status_event_seq=coalesce((
             SELECT max(e.seq) FROM orchestration_events e WHERE e.task_id=knowledge_claims.task_id
             AND e.entity_id=knowledge_claims.claim_id AND e.event_type='CLAIM_'||knowledge_claims.status),verified_seq)''')
-    if 'amended_event_seq' not in {r[1] for r in conn.execute('PRAGMA table_info(problem_nodes)')}:
-        conn.execute('ALTER TABLE problem_nodes ADD COLUMN amended_event_seq INTEGER NOT NULL DEFAULT 0')
+    _migrate_v2(conn)
+    for name, indexes in INDEXES.items():
+        for i, cols in enumerate(indexes):
+            conn.execute(f'CREATE INDEX IF NOT EXISTS ix_{name}_{i} ON {name}(task_id,{cols})')
     try:
         conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS orchestration_fts USING fts5(task_id UNINDEXED,entity_kind UNINDEXED,entity_id UNINDEXED,scope_tags,body_text,tokenize='unicode61')")
     except sqlite3.OperationalError as exc:
@@ -139,23 +223,26 @@ def _save_document(conn, g, entity, fts):
 _FTS_EXISTS = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_fts'"
 
 
-def _apply(conn, task, actor, command):
-    # The writer has already acquired the database write transaction. Explicit global
-    # event seqs let claims/watermarks reference committed events in this same unit.
-    seq, = conn.execute('SELECT coalesce(max(seq),0) FROM orchestration_events').fetchone()
-    g = Graph(task, actor, datetime.now(timezone.utc).isoformat(), seq)
+def _load_graph(conn, task, actor, now, seq):
+    g = Graph(task, actor, now, seq)
     g.watermark, = conn.execute('SELECT coalesce(max(seq),0) FROM orchestration_events WHERE task_id=?', (task,)).fetchone()
     row = conn.execute(f'SELECT {CHARTER.select} FROM task_charters WHERE task_id=?', (task,)).fetchone()
-    old_charter = g.charter = CHARTER.load(row) if row else None
-    g.counters.update(conn.execute('SELECT entity_prefix,next_val FROM orchestration_id_counters WHERE task_id=?', (task,)))
-    counters = g.counters.copy()
-    before = {}
+    g.charter = CHARTER.load(row) if row else None
     for attr, table in TABLES.items():
         entries = getattr(g, attr)
         for row in conn.execute(f'SELECT {table.select} FROM {table.name} WHERE task_id=?', (task,)):
             item = table.load(row)
             entries[getattr(item, table.pk)] = item
-        before[attr] = entries.copy()
+    return g
+
+
+def _apply(conn, task, actor, command):
+    # Writer transaction serializes short IDs, global event seqs and entity CAS.
+    seq, = conn.execute('SELECT coalesce(max(seq),0) FROM orchestration_events').fetchone()
+    g = _load_graph(conn, task, actor, datetime.now(timezone.utc).isoformat(), seq)
+    g.counters.update(conn.execute('SELECT entity_prefix,next_val FROM orchestration_id_counters WHERE task_id=?', (task,)))
+    counters, old_charter = g.counters.copy(), g.charter
+    before = {attr: getattr(g, attr).copy() for attr in TABLES}
     result = g.apply(command)
     if g.charter != old_charter:
         CHARTER.save(conn, task, g.charter)

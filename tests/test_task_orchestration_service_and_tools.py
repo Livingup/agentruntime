@@ -52,9 +52,9 @@ async def test_real_hot_atomic_writes_concurrent_reads_and_task_isolation(tmp_pa
                                        *(service.digest('T') for _ in range(8)))
         assert len({out.node_ids[0] for out in outputs[:12]}) == 12
         assert not await service.list_nodes('other', 'P1')
-        assert len(await service.list_nodes('T', 'P1', ('READY',), 'api')) == 12
+        assert len(await service.list_nodes('T', 'P1', ('TODO',), 'api')) == 12
         assert (await service.search('T', 'P12', ('NODE',)))[0].entity_id == 'P12'
-        assert (await service.search('T', 'parallel', ('NODE',), ('READY',), 'api', 5))[0].summary.startswith('Parallel')
+        assert (await service.search('T', 'parallel', ('NODE',), ('TODO',), 'api', 5))[0].summary.startswith('Parallel')
         assert not await service.search('other', 'parallel', ('NODE',))
         events = await service.events('T', 0, 500)
         assert len({e.seq for e in events}) == len(events) == 13
@@ -68,7 +68,8 @@ async def test_real_hot_atomic_writes_concurrent_reads_and_task_isolation(tmp_pa
 @pytest.mark.asyncio
 async def test_worker_ownership_impact_sync_release_and_independent_review(tmp_path):
     runtime = Runtime()
-    worker = runtime.add('parent', 'w')
+    worker = runtime.add('parent', 'w', definition='quality-reviewer')
+    runtime.add('parent', 'wrong-role', definition='writer')
     runtime.add('parent', 'other-task', task='other')
     runtime.add('stranger', 'not-direct')
     service = TaskOrchestrationFactory.create(data_dir_accessor=lambda: tmp_path, runtime_gateway=runtime)
@@ -77,17 +78,23 @@ async def test_worker_ownership_impact_sync_release_and_independent_review(tmp_p
     await write(charter())
     plan = m.PlanCommand(ops=(m.PlanOp(op_type='CREATE', parent_node_id='P1', statement='Review', scope_tags=('api',)),), rationale='expand')
     await write(plan)
-    bind = m.BindCommand(action='BIND', node_id='P2', role='EXECUTE', agent_definition_id='problem-worker')
+    bind = m.BindCommand(action='BIND', node_id='P2', role='EXECUTE', agent_definition_id='quality-reviewer')
     for child in ('not-direct', 'other-task', 'missing'):
         with pytest.raises(ValueError, match='direct child'):
             await write(replace(bind, child_agent_instance_id=child))
     run = (await write(bind)).assignment
     assert 'P2' in run.work_order_markdown and run.child_agent_instance_id is None
-    await write(m.BindCommand(action='ATTACH_INSTANCE', assignment_id='R1', child_agent_instance_id='w'))
+    with pytest.raises(ValueError, match='definition mismatch'):
+        await write(replace(bind, child_agent_instance_id='wrong-role'))
+    attach = m.BindCommand(action='ATTACH_INSTANCE', assignment_id='R1', child_agent_instance_id='wrong-role')
+    with pytest.raises(ValueError, match='definition mismatch'):
+        await write(attach)
+    assert (await service.inspect('T', 'P2')).assignments[0].child_agent_instance_id is None
+    await write(replace(attach, child_agent_instance_id='w'))
+    owner = (await service.inspect('T', 'P2')).node
+    assert (owner.assignee_instance_id, owner.assignee_definition_id) == ('w', 'quality-reviewer')
     amend = replace(plan, ops=(m.PlanOp(op_type='AMEND', node_id='P2', statement='review v2'),))
-    with pytest.raises(ValueError, match='allow_amend'):
-        await write(amend)
-    steered = await write(replace(amend, ops=(replace(amend.ops[0], allow_amend_while_running=True),)))
+    steered = await write(amend)
     assert steered.running_assignments_requiring_steer[0].child_agent_instance_id == 'w'
     create = m.AdjudicateCommand(action='MANAGE_CLAIM', claim_op='CREATE', claim=m.ClaimDraft(claim_type='FACT', statement='New fact', scope_tags=('api',)))
     assert not (await write(create)).impacted_running_assignments
@@ -107,11 +114,13 @@ async def test_worker_ownership_impact_sync_release_and_independent_review(tmp_p
     assert not (await service.digest('T')).inbox_alerts.impacted_running_assignments
     runtime.children['parent'].append(worker)
     await write(m.AdjudicateCommand(action='SETTLE_ASSIGNMENT', assignment_id='R1', verdict='VERIFYING', resolution_summary='needs independent check'))
-    with pytest.raises(ValueError, match='independent'):
-        await write(replace(bind, role='VERIFY', child_agent_instance_id='w'))
+    verifying = (await service.inspect('T', 'P2')).node
+    assert verifying.status == 'DOING' and verifying.awaiting_verification
+    first = await write(replace(bind, role='VERIFY', child_agent_instance_id='w'))
+    assert any('independent' in w for w in first.warnings)
     auditor = await write(replace(bind, role='VERIFY'))
-    with pytest.raises(ValueError, match='independent'):
-        await write(m.BindCommand(action='ATTACH_INSTANCE', assignment_id=auditor.assignment.assignment_id, child_agent_instance_id='w'))
+    attached = await write(m.BindCommand(action='ATTACH_INSTANCE', assignment_id=auditor.assignment.assignment_id, child_agent_instance_id='w'))
+    assert any('independent' in w for w in attached.warnings) and any('already owns' in w for w in attached.warnings)
 
 
 @pytest.mark.asyncio
@@ -125,13 +134,12 @@ async def test_path_conflict_mutex_capacity_and_circuit_breaker(tmp_path):
            m.PlanOp(op_type='LINK', from_node_id='P5', to_node_id='P2', relation='CONFLICTS_WITH')), rationale='test'))
     bind = m.BindCommand(action='BIND', node_id='P2', role='EXECUTE', child_agent_instance_id='one', agent_definition_id='problem-worker')
     await write(bind)
-    for nid in ('P3', 'P5'):
-        with pytest.raises(ValueError, match='Conflict'):
-            await write(replace(bind, node_id=nid, child_agent_instance_id='two'))
     assert [n.node_id for n in (await service.digest('T')).ready_candidates] == ['P4']
-    await write(replace(bind, node_id='P4', child_agent_instance_id='two'))
-    with pytest.raises(ValueError, match='max_parallel'):
-        await write(replace(bind, node_id='P5', child_agent_instance_id='three'))
+    independent = await write(replace(bind, node_id='P4', child_agent_instance_id='two'))
+    assert not independent.warnings
+    for nid in ('P3', 'P5'):
+        concurrent = await write(replace(bind, node_id=nid, child_agent_instance_id='three'))
+        assert any('Conflict' in w for w in concurrent.warnings) and any('max_parallel' in w for w in concurrent.warnings)
     settle = await write(m.AdjudicateCommand(action='SETTLE_ASSIGNMENT', assignment_id='R1', verdict='REJECT_RETRY', reject_reason='incorrect'))
     assert settle.circuit_breaker_tripped
     d = await service.digest('T')
@@ -186,6 +194,20 @@ async def test_tool_execution_schema_and_explicit_permissions(tmp_path):
     assert (await execute('get_digest', mode='inspect_node', node_id='P1')).output['output_claims'][0]['source_node_id'] == 'P2'
     assert (await execute('get_digest')).output['acceptance_met'] == 1
     assert (await execute('search', query='Integration', scopes=['NODE'])).output['matches'][0]['entity_id'] == 'P2'
+    assert 'ready_to_close' not in (await execute('get_digest')).output
+    async def patch(**fields):
+        return await execute('mutate_plan', rationale='adjust original', ops=[dict(op_type='AMEND', node_id='P2', **fields)])
+    assert (await patch(assignee_instance_id='editor', assignee_definition_id='specialist')).success
+    assert (await patch(reason='retain both')).success
+    assert (await service.inspect('T', 'P2')).node.assignee_instance_id == 'editor'
+    assert (await patch(assignee_instance_id=None)).success
+    node = (await service.inspect('T', 'P2')).node
+    assert node.assignee_instance_id is None and node.assignee_definition_id == 'specialist'
+    malformed = await execute('adjudicate', action='REQUEST_CHANGES', assignment_id='R1', reject_reason=' ')
+    assert not malformed.success
+    returned = await execute('adjudicate', action='REQUEST_CHANGES', assignment_id='R1', reject_reason='feedback', expected_revision=node.revision)
+    assert returned.success and tuple(returned.output['invalidated_claim_ids']) == ('C1',)
+    assert (await execute('get_digest')).output['acceptance_met'] == 0
 
 
 def test_role_editor_http_catalog_and_all_six_wire_contracts():
@@ -316,3 +338,121 @@ async def test_pre_cursor_database_upgrade_preserves_old_alert_and_acknowledges_
     assert result.impacted_running_assignments[0].invalid_claim_ids == ('C1',)
     await write(m.BindCommand(action='MARK_SYNCED', assignment_id='R1'))
     assert not (await service.digest('T')).inbox_alerts.impacted_running_assignments
+
+
+@pytest.mark.asyncio
+async def test_ten_state_sqlite_migration_is_atomic_repeatable_and_preserves_history(tmp_path):
+    # Build a populated task with real events, per-task IDs, reservations, documents,
+    # and materialized views. Replace only the physical schemas/payloads with v1.
+    service = TaskOrchestrationFactory.create(data_dir_accessor=lambda: tmp_path)
+    old_states = ('PENDING', 'READY', 'IN_PROGRESS', 'BLOCKED', 'VERIFYING', 'READY_TO_CLOSE',
+                  'NEEDS_RECHECK', 'SOLVED', 'ABANDONED', 'MERGED')
+    expected = ('TODO', 'TODO', 'DOING', 'BLOCKED', 'DOING', 'DOING', 'TODO', 'DONE', 'CANCELLED', 'CANCELLED')
+    for task_id in ('T', 'Other'):
+        await service.apply(task_id, 'owner', charter())
+        await service.apply(task_id, 'owner', m.PlanCommand(rationale='seed', ops=tuple(
+            m.PlanOp(op_type='CREATE', parent_node_id='P1', statement=f'{task_id} step {i}') for i in range(9))))
+        bind = m.BindCommand(action='BIND', role='EXECUTE', agent_definition_id='Scout', node_id='P5', child_agent_instance_id='first')
+        await service.apply(task_id, 'owner', bind)
+        await service.apply(task_id, 'owner', replace(bind, agent_definition_id='problem-worker', child_agent_instance_id=f'newest-{task_id}'))
+        await service.apply(task_id, 'owner', replace(bind, node_id='P8', child_agent_instance_id='finished'))
+        await service.apply(task_id, 'owner', m.AdjudicateCommand(action='SETTLE_ASSIGNMENT', assignment_id='R3', verdict='SOLVED',
+            claims_to_record=(m.ClaimDraft(claim_type='FACT', statement='historical'),),
+            artifacts_to_record=(m.ArtifactDraft(kind='REPORT', uri='report:1', summary='kept'),)))
+
+    path = tmp_path / 'task_orchestration.db'
+    with sqlite3.connect(path) as conn:
+        conn.execute('PRAGMA foreign_keys=ON')
+        conn.execute('ALTER TABLE problem_nodes RENAME TO v2_nodes')
+        conn.execute('''CREATE TABLE problem_nodes(
+            task_id TEXT NOT NULL REFERENCES task_charters(task_id), node_id TEXT NOT NULL, parent_node_id TEXT,
+            approach_id TEXT, depth INTEGER NOT NULL, ancestor_path_json TEXT NOT NULL, kind TEXT NOT NULL,
+            statement TEXT NOT NULL, why_it_matters TEXT NOT NULL, done_definition TEXT NOT NULL, scope_tags_json TEXT NOT NULL,
+            owned_paths_json TEXT NOT NULL, priority INTEGER NOT NULL CHECK(priority BETWEEN 1 AND 100),
+            status TEXT NOT NULL CHECK(status IN ('PENDING','READY','IN_PROGRESS','BLOCKED','VERIFYING','READY_TO_CLOSE',
+                'NEEDS_RECHECK','SOLVED','ABANDONED','MERGED')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            merged_into_node_id TEXT, assumed_claim_ids_json TEXT NOT NULL, resolution_summary TEXT NOT NULL,
+            output_claim_ids_json TEXT NOT NULL, output_artifact_ids_json TEXT NOT NULL, attempt_count INTEGER NOT NULL,
+            manual_block INTEGER NOT NULL, PRIMARY KEY(task_id,node_id))''')
+        cols = [c[1] for c in conn.execute('PRAGMA table_info(problem_nodes)')]
+        mapped = 'CASE node_id ' + ' '.join(f"WHEN 'P{i}' THEN '{s}'" for i, s in enumerate(old_states, 1)) + ' END'
+        conn.execute('INSERT INTO problem_nodes SELECT ' + ','.join(mapped if c == 'status' else c for c in cols) + ' FROM v2_nodes')
+        conn.execute('DROP TABLE v2_nodes')
+        conn.execute("UPDATE problem_nodes SET merged_into_node_id='P9' WHERE status='MERGED'")
+        conn.execute('''UPDATE orchestration_search_docs AS d SET status=n.status FROM problem_nodes AS n
+                        WHERE d.entity_kind='NODE' AND n.task_id=d.task_id AND n.node_id=d.entity_id''')
+        old_digest = json.dumps({'tree': [{'node_id': f'P{i}', 'status': s} for i, s in enumerate(old_states, 1)]})
+        conn.execute('UPDATE orchestration_digests SET payload=?', (old_digest,))
+        conn.execute('INSERT INTO orchestration_digests VALUES(?,?)', ('orphan', old_digest))
+        conn.execute("INSERT INTO orchestration_search_docs VALUES('orphan','NODE','P1','[]','old','READY','old')")
+        for table in ('problem_assignments', 'worker_instance_profiles'):
+            ddl, = conn.execute('SELECT sql FROM sqlite_master WHERE name=?', (table,)).fetchone()
+            conn.execute(f'ALTER TABLE {table} RENAME TO before_check')
+            conn.execute(ddl.replace('agent_definition_id TEXT NOT NULL', "agent_definition_id TEXT NOT NULL CHECK(agent_definition_id IN ('Scout','problem-worker'))"))
+            conn.execute(f'INSERT INTO {table} SELECT * FROM before_check')
+            conn.execute('DROP TABLE before_check')
+        conn.commit()
+        history = ('problem_assignments', 'worker_instance_profiles', 'orchestration_events', 'orchestration_id_counters',
+                   'knowledge_claims', 'knowledge_artifacts', 'task_charters')
+        def snapshot():
+            return {table: list(conn.execute(f'SELECT * FROM {table} ORDER BY rowid')) for table in history}
+        before = snapshot()
+        # Failure in the final cache refresh rolls back all DDL, copied rows and index changes.
+        conn.set_authorizer(lambda op, table, *_: sqlite3.SQLITE_DENY if (op, table) == (sqlite3.SQLITE_UPDATE, 'orchestration_digests') else sqlite3.SQLITE_OK)
+        with pytest.raises(sqlite3.DatabaseError):
+            storage._init_task_orchestration_schema(conn)
+        conn.set_authorizer(None)
+        assert before == snapshot() and list(conn.execute('PRAGMA foreign_key_check')) == []
+        assert 'VERIFYING' in conn.execute("SELECT sql FROM sqlite_master WHERE name='problem_nodes'").fetchone()[0]
+        assert not list(conn.execute("SELECT name FROM sqlite_master WHERE name LIKE '%v2_migration'"))
+        assert conn.execute('SELECT DISTINCT payload FROM orchestration_digests').fetchall() == [(old_digest,)]
+        for _ in range(2):
+            storage._init_task_orchestration_schema(conn)
+            assert before == snapshot() and list(conn.execute('PRAGMA foreign_key_check')) == []
+        assert list(conn.execute('PRAGMA integrity_check')) == [('ok',)]
+        assert conn.execute("SELECT count(*) FROM orchestration_digests WHERE task_id='orphan'").fetchone() == (0,)
+        legacy_only = set(old_states) - {'BLOCKED'}
+        for table, condition in [('problem_nodes', ''), ('orchestration_search_docs', "WHERE entity_kind='NODE'")]:
+            assert legacy_only.isdisjoint(s for s, in conn.execute(f'SELECT DISTINCT status FROM {table} {condition}'))
+        for payload, in conn.execute('SELECT payload FROM orchestration_digests'):
+            assert not any(f'"{s}"' in payload for s in legacy_only)
+            projection = storage.DIGEST.validate_json(payload)
+            assert all(n.status in set(expected) for n in (*projection.tree, *projection.ready_candidates))
+        for task_id in ('T', 'Other'):
+            rows = list(conn.execute('''SELECT status,revision,needs_recheck,awaiting_verification,assignee_instance_id,assignee_definition_id
+                       FROM problem_nodes WHERE task_id=? ORDER BY length(node_id),node_id''', (task_id,)))
+            assert tuple(row[0] for row in rows) == expected and all(row[1] == 1 for row in rows)
+            assert [idx for idx, row in enumerate(rows, 1) if row[2]] == [7]
+            assert [idx for idx, row in enumerate(rows, 1) if row[3]] == [5]
+            assert rows[4][4:] == (f'newest-{task_id}', 'problem-worker') and rows[7][4:] == (None, None)
+            statuses = conn.execute("SELECT status FROM orchestration_search_docs WHERE task_id=? AND entity_kind='NODE' ORDER BY length(entity_id),entity_id", (task_id,))
+            assert tuple(s for s, in statuses) == expected
+    for task_id in ('T', 'Other'):
+        digest = await service.digest(task_id)
+        assert digest.needs_recheck == ('P7',) and f'@newest-{task_id}' in digest.digest_markdown
+        assert (await service.inspect(task_id, 'P10')).node.merged_into_node_id == 'P9'
+        assert [n.node_id for n in await service.list_nodes(task_id, 'P1', ('DONE',))] == ['P8']
+        assert (await service.search(task_id, 'P8', ('NODE',), ('DONE',)))[0].status == 'DONE'
+        before = await service.inspect(task_id, 'P8')
+        await service.apply(task_id, 'owner', m.PlanCommand(rationale='keep history', ops=(
+            m.PlanOp(op_type='REVISE', node_id='P8', expected_revision=1, status='TODO'),)))
+        after = await service.inspect(task_id, 'P8')
+        assert after.node.status == 'TODO' and after.node.revision == 2 and after.assignments == before.assignments
+        assert after.output_claims == before.output_claims and after.output_artifacts == before.output_artifacts
+        custom = await service.apply(task_id, 'owner', replace(bind, node_id='P2', agent_definition_id='custom-reviewer', child_agent_instance_id='auditor'))
+        assert custom.assignment_id == 'R4'
+        await service.apply(task_id, 'owner', m.AdjudicateCommand(action='SETTLE_ASSIGNMENT', assignment_id='R4', verdict='SOLVED'))
+        assert any(p.agent_definition_id == 'custom-reviewer' for p in (await service.digest(task_id)).worker_profiles)
+
+
+@pytest.mark.asyncio
+async def test_five_state_partial_schema_only_adds_missing_columns(tmp_path):
+    service = TaskOrchestrationFactory.create(data_dir_accessor=lambda: tmp_path)
+    await service.apply('T', 'owner', charter())
+    with sqlite3.connect(tmp_path / 'task_orchestration.db') as conn:
+        conn.execute('ALTER TABLE problem_nodes DROP COLUMN needs_recheck')
+        page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='problem_nodes'").fetchone()
+        storage._init_task_orchestration_schema(conn)
+        storage._init_task_orchestration_schema(conn)
+        assert page == conn.execute("SELECT rootpage FROM sqlite_master WHERE name='problem_nodes'").fetchone()
+        assert conn.execute('SELECT revision,needs_recheck,status FROM problem_nodes').fetchone() == (1, 0, 'TODO')

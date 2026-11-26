@@ -189,6 +189,7 @@ def create_app(
     from agent_runtime.task_orchestration.north_gateway.task_orchestration_gateway_impl import TaskOrchestrationGatewayImpl
     from agent_runtime.task_orchestration.north_gateway.task_orchestration_rest_adapter import create_task_orchestration_router
     from agent_runtime.agent.execution_loop_logger import AgentExecutionLoopLogger
+    from agent_runtime.agent.orchestrator_process_logger import OrchestratorProcessLogger
     from agent_runtime.file_io import FileIoFactory
     from agent_runtime.llm_model_registry.llm_model_registry_factory import (
         LlmModelRegistryFactory,
@@ -346,6 +347,9 @@ def create_app(
             push_task_registry=get_runtime_task_registry(),
         )
     bootstrap_readiness = BootstrapReadinessReader(sqlite_engine)
+    orchestrator_process_logger = OrchestratorProcessLogger(
+        registry.agent_runtime.orchestrator_log_dir, file_io_service=file_io_service,
+    )
     execution_loop_logger = AgentExecutionLoopLogger(
         trace_dir_accessor=lambda: ConfigRegistry.instance().agent_runtime.trace_dir,
         file_io_service=file_io_service,
@@ -454,6 +458,7 @@ def create_app(
             mcp_client_gateway=mcp_gateway,
             skill_gateway=skill_gateway,
             execution_loop_logger=execution_loop_logger,
+            orchestrator_process_logger=orchestrator_process_logger,
             file_io_service=file_io_service,
             sqlite_engine=sqlite_engine,
             runtime_gateway=agent_runtime_gateway,
@@ -1663,7 +1668,7 @@ def create_app(
         tags=["统一文件资源"],
     )
     app.include_router(
-        create_task_orchestration_router(TaskOrchestrationGatewayImpl(orchestration)),
+        create_task_orchestration_router(TaskOrchestrationGatewayImpl(orchestration, orchestrator_process_logger.read)),
         prefix="/api/task-orchestration", tags=["任务编排诊断"],
     )
     from agent_runtime.focus_context.north_gateway.focus_context_rest_adapter import create_focus_context_router

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
 
@@ -32,6 +33,9 @@ class AgentRuntimeStateConfig:
     # Agent 实例执行过程 Markdown Trace 文件根目录。
     trace_dir: str = "~/.spread-ai/agent-traces"
 
+    # 任务编排过程日志；缺省与 trace_dir 共用数据根，不回落到其他环境。
+    orchestrator_log_dir: str | None = None
+
     def __post_init__(self) -> None:
         """校验运行态仓储配置合法性。"""
         if self.repository_type not in SUPPORTED_AGENT_RUNTIME_REPOSITORIES:
@@ -43,3 +47,7 @@ class AgentRuntimeStateConfig:
             raise ValueError("agent_runtime.data_dir 不能为空。")
         if not isinstance(self.trace_dir, str) or not self.trace_dir.strip():
             raise ValueError("agent_runtime.trace_dir 不能为空。")
+        if self.orchestrator_log_dir is None:
+            object.__setattr__(self, 'orchestrator_log_dir', str(Path(self.trace_dir).parent / 'orchestrator-logs'))
+        elif not isinstance(self.orchestrator_log_dir, str) or not self.orchestrator_log_dir.strip():
+            raise ValueError('agent_runtime.orchestrator_log_dir 不能为空。')

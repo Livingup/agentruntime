@@ -194,6 +194,9 @@ async def test_orchestrator_template_renders_clean_instructions_three_perspectiv
     assert 'file_modify' in resolved.instructions
     assert '{{role_section}}' not in resolved.instructions
     assert 'git-file-knowledge-sync' not in resolved.instructions
+    for token in ('TODO / DOING / BLOCKED / DONE / CANCELLED', 'assignee_instance_id', 'REVISE',
+                  'REQUEST_CHANGES', 'warnings', '不必派工单', '绝不新建垃圾返工节点'):
+        assert token in resolved.instructions
     assert 'ORCH_CORE' in resolved.agent_definitions['task-orchestrator']
     assert '中枢大脑专用' not in resolved.agent_definitions['task-orchestrator']
 

@@ -7,6 +7,7 @@ from typing import Any
 from agent_runtime.agent.agent_execution_engine import AgentExecutionEngine
 from agent_runtime.agent.agent_runtime_factory import AgentRuntimeFactory
 from agent_runtime.agent.agent_trace_recorder import AgentTraceRecorder
+from agent_runtime.agent.orchestrator_process_logger import OrchestratorProcessLogger
 from agent_runtime.agent.execution_loop_logger import (
     AgentExecutionLoopLogger,
     NoopAgentExecutionLoopLogger,
@@ -108,6 +109,7 @@ class AgentExecutionFactory:
         mcp_client_gateway: McpClientGateway | None = None,
         skill_gateway: SkillGateway | None = None,
         execution_loop_logger: AgentExecutionLoopLogger | NoopAgentExecutionLoopLogger | None = None,
+        orchestrator_process_logger: OrchestratorProcessLogger | None = None,
         file_io_service: Any | None = None,
         sqlite_engine: Any | None = None,
         runtime_gateway: Any | None = None,
@@ -236,6 +238,9 @@ class AgentExecutionFactory:
             llm_request_service=llm_request_service,
             tool_dispatcher=tool_dispatcher,
             trace_recorder=trace_recorder,
+            orchestrator_process_logger=orchestrator_process_logger or OrchestratorProcessLogger(
+                config.agent_runtime.orchestrator_log_dir, file_io_service=file_io_service,
+            ),
             communication_gateway=communication_gateway,
             event_publisher=event_publisher,
             focus_service=focus_service,

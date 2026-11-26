@@ -29,6 +29,7 @@ from agent_runtime.agent.agent_instance import (
 )
 from agent_runtime.agent.agent_task import AgentTask
 from agent_runtime.agent.agent_trace_recorder import AgentTraceIdentity, AgentTraceRecorder
+from agent_runtime.agent.orchestrator_process_logger import OrchestratorProcessLogger, TaskProcessLog
 from agent_runtime.agent.task_completion import (
     AgentTaskCompletionCoordinator,
     SceneTaskCompletionResult,
@@ -452,6 +453,7 @@ class AgentExecutionEngine:
         llm_request_service: LlmRequestService,
         tool_dispatcher: AgentToolDispatcher,
         trace_recorder: AgentTraceRecorder,
+        orchestrator_process_logger: OrchestratorProcessLogger | None = None,
         communication_gateway: CommunicationGateway | None = None,
         event_publisher: RuntimeEventPublisher | None = None,
         focus_service: Any = None,
@@ -489,6 +491,7 @@ class AgentExecutionEngine:
             tool_dispatcher.set_definition_gateway(agent_definition_gateway)
         # Agent 实例 Markdown Trace 记录器。
         self._trace_recorder = trace_recorder
+        self._orchestrator_process_logger = orchestrator_process_logger
         # 通用通信网关。用于在未传 communication_stream_id 时自动创建 agent.task 逻辑流。
         self._communication_gateway = communication_gateway
         # 运行时事件发布器。所有 Agent/LLM/Tool 关键节点都通过逻辑 stream_id 发布。
@@ -511,6 +514,7 @@ class AgentExecutionEngine:
             trace_recorder=self._trace_recorder,
             event_publisher=self._event_publisher,
             operation_gate=self._task_operation_gate,
+            on_task_completed=self._record_completed_process_log if orchestrator_process_logger is not None else None,
             delete_task_terminals=self._delete_task_terminals,
             is_instance_active=lambda instance_id: (
                 instance_id in self._active_instance_ids
@@ -543,6 +547,14 @@ class AgentExecutionEngine:
                 await asyncio.wait(owned)
             except asyncio.CancelledError:
                 interrupted = True
+        if self._orchestrator_process_logger is not None:
+            drain = asyncio.create_task(self._orchestrator_process_logger.close())
+            while not drain.done():
+                try:
+                    await asyncio.shield(drain)
+                except asyncio.CancelledError:
+                    interrupted = True
+            drain.result()
         if interrupted:
             raise asyncio.CancelledError
 
@@ -1615,6 +1627,18 @@ class AgentExecutionEngine:
         """处理用户从 Scene root Agent 面板主动结束当前 Task 会话。"""
         return await self._task_completion_coordinator.complete_current_scene_task(scene_id)
 
+    async def _record_completed_process_log(self, task_id: str, definition_id: str, summary: str) -> None:
+        process_logger = self._orchestrator_process_logger
+        if process_logger is None:
+            return
+        try:
+            definition = await self._read_agent_definition(definition_id)
+        except Exception:
+            definition = None
+        binding = process_logger.bind(task_id, definition_id, definition)
+        if binding is not None:
+            await binding.boundary('TASK COMPLETED', summary)
+
     def _build_interrupt_result(
         self,
         *,
@@ -2080,6 +2104,7 @@ class AgentExecutionEngine:
         interrupt_state = interrupt_state or _AgentExecutionInterruptState()
         communication_context = await self._build_communication_context(request, task, instance)
         trace_path = self._trace_recorder.start_trace(_trace_identity(instance))
+        process_log: TaskProcessLog | None = None
         conversation: Any | None = None
         loop_index = 0
         self._set_execution_phase(
@@ -2170,6 +2195,7 @@ class AgentExecutionEngine:
 
             plain_text_fallback_count = 0
             while True:
+                process_log = None  # Never reuse a previous turn's authority.
                 loop_index += 1
                 self._set_execution_phase(
                     task_id=task.task_id,
@@ -2204,6 +2230,20 @@ class AgentExecutionEngine:
                     trace_path=trace_path,
                     pending_messages=drained_messages,
                 )
+                # Reuse this turn's catalog read. Only the freshly persisted FIFO slice is eligible;
+                # later compaction may mutate history, and older messages must never be replayed.
+                agent_definition = None
+                try:
+                    agent_definition = await self._read_agent_definition(instance.agent_definition_id)
+                finally:
+                    if self._orchestrator_process_logger is not None:
+                        process_log = self._orchestrator_process_logger.bind(
+                            task.task_id, instance.agent_definition_id, agent_definition,
+                        )
+                        if process_log is not None and drained_count:
+                            for message in conversation.messages[-drained_count:]:
+                                await process_log.incoming(message)
+                self._check_agent_definition_enabled(instance.agent_definition_id, agent_definition)
                 self._touch_execution_progress(instance.instance_id, metadata={
                     "pending_user_messages": pending_user_message_count, "drained_user_message_count": drained_count,
                 })
@@ -2249,7 +2289,6 @@ class AgentExecutionEngine:
                         communication_context=communication_context,
                         task_id=task.task_id,
                     )
-                agent_definition = await self._load_agent_definition(instance.agent_definition_id)
                 current_frame_id = self._begin_execution_loop_frame(
                     task=task,
                     instance=instance,
@@ -2341,6 +2380,7 @@ class AgentExecutionEngine:
                         communication_context=communication_context,
                         interrupt_state=interrupt_state,
                         assistant_message=None,
+                        process_log=process_log,
                     )
                 llm_response = prompt_result.response
                 conversation = prompt_result.conversation
@@ -2450,6 +2490,9 @@ class AgentExecutionEngine:
                 self._trace_recorder.record_llm_response(trace_path, assistant_message)
                 tool_uses = _extract_tool_uses(assistant_message)
                 assistant_text = _message_text(assistant_message).strip()
+                if (process_log is not None and assistant_text and not tool_uses
+                        and not any(isinstance(p, HostedToolPart) for p in assistant_message.content)):
+                    await process_log.boundary('ASSISTANT_TEXT (no tool)', assistant_text)
                 assistant_event_payload: dict[str, Any] = {
                     "part_count": len(assistant_message.content),
                     "tool_use_count": len(tool_uses),
@@ -2494,6 +2537,8 @@ class AgentExecutionEngine:
                             llm_call_id=llm_response.llm_call_id,
                             llm_request_id=llm_response.llm_request_id,
                         )
+                        if process_log is not None:
+                            await process_log.record_tool_batch(tool_uses, tool_result_message, tool_results)
                         conversation.append_message(tool_result_message)
                         await self.refresh_conversation_statistics(conversation)
                         await self._conversation_repository.save(conversation)
@@ -2521,6 +2566,7 @@ class AgentExecutionEngine:
                         communication_context=communication_context,
                         interrupt_state=interrupt_state,
                         assistant_message=assistant_message,
+                        process_log=process_log,
                     )
                 if not tool_uses:
                     finish_reason = _extract_llm_finish_reason(llm_response.raw_response)
@@ -2541,6 +2587,8 @@ class AgentExecutionEngine:
                             "pause_task",
                             task.task_id,
                         )
+                        if process_log is not None:
+                            await process_log.boundary('PAUSE', 'plain text completed; awaiting user')
                         self._trace_recorder.record_event(
                             trace_path,
                             "instance_paused",
@@ -2629,6 +2677,8 @@ class AgentExecutionEngine:
                             "pause_task",
                             task.task_id,
                         )
+                        if process_log is not None:
+                            await process_log.boundary('PAUSE', 'plain-text fallback threshold reached')
                         self._trace_recorder.record_event(
                             trace_path,
                             "instance_paused",
@@ -2777,6 +2827,8 @@ class AgentExecutionEngine:
                     },
                     expected_next="tool_results.aggregate_message.saved",
                 )
+                if process_log is not None:
+                    await process_log.record_tool_batch(tool_uses, tool_result_message, tool_results)
                 self._set_execution_phase(
                     task_id=task.task_id,
                     instance_id=instance.instance_id,
@@ -2885,6 +2937,7 @@ class AgentExecutionEngine:
                         communication_context=communication_context,
                         interrupt_state=interrupt_state,
                         assistant_message=assistant_message,
+                        process_log=process_log,
                     )
                 if loop_decision != "continue":
                     if loop_decision == "pause" and self._strip_pause_task_round_messages(conversation, assistant_message_index):
@@ -2901,6 +2954,15 @@ class AgentExecutionEngine:
                         communication_context=communication_context,
                         request=request,
                     )
+                    if process_log is not None:
+                        if loop_decision == 'pause':
+                            reason = next((r.loop_control.reason for r in tool_results if r.loop_decision == 'pause'), '')
+                            await process_log.boundary('PAUSE', reason or '')
+                        elif loop_decision == 'fail' and task.root_agent_instance_id == instance.instance_id:
+                            # fail_task's output is generic; its actual human reason is in loop_control.
+                            reason = next((r.loop_control.reason for r in tool_results
+                                           if r.loop_decision == 'fail' and r.loop_control.reason), None)
+                            await process_log.boundary('TASK FAILED', reason or _failure_message_from_tool_results(tool_results))
                     self._record_execution_loop_step(
                         instance_id=instance.instance_id,
                         frame_id=current_frame_id,
@@ -2967,6 +3029,8 @@ class AgentExecutionEngine:
 
             raise RuntimeError("Agent 执行循环异常结束。")
         except asyncio.CancelledError:
+            if process_log is not None:
+                await process_log.boundary('INTERRUPTED', 'execution cancelled')
             raise
         except BaseException as exc:
             if _is_process_control_exception(exc):
@@ -2998,6 +3062,8 @@ class AgentExecutionEngine:
                 instance.instance_id,
                 failure_message,
             )
+            if process_log is not None:
+                await process_log.boundary('INTERRUPTED', failure_message)
             self._trace_recorder.record_failure(trace_path, failure_message)
             await self._event_publisher.publish(
                 communication_context,
@@ -3407,6 +3473,7 @@ class AgentExecutionEngine:
         communication_context: RuntimeCommunicationContext,
         interrupt_state: _AgentExecutionInterruptState,
         assistant_message: Message | None,
+        process_log: TaskProcessLog | None = None,
     ) -> AgentExecutionResult:
         await call_runtime_gateway_async(
             self._runtime_gateway,
@@ -3420,6 +3487,8 @@ class AgentExecutionEngine:
             "pause_task",
             task.task_id,
         )
+        if process_log is not None:
+            await process_log.boundary('INTERRUPTED', interrupt_state.reason)
         self._trace_recorder.record_event(
             trace_path,
             "instance_paused_by_user_interrupt",
@@ -3596,12 +3665,19 @@ class AgentExecutionEngine:
         except Exception as e:
             logger.warning("发布 context.compacted 事件失败: %s", e)
 
-    async def _load_agent_definition(self, agent_definition_id: str) -> AgentDefinition:
-        """加载并校验当前定义；不复用上一轮的授权。"""
-        definition = await _read_catalog(self._agent_definition_gateway.get_agent_definition, agent_definition_id,
-                                         operation='agent.current_definition')
+    async def _read_agent_definition(self, agent_definition_id: str) -> AgentDefinition:
+        return await _read_catalog(self._agent_definition_gateway.get_agent_definition, agent_definition_id,
+                                   operation='agent.current_definition')
+
+    @staticmethod
+    def _check_agent_definition_enabled(agent_definition_id: str, definition: AgentDefinition) -> None:
         if definition.disabled:
             raise ValueError(f"Agent 定义已禁用，不能执行: {agent_definition_id}")
+
+    async def _load_agent_definition(self, agent_definition_id: str) -> AgentDefinition:
+        """加载并校验当前定义；不复用上一轮的授权。"""
+        definition = await self._read_agent_definition(agent_definition_id)
+        self._check_agent_definition_enabled(agent_definition_id, definition)
         return definition
 
     async def _resolve_instance_llm_policy(

@@ -1,5 +1,6 @@
 """Read-only HTTP diagnostics, behind the host's existing auth and bootstrap middleware."""
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
 
 from .task_orchestration_contracts import EventsResponse, NodeInspection, TaskOrchestrationGateway, TurnDigest
 
@@ -27,5 +28,14 @@ def create_task_orchestration_router(gateway: TaskOrchestrationGateway) -> APIRo
     @router.get('/tasks/{task_id}/events')
     async def events(task_id: str, after_seq: int = 0, limit: int = 100) -> EventsResponse:
         return await _read(gateway.events(task_id, after_seq, limit))
+
+    @router.get('/tasks/{task_id}/process-log', response_class=StreamingResponse,
+                responses={200: {'content': {'text/markdown': {}}}, 404: {'description': 'No process log'}})
+    async def process_log(task_id: str) -> StreamingResponse:
+        try:
+            chunks = await gateway.process_log(task_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, detail='Process log not found') from exc
+        return StreamingResponse(chunks, media_type='text/markdown')
 
     return router

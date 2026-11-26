@@ -94,6 +94,7 @@ class AgentTaskCompletionCoordinator:
         delete_task_terminals: Callable[[str], Awaitable[None]],
         is_instance_active: Callable[[str], bool],
         release_pause_timeout: Callable[[str, str], None],
+        on_task_completed: Callable[[str, str, str], Awaitable[None]] | None = None,
     ) -> None:
         self._runtime_gateway = runtime_gateway
         self._trace_recorder = trace_recorder
@@ -102,6 +103,7 @@ class AgentTaskCompletionCoordinator:
         self._delete_task_terminals = delete_task_terminals
         self._is_instance_active = is_instance_active
         self._release_pause_timeout = release_pause_timeout
+        self._on_task_completed = on_task_completed
 
     async def complete_current_scene_task(
         self,
@@ -311,6 +313,14 @@ class AgentTaskCompletionCoordinator:
                 "complete_task",
                 current_task.task_id,
             )
+
+        # The store has committed, even if a later teardown/publish fails. A rejected or
+        # repeated request never reaches this point; the narrative is not a second ledger.
+        if self._on_task_completed is not None:
+            try:
+                await self._on_task_completed(current_task.task_id, root_instance.agent_definition_id, completion_summary)
+            except Exception as exc:
+                logger.debug('Task completion observer skipped (%s)', type(exc).__name__)
 
         await self._delete_task_terminals(current_task.task_id)
         self._trace_recorder.record_completed(trace_path)

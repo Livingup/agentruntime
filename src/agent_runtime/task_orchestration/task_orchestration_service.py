@@ -29,10 +29,13 @@ class TaskOrchestrationService:
             child = (await self._children(task_id, actor)).get(command.child_agent_instance_id)
             if child is None:
                 raise ValueError('Expected an unreleased direct child in the same task')
-            if child.agent_definition_id not in get_args(m.Definition) or (command.agent_definition_id is not None
-                                                                         and child.agent_definition_id != command.agent_definition_id):
+            definition = child.agent_definition_id
+            if not isinstance(definition, str) or not definition.strip() or (
+                command.agent_definition_id is not None and definition != command.agent_definition_id
+            ):
                 raise ValueError('Worker definition mismatch')
-            command = replace(command, agent_definition_id=child.agent_definition_id)
+            # ATTACH additionally compares this trusted definition to the reserved run in the writer transaction.
+            command = replace(command, agent_definition_id=definition)
         return await self._repository.apply(task_id, actor, command)
 
     async def digest(self, task_id: str) -> m.TurnDigest:

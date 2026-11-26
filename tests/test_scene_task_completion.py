@@ -69,6 +69,7 @@ class _CompletionHarness:
         self.event_publisher = _RecordingEventPublisher()
         self.active_instance_ids: set[str] = set()
         self.deleted_terminal_task_ids: list[str] = []
+        self.completed_notices: list[tuple[str, str, str, str]] = []
         self.released_pause_timeouts: list[tuple[str, str]] = []
         self.coordinator = AgentTaskCompletionCoordinator(
             runtime_gateway=self.gateway,
@@ -76,6 +77,7 @@ class _CompletionHarness:
             event_publisher=self.event_publisher,
             operation_gate=TaskOperationGate(),
             delete_task_terminals=self._delete_task_terminals,
+            on_task_completed=self._record_completed,
             is_instance_active=self.active_instance_ids.__contains__,
             release_pause_timeout=lambda instance_id, reason: self.released_pause_timeouts.append((
                 instance_id,
@@ -96,6 +98,9 @@ class _CompletionHarness:
                     scene_id=SCENE_ID,
                 )
             )
+
+    async def _record_completed(self, task_id: str, definition_id: str, summary: str) -> None:
+        self.completed_notices.append((task_id, definition_id, summary, self.service.get_task(task_id).status))
 
     async def _delete_task_terminals(self, task_id: str) -> None:
         self.deleted_terminal_task_ids.append(task_id)
@@ -168,6 +173,7 @@ def test_complete_current_scene_task_reports_not_started_without_task_or_executi
         assert unstarted.deleted_terminal_task_ids == []
         assert unstarted.event_publisher.events == []
         assert unstarted.trace_recorder.completed_count == 0
+        assert not no_task.completed_notices and not unstarted.completed_notices
 
     asyncio.run(run_case())
 
@@ -213,6 +219,7 @@ def test_complete_current_scene_task_rejects_any_busy_descendant_without_side_ef
         assert result.message == RUNNING_AGENTS_MESSAGE
         assert harness.service.get_task(TASK_ID).status == "unfinished"
         assert harness.service.get_agent_instance(GRANDCHILD_ID).instance_id == GRANDCHILD_ID
+        assert not harness.completed_notices
         assert harness.deleted_terminal_task_ids == []
         assert harness.event_publisher.events == []
         assert harness.trace_recorder.completed_count == 0
@@ -392,6 +399,7 @@ def test_user_completion_performs_shared_teardown_once_and_keeps_scene_root_reus
         assert payload["agent_instance_id"] == ROOT_ID
         assert payload["completion_source"] == "user_action"
         assert payload["completion_summary"] == "用户从主 Agent 聊天面板主动结束当前 Task 会话"
+        assert harness.completed_notices == [(TASK_ID, 'root-agent', payload['completion_summary'], 'completed')]
         assert payload["frontend_messages"] == []
 
         next_task, next_root = harness.service.prepare_scene_root_agent_instance_for_new_task(ROOT_ID)
@@ -411,6 +419,14 @@ def test_root_lifecycle_end_task_uses_same_completion_path_while_root_is_running
         harness.service.start_task(TASK_ID)
         harness.service.start_agent_instance(ROOT_ID)
         tool_result = end_task(EndTaskRequest(summary="用户已验收交付"))
+        harness.add_descendants()
+        with pytest.raises(ValueError, match='root Agent'):
+            await harness.coordinator.complete_root_from_lifecycle(
+                task_id=TASK_ID, root_instance_id=CHILD_ID, trace_path=Path('trace.md'),
+                communication_context=RuntimeCommunicationContext(stream_id='scene'),
+                tool_results=[tool_result], completion_summary='denied',
+            )
+        assert not harness.completed_notices
 
         completed = await harness.coordinator.complete_root_from_lifecycle(
             task_id=TASK_ID,
@@ -433,6 +449,7 @@ def test_root_lifecycle_end_task_uses_same_completion_path_while_root_is_running
         payload = harness.event_publisher.events[0][2]
         assert payload["completion_source"] == "agent_lifecycle_tool"
         assert payload["completion_summary"] == "用户已验收交付"
+        assert harness.completed_notices == [(TASK_ID, 'root-agent', payload['completion_summary'], 'completed')]
         assert payload["tool_result_count"] == 1
 
     asyncio.run(run_case())
