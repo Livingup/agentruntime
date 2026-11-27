@@ -474,3 +474,36 @@ def test_schema_cache_refresh_failure_never_accepts_stale_schema():
             cache.get_schema(edited, 'test')
     generator.generate.side_effect = lambda definition: {'name':definition.tool_name,'description':definition.description}
     assert cache.get_schema(edited, 'test')['description'] == 'updated'
+
+
+@pytest.mark.asyncio
+async def test_create_subagent_schema_excludes_internal_llm_policy_fields():
+    gateway = LocalToolFactory.create()
+
+    schemas = gateway.get_tool("create_subagent").schemas
+
+    assert set(schemas) == EXPECTED_TOOL_SCHEMA_PLATFORMS
+    for platform, schema in schemas.items():
+        parameters = _parameters_for_platform(platform, schema)
+        assert "llm_policy_group_id" not in parameters["properties"], f"{platform} exposed llm_policy_group_id"
+        assert "llm_policy_group_id" not in parameters.get("required", []), f"{platform} required llm_policy_group_id"
+        assert "llm_provider_id" not in parameters["properties"]
+        assert "llm_model_binding_id" not in parameters["properties"]
+
+    from agent_runtime.tool.north_gateway.local_tool_contracts import ToolExecuteRequest
+
+    rejected = await gateway.execute_tool(
+        ToolExecuteRequest(
+            tool_name="create_subagent",
+            params={
+                "call_id": "c1",
+                "problem_id": "P1",
+                "agent_definition_id": "child-agent",
+                "llm_policy_group_id": "internal-policy",
+            },
+            agent_instance_id="agent-instance-root",
+        )
+    )
+    assert rejected.success is False
+    assert rejected.error_code == "ValidationError"
+    assert "llm_policy_group_id" in (rejected.error_message or "")

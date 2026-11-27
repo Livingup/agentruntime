@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from agent_runtime.agent.agent_instance import AGENT_INSTANCE_STATUS_RUNNING
 from agent_runtime.agent.agent_runtime_service import AgentRuntimeService
+from agent_runtime.agent.north_gateway.agent_runtime_gateway_impl import AgentRuntimeGatewayImpl
 from agent_runtime.agent.infrastructure.in_memory_agent_runtime_repository import InMemoryAgentRuntimeRepository
 from agent_runtime.agent.infrastructure.sqlite_agent_runtime_repository import SqliteAgentRuntimeRepository
 from agent_runtime.agent.tool_dispatch.tool_dispatcher import AgentToolDispatcher
@@ -15,7 +16,12 @@ from agent_runtime.llm_api_protocol import API_FORMAT_OPENAI_CHAT_COMPLETIONS, A
 from agent_runtime.llm_client.llm_request_models import LlmToolDefinition
 from agent_runtime.mcp.mcp_client.north_gateway.mcp_client_contracts import McpServiceSummary
 from agent_runtime.subagent.subagent_runtime import SubagentRuntime, configure_subagent_runtime
-from agent_runtime.subagent.subagent_tool import EndSubagentRequest, end_subagent as end_subagent_tool
+from agent_runtime.subagent.subagent_tool import (
+    CreateSubagentRequest,
+    EndSubagentRequest,
+    create_subagent as create_subagent_tool,
+    end_subagent as end_subagent_tool,
+)
 from agent_runtime.tool.tool_execution_models import ToolRuntimeContext
 
 
@@ -477,7 +483,13 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
             finally:
                 repository.close()
 
-    def _configure_end_subagent_test_runtime(self) -> tuple[AgentRuntimeService, SimpleNamespace]:
+    def _configure_end_subagent_test_runtime(
+        self,
+        *,
+        definitions=(),
+        llm_registry_gateway=None,
+        parent_llm_policy_group_id: str | None = None,
+    ) -> tuple[AgentRuntimeService, SimpleNamespace]:
         service = AgentRuntimeService(InMemoryAgentRuntimeRepository())
         service.create_task_with_root_agent_instance(
             task_id="task-end-subagent",
@@ -487,6 +499,7 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
             agent_definition_id="parent-agent",
             llm_provider_id="provider",
             llm_model_binding_id="model",
+            llm_policy_group_id=parent_llm_policy_group_id,
         )
         events = []
 
@@ -494,9 +507,9 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
             events.append({"context": context, "topic": topic, "payload": payload, "source": source})
 
         configure_subagent_runtime(
-            runtime_gateway=service,
-            agent_definition_gateway=_AgentDefinitionGateway(()),
-            llm_registry_gateway=SimpleNamespace(),
+            runtime_gateway=AgentRuntimeGatewayImpl(service),
+            agent_definition_gateway=_AgentDefinitionGateway(definitions),
+            llm_registry_gateway=llm_registry_gateway or SimpleNamespace(),
             execution_engine=SimpleNamespace(),
             event_publisher=SimpleNamespace(publish=publish),
             conversation_repository=SimpleNamespace(),
@@ -640,6 +653,85 @@ class AgentExecutionPromptToolUsageNoticeTests(unittest.TestCase):
         fields = EndSubagentRequest.model_fields
         self.assertIn("child_agent_instance_ids", fields)
         self.assertNotIn("child_agent_instance_id", fields)
+
+    def test_create_subagent_request_and_output_hide_internal_llm_policy_fields(self) -> None:
+        self.assertNotIn("llm_policy_group_id", CreateSubagentRequest.model_fields)
+
+        policies = {
+            "child-policy": SimpleNamespace(
+                policy_group_id="child-policy",
+                candidates=(SimpleNamespace(provider_id="child-provider", model_binding_id="child-binding"),),
+            ),
+            "parent-policy": SimpleNamespace(
+                policy_group_id="parent-policy",
+                candidates=(SimpleNamespace(provider_id="parent-provider", model_binding_id="parent-binding"),),
+            ),
+        }
+        registry = SimpleNamespace(resolve_execution_policy=lambda gid: policies[gid])
+        definitions = (
+            AgentDefinition(
+                agent_id="parent-agent",
+                available_sub_agent_ids=("child-with-default", "child-inherit", "child-restricted"),
+            ),
+            AgentDefinition(
+                agent_id="child-with-default",
+                default_llm_policy_group_id="child-policy",
+                allowed_llm_policy_group_ids=("child-policy",),
+            ),
+            AgentDefinition(agent_id="child-inherit"),
+            AgentDefinition(
+                agent_id="child-restricted",
+                default_llm_policy_group_id=None,
+                allowed_llm_policy_group_ids=("only-allowed",),
+            ),
+        )
+        service, recorder = self._configure_end_subagent_test_runtime(
+            definitions=definitions,
+            llm_registry_gateway=registry,
+            parent_llm_policy_group_id="parent-policy",
+        )
+
+        result_default = asyncio.run(
+            create_subagent_tool(
+                CreateSubagentRequest(problem_id="P1", agent_definition_id="child-with-default"),
+                ToolRuntimeContext(agent_instance_id="agent-instance-root"),
+            )
+        )
+        self.assertTrue(result_default.success)
+        output = result_default.output
+        self.assertEqual(output["status"], "created")
+        self.assertEqual(output["child_agent_definition_id"], "child-with-default")
+        for secret_key in ("llm_policy_group_id", "llm_provider_id", "llm_model_binding_id"):
+            self.assertNotIn(secret_key, output)
+
+        child_instance = service.get_agent_instance(output["child_agent_instance_id"])
+        self.assertEqual(child_instance.llm_policy_group_id, "child-policy")
+        self.assertEqual(child_instance.llm_provider_id, "child-provider")
+        self.assertEqual(child_instance.llm_model_binding_id, "child-binding")
+
+        created_event = recorder.events[0]["payload"]["agent_instance"]
+        self.assertEqual(created_event["llm_policy_group_id"], "child-policy")
+        self.assertEqual(created_event["llm_provider_id"], "child-provider")
+        self.assertEqual(created_event["llm_model_binding_id"], "child-binding")
+
+        result_inherit = asyncio.run(
+            create_subagent_tool(
+                CreateSubagentRequest(problem_id="P1", agent_definition_id="child-inherit"),
+                ToolRuntimeContext(agent_instance_id="agent-instance-root"),
+            )
+        )
+        inherited_instance = service.get_agent_instance(result_inherit.output["child_agent_instance_id"])
+        self.assertEqual(inherited_instance.llm_policy_group_id, "parent-policy")
+        self.assertEqual(inherited_instance.llm_provider_id, "parent-provider")
+        self.assertEqual(inherited_instance.llm_model_binding_id, "parent-binding")
+
+        with self.assertRaisesRegex(ValueError, "不允许使用该 LLM 执行策略组"):
+            asyncio.run(
+                create_subagent_tool(
+                    CreateSubagentRequest(problem_id="P1", agent_definition_id="child-restricted"),
+                    ToolRuntimeContext(agent_instance_id="agent-instance-root"),
+                )
+            )
 
     def test_tool_usage_notice_injects_builtin_tool_ban_and_available_runtime_tool_guidance(self) -> None:
         engine = self._engine_with_local_tools(

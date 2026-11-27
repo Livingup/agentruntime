@@ -97,7 +97,6 @@ class SubagentRuntime:
         *,
         parent_instance_id: str,
         agent_definition_id: str,
-        llm_policy_group_id: str | None = None,
         initial_message: str | None = None,
         initial_message_attachments: list[dict[str, Any]] | None = None,
         parent_conversation_id: str | None = None,
@@ -133,7 +132,6 @@ class SubagentRuntime:
             parent_llm_model_binding_id=parent.llm_model_binding_id,
             parent_llm_policy_group_id=parent.llm_policy_group_id,
             child_agent_definition_id=agent_definition_id,
-            requested_policy_group_id=llm_policy_group_id,
             default_policy_group_id=child_definition.default_llm_policy_group_id,
             allowed_policy_group_ids=child_definition.allowed_llm_policy_group_ids,
         )
@@ -228,9 +226,6 @@ class SubagentRuntime:
             "thread_id": child.thread_id,
             "relation_id": relation.relation_id,
             "fork_message_id": fork_message_id,
-            "llm_policy_group_id": child.llm_policy_group_id,
-            "llm_provider_id": child.llm_provider_id,
-            "llm_model_binding_id": child.llm_model_binding_id,
         }
 
     async def send_agent_message(
@@ -787,17 +782,18 @@ class SubagentRuntime:
         parent_llm_model_binding_id: str,
         parent_llm_policy_group_id: str | None,
         child_agent_definition_id: str,
-        requested_policy_group_id: str | None,
         default_policy_group_id: str | None,
         allowed_policy_group_ids: tuple[str, ...],
     ) -> dict[str, str | None]:
-        policy_group_id = requested_policy_group_id or default_policy_group_id or parent_llm_policy_group_id
+        policy_group_id = default_policy_group_id or parent_llm_policy_group_id
         if allowed_policy_group_ids and policy_group_id not in allowed_policy_group_ids:
             raise ValueError(
                 f"子 Agent 定义不允许使用该 LLM 执行策略组: {child_agent_definition_id}/{policy_group_id}"
             )
         if policy_group_id:
             policy = await self._read_catalog(self._llm_registry_gateway.resolve_execution_policy, policy_group_id)
+            if not policy.candidates:
+                raise ValueError(f"LLM 执行策略组没有可用候选项: {policy_group_id}")
             first = policy.candidates[0]
             return {
                 "llm_provider_id": first.provider_id,
