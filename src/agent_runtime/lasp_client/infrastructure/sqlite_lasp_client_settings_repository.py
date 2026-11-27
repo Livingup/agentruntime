@@ -106,12 +106,15 @@ class SqliteLaspClientSettingsRepository:
         return conn
 
     def _run_read(self, path: Path) -> LaspClientSettings | None:
-        if self._bridge is not None:
-            return self._bridge.execute(
+        if self._bridge is not None and self._bridge.is_available():
+            if not path.exists():
+                return None
+            result = self._bridge.query_one(
                 path,
-                lambda conn: _from_row(conn.execute(_SELECT_SQL).fetchone()),
-                read_only=True,
+                _SELECT_SQL,
+                operation="lasp_client.settings.get",
             )
+            return _from_row(result.rows[0] if result.rows else None)
         if not path.exists():
             return None
         with self._connect_sync(path) as conn:
@@ -137,11 +140,13 @@ class SqliteLaspClientSettingsRepository:
             stored.client_id,
             now,
         )
-        if self._bridge is not None:
-            def _op(conn: sqlite3.Connection) -> None:
-                conn.execute(_UPSERT_SQL, params)
-                conn.commit()
-            self._bridge.execute(path, _op, read_only=False)
+        if self._bridge is not None and self._bridge.is_available():
+            self._bridge.execute_write(
+                path,
+                _UPSERT_SQL,
+                params,
+                operation="lasp_client.settings.save",
+            )
         else:
             with self._connect_sync(path) as conn:
                 conn.execute(_UPSERT_SQL, params)
@@ -153,7 +158,8 @@ class SqliteLaspClientSettingsRepository:
         path = self.db_path()
         sig = self._file_signature(path)
         with self._lock:
-            if self._cached_entry is not None and self._cached_entry[0] == sig:
+            use_bridge = self._bridge is not None and self._bridge.is_available()
+            if not use_bridge and self._cached_entry is not None and self._cached_entry[0] == sig:
                 return self._cached_entry[1]
             existing = self._run_read(path)
             if existing is None or not existing.client_id:

@@ -551,7 +551,7 @@ def create_app(
         lambda: lasp_client_holder[0].notify_agents_changed() if lasp_client_holder[0] is not None else None
     )
     unsubscribe_lasp_cloud_revision = PostgresUserConfigStore.subscribe_revision_published(
-        lambda _rev, _cats: (
+        lambda _rev=None: (
             lasp_client_holder[0].notify_agents_changed()
             if lasp_client_holder[0] is not None
             else None
@@ -799,7 +799,7 @@ def create_app(
             raise RuntimeError("本机引导状态尚不可用于完整模式。")
 
     def _start_full_mode_background_services_on_loop() -> None:
-        nonlocal auto_connect_task, mcp_metadata_start_task, lacp_start_task, config_cache_poll_task
+        nonlocal auto_connect_task, mcp_metadata_start_task, lacp_start_task, lasp_start_task, config_cache_poll_task
         nonlocal codex_provider_task, focus_recovery_task, focus_recovery_engine
 
         if runtime_stopping:

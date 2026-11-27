@@ -234,10 +234,16 @@ class SqliteLaspHubStoreRepository:
                 stamp = max(stamp, int(match.group(1)) + 1)
         return self._shards_dir() / f"lasp_hub_messages-{stamp:020d}-{uuid.uuid4().hex[:8]}.db"
 
-    def _run_state(self, fn: Callable[[sqlite3.Connection], Any], *, read_only: bool) -> Any:
+    def _write_state(
+        self,
+        fn: Callable[[sqlite3.Connection], Any],
+        *,
+        operation: str = "lasp_hub.state.write",
+    ) -> Any:
         path = self._state_db_path()
-        if self._state_bridge is not None:
-            return self._state_bridge.execute(path, fn, read_only=read_only)
+        if self._state_bridge is not None and self._state_bridge.is_available():
+            result, _ = self._state_bridge.write_transaction(path, fn, operation=operation)
+            return result
         with self._lock:
             if self._state_conn is None:
                 conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
@@ -245,10 +251,30 @@ class SqliteLaspHubStoreRepository:
                 _init_state_schema(conn)
                 conn.commit()
                 self._state_conn = conn
-            if read_only:
-                return fn(self._state_conn)
-            with self._state_conn:
-                return fn(self._state_conn)
+            res = fn(self._state_conn)
+            self._state_conn.commit()
+            return res
+
+    def _query_state_rows(
+        self,
+        sql: str,
+        params: tuple[Any, ...] = (),
+        *,
+        operation: str,
+    ) -> list[tuple[Any, ...]]:
+        path = self._state_db_path()
+        if self._state_bridge is not None and self._state_bridge.is_available():
+            if not path.exists():
+                return []
+            return list(self._state_bridge.query_all(path, sql, params, operation=operation).rows)
+        with self._lock:
+            if self._state_conn is None:
+                conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
+                configure_sqlite_connection(conn)
+                _init_state_schema(conn)
+                conn.commit()
+                self._state_conn = conn
+            return self._state_conn.execute(sql, params).fetchall()
 
     # ── Client / Instance / Attachment / Router Window (COLD) ──
 
@@ -283,9 +309,8 @@ class SqliteLaspHubStoreRepository:
                     client.last_error,
                 ),
             )
-            conn.commit()
 
-        self._run_state(_op, read_only=False)
+        self._write_state(_op, operation="lasp_hub.upsert_client")
 
     def mark_all_clients_offline_on_startup(self, updated_at: str) -> None:
         def _op(conn: sqlite3.Connection) -> None:
@@ -297,32 +322,27 @@ class SqliteLaspHubStoreRepository:
                 "UPDATE lasp_instances SET state = 'disconnected', updated_at = ? WHERE deleted = 0",
                 (updated_at,),
             )
-            conn.commit()
 
-        self._run_state(_op, read_only=False)
+        self._write_state(_op, operation="lasp_hub.mark_clients_offline")
 
     def list_clients(self) -> list[RegisteredLaspClient]:
-        def _op(conn: sqlite3.Connection) -> list[RegisteredLaspClient]:
-            rows = conn.execute(
-                "SELECT client_id, client_type, capabilities_json, agents_json, "
-                "online, connected_at, updated_at, last_error "
-                "FROM lasp_clients ORDER BY client_id"
-            ).fetchall()
-            return [_client_from_row(r) for r in rows]
-
-        return self._run_state(_op, read_only=True)
+        rows = self._query_state_rows(
+            "SELECT client_id, client_type, capabilities_json, agents_json, "
+            "online, connected_at, updated_at, last_error "
+            "FROM lasp_clients ORDER BY client_id",
+            operation="lasp_hub.list_clients",
+        )
+        return [_client_from_row(r) for r in rows]
 
     def get_client(self, client_id: str) -> RegisteredLaspClient | None:
-        def _op(conn: sqlite3.Connection) -> RegisteredLaspClient | None:
-            row = conn.execute(
-                "SELECT client_id, client_type, capabilities_json, agents_json, "
-                "online, connected_at, updated_at, last_error "
-                "FROM lasp_clients WHERE client_id = ?",
-                (client_id,),
-            ).fetchone()
-            return _client_from_row(row) if row is not None else None
-
-        return self._run_state(_op, read_only=True)
+        rows = self._query_state_rows(
+            "SELECT client_id, client_type, capabilities_json, agents_json, "
+            "online, connected_at, updated_at, last_error "
+            "FROM lasp_clients WHERE client_id = ?",
+            (client_id,),
+            operation="lasp_hub.get_client",
+        )
+        return _client_from_row(rows[0]) if rows else None
 
     def upsert_instance(self, instance: ManagedLaspInstance) -> None:
         def _op(conn: sqlite3.Connection) -> None:
@@ -368,43 +388,36 @@ class SqliteLaspHubStoreRepository:
                     instance.updated_at,
                 ),
             )
-            conn.commit()
 
-        self._run_state(_op, read_only=False)
+        self._write_state(_op, operation="lasp_hub.upsert_instance")
 
     def list_instances(self, *, include_deleted: bool = False) -> list[ManagedLaspInstance]:
-        def _op(conn: sqlite3.Connection) -> list[ManagedLaspInstance]:
-            where = "" if include_deleted else "WHERE deleted = 0"
-            rows = conn.execute(
-                "SELECT instance_id, client_id, client_type, agent_id, agent_name, "
-                "workspace_path, nickname, active_epoch, acked_seq, state, deleted, "
-                f"created_at, updated_at FROM lasp_instances {where} "
-                "ORDER BY client_id, workspace_path, instance_id"
-            ).fetchall()
-            return [_instance_from_row(r) for r in rows]
-
-        return self._run_state(_op, read_only=True)
+        where = "" if include_deleted else "WHERE deleted = 0"
+        rows = self._query_state_rows(
+            "SELECT instance_id, client_id, client_type, agent_id, agent_name, "
+            "workspace_path, nickname, active_epoch, acked_seq, state, deleted, "
+            f"created_at, updated_at FROM lasp_instances {where} "
+            "ORDER BY client_id, workspace_path, instance_id",
+            operation="lasp_hub.list_instances",
+        )
+        return [_instance_from_row(r) for r in rows]
 
     def get_instance(self, instance_id: str) -> ManagedLaspInstance | None:
-        def _op(conn: sqlite3.Connection) -> ManagedLaspInstance | None:
-            row = conn.execute(
-                "SELECT instance_id, client_id, client_type, agent_id, agent_name, "
-                "workspace_path, nickname, active_epoch, acked_seq, state, deleted, "
-                "created_at, updated_at FROM lasp_instances WHERE instance_id = ?",
-                (instance_id,),
-            ).fetchone()
-            return _instance_from_row(row) if row is not None else None
-
-        return self._run_state(_op, read_only=True)
+        rows = self._query_state_rows(
+            "SELECT instance_id, client_id, client_type, agent_id, agent_name, "
+            "workspace_path, nickname, active_epoch, acked_seq, state, deleted, "
+            "created_at, updated_at FROM lasp_instances WHERE instance_id = ?",
+            (instance_id,),
+            operation="lasp_hub.get_instance",
+        )
+        return _instance_from_row(rows[0]) if rows else None
 
     def _active_instance_state_map(self) -> tuple[dict[str, int], dict[tuple[str, int], set[str]]]:
-        def _op(conn: sqlite3.Connection):
-            return conn.execute(
-                "SELECT instance_id, active_epoch, resolved_interactions_json "
-                "FROM lasp_instances WHERE deleted = 0"
-            ).fetchall()
-
-        rows = self._run_state(_op, read_only=True)
+        rows = self._query_state_rows(
+            "SELECT instance_id, active_epoch, resolved_interactions_json "
+            "FROM lasp_instances WHERE deleted = 0",
+            operation="lasp_hub.active_instance_state_map",
+        )
         epochs: dict[str, int] = {}
         resolved: dict[tuple[str, int], set[str]] = {}
         for inst_id, active_epoch, resolved_json in rows:
@@ -450,27 +463,24 @@ class SqliteLaspHubStoreRepository:
                 """,
                 (json.dumps(trimmed, ensure_ascii=False), created_at),
             )
-            conn.commit()
 
-        self._run_state(_op, read_only=False)
+        self._write_state(_op, operation="lasp_hub.append_router_message")
 
     def list_recent_router_messages(self, *, limit: int = 24) -> list[dict]:
-        def _op(conn: sqlite3.Connection) -> list[dict]:
-            row = conn.execute(
-                "SELECT messages_json FROM lasp_router_window WHERE id = 1"
-            ).fetchone()
-            if not row or not row[0]:
+        rows = self._query_state_rows(
+            "SELECT messages_json FROM lasp_router_window WHERE id = 1",
+            operation="lasp_hub.list_recent_router_messages",
+        )
+        if not rows or not rows[0][0]:
+            return []
+        try:
+            parsed = json.loads(rows[0][0])
+            if not isinstance(parsed, list):
                 return []
-            try:
-                parsed = json.loads(row[0])
-                if not isinstance(parsed, list):
-                    return []
-                items = [item for item in parsed if isinstance(item, dict)]
-                return items[-limit:] if limit > 0 else items
-            except ValueError:
-                return []
-
-        return self._run_state(_op, read_only=True)
+            items = [item for item in parsed if isinstance(item, dict)]
+            return items[-limit:] if limit > 0 else items
+        except ValueError:
+            return []
 
     def save_attachment(self, record: HubAttachmentRecord) -> None:
         def _op(conn: sqlite3.Connection) -> None:
@@ -504,35 +514,30 @@ class SqliteLaspHubStoreRepository:
                     record.created_at,
                 ),
             )
-            conn.commit()
 
-        self._run_state(_op, read_only=False)
+        self._write_state(_op, operation="lasp_hub.save_attachment")
 
     def get_attachment(self, attachment_id: str) -> HubAttachmentRecord | None:
-        def _op(conn: sqlite3.Connection) -> HubAttachmentRecord | None:
-            row = conn.execute(
-                "SELECT attachment_id, access_token, kind, name, mime_type, size_bytes, "
-                "rel_path, instance_id, epoch, created_at "
-                "FROM lasp_attachments WHERE attachment_id = ?",
-                (attachment_id,),
-            ).fetchone()
-            return _attachment_from_row(row) if row is not None else None
-
-        return self._run_state(_op, read_only=True)
+        rows = self._query_state_rows(
+            "SELECT attachment_id, access_token, kind, name, mime_type, size_bytes, "
+            "rel_path, instance_id, epoch, created_at "
+            "FROM lasp_attachments WHERE attachment_id = ?",
+            (attachment_id,),
+            operation="lasp_hub.get_attachment",
+        )
+        return _attachment_from_row(rows[0]) if rows else None
 
     def list_attachments_for_instance_epoch(
         self, instance_id: str, epoch: int,
     ) -> list[HubAttachmentRecord]:
-        def _op(conn: sqlite3.Connection) -> list[HubAttachmentRecord]:
-            rows = conn.execute(
-                "SELECT attachment_id, access_token, kind, name, mime_type, size_bytes, "
-                "rel_path, instance_id, epoch, created_at "
-                "FROM lasp_attachments WHERE instance_id = ? AND epoch = ?",
-                (instance_id, epoch),
-            ).fetchall()
-            return [_attachment_from_row(r) for r in rows]
-
-        return self._run_state(_op, read_only=True)
+        rows = self._query_state_rows(
+            "SELECT attachment_id, access_token, kind, name, mime_type, size_bytes, "
+            "rel_path, instance_id, epoch, created_at "
+            "FROM lasp_attachments WHERE instance_id = ? AND epoch = ?",
+            (instance_id, epoch),
+            operation="lasp_hub.list_attachments_for_instance_epoch",
+        )
+        return [_attachment_from_row(r) for r in rows]
 
     # ── Rolling HOT Sharded Group Messages (Zero DELETE, R-17) ──
 
@@ -610,7 +615,6 @@ class SqliteLaspHubStoreRepository:
                     """,
                     params,
                 )
-                conn.commit()
                 return cur.rowcount > 0
 
             if self._sqlite_engine is not None:
@@ -640,6 +644,7 @@ class SqliteLaspHubStoreRepository:
                         conn.commit()
                         self._active_conn = conn
                     inserted = _write(self._active_conn)
+                    self._active_conn.commit()
             return bool(inserted)
 
     def _read_shard(self, path: Path, fn: Callable[[sqlite3.Connection], Any]) -> Any:
@@ -793,9 +798,8 @@ class SqliteLaspHubStoreRepository:
                     "UPDATE lasp_instances SET resolved_interactions_json = ? WHERE instance_id = ?",
                     (json.dumps(items, ensure_ascii=False), instance_id),
                 )
-                conn.commit()
 
-        self._run_state(_op, read_only=False)
+        self._write_state(_op, operation="lasp_hub.mark_interaction_resolved")
 
     @staticmethod
     def _remove_shard_sidecars(path: Path) -> None:

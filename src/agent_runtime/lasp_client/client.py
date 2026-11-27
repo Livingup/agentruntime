@@ -111,6 +111,7 @@ class LaspClient:
 
         self._running = False
         self._closed = False
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._run_task: asyncio.Task[None] | None = None
         self._ws: Any = None
         self._send_lock = asyncio.Lock()
@@ -179,6 +180,7 @@ class LaspClient:
             return
         self._closed = False
         self._running = True
+        self._loop = asyncio.get_running_loop()
         aload = getattr(self._session_store, "aload_all", None)
         if not self._loaded and callable(aload):
             records, buffered = await aload()
@@ -209,6 +211,7 @@ class LaspClient:
     async def stop(self) -> None:
         self._closed = True
         self._running = False
+        self._loop = None
         self._wake_event.set()
         self._agents_dirty_event.set()
         ws = self._ws
@@ -236,6 +239,15 @@ class LaspClient:
                 pass
 
     def notify_agents_changed(self) -> None:
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not loop:
+                loop.call_soon_threadsafe(self._agents_dirty_event.set)
+                return
         self._agents_dirty_event.set()
 
     def notify_runtime_instances_released(self, runtime_instance_ids: Sequence[str]) -> None:
