@@ -1,6 +1,7 @@
-"""Task-scoped narrative projection tested against the real LocalFileIO SDK, not mock files."""
+"""Task-scoped process log projection tested against the real LocalFileIO SDK, not mock files."""
 import asyncio
 import json
+import re
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,8 +12,8 @@ from fastapi import FastAPI
 
 from agent_runtime.agent.agent_execution_engine import AgentExecutionEngine
 from agent_runtime.agent.agent_runtime_config import AgentRuntimeStateConfig
-from agent_runtime.agent.tool_dispatch.tool_dispatcher import ToolDispatchResult
 from agent_runtime.agent.orchestrator_process_logger import OrchestratorProcessLogger
+from agent_runtime.agent.tool_dispatch.tool_dispatcher import ToolDispatchResult
 from agent_runtime.agent_definition.agent_definition import AgentDefinition, SystemPromptSegment
 from agent_runtime.config import _build_agent_runtime_state_config
 from agent_runtime.conversation_message.message.models import (
@@ -35,7 +36,11 @@ def _bind(logger, task='task-demo'):
 
 
 async def _tool(log, name, args=None, *, out=None, error=None, part_error=None):
-    use = ToolUsePart('hidden-provider-call-id', name, {**(args or {}), 'problem_id': 'hidden-focus-id', 'type': 'read'})
+    use = ToolUsePart(
+        'hidden-provider-call-id',
+        name,
+        {**(args or {}), 'call_id': 'hidden-call-id', 'problem_id': 'hidden-focus-id', 'type': 'write'},
+    )
     result = BaseToolResult(success=not error, output=out, error_code='E_TEST' if error else None, error_message=error)
     part = ToolResultPart(use.tool_use_id, bool(error) if part_error is None else part_error, (TextPart('hidden-raw-result'),))
     await log.record_tool_batch((use,), ToolMessage(results=(part,)), (result,))
@@ -67,24 +72,25 @@ async def test_real_sdk_channels_off_loop_and_reopen(tmp_path, monkeypatch):
         monkeypatch.setattr(io, 'open_append_channel_sync', observe)
         log = _bind(logger)
         await log.incoming(UserMessage(content=(TextPart('first wake'),)))
-        await log.boundary('PAUSE', 'await user')
-        await _bind(logger, 'other').boundary('PAUSE')
+        await _tool(log, 'focus', {'title': 'first focus'})
+        await _bind(logger, 'other').incoming(UserMessage(content=(TextPart('other wake'),)))
         await log.incoming(UserMessage(content=(TextPart('second wake'),)))
         assert len(io.list_append_channels()) == 1
         await logger.close()
         assert not io.list_append_channels() and not io.is_closed
         # A new logger/process cannot rely on a per-run header cache.
         another = OrchestratorProcessLogger(root, file_io_service=io)
-        await _bind(another).boundary('TASK COMPLETED', 'verified')
+        await _tool(_bind(another), 'resolve', {'outcome': 'solved', 'conclusion': 'verified'})
         await another.close()
     assert len(configs) == 4
     assert all(c.durability == Durability.BUFFERED and c.backpressure == BackpressurePolicy.DROP_OLDEST
                and c.flush_interval_ms == 50 and c.rotation is None for c in configs)
     assert {p.name for p in root.iterdir()} == {'task-demo.md', 'other.md'}
     text = (root / 'task-demo.md').read_text(encoding='utf-8')
-    assert text.count('# Orchestrator process log') == 1
-    assert text.splitlines()[3].startswith('<<< USER')
-    assert text.index('first wake') < text.index('PAUSE') < text.index('second wake') < text.index('TASK COMPLETED')
+    assert text.count('# 中枢大脑过程日志') == 1
+    assert '任务 ID：task-demo' in text
+    assert re.search(r'开始时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}', text)
+    assert text.index('first wake') < text.index('first focus') < text.index('second wake') < text.index('resolve')
 
 
 @pytest.mark.asyncio
@@ -102,14 +108,29 @@ async def test_zero_writes_for_non_orchestrators_and_suppressed_facts(tmp_path):
         assert log is not None and OrchestratorProcessLogger(root, enabled=False).bind('task-demo', 'custom', ORCH) is None
         await log.incoming(SystemMessage(content=(TextPart('private prompt'),)))
         await log.incoming(AssistantMessage(source_provider='test', content=(ThinkingPart('hidden thought'),)))
-        for name in ('file_read', 'orchestration_search', 'orchestration_get_digest', 'terminal_read_output'):
+        excluded_tools = (
+            'file_read', 'file_read_line_slice', 'image_read', 'context_document_discover',
+            'orchestration_search', 'orchestration_get_digest',
+            'list_subagents', 'get_agent_status',
+            'terminal_create', 'terminal_execute_command', 'terminal_read_output', 'terminal_list',
+            'web_search', 'read_url_context',
+            'pause_task', 'end_task', 'fail_task', 'unknown_tool',
+        )
+        for name in excluded_tools:
             await _tool(log, name, out={'content': 'sensitive data'})
+            await _tool(log, name, error='failed read or control')
+        await _tool(log, 'mcp_call_tool', {'service_id': 'lacp', 'tool_name': 'lacp_discover', 'arguments': '{}'}, out={'peers': []})
+        await log.boundary('PAUSE', 'await user')
+        await log.boundary('TASK COMPLETED', 'done')
+        await log.boundary('TASK FAILED', 'boom')
+        await log.boundary('INTERRUPTED', 'cancelled')
+        await log.boundary('ASSISTANT_TEXT (no tool)', 'plain text')
         await logger.close()
         assert not io.list_append_channels() and not root.exists()
 
 
 @pytest.mark.asyncio
-async def test_communication_projection(tmp_path):
+async def test_communication_and_verbatim_message_user_projection(tmp_path):
     async with FileIoFactory.create() as io:
         logger = OrchestratorProcessLogger(tmp_path, file_io_service=io)
         log = _bind(logger)
@@ -117,31 +138,91 @@ async def test_communication_projection(tmp_path):
         await log.incoming(UserMessage(content=(TextPart('<p>Hello &amp; welcome</p>'),)))
         await log.incoming(LocalAgentMessage(content=(TextPart('local reply'),), **peer))
         await log.incoming(RemoteAgentMessage(content=(TextPart('<p>remote reply</p>'),), **peer))
-        await _tool(log, 'message_user', {'action': 'request_response', 'message': '<p>Approve?</p><script>never-script</script>',
-                                          'options': [{'label': 'Proceed', 'description': 'Continue work'}]})
+        await _tool(
+            log,
+            'message_user',
+            {
+                'action': 'request_response',
+                'text_format': 'html',
+                'message': '<p>Approve?</p>\n<p>Line2</p>',
+                'options': [{'label': 'Proceed', 'description': 'Continue work'}],
+            },
+        )
         await _tool(log, 'message_user', {'action': 'notify', 'message': 'bad delivery'}, error='offline')
-        await _tool(log, 'create_subagent', {'agent_definition_id': 'Scout', 'initial_message': 'find it'},
-                    out={'child_agent_instance_id': 'agent-instance-f00abc', 'status': 'created'})
-        await _tool(log, 'send_agent_message', {'to_agent_instance_id': 'agent-instance-f00abc', 'content': 'follow up'},
-                    out={'delivery': 'accepted'})
-        await _tool(log, 'end_subagent', {'child_agent_instance_ids': ['agent-instance-f00abc'], 'reason': 'done'},
-                    out={'success_count': 1, 'failed_count': 0})
-        await _tool(log, 'mcp_call_tool', {'service_id': 'lacp', 'tool_name': 'lacp_send_message',
-                    'arguments': json.dumps({'to_instance_id': 'remote-peer', 'content': 'handover', 'api_key': 'never-key'})},
-                    out='never-raw-mcp-envelope')
-        await log.incoming(UserMessage(content=(TextPart('Authorization: Bearer never-auth\napi_key=never-token\n{"raw": "never-envelope"}'),)))
-        await log.incoming(UserMessage(content=(TextPart('GET /never-query HTTP/1.1\nHost: never-host\nX-Other: never-header\n\n[42, "never-array"]'),)))
+        await _tool(
+            log,
+            'create_subagent',
+            {'agent_definition_id': 'Scout', 'llm_policy_group_id': 'null', 'initial_message': 'find it'},
+            error='LLM 执行策略组不存在: null',
+        )
+        await _tool(
+            log,
+            'create_subagent',
+            {'agent_definition_id': 'Scout', 'initial_message': 'find it'},
+            out={'child_agent_instance_id': 'agent-instance-f00abc', 'status': 'created'},
+        )
+        await _tool(
+            log,
+            'send_agent_message',
+            {'to_agent_instance_id': 'agent-instance-f00abc', 'content': 'follow up'},
+            out={'delivery': 'accepted'},
+        )
+        await _tool(
+            log,
+            'end_subagent',
+            {'child_agent_instance_ids': ['agent-instance-f00abc'], 'reason': 'done'},
+            out={'success_count': 1, 'failed_count': 0},
+        )
+        await _tool(
+            log,
+            'mcp_call_tool',
+            {
+                'service_id': 'lacp',
+                'tool_name': 'lacp_send_message',
+                'arguments': json.dumps({'to_instance_id': 'remote-peer', 'content': 'handover', 'api_key': 'never-key'}),
+            },
+            out={'delivery': 'accepted'},
+        )
+        await _tool(log, 'file_create', {'path': 'src/bad.py', 'content': 'print(1)'}, out={'created': True})
+        await _tool(log, 'file_modify', {'path': 'src/bad.py', 'edits': []}, out={'modified': True})
+        await log.incoming(UserMessage(content=(TextPart('Authorization: Bearer never-auth\napi_key=never-token\n{"raw": "keep-text"}'),)))
         await log.incoming(UserMessage(content=(TextPart('z' * 6001),)))
         await logger.close()
+
     text = (tmp_path / 'task-demo.md').read_text(encoding='utf-8')
-    markers = ('<<< USER', '<<< SUBAGENT [Reviewer a1b2c3]', '<<< REMOTE [Reviewer a1b2c3]', '>>> USER (request_response)',
-               '>>> USER (notify)', '>>> SUBAGENT [CREATE Scout -> f00abc]', '>>> SUBAGENT [SEND -> f00abc]',
-               '>>> SUBAGENT [END f00abc]', '>>> REMOTE [SEND -> remote-peer]')
+    markers = (
+        '## 用户消息',
+        '## 子 Agent 消息 [Reviewer a1b2c3]',
+        '## 远程 Agent 消息 [Reviewer a1b2c3]',
+        '### 中枢大脑调用 `message_user`',
+        '- **调用结果**：已发送',
+        '- **调用结果**：失败（E_TEST: offline）',
+        '### 中枢大脑调用 `create_subagent`',
+        '### 中枢大脑调用 `send_agent_message`',
+        '### 中枢大脑调用 `end_subagent`',
+        '### 中枢大脑调用 `lacp_send_message`',
+        '### 中枢大脑调用 `file_create`',
+        '### 中枢大脑调用 `file_modify`',
+    )
     assert [text.index(s) for s in markers] == sorted(text.index(s) for s in markers)
-    for allowed in ('Hello & welcome', 'Approve?', 'Proceed', 'Continue work', 'offline', '! FAILED',
-                    'local reply', 'remote reply', 'find it', 'follow up', 'handover', '6001 characters'):
+    for allowed in (
+        '<p>Hello &amp; welcome</p>',
+        '<p>Approve?</p>\n<p>Line2</p>',
+        '<p>remote reply</p>',
+        'local reply',
+        '"llm_policy_group_id": "null"',
+        '"error_message": "LLM 执行策略组不存在: null"',
+        '"child_agent_instance_id": "agent-instance-f00abc"',
+        '"delivery": "accepted"',
+        '"success_count": 1',
+        '"to_instance_id": "remote-peer"',
+        '"api_key": "[redacted]"',
+        '"path": "src/bad.py"',
+        '{"raw": "keep-text"}',
+        'z' * 6001,
+    ):
         assert allowed in text
-    for suppressed in ('<p>', 'never-', 'hidden-', 'api_key', 'Authorization:', 'z' * 6001):
+    for suppressed in ('request_response', 'text_format', 'Proceed', 'Continue work', 'never-', 'hidden-', '[truncated;'):
         assert suppressed not in text
 
 
@@ -166,16 +247,15 @@ async def test_standalone_credentials_are_scrubbed_from_every_narrative(tmp_path
         await log.incoming(UserMessage(content=(TextPart(demo),)))
         await _tool(log, 'message_user', {'action': 'notify', 'message': f'<b>{demo}</b>'})
         await _tool(log, 'orchestration_mutate_plan', {'rationale': demo}, out={'warnings': [demo]})
-        await _tool(log, 'file_read', error=demo)
-        await log.boundary('TASK COMPLETED', demo)
+        await _tool(log, 'orchestration_adjudicate', {'action': 'REQUEST_CHANGES'}, error=demo)
         await logger.close()
     text = (tmp_path / 'task-demo.md').read_text(encoding='utf-8')
     assert candidate not in text
-    assert text.count('普通文本[redacted]已轮换') == 6
+    assert text.count('普通文本[redacted]已轮换') == 5
 
 
 @pytest.mark.asyncio
-async def test_scrub_keeps_the_surrounding_report_and_masks_before_truncation(tmp_path):
+async def test_scrub_keeps_the_surrounding_report_and_never_truncates_long_text(tmp_path):
     safe = 'checksum ' + 'abcd' * 8 + ', module agent_runtime.py, revision r12'
     async with FileIoFactory.create() as io:
         logger = OrchestratorProcessLogger(tmp_path, file_io_service=io)
@@ -183,44 +263,76 @@ async def test_scrub_keeps_the_surrounding_report_and_masks_before_truncation(tm
         await log.incoming(UserMessage(content=(TextPart(safe),)))
         await log.incoming(UserMessage(content=(TextPart('https://example.invalid/?key=demo-opaque-value'),)))
         await log.incoming(UserMessage(content=(TextPart('OPENAI_API_KEY=demo-labeled-value&demo-suffix'),)))
-        await log.incoming(UserMessage(content=(TextPart('a ' * 2996 + 'AIza' + 'Demo_' * 7 + ' end'),)))
+        await log.incoming(UserMessage(content=(TextPart('a ' * 3500 + 'AIza' + 'Demo_' * 7 + ' tail-kept'),)))
         await logger.close()
     text = (tmp_path / 'task-demo.md').read_text(encoding='utf-8')
-    assert safe in text and '[truncated;' in text
+    assert safe in text and '[truncated;' not in text and 'a ' * 3500 in text and 'tail-kept' in text
     assert '[redacted]' in text and not any(s in text for s in ('demo-opaque', 'demo-labeled', 'demo-suffix'))
     assert 'AIza' not in text and 'Demo_' not in text
 
 
 @pytest.mark.asyncio
-async def test_plan_projection_reads_and_failures(tmp_path):
+async def test_plan_focus_resolve_json_projection_and_read_exclusion(tmp_path):
     async with FileIoFactory.create() as io:
         logger = OrchestratorProcessLogger(tmp_path, file_io_service=io)
         log = _bind(logger)
-        await _tool(log, 'orchestration_manage_charter', {'action': 'INIT', 'title': 'Delivery', 'objective': 'Ship',
-                    'rationale': 'customer request', 'acceptance_criteria': [{'id': 'AC1', 'description': 'verified'}]})
-        await _tool(log, 'orchestration_mutate_plan', {'rationale': 'updated objective', 'ops': [
-                    {'op_type': 'REVISE', 'node_id': 'P4', 'status': 'TODO', 'execution_mode': 'restart'},
-                    {'op_type': 'AMEND', 'node_id': 'P7', 'status': 'DONE'}]},
-                    out={'status_changes': [{'node_id': 'P4', 'previous_status': 'DONE', 'status': 'TODO'}],
-                         'warnings': ['pending dependencies'], 'cancelled_assignment_ids': ['R2'], 'invalidated_claim_ids': ['C5'],
-                         'turn_digest': 'never-digest'})
+        await _tool(log, 'orchestration_manage_charter', {
+            'action': 'INIT', 'title': 'Delivery', 'objective': 'Ship',
+            'rationale': 'customer request', 'acceptance_criteria': [{'id': 'AC1', 'description': 'verified'}],
+        })
+        await _tool(log, 'orchestration_mutate_plan', {
+            'rationale': 'updated objective',
+            'ops': [
+                {'op_type': 'REVISE', 'node_id': 'P4', 'status': 'TODO', 'execution_mode': 'restart'},
+                {'op_type': 'AMEND', 'node_id': 'P7', 'status': 'DONE'},
+            ],
+        }, out={
+            'status_changes': [{'node_id': 'P4', 'previous_status': 'DONE', 'status': 'TODO'}],
+            'warnings': ['pending dependencies'],
+            'cancelled_assignment_ids': ['R2'],
+            'invalidated_claim_ids': ['C5'],
+            'turn_digest': 'never-digest',
+        })
         for action in ('BIND', 'ATTACH_INSTANCE', 'MARK_SYNCED', 'CANCEL'):
-            await _tool(log, 'orchestration_bind_assignment', {'action': action, 'node_id': 'P4', 'assignment_id': 'R9'},
-                        out={'work_order_markdown': 'never-duplicate-work-order', 'assignment_id': 'R9'})
+            await _tool(
+                log,
+                'orchestration_bind_assignment',
+                {'action': action, 'node_id': 'P4', 'assignment_id': 'R9'},
+                out={'work_order_markdown': 'never-duplicate-work-order', 'assignment_id': 'R9'},
+            )
         await _tool(log, 'orchestration_adjudicate', {'action': 'REQUEST_CHANGES', 'reject_reason': 'test gap'}, error='wrong revision')
-        await _tool(log, 'focus', {'title': 'review code'})
-        await _tool(log, 'resolve', {'outcome': 'solved', 'conclusion': 'verified'})
+        await _tool(log, 'focus', {'title': 'review code'}, out={'problem_id': 'focus-1', 'type': 'keep-nested'})
+        await _tool(log, 'resolve', {'outcome': 'solved', 'conclusion': 'verified'}, out={'resolved': True})
         await _tool(log, 'file_read', out='never-file')
         await _tool(log, 'file_read', out={'body': 'never-file'}, error='missing\nfile')
         await logger.close()
+
     text = (tmp_path / 'task-demo.md').read_text(encoding='utf-8')
-    for allowed in ('PLAN/CHARTER (INIT)', 'PLAN/MUTATE', 'REVISE P4 -> TODO [restart]', 'AMEND P7 status=DONE',
-                    'P4 DONE -> TODO', 'cancelled: R2', 'invalidated: C5', 'warning: pending dependencies',
-                    'PLAN/BIND', 'PLAN/ATTACH', 'PLAN/SYNCED', 'PLAN/CANCEL', 'PLAN/ADJUDICATE (REQUEST_CHANGES)',
-                    'test gap', '! ERROR E_TEST: wrong revision', 'FOCUS', 'RESOLVE'):
+    for allowed in (
+        '### 中枢大脑调用 `orchestration_manage_charter`',
+        '### 中枢大脑调用 `orchestration_mutate_plan`',
+        '```json',
+        '"op_type": "REVISE"',
+        '"execution_mode": "restart"',
+        '"warnings": [',
+        'pending dependencies',
+        '### 中枢大脑调用 `orchestration_bind_assignment`',
+        '"action": "BIND"',
+        '"action": "ATTACH_INSTANCE"',
+        '"action": "MARK_SYNCED"',
+        '"action": "CANCEL"',
+        '### 中枢大脑调用 `orchestration_adjudicate`',
+        '"reject_reason": "test gap"',
+        '"success": false',
+        '"error_message": "wrong revision"',
+        '### 中枢大脑调用 `focus`',
+        '"title": "review code"',
+        '### 中枢大脑调用 `resolve`',
+        '"outcome": "solved"',
+        '"conclusion": "verified"',
+    ):
         assert allowed in text
-    assert [line for line in text.splitlines() if 'file_read' in line] == ['! TOOL FAILED [file_read] E_TEST: missing file']
-    assert not any(s in text for s in ('never-', 'hidden-', '{', 'problem_id', 'work_order_markdown', 'turn_digest', 'call_id'))
+    assert not any(s in text for s in ('never-', 'hidden-', 'file_read', 'work_order_markdown', 'turn_digest', 'call_id', '"type": "write"'))
 
 
 @pytest.mark.asyncio
@@ -229,15 +341,15 @@ async def test_empty_file_concurrent_first_use_and_failed_io(tmp_path):
     path.touch()
     async with FileIoFactory.create() as io:
         logger = OrchestratorProcessLogger(tmp_path, file_io_service=io)
-        await asyncio.gather(*(_bind(logger).boundary('PAUSE', f'item {i}') for i in range(20)))
+        await asyncio.gather(*(_tool(_bind(logger), 'focus', {'title': f'item {i}'}) for i in range(20)))
         assert len(io.list_append_channels()) == 1
         await logger.close()
         # An unwritable path cannot fail the actual agent turn.
         broken = OrchestratorProcessLogger(path, file_io_service=io)
-        await _bind(broken).boundary('PAUSE')
+        await _tool(_bind(broken), 'focus', {'title': 'ignored'})
         await broken.close()
     text = path.read_text(encoding='utf-8')
-    assert text.count('Opened (UTC):') == 1 and text.count('PAUSE') == 20
+    assert text.count('# 中枢大脑过程日志') == 1 and text.count('### 中枢大脑调用 `focus`') == 20
 
 
 @pytest.mark.asyncio
@@ -253,10 +365,10 @@ async def test_lru_recovers_after_open_fails_after_eviction(tmp_path, monkeypatc
 
         monkeypatch.setattr(io, 'open_append_channel_sync', open_or_fail)
         for task in ('first', 'second', 'blocked', 'recovered'):
-            await _bind(log, task).boundary('PAUSE', task)
+            await _tool(_bind(log, task), 'focus', {'title': task})
         assert set(io.list_append_channels()) == {'orchestrator-log-0', 'orchestrator-log-1'}
         await log.close()
-    assert 'PAUSE' in (tmp_path / 'recovered.md').read_text(encoding='utf-8')
+    assert '### 中枢大脑调用 `focus`' in (tmp_path / 'recovered.md').read_text(encoding='utf-8')
 
 
 @pytest.mark.asyncio
@@ -317,8 +429,8 @@ def _live_engine(root, io, service, responses, outcomes, role='agent-timeout'):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('terminal,label', [('complete', 'TASK COMPLETED'), ('fail', 'TASK FAILED')])
-async def test_real_engine_cross_wake_tool_batch_and_terminal(tmp_path, monkeypatch, terminal, label):
+@pytest.mark.parametrize('terminal', ['complete', 'fail'])
+async def test_real_engine_cross_wake_tool_batch_and_terminal(tmp_path, monkeypatch, terminal):
     from test_pause_task_timeout import _service_with_ready_instance
 
     # Terminal cleanup uses a process-global factory in production. No test may touch user terminals.
@@ -333,15 +445,21 @@ async def test_real_engine_cross_wake_tool_batch_and_terminal(tmp_path, monkeypa
 
     plan = 'orchestration_manage_charter'
     end = 'end_task' if terminal == 'complete' else 'fail_task'
-    outcomes = {plan: BaseToolResult(output={'node_ids': ['P1'], 'warnings': ['budget warning']}),
-                'file_read': BaseToolResult(output='never-file-content'),
-                'bad_tool': BaseToolResult(success=False, error_code='E_DEMO', error_message='missing input'),
-                end: BaseToolResult(output='verified terminal outcome' if terminal == 'complete' else 'Task marked as failed.',
-                                    loop_control=LoopControl(decision=terminal, reason=f'{end}: verified terminal outcome'))}
-    responses = [(ThinkingPart('never-thinking'), TextPart('first answer ' + 'x' * 715)),
-                 (TextPart('never-narrate-tool-preface'), call(plan, action='INIT', title='Ship', objective='Verify'),
-                  call('file_read'), call('bad_tool')),
-                 (call(end),)]
+    outcomes = {
+        plan: BaseToolResult(output={'node_ids': ['P1'], 'warnings': ['budget warning']}),
+        'file_read': BaseToolResult(output='never-file-content'),
+        'bad_tool': BaseToolResult(success=False, error_code='E_DEMO', error_message='missing input'),
+        end: BaseToolResult(
+            output='verified terminal outcome' if terminal == 'complete' else 'Task marked as failed.',
+            loop_control=LoopControl(decision=terminal, reason=f'{end}: verified terminal outcome'),
+        ),
+    }
+    responses = [
+        (ThinkingPart('never-thinking'), TextPart('first answer ' + 'x' * 715)),
+        (TextPart('never-narrate-tool-preface'), call(plan, action='INIT', title='Ship', objective='Verify'),
+         call('file_read'), call('bad_tool')),
+        (call(end),),
+    ]
     async with FileIoFactory.create() as io:
         engine = _live_engine(root, io, service, responses, outcomes)
         try:
@@ -357,12 +475,18 @@ async def test_real_engine_cross_wake_tool_batch_and_terminal(tmp_path, monkeypa
         assert not io.list_append_channels() and not io.is_closed
     assert [p.name for p in root.iterdir()] == ['task-timeout.md']
     text = (root / 'task-timeout.md').read_text(encoding='utf-8')
-    assert text.count('Opened (UTC):') == 1 and text.count('<<< USER') == 2 and text.count('ASSISTANT_TEXT') == 1
-    markers = ('first wake', 'ASSISTANT_TEXT (no tool)', 'x' * 715, 'PAUSE', '<<< REMOTE [Reviewer abc123]',
-               'peer evidence', 'second wake', 'PLAN/CHARTER (INIT)', 'budget warning', '! TOOL FAILED [bad_tool]', label)
+    assert text.count('# 中枢大脑过程日志') == 1 and text.count('## 用户消息') == 2
+    markers = (
+        'first wake',
+        '## 远程 Agent 消息 [Reviewer abc123]',
+        'peer evidence',
+        'second wake',
+        '### 中枢大脑调用 `orchestration_manage_charter`',
+        'budget warning',
+    )
     assert [text.index(s) for s in markers] == sorted(text.index(s) for s in markers)
-    assert text.count(label) == 1
-    assert 'verified terminal outcome' in text and 'never-' not in text and 'raw-id' not in text
+    for excluded in ('never-', 'raw-id', 'ASSISTANT_TEXT', 'PAUSE', 'file_read', 'bad_tool', 'TASK COMPLETED', 'TASK FAILED', end):
+        assert excluded not in text
     cleanup.assert_awaited_once()
 
 
@@ -370,7 +494,6 @@ async def test_real_engine_cross_wake_tool_batch_and_terminal(tmp_path, monkeypa
 @pytest.mark.parametrize('qualified', [False, True])
 async def test_real_engine_scene_completion_after_pause(tmp_path, monkeypatch, qualified):
     from test_scene_task_completion import _CompletionHarness, ROOT_ID, SCENE_ID, TASK_ID
-    from agent_runtime.agent.task_completion import USER_COMPLETION_SUMMARY
 
     harness = _CompletionHarness()
     service = harness.service
@@ -399,8 +522,8 @@ async def test_real_engine_scene_completion_after_pause(tmp_path, monkeypatch, q
         [path] = root.iterdir()
         assert path.name == TASK_ID + '.md'
         text = path.read_text(encoding='utf-8')
-        assert text.count('TASK COMPLETED') == 1 and USER_COMPLETION_SUMMARY in text
-        assert text.index('PAUSE') < text.index('TASK COMPLETED')
+        assert '## 用户消息' in text and 'wake' in text
+        assert 'PAUSE' not in text and 'TASK COMPLETED' not in text
 
 
 @pytest.mark.asyncio
@@ -419,6 +542,7 @@ async def test_real_engine_interrupt_and_unqualified_role(tmp_path):
                 await engine.aclose()
             if qualified:
                 text = (root / 'task-timeout.md').read_text(encoding='utf-8')
-                assert 'queued input' in text and 'INTERRUPTED' in text and 'TASK FAILED' not in text
+                assert '## 用户消息' in text and 'queued input' in text
+                assert 'INTERRUPTED' not in text and 'TASK FAILED' not in text
             else:
                 assert not root.exists()
