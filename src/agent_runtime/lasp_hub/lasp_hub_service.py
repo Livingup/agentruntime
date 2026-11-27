@@ -1023,6 +1023,11 @@ class LaspHubService:
         )
         if existing is None or existing.deleted:
             raise LaspRpcError("INSTANCE_NOT_FOUND", f"受管实例不存在: {instance_id}")
+        if existing.state == "disconnected":
+            raise LaspRpcError(
+                "HOST_DISCONNECTED",
+                f"受管实例 `{instance_id}` 当前处于断连（disconnected）状态，客户端未接管该会话，无法转发消息。",
+            )
 
         async with self._sessions_lock:
             session = self._sessions.get(existing.client_id)
@@ -1418,7 +1423,7 @@ class LaspHubService:
             instance_id=instance_id,
             content=content,
             attachments=attachments,
-            record_hub_bubble=True,
+            record_hub_bubble=False,
             task_summary=task_summary if task_summary is not None else _UNSET,
             nickname=nickname if nickname is not None else _UNSET,
         )
