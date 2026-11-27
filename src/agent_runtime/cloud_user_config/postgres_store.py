@@ -188,6 +188,34 @@ class PostgresUserConfigStore:
     _cache_config_key: tuple[object, ...] | None = None
     _schema_lock = threading.RLock()
     _schema_initialized_config_keys: set[tuple[object, ...]] = set()
+    _revision_listener_lock = threading.RLock()
+    _revision_listeners: list[Any] = []
+
+    @classmethod
+    def subscribe_revision_published(cls, listener: Any):
+        """注册共享配置 revision 缓存刷新后的只读回调，返回取消订阅函数。"""
+        with cls._revision_listener_lock:
+            if listener not in cls._revision_listeners:
+                cls._revision_listeners.append(listener)
+
+        def _unsubscribe() -> None:
+            with cls._revision_listener_lock:
+                if listener in cls._revision_listeners:
+                    cls._revision_listeners.remove(listener)
+
+        return _unsubscribe
+
+    @classmethod
+    def _notify_revision_published(cls, revision: int | None) -> None:
+        if revision is None:
+            return
+        with cls._revision_listener_lock:
+            listeners = tuple(cls._revision_listeners)
+        for listener in listeners:
+            try:
+                listener(revision)
+            except Exception:
+                logger.exception("cloud_user_config revision 刷新监听回调失败: revision=%s", revision)
 
     def __init__(
         self,
@@ -392,6 +420,7 @@ class PostgresUserConfigStore:
             self._local_state().refresh_active_snapshot(
                 config_key=key, revision=snapshot.revision, items=snapshot.items, previous_revision=previous,
             )
+        self._notify_revision_published(snapshot.revision)
         return snapshot
 
     def read_authoritative_snapshot_without_process_side_effects(self) -> CloudUserConfigCacheSnapshot:
@@ -520,10 +549,12 @@ class PostgresUserConfigStore:
         else:
             # A committed no-op is legitimate when Settings has staged a different next-start key.
             await database.refresh_active_snapshot(update.directory, params)
-        await monitored_to_thread(
+        published = await monitored_to_thread(
             self._publish_if_current, update, caller='cloud_user_config', operation='bootstrap.publish_revision',
             pool=BlockingPool.CPU_RENDER,
         )
+        if published:
+            self._notify_revision_published(update.snapshot.revision)
 
     async def _prepare_refresh(self, update: _PollRefresh) -> ActiveSnapshotParams:
         return await monitored_to_thread(

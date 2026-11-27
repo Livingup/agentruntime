@@ -47,6 +47,28 @@ class CommunicationGatewayImpl(CommunicationGateway):
             metadata=request.metadata,
         )
 
+    def ensure_stream(self, request: CreateCommunicationStreamRequest) -> CommunicationStream:
+        """幂等获取或创建指定 ID 的逻辑通信流。"""
+        if not request.stream_id:
+            return self.create_stream(request)
+        return self._service.ensure_stream(
+            stream_id=request.stream_id,
+            topic=request.topic,
+            owner_id=request.owner_id,
+            metadata=request.metadata,
+        )
+
+    async def aensure_stream(self, request: CreateCommunicationStreamRequest) -> CommunicationStream:
+        """异步幂等获取或创建指定 ID 的逻辑通信流。"""
+        if not request.stream_id:
+            return await self.acreate_stream(request)
+        return await self._service.aensure_stream(
+            stream_id=request.stream_id,
+            topic=request.topic,
+            owner_id=request.owner_id,
+            metadata=request.metadata,
+        )
+
     def get_stream(self, stream_id: str) -> CommunicationStream:
         """按 stream_id 获取通信流。"""
         return self._service.get_stream(stream_id)

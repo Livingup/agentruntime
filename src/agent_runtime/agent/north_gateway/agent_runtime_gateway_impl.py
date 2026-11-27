@@ -67,6 +67,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         self._scene_gateway = scene_gateway
         self._communication_gateway = communication_gateway
         self._lifecycle_observer: AgentInstanceLifecycleObserver | None = None
+        self._extra_lifecycle_observers: list[AgentInstanceLifecycleObserver] = []
         self._file_resource_service_getter = file_resource_service_getter
         self._scene_cleanup: set[asyncio.Task] = set()
 
@@ -92,22 +93,42 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         self._lifecycle_observer = observer
         self._service.set_lifecycle_observer(observer)
 
+    def add_agent_instance_lifecycle_observer(
+        self,
+        observer: AgentInstanceLifecycleObserver,
+    ) -> Callable[[], None]:
+        """追加额外的 Agent 实例生命周期观察者，返回取消注册函数。"""
+        if observer not in self._extra_lifecycle_observers:
+            self._extra_lifecycle_observers.append(observer)
+        remove_from_service = self._service.add_lifecycle_observer(observer)
+
+        def _remove() -> None:
+            if observer in self._extra_lifecycle_observers:
+                self._extra_lifecycle_observers.remove(observer)
+            remove_from_service()
+
+        return _remove
+
     def _notify_instance_activated(self, instance: AgentInstance) -> None:
         """仅在用户 attach Scene、实际取得既有实例后发布激活事件。"""
-        observer = self._lifecycle_observer
-        if observer is None:
-            return
-        try:
-            observer.on_agent_instance_activated(
-                instance.instance_id,
-                instance.agent_definition_id,
-            )
-        except Exception:
-            logger.exception(
-                "Agent 实例激活观察者处理失败: instance_id=%s agent_definition_id=%s",
-                instance.instance_id,
-                instance.agent_definition_id,
-            )
+        observers: list[AgentInstanceLifecycleObserver] = []
+        if self._lifecycle_observer is not None:
+            observers.append(self._lifecycle_observer)
+        for extra in self._extra_lifecycle_observers:
+            if extra not in observers:
+                observers.append(extra)
+        for observer in observers:
+            try:
+                observer.on_agent_instance_activated(
+                    instance.instance_id,
+                    instance.agent_definition_id,
+                )
+            except Exception:
+                logger.exception(
+                    "Agent 实例激活观察者处理失败: instance_id=%s agent_definition_id=%s",
+                    instance.instance_id,
+                    instance.agent_definition_id,
+                )
 
     def create_task_with_root_agent_instance(
         self,

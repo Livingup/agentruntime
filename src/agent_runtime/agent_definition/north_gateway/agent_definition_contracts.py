@@ -66,6 +66,9 @@ class AgentDefinitionCreateRequest:
     # 是否禁用。
     disabled: bool = False
 
+    # 是否显式向 LASP 公开。
+    lasp_exposed: bool = False
+
     def to_definition(self) -> AgentDefinition:
         """转换为 AgentDefinition 聚合根。"""
         return AgentDefinition(
@@ -83,6 +86,7 @@ class AgentDefinitionCreateRequest:
             allowed_llm_policy_group_ids=self.allowed_llm_policy_group_ids,
             builtin_background_agent=self.builtin_background_agent,
             disabled=self.disabled,
+            lasp_exposed=self.lasp_exposed,
         )
 
     @classmethod
@@ -105,6 +109,7 @@ class AgentDefinitionCreateRequest:
             allowed_llm_policy_group_ids=definition.allowed_llm_policy_group_ids,
             builtin_background_agent=definition.builtin_background_agent,
             disabled=definition.disabled,
+            lasp_exposed=definition.lasp_exposed,
         )
 
 
@@ -153,6 +158,9 @@ class AgentDefinitionUpdateRequest:
     # 新禁用标记。None 表示不修改。
     disabled: bool | None = None
 
+    # 新 LASP 公开标记。None 表示不修改。
+    lasp_exposed: bool | None = None
+
     def apply_to(self, current: AgentDefinition) -> AgentDefinition:
         """将部分更新应用到现有 AgentDefinition，返回新的聚合根。"""
         return AgentDefinition(
@@ -194,6 +202,9 @@ class AgentDefinitionUpdateRequest:
                 else self.builtin_background_agent
             ),
             disabled=current.disabled if self.disabled is None else self.disabled,
+            lasp_exposed=(
+                current.lasp_exposed if self.lasp_exposed is None else self.lasp_exposed
+            ),
         )
 
 

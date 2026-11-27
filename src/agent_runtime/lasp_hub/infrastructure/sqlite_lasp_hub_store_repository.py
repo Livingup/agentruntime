@@ -1,0 +1,873 @@
+# -*- coding: utf-8 -*-
+"""LASP 注册中心存储实现：COLD 状态库 + HOT 分片临时消息库（严格遵循 R-17）。"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import closing
+from pathlib import Path
+from threading import RLock
+from typing import Any, Callable
+
+from agent_runtime.infrastructure.sqlite_maintenance import (
+    configure_sqlite_connection,
+    get_sqlite_maintenance_coordinator,
+    measure_sqlite_store,
+    sqlite_operation_lease,
+)
+from agent_runtime.infrastructure.sqlite_repository_binding import ColdDatabaseSyncBridge
+from agent_runtime.lasp_hub.config import LaspHubConfig
+from agent_runtime.lasp_hub.models import (
+    HubAttachmentRecord,
+    HubGroupMessage,
+    LaspAgentDescriptor,
+    ManagedLaspInstance,
+    RegisteredLaspClient,
+)
+from agent_runtime.sqlite_engine import (
+    CallContext,
+    DatabaseHandle,
+    DatabaseProfile,
+    DatabaseTier,
+    SqliteEngineService,
+)
+
+logger = logging.getLogger(__name__)
+
+_SHARD_NAME = re.compile(r"lasp_hub_messages-([0-9]{20})-([0-9a-f]{8})\.db\Z")
+
+_STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS lasp_clients (
+        client_id TEXT PRIMARY KEY,
+        client_type TEXT NOT NULL,
+        capabilities_json TEXT NOT NULL,
+        agents_json TEXT NOT NULL,
+        online INTEGER NOT NULL DEFAULT 0,
+        connected_at TEXT,
+        updated_at TEXT,
+        last_error TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS lasp_instances (
+        instance_id TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL,
+        client_type TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        agent_name TEXT NOT NULL,
+        workspace_path TEXT NOT NULL,
+        nickname TEXT,
+        active_epoch INTEGER NOT NULL DEFAULT 1,
+        acked_seq INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        resolved_interactions_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT,
+        updated_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS lasp_attachments (
+        attachment_id TEXT PRIMARY KEY,
+        access_token TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        rel_path TEXT NOT NULL,
+        instance_id TEXT,
+        epoch INTEGER,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS lasp_router_window (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        messages_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+)
+
+_MESSAGE_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS lasp_group_messages (
+        entry_id TEXT PRIMARY KEY,
+        instance_id TEXT,
+        epoch INTEGER,
+        seq INTEGER,
+        order_ns INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        interaction_id TEXT,
+        interaction_resolved INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_lasp_msg_order ON lasp_group_messages(order_ns, entry_id)",
+    "CREATE INDEX IF NOT EXISTS idx_lasp_msg_inst_epoch_seq ON lasp_group_messages(instance_id, epoch, seq)",
+)
+
+
+def _init_state_schema(conn: sqlite3.Connection) -> None:
+    for stmt in _STATE_SCHEMA_STATEMENTS:
+        conn.execute(stmt.strip())
+
+
+def _init_message_schema(conn: sqlite3.Connection) -> None:
+    for stmt in _MESSAGE_SCHEMA_STATEMENTS:
+        conn.execute(stmt.strip())
+
+
+def _client_from_row(row: tuple[Any, ...]) -> RegisteredLaspClient:
+    caps = json.loads(row[2]) if row[2] else {}
+    agents_raw = json.loads(row[3]) if row[3] else []
+    return RegisteredLaspClient(
+        client_id=str(row[0]),
+        client_type=str(row[1]),
+        capabilities=caps if isinstance(caps, dict) else {},
+        agents=tuple(LaspAgentDescriptor.from_dict(item) for item in agents_raw if isinstance(item, dict)),
+        online=bool(row[4]),
+        connected_at=str(row[5]) if row[5] else None,
+        updated_at=str(row[6]) if row[6] else None,
+        last_error=str(row[7]) if row[7] else None,
+    )
+
+
+def _instance_from_row(row: tuple[Any, ...]) -> ManagedLaspInstance:
+    return ManagedLaspInstance(
+        instance_id=str(row[0]),
+        client_id=str(row[1]),
+        client_type=str(row[2]),
+        agent_id=str(row[3]),
+        agent_name=str(row[4]),
+        workspace_path=str(row[5]),
+        nickname=str(row[6]) if row[6] else None,
+        active_epoch=int(row[7]),
+        acked_seq=int(row[8]),
+        state=str(row[9]),  # type: ignore[arg-type]
+        deleted=bool(row[10]),
+        created_at=str(row[11]) if row[11] else None,
+        updated_at=str(row[12]) if row[12] else None,
+    )
+
+
+def _attachment_from_row(row: tuple[Any, ...]) -> HubAttachmentRecord:
+    return HubAttachmentRecord(
+        attachment_id=str(row[0]),
+        access_token=str(row[1]),
+        kind=str(row[2]),  # type: ignore[arg-type]
+        name=str(row[3]),
+        mime_type=str(row[4]),
+        size_bytes=int(row[5]),
+        rel_path=str(row[6]),
+        instance_id=str(row[7]) if row[7] else None,
+        epoch=int(row[8]) if row[8] is not None else None,
+        created_at=str(row[9]),
+    )
+
+
+class SqliteLaspHubStoreRepository:
+    """LASP 注册中心 SQLite 存储。
+
+    - ``lasp_hub_state.db`` (COLD): 客户端/受管实例小表 UPSERT、附件索引、路由滑窗。
+    - ``messages/lasp_hub_messages-*.db`` (HOT rolling shards): 临时聚合消息与交互，
+      按 (instance_id, epoch) 逻辑隔离，严禁大表 DELETE / 在线 VACUUM；仅通过分片轮转 +
+      unregister_database_sync + unlink 回收空间。
+    """
+
+    def __init__(
+        self,
+        data_dir_accessor: Callable[[], str],
+        *,
+        config_accessor: Callable[[], LaspHubConfig] | None = None,
+        sqlite_engine: SqliteEngineService | None = None,
+        db_id: str = "lasp_hub_messages",
+    ) -> None:
+        self._data_dir_accessor = data_dir_accessor
+        self._config_accessor = config_accessor or LaspHubConfig
+        self._sqlite_engine = sqlite_engine
+        self._db_id = db_id
+        self._lock = RLock()
+        self._state_bridge = (
+            ColdDatabaseSyncBridge(sqlite_engine, name="lasp_hub_state", schema=_init_state_schema)
+            if sqlite_engine is not None
+            else None
+        )
+        self._state_conn: sqlite3.Connection | None = None
+        self._active_handle: DatabaseHandle | None = None
+        self._active_shard_path: Path | None = None
+        self._active_conn: sqlite3.Connection | None = None
+        self._last_order_ns = 0
+        self._closed = False
+
+    def _root_dir(self) -> Path:
+        root = Path(self._data_dir_accessor()).expanduser().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def _state_db_path(self) -> Path:
+        return self._root_dir() / "lasp_hub_state.db"
+
+    def _shards_dir(self) -> Path:
+        shards_dir = self._root_dir() / "messages"
+        shards_dir.mkdir(parents=True, exist_ok=True)
+        return shards_dir
+
+    def _list_shards(self) -> list[Path]:
+        return sorted(
+            p
+            for p in self._shards_dir().glob("lasp_hub_messages-*.db")
+            if _SHARD_NAME.fullmatch(p.name) and not p.is_symlink() and p.is_file()
+        )
+
+    def _successor_shard(self, previous: Path | None) -> Path:
+        stamp = time.time_ns()
+        if previous is not None:
+            match = _SHARD_NAME.fullmatch(previous.name)
+            if match is not None:
+                stamp = max(stamp, int(match.group(1)) + 1)
+        return self._shards_dir() / f"lasp_hub_messages-{stamp:020d}-{uuid.uuid4().hex[:8]}.db"
+
+    def _run_state(self, fn: Callable[[sqlite3.Connection], Any], *, read_only: bool) -> Any:
+        path = self._state_db_path()
+        if self._state_bridge is not None:
+            return self._state_bridge.execute(path, fn, read_only=read_only)
+        with self._lock:
+            if self._state_conn is None:
+                conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
+                configure_sqlite_connection(conn)
+                _init_state_schema(conn)
+                conn.commit()
+                self._state_conn = conn
+            if read_only:
+                return fn(self._state_conn)
+            with self._state_conn:
+                return fn(self._state_conn)
+
+    # ── Client / Instance / Attachment / Router Window (COLD) ──
+
+    def upsert_client(self, client: RegisteredLaspClient) -> None:
+        caps_json = json.dumps(client.capabilities, ensure_ascii=False)
+        agents_json = json.dumps([item.to_dict() for item in client.agents], ensure_ascii=False)
+
+        def _op(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO lasp_clients (
+                    client_id, client_type, capabilities_json, agents_json,
+                    online, connected_at, updated_at, last_error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(client_id) DO UPDATE SET
+                    client_type = excluded.client_type,
+                    capabilities_json = excluded.capabilities_json,
+                    agents_json = excluded.agents_json,
+                    online = excluded.online,
+                    connected_at = excluded.connected_at,
+                    updated_at = excluded.updated_at,
+                    last_error = excluded.last_error
+                """,
+                (
+                    client.client_id,
+                    client.client_type,
+                    caps_json,
+                    agents_json,
+                    1 if client.online else 0,
+                    client.connected_at,
+                    client.updated_at,
+                    client.last_error,
+                ),
+            )
+            conn.commit()
+
+        self._run_state(_op, read_only=False)
+
+    def mark_all_clients_offline_on_startup(self, updated_at: str) -> None:
+        def _op(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE lasp_clients SET online = 0, updated_at = ?",
+                (updated_at,),
+            )
+            conn.execute(
+                "UPDATE lasp_instances SET state = 'disconnected', updated_at = ? WHERE deleted = 0",
+                (updated_at,),
+            )
+            conn.commit()
+
+        self._run_state(_op, read_only=False)
+
+    def list_clients(self) -> list[RegisteredLaspClient]:
+        def _op(conn: sqlite3.Connection) -> list[RegisteredLaspClient]:
+            rows = conn.execute(
+                "SELECT client_id, client_type, capabilities_json, agents_json, "
+                "online, connected_at, updated_at, last_error "
+                "FROM lasp_clients ORDER BY client_id"
+            ).fetchall()
+            return [_client_from_row(r) for r in rows]
+
+        return self._run_state(_op, read_only=True)
+
+    def get_client(self, client_id: str) -> RegisteredLaspClient | None:
+        def _op(conn: sqlite3.Connection) -> RegisteredLaspClient | None:
+            row = conn.execute(
+                "SELECT client_id, client_type, capabilities_json, agents_json, "
+                "online, connected_at, updated_at, last_error "
+                "FROM lasp_clients WHERE client_id = ?",
+                (client_id,),
+            ).fetchone()
+            return _client_from_row(row) if row is not None else None
+
+        return self._run_state(_op, read_only=True)
+
+    def upsert_instance(self, instance: ManagedLaspInstance) -> None:
+        def _op(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO lasp_instances (
+                    instance_id, client_id, client_type, agent_id, agent_name,
+                    workspace_path, nickname, active_epoch, acked_seq, state,
+                    deleted, resolved_interactions_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)
+                ON CONFLICT(instance_id) DO UPDATE SET
+                    client_id = excluded.client_id,
+                    client_type = excluded.client_type,
+                    agent_id = excluded.agent_id,
+                    agent_name = excluded.agent_name,
+                    workspace_path = excluded.workspace_path,
+                    nickname = excluded.nickname,
+                    active_epoch = excluded.active_epoch,
+                    acked_seq = excluded.acked_seq,
+                    state = excluded.state,
+                    deleted = excluded.deleted,
+                    resolved_interactions_json = CASE
+                        WHEN lasp_instances.active_epoch != excluded.active_epoch OR excluded.deleted = 1
+                        THEN '[]'
+                        ELSE lasp_instances.resolved_interactions_json
+                    END,
+                    created_at = COALESCE(lasp_instances.created_at, excluded.created_at),
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    instance.instance_id,
+                    instance.client_id,
+                    instance.client_type,
+                    instance.agent_id,
+                    instance.agent_name,
+                    instance.workspace_path,
+                    instance.nickname,
+                    instance.active_epoch,
+                    instance.acked_seq,
+                    instance.state,
+                    1 if instance.deleted else 0,
+                    instance.created_at,
+                    instance.updated_at,
+                ),
+            )
+            conn.commit()
+
+        self._run_state(_op, read_only=False)
+
+    def list_instances(self, *, include_deleted: bool = False) -> list[ManagedLaspInstance]:
+        def _op(conn: sqlite3.Connection) -> list[ManagedLaspInstance]:
+            where = "" if include_deleted else "WHERE deleted = 0"
+            rows = conn.execute(
+                "SELECT instance_id, client_id, client_type, agent_id, agent_name, "
+                "workspace_path, nickname, active_epoch, acked_seq, state, deleted, "
+                f"created_at, updated_at FROM lasp_instances {where} "
+                "ORDER BY client_id, workspace_path, instance_id"
+            ).fetchall()
+            return [_instance_from_row(r) for r in rows]
+
+        return self._run_state(_op, read_only=True)
+
+    def get_instance(self, instance_id: str) -> ManagedLaspInstance | None:
+        def _op(conn: sqlite3.Connection) -> ManagedLaspInstance | None:
+            row = conn.execute(
+                "SELECT instance_id, client_id, client_type, agent_id, agent_name, "
+                "workspace_path, nickname, active_epoch, acked_seq, state, deleted, "
+                "created_at, updated_at FROM lasp_instances WHERE instance_id = ?",
+                (instance_id,),
+            ).fetchone()
+            return _instance_from_row(row) if row is not None else None
+
+        return self._run_state(_op, read_only=True)
+
+    def _active_instance_state_map(self) -> tuple[dict[str, int], dict[tuple[str, int], set[str]]]:
+        def _op(conn: sqlite3.Connection):
+            return conn.execute(
+                "SELECT instance_id, active_epoch, resolved_interactions_json "
+                "FROM lasp_instances WHERE deleted = 0"
+            ).fetchall()
+
+        rows = self._run_state(_op, read_only=True)
+        epochs: dict[str, int] = {}
+        resolved: dict[tuple[str, int], set[str]] = {}
+        for inst_id, active_epoch, resolved_json in rows:
+            inst_key = str(inst_id)
+            ep = int(active_epoch)
+            epochs[inst_key] = ep
+            try:
+                items = json.loads(resolved_json or "[]")
+                resolved[(inst_key, ep)] = {str(item) for item in items if item}
+            except ValueError:
+                resolved[(inst_key, ep)] = set()
+        return epochs, resolved
+
+    def append_router_message(self, message_json: str, created_at: str) -> None:
+        limit = max(2, int(self._config_accessor().router_context_window_messages))
+
+        def _op(conn: sqlite3.Connection) -> None:
+            row = conn.execute(
+                "SELECT messages_json FROM lasp_router_window WHERE id = 1"
+            ).fetchone()
+            existing: list[dict[str, Any]] = []
+            if row and row[0]:
+                try:
+                    parsed = json.loads(row[0])
+                    if isinstance(parsed, list):
+                        existing = [item for item in parsed if isinstance(item, dict)]
+                except ValueError:
+                    existing = []
+            try:
+                new_item = json.loads(message_json)
+                if isinstance(new_item, dict):
+                    existing.append(new_item)
+            except ValueError:
+                pass
+            trimmed = existing[-limit:]
+            conn.execute(
+                """
+                INSERT INTO lasp_router_window (id, messages_json, updated_at)
+                VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    messages_json = excluded.messages_json,
+                    updated_at = excluded.updated_at
+                """,
+                (json.dumps(trimmed, ensure_ascii=False), created_at),
+            )
+            conn.commit()
+
+        self._run_state(_op, read_only=False)
+
+    def list_recent_router_messages(self, *, limit: int = 24) -> list[dict]:
+        def _op(conn: sqlite3.Connection) -> list[dict]:
+            row = conn.execute(
+                "SELECT messages_json FROM lasp_router_window WHERE id = 1"
+            ).fetchone()
+            if not row or not row[0]:
+                return []
+            try:
+                parsed = json.loads(row[0])
+                if not isinstance(parsed, list):
+                    return []
+                items = [item for item in parsed if isinstance(item, dict)]
+                return items[-limit:] if limit > 0 else items
+            except ValueError:
+                return []
+
+        return self._run_state(_op, read_only=True)
+
+    def save_attachment(self, record: HubAttachmentRecord) -> None:
+        def _op(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO lasp_attachments (
+                    attachment_id, access_token, kind, name, mime_type,
+                    size_bytes, rel_path, instance_id, epoch, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(attachment_id) DO UPDATE SET
+                    access_token = excluded.access_token,
+                    kind = excluded.kind,
+                    name = excluded.name,
+                    mime_type = excluded.mime_type,
+                    size_bytes = excluded.size_bytes,
+                    rel_path = excluded.rel_path,
+                    instance_id = excluded.instance_id,
+                    epoch = excluded.epoch,
+                    created_at = excluded.created_at
+                """,
+                (
+                    record.attachment_id,
+                    record.access_token,
+                    record.kind,
+                    record.name,
+                    record.mime_type,
+                    record.size_bytes,
+                    record.rel_path,
+                    record.instance_id,
+                    record.epoch,
+                    record.created_at,
+                ),
+            )
+            conn.commit()
+
+        self._run_state(_op, read_only=False)
+
+    def get_attachment(self, attachment_id: str) -> HubAttachmentRecord | None:
+        def _op(conn: sqlite3.Connection) -> HubAttachmentRecord | None:
+            row = conn.execute(
+                "SELECT attachment_id, access_token, kind, name, mime_type, size_bytes, "
+                "rel_path, instance_id, epoch, created_at "
+                "FROM lasp_attachments WHERE attachment_id = ?",
+                (attachment_id,),
+            ).fetchone()
+            return _attachment_from_row(row) if row is not None else None
+
+        return self._run_state(_op, read_only=True)
+
+    def list_attachments_for_instance_epoch(
+        self, instance_id: str, epoch: int,
+    ) -> list[HubAttachmentRecord]:
+        def _op(conn: sqlite3.Connection) -> list[HubAttachmentRecord]:
+            rows = conn.execute(
+                "SELECT attachment_id, access_token, kind, name, mime_type, size_bytes, "
+                "rel_path, instance_id, epoch, created_at "
+                "FROM lasp_attachments WHERE instance_id = ? AND epoch = ?",
+                (instance_id, epoch),
+            ).fetchall()
+            return [_attachment_from_row(r) for r in rows]
+
+        return self._run_state(_op, read_only=True)
+
+    # ── Rolling HOT Sharded Group Messages (Zero DELETE, R-17) ──
+
+    def _retire_active_shard_locked(self) -> None:
+        if self._active_handle is not None and self._sqlite_engine is not None:
+            if not self._sqlite_engine.unregister_database_sync(self._active_handle.db_id):
+                raise RuntimeError("LASP Hub active message shard handle could not be released.")
+            self._active_handle = None
+        if self._active_conn is not None:
+            self._active_conn.close()
+            self._active_conn = None
+        self._active_shard_path = None
+
+    def _write_target_locked(self) -> Path:
+        config = self._config_accessor()
+        path = self._active_shard_path
+        if path is None:
+            existing = self._list_shards()
+            path = existing[-1] if existing else self._successor_shard(None)
+        if path.exists():
+            size = measure_sqlite_store(path).total_size_bytes
+            if size >= config.shard_max_bytes:
+                self._retire_active_shard_locked()
+                path = self._successor_shard(path)
+        self._active_shard_path = path
+        return path
+
+    def _next_order_ns_locked(self) -> int:
+        now_ns = time.time_ns()
+        self._last_order_ns = max(now_ns, self._last_order_ns + 1)
+        return self._last_order_ns
+
+    def _entry_exists_across_shards(self, entry_id: str) -> bool:
+        for shard in reversed(self._list_shards()):
+            def _fetch(conn: sqlite3.Connection) -> bool:
+                row = conn.execute(
+                    "SELECT 1 FROM lasp_group_messages WHERE entry_id = ? LIMIT 1",
+                    (entry_id,),
+                ).fetchone()
+                return row is not None
+
+            if self._read_shard(shard, _fetch):
+                return True
+        return False
+
+    def append_group_message(self, entry: HubGroupMessage) -> bool:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("LASP Hub store repository is closed.")
+            if self._entry_exists_across_shards(entry.entry_id):
+                return False
+            path = self._write_target_locked()
+            order_ns = self._next_order_ns_locked()
+            payload_json = json.dumps(entry.to_dict(), ensure_ascii=False)
+            params = (
+                entry.entry_id,
+                entry.instance_id,
+                entry.epoch,
+                entry.seq,
+                order_ns,
+                entry.created_at,
+                entry.interaction_id,
+                1 if entry.interaction_resolved else 0,
+                payload_json,
+            )
+            inserted = False
+
+            def _write(conn: sqlite3.Connection) -> bool:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO lasp_group_messages (
+                        entry_id, instance_id, epoch, seq, order_ns, created_at,
+                        interaction_id, interaction_resolved, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
+                conn.commit()
+                return cur.rowcount > 0
+
+            if self._sqlite_engine is not None:
+                if self._active_handle is None or self._active_handle.profile.resolved_path != path.resolve():
+                    self._active_handle = self._sqlite_engine.register_database(
+                        DatabaseProfile(
+                            db_id=f"{self._db_id}:{path.stem}:{uuid.uuid4().hex[:8]}",
+                            path=path,
+                            tier=DatabaseTier.HOT,
+                            foreign_keys=False,
+                            schema_initializer=_init_message_schema,
+                        )
+                    )
+                inserted, _receipt = self._active_handle.write_transaction_sync(
+                    _write,
+                    ctx=CallContext(
+                        caller_id="lasp_hub",
+                        operation_name="lasp_hub.append_group_message",
+                    ),
+                )
+            else:
+                with sqlite_operation_lease(path):
+                    if self._active_conn is None:
+                        conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
+                        configure_sqlite_connection(conn)
+                        _init_message_schema(conn)
+                        conn.commit()
+                        self._active_conn = conn
+                    inserted = _write(self._active_conn)
+            return bool(inserted)
+
+    def _read_shard(self, path: Path, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        if not path.is_file() or path.is_symlink():
+            return None
+        is_active = self._active_shard_path is not None and path.resolve() == self._active_shard_path.resolve()
+        if is_active and self._active_handle is not None and not self._sqlite_engine.is_closed:
+            try:
+                self._active_handle.flush_sync()
+            except Exception:
+                logger.debug("Flush active LASP shard skipped before read: %s", path, exc_info=True)
+        uri = path.as_uri() + "?mode=ro"
+        if not is_active and not Path(str(path) + "-wal").exists():
+            uri += "&immutable=1"
+        with sqlite_operation_lease(self._shard_gate(path)):
+            try:
+                with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                    try:
+                        return fn(conn)
+                    except sqlite3.OperationalError as exc:
+                        if "no such table" in str(exc).lower():
+                            return None
+                        raise
+            except sqlite3.Error:
+                return None
+
+    def _shard_gate(self, path: Path) -> Path:
+        return self._shards_dir() / (".lasp-msg-read-" + path.stem[-1])
+
+    def _merge_interaction_resolved(
+        self,
+        entry: HubGroupMessage,
+        resolved_map: dict[tuple[str, int], set[str]],
+    ) -> HubGroupMessage:
+        if (
+            entry.interaction_id
+            and entry.instance_id is not None
+            and entry.epoch is not None
+            and not entry.interaction_resolved
+            and entry.interaction_id in resolved_map.get((entry.instance_id, entry.epoch), set())
+        ):
+            data = entry.to_dict()
+            data["interaction_resolved"] = True
+            return HubGroupMessage.from_dict(data)
+        return entry
+
+    def list_active_group_messages(
+        self,
+        *,
+        instance_id: str | None = None,
+        limit: int = 200,
+    ) -> list[HubGroupMessage]:
+        active_epochs, resolved_map = self._active_instance_state_map()
+        shards = self._list_shards()
+        collected: list[tuple[int, HubGroupMessage]] = []
+        for shard in reversed(shards):
+            def _fetch(conn: sqlite3.Connection) -> list[tuple[int, str]]:
+                if instance_id is not None:
+                    active_ep = active_epochs.get(instance_id)
+                    if active_ep is None:
+                        return []
+                    return conn.execute(
+                        "SELECT order_ns, payload_json FROM lasp_group_messages "
+                        "WHERE instance_id = ? AND epoch = ? ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
+                        (instance_id, active_ep, limit),
+                    ).fetchall()
+                return conn.execute(
+                    "SELECT order_ns, payload_json FROM lasp_group_messages "
+                    "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
+                    (limit * 3,),
+                ).fetchall()
+
+            rows = self._read_shard(shard, _fetch) or []
+            for order_ns, payload_json in rows:
+                try:
+                    entry = HubGroupMessage.from_dict(json.loads(payload_json))
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if entry.instance_id is not None:
+                    active_ep = active_epochs.get(entry.instance_id)
+                    if active_ep is None or entry.epoch != active_ep:
+                        continue
+                collected.append((int(order_ns), self._merge_interaction_resolved(entry, resolved_map)))
+            if len(collected) >= limit:
+                break
+        collected.sort(key=lambda item: (item[0], item[1].entry_id))
+        if len(collected) > limit:
+            collected = collected[-limit:]
+        return [entry for _, entry in collected]
+
+    def list_instance_epoch_messages(
+        self,
+        instance_id: str,
+        epoch: int,
+        *,
+        limit: int = 50,
+        before_seq: int | None = None,
+    ) -> list[HubGroupMessage]:
+        _, resolved_map = self._active_instance_state_map()
+        shards = self._list_shards()
+        collected: list[tuple[int, HubGroupMessage]] = []
+        for shard in reversed(shards):
+            def _fetch(conn: sqlite3.Connection) -> list[tuple[int, str]]:
+                if before_seq is not None:
+                    return conn.execute(
+                        "SELECT order_ns, payload_json FROM lasp_group_messages "
+                        "WHERE instance_id = ? AND epoch = ? AND (seq IS NULL OR seq < ?) "
+                        "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
+                        (instance_id, epoch, before_seq, limit),
+                    ).fetchall()
+                return conn.execute(
+                    "SELECT order_ns, payload_json FROM lasp_group_messages "
+                    "WHERE instance_id = ? AND epoch = ? "
+                    "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
+                    (instance_id, epoch, limit),
+                ).fetchall()
+
+            rows = self._read_shard(shard, _fetch) or []
+            for order_ns, payload_json in rows:
+                try:
+                    entry = HubGroupMessage.from_dict(json.loads(payload_json))
+                except (ValueError, KeyError, TypeError):
+                    continue
+                collected.append((int(order_ns), self._merge_interaction_resolved(entry, resolved_map)))
+            if len(collected) >= limit:
+                break
+        collected.sort(key=lambda item: (item[0], item[1].entry_id))
+        if len(collected) > limit:
+            collected = collected[-limit:]
+        return [entry for _, entry in collected]
+
+    def mark_interaction_resolved(self, instance_id: str, epoch: int, interaction_id: str) -> None:
+        if not interaction_id:
+            return
+
+        def _op(conn: sqlite3.Connection) -> None:
+            row = conn.execute(
+                "SELECT active_epoch, resolved_interactions_json "
+                "FROM lasp_instances WHERE instance_id = ?",
+                (instance_id,),
+            ).fetchone()
+            if row is None or int(row[0]) != int(epoch):
+                return
+            try:
+                items = [str(item) for item in json.loads(row[1] or "[]") if item]
+            except ValueError:
+                items = []
+            if interaction_id not in items:
+                items.append(interaction_id)
+                conn.execute(
+                    "UPDATE lasp_instances SET resolved_interactions_json = ? WHERE instance_id = ?",
+                    (json.dumps(items, ensure_ascii=False), instance_id),
+                )
+                conn.commit()
+
+        self._run_state(_op, read_only=False)
+
+    @staticmethod
+    def _remove_shard_sidecars(path: Path) -> None:
+        for suffix in ("-wal", "-shm", ".spread-ai-maintenance.lock"):
+            try:
+                Path(str(path) + suffix).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Failed to remove LASP Hub shard sidecar: %s%s", path, suffix, exc_info=True)
+
+    def _shard_contains_any_active(self, path: Path, active_epochs: dict[str, int]) -> bool:
+        def _check(conn: sqlite3.Connection) -> bool:
+            for inst_id, ep in conn.execute(
+                "SELECT DISTINCT instance_id, epoch FROM lasp_group_messages"
+            ):
+                if inst_id is None:
+                    # 管家交互记录随上限轮转淘汰，不视为死实例
+                    return True
+                active_ep = active_epochs.get(str(inst_id))
+                if active_ep is not None and ep == active_ep:
+                    return True
+            return False
+
+        result = self._read_shard(path, _check)
+        return True if result is None else bool(result)
+
+    def prune_if_needed(self) -> int:
+        config = self._config_accessor()
+        active_epochs, _ = self._active_instance_state_map()
+        shards = self._list_shards()
+        if len(shards) <= 1:
+            return 0
+        deleted_count = 0
+        excess = max(0, len(shards) - max(1, config.retention_max_shards))
+        for idx, shard in enumerate(shards[:-1]):
+            should_delete = idx < excess or not self._shard_contains_any_active(shard, active_epochs)
+            if not should_delete:
+                continue
+            with get_sqlite_maintenance_coordinator().maintenance_lease(
+                self._shard_gate(shard),
+                timeout_seconds=0.25,
+            ) as acquired:
+                if not acquired or shard.is_symlink() or not shard.is_file():
+                    continue
+                if (
+                    self._active_shard_path is not None
+                    and shard.resolve() == self._active_shard_path.resolve()
+                ):
+                    continue
+                try:
+                    shard.unlink()
+                except OSError:
+                    logger.warning("Could not unlink retired LASP shard: %s", shard, exc_info=True)
+                    continue
+                self._remove_shard_sidecars(shard)
+                deleted_count += 1
+        return deleted_count
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._active_handle is not None and self._sqlite_engine is not None:
+                try:
+                    if not self._sqlite_engine.is_closed:
+                        self._sqlite_engine.unregister_database_sync(self._active_handle.db_id)
+                except Exception:
+                    logger.warning("Failed to unregister active LASP message shard", exc_info=True)
+                self._active_handle = None
+            if self._active_conn is not None:
+                self._active_conn.close()
+                self._active_conn = None
+            self._state_bridge = None
+            if self._state_conn is not None:
+                self._state_conn.close()
+                self._state_conn = None
+            self._active_shard_path = None

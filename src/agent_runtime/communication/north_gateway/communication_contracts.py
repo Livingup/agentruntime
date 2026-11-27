@@ -69,6 +69,10 @@ class CommunicationGateway(Protocol):
         """创建可订阅的逻辑通信流。"""
         ...
 
+    def ensure_stream(self, request: CreateCommunicationStreamRequest) -> CommunicationStream:
+        """幂等获取或创建指定 ID 的逻辑通信流。"""
+        ...
+
     def get_stream(self, stream_id: str) -> CommunicationStream:
         """按 stream_id 获取通信流。"""
         ...

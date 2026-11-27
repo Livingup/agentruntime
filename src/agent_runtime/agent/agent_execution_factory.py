@@ -117,6 +117,7 @@ class AgentExecutionFactory:
         conversation_repository: Any | None = None,
         communication_gateway: Any | None = None,
         file_resource_service_getter: Callable[[], Any] | None = None,
+        lasp_client_accessor: Callable[[], Any | None] | None = None,
         install_templates: bool = True,
     ) -> AgentExecutionEngine:
         """创建 Agent 执行循环引擎。"""
@@ -146,13 +147,20 @@ class AgentExecutionFactory:
             sqlite_engine=sqlite_engine,
             file_io_service=file_io_service,
         )
-        event_publisher = CompositeRuntimeEventPublisher(
+        publishers = [
             communication_event_publisher,
             LacpFilteringRuntimeEventPublisher(
                 lacp_client=lacp_client,
                 registration_registry=LacpFactory.create_registry(file_io_service=file_io_service),
             ),
-        )
+        ]
+        if lasp_client_accessor is not None:
+            from agent_runtime.lasp_client.runtime_event_publisher import (
+                LaspFilteringRuntimeEventPublisher,
+            )
+
+            publishers.append(LaspFilteringRuntimeEventPublisher(lasp_client_accessor))
+        event_publisher = CompositeRuntimeEventPublisher(*publishers)
         from agent_runtime.focus_context.focus_context_factory import create_focus_context_service
         from agent_runtime.task_orchestration.task_orchestration_factory import TaskOrchestrationFactory
         runtime_gateway = runtime_gateway or AgentRuntimeFactory.create(

@@ -2,6 +2,7 @@
 """Agent 定义管理北向网关实现。"""
 from __future__ import annotations
 
+from collections.abc import Callable
 from agent_runtime.agent_definition.agent_definition import AgentDefinition
 from agent_runtime.agent_definition.agent_definition_service import AgentDefinitionService
 from agent_runtime.agent_definition.north_gateway.agent_definition_contracts import (
@@ -63,3 +64,7 @@ class AgentDefinitionGatewayImpl:
     def disable_agent_definition(self, agent_id: str) -> AgentDefinition:
         """禁用 Agent 定义。"""
         return self._service.disable_definition(agent_id)
+
+    def add_change_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """订阅 Agent 定义变更通知。"""
+        return self._service.add_change_listener(listener)

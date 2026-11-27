@@ -170,6 +170,9 @@ class AgentDefinition:
     # 是否禁用。禁用后定义仍保留，但默认不应参与用户选择和执行调度。
     disabled: bool = False
 
+    # 是否显式向 LASP 能力目录公开此角色；仅在明确开启且非禁用且已配置默认策略组时对外暴露。
+    lasp_exposed: bool = False
+
     def __post_init__(self) -> None:
         """实体创建时校验 Agent 定义的核心业务规则。"""
         _validate_agent_id(self.agent_id)
@@ -191,6 +194,11 @@ class AgentDefinition:
                 and self.default_llm_policy_group_id not in self.allowed_llm_policy_group_ids
             ):
                 raise ValueError("默认 LLM 执行策略组必须包含在允许 LLM 执行策略组列表中。")
+        if self.lasp_exposed and not (
+            isinstance(self.default_llm_policy_group_id, str)
+            and self.default_llm_policy_group_id.strip()
+        ):
+            raise ValueError("开启 LASP 公开必须配置默认 LLM 执行策略组。")
         for sub_agent_id in self.available_sub_agent_ids:
             _validate_agent_id(sub_agent_id)
         if self.agent_id in self.available_sub_agent_ids:
@@ -213,6 +221,7 @@ class AgentDefinition:
             "allowed_llm_policy_group_ids": list(self.allowed_llm_policy_group_ids),
             "builtin_background_agent": self.builtin_background_agent,
             "disabled": self.disabled,
+            "lasp_exposed": self.lasp_exposed,
         }
         if self.default_llm_policy_group_id is not None:
             data["default_llm_policy_group_id"] = self.default_llm_policy_group_id
@@ -277,6 +286,7 @@ class AgentDefinition:
             ),
             builtin_background_agent=bool(data.get("builtin_background_agent", False)),
             disabled=bool(data.get("disabled", False)),
+            lasp_exposed=bool(data.get("lasp_exposed", False)),
         )
 
 

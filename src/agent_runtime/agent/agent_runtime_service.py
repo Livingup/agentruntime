@@ -92,32 +92,55 @@ class AgentRuntimeService:
 
         # Agent 实例生命周期观察者。仅以非阻塞方式在提交后被调用，默认无观察者。
         self._lifecycle_observer: AgentInstanceLifecycleObserver | None = lifecycle_observer
+        self._extra_lifecycle_observers: list[AgentInstanceLifecycleObserver] = []
 
     def set_lifecycle_observer(self, observer: AgentInstanceLifecycleObserver | None) -> None:
         """设置或替换 Agent 实例生命周期观察者（组合根在装配外部联动时调用）。"""
         self._lifecycle_observer = observer
 
+    def add_lifecycle_observer(self, observer: AgentInstanceLifecycleObserver) -> Callable[[], None]:
+        """追加额外的 Agent 实例生命周期观察者（与主观察者并行独立接收事件），返回移除回调。"""
+        with self._lock:
+            if observer not in self._extra_lifecycle_observers:
+                self._extra_lifecycle_observers.append(observer)
+
+        def _remove() -> None:
+            with self._lock:
+                if observer in self._extra_lifecycle_observers:
+                    self._extra_lifecycle_observers.remove(observer)
+
+        return _remove
+
+    def _iter_lifecycle_observers(self) -> tuple[AgentInstanceLifecycleObserver, ...]:
+        observers: list[AgentInstanceLifecycleObserver] = []
+        primary = self._lifecycle_observer
+        if primary is not None:
+            observers.append(primary)
+        with self._lock:
+            for extra in self._extra_lifecycle_observers:
+                if extra is not primary and extra not in observers:
+                    observers.append(extra)
+        return tuple(observers)
+
     def _notify_instance_created(self, instance_id: str, agent_definition_id: str) -> None:
-        observer = self._lifecycle_observer
-        if observer is None:
-            return
-        try:
-            observer.on_agent_instance_created(instance_id, agent_definition_id)
-        except Exception:
-            logger.exception(
-                "Agent 实例创建观察者处理失败: instance_id=%s agent_definition_id=%s",
-                instance_id,
-                agent_definition_id,
-            )
+        for observer in self._iter_lifecycle_observers():
+            try:
+                observer.on_agent_instance_created(instance_id, agent_definition_id)
+            except Exception:
+                logger.exception(
+                    "Agent 实例创建观察者处理失败: instance_id=%s agent_definition_id=%s",
+                    instance_id,
+                    agent_definition_id,
+                )
 
     def _notify_instances_released(self, instance_ids: Sequence[str]) -> None:
-        observer = self._lifecycle_observer
-        if observer is None or not instance_ids:
+        if not instance_ids:
             return
-        try:
-            observer.on_agent_instance_released(instance_ids)
-        except Exception:
-            logger.exception("Agent 实例释放观察者处理失败: instance_ids=%s", list(instance_ids))
+        for observer in self._iter_lifecycle_observers():
+            try:
+                observer.on_agent_instance_released(instance_ids)
+            except Exception:
+                logger.exception("Agent 实例释放观察者处理失败: instance_ids=%s", list(instance_ids))
 
     # ── 仓储调度原语（同步 tx + 异步 HotDatabaseWriter tx） ────────────────
 

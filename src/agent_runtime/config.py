@@ -47,6 +47,8 @@ from agent_runtime.agent.agent_runtime_config import AgentRuntimeStateConfig
 from agent_runtime.communication.communication_config import CommunicationConfig
 from agent_runtime.terminal.terminal_config import TerminalConfig
 from agent_runtime.lacp.config import LacpConfig
+from agent_runtime.lasp_client.config import LaspClientConfig
+from agent_runtime.lasp_hub.config import LaspHubConfig
 from agent_runtime.codex_oauth.config import CodexOAuthConfig
 from agent_runtime.cloud_user_config.config import (
     CloudUserConfigDatabaseConfig,
@@ -142,6 +144,14 @@ class AgentRuntimeConfig:
 
     lacp: LacpConfig = field(
         default_factory=LacpConfig,
+    )
+
+    lasp_hub: LaspHubConfig = field(
+        default_factory=LaspHubConfig,
+    )
+
+    lasp_client: LaspClientConfig = field(
+        default_factory=LaspClientConfig,
     )
 
     codex_oauth: CodexOAuthConfig = field(
@@ -422,6 +432,26 @@ class ConfigRegistry:
             return LacpConfig()
         return self._get_section_config(
             "lacp", _build_lacp_config,
+        )
+
+    @property
+    def lasp_hub(self) -> LaspHubConfig:
+        if self._config is not None:
+            return self._config.lasp_hub
+        if self._raw_config_data is not None and "lasp_hub" not in self._raw_config_data:
+            return LaspHubConfig()
+        return self._get_section_config(
+            "lasp_hub", _build_lasp_hub_config,
+        )
+
+    @property
+    def lasp_client(self) -> LaspClientConfig:
+        if self._config is not None:
+            return self._config.lasp_client
+        if self._raw_config_data is not None and "lasp_client" not in self._raw_config_data:
+            return LaspClientConfig()
+        return self._get_section_config(
+            "lasp_client", _build_lasp_client_config,
         )
 
     @property
@@ -797,6 +827,39 @@ def _build_lacp_config(data: dict[str, Any]) -> LacpConfig:
         request_timeout_seconds=float(data.get("request_timeout_seconds", 5.0)),
         reconnect_initial_delay_seconds=float(data.get("reconnect_initial_delay_seconds", 1.0)),
         reconnect_max_delay_seconds=float(data.get("reconnect_max_delay_seconds", 30.0)),
+    )
+
+
+def _build_lasp_hub_config(data: dict[str, Any]) -> LaspHubConfig:
+    return LaspHubConfig(
+        enabled=bool(data.get("enabled", True)),
+        data_dir=str(data.get("data_dir", "~/.spread-ai/lasp-hub")),
+        global_stream_id=str(data.get("global_stream_id", "lasp-hub-global")),
+        heartbeat_interval_seconds=float(data.get("heartbeat_interval_seconds", 20.0)),
+        heartbeat_timeout_seconds=float(data.get("heartbeat_timeout_seconds", 60.0)),
+        request_timeout_seconds=float(data.get("request_timeout_seconds", 15.0)),
+        shard_max_bytes=int(data.get("shard_max_bytes", 32 * 1024 * 1024)),
+        retention_max_shards=int(data.get("retention_max_shards", 8)),
+        max_attachments_per_message=int(data.get("max_attachments_per_message", 4)),
+        max_attachment_total_bytes=int(data.get("max_attachment_total_bytes", 2 * 1024 * 1024)),
+        router_max_tool_rounds=int(data.get("router_max_tool_rounds", 8)),
+        router_context_window_messages=int(data.get("router_context_window_messages", 24)),
+    )
+
+
+def _build_lasp_client_config(data: dict[str, Any]) -> LaspClientConfig:
+    return LaspClientConfig(
+        enabled=bool(data.get("enabled", True)),
+        registry_url=str(data.get("registry_url", "")),
+        api_key=(str(data["api_key"]) if data.get("api_key") is not None else None),
+        data_dir=str(data.get("data_dir", "~/.spread-ai/lasp-client")),
+        client_id=(str(data["client_id"]) if data.get("client_id") is not None else None),
+        client_type=str(data.get("client_type", "spread-ai")),
+        connect_timeout_seconds=float(data.get("connect_timeout_seconds", 10.0)),
+        request_timeout_seconds=float(data.get("request_timeout_seconds", 10.0)),
+        reconnect_initial_delay_seconds=float(data.get("reconnect_initial_delay_seconds", 1.0)),
+        reconnect_max_delay_seconds=float(data.get("reconnect_max_delay_seconds", 30.0)),
+        heartbeat_interval_seconds=float(data.get("heartbeat_interval_seconds", 20.0)),
     )
 
 

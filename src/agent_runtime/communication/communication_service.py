@@ -166,6 +166,50 @@ class CommunicationService:
             self._stream_cache[created.stream_id] = created
         return created
 
+    def ensure_stream(
+        self,
+        *,
+        stream_id: str,
+        topic: str,
+        owner_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> CommunicationStream:
+        """幂等获取或创建指定 ID 的逻辑通信流。"""
+        try:
+            return self.get_stream(stream_id)
+        except KeyError:
+            try:
+                return self.create_stream(
+                    topic=topic,
+                    owner_id=owner_id,
+                    stream_id=stream_id,
+                    metadata=metadata,
+                )
+            except ValueError:
+                return self.get_stream(stream_id)
+
+    async def aensure_stream(
+        self,
+        *,
+        stream_id: str,
+        topic: str,
+        owner_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> CommunicationStream:
+        """异步幂等获取或创建指定 ID 的逻辑通信流。"""
+        try:
+            return await self.aget_stream(stream_id)
+        except KeyError:
+            try:
+                return await self.acreate_stream(
+                    topic=topic,
+                    owner_id=owner_id,
+                    stream_id=stream_id,
+                    metadata=metadata,
+                )
+            except ValueError:
+                return await self.aget_stream(stream_id)
+
     async def acreate_stream(
         self,
         *,

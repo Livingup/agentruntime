@@ -43,6 +43,18 @@ class LocalToolFactory:
     """
 
     @staticmethod
+    def create_schema_cache() -> ToolSchemaCache:
+        """创建仅包含多协议 Schema 生成器的独立空缓存实例（供内嵌工具集如 lasp_hub 路由器复用）。"""
+        schema_cache = ToolSchemaCache()
+        schema_cache.register_generator(OpenAIResponsesSchemaGenerator())
+        schema_cache.register_generator(CodexResponsesSchemaGenerator())
+        schema_cache.register_generator(OpenAIChatCompletionsSchemaGenerator())
+        schema_cache.register_generator(ClaudeSchemaGenerator())
+        schema_cache.register_generator(GeminiSchemaGenerator())
+        schema_cache.register_generator(ZhipuChatCompletionsSchemaGenerator())
+        return schema_cache
+
+    @staticmethod
     def create(
         schema_cache: ToolSchemaCache | None = None,
         execution_loop_logger: Any | None = None,
@@ -78,14 +90,7 @@ class LocalToolFactory:
 
         repository = get_global_repository()
         if schema_cache is None:
-            schema_cache = ToolSchemaCache()
-            # 注册各协议格式的 Schema 生成器。
-            schema_cache.register_generator(OpenAIResponsesSchemaGenerator())
-            schema_cache.register_generator(CodexResponsesSchemaGenerator())
-            schema_cache.register_generator(OpenAIChatCompletionsSchemaGenerator())
-            schema_cache.register_generator(ClaudeSchemaGenerator())
-            schema_cache.register_generator(GeminiSchemaGenerator())
-            schema_cache.register_generator(ZhipuChatCompletionsSchemaGenerator())
+            schema_cache = LocalToolFactory.create_schema_cache()
         async_handlers = {}
         if file_io_service is not None:
             reads = HostFileReadTools(file_io_service)

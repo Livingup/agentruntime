@@ -1,0 +1,429 @@
+# -*- coding: utf-8 -*-
+"""LASP Client 到 Spread AI 运行时网关的桥接层（严禁越权触碰 ChatBubbleService / INV-MSG-04）。"""
+from __future__ import annotations
+
+import base64
+import logging
+import urllib.request
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from agent_runtime.agent.agent_instance import AGENT_INSTANCE_STATUS_RUNNING, PendingUserMessageAttachment
+from agent_runtime.agent.agent_execution_engine import AgentExecutionEngine
+from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
+    AgentRuntimeGateway,
+    AttachSceneRequest,
+    call_runtime_gateway_async,
+)
+from agent_runtime.agent_definition.north_gateway.agent_definition_contracts import (
+    AgentDefinitionNorthGateway,
+)
+from agent_runtime.file_resource.north_gateway.resource_access_contracts import (
+    call_file_resource_async,
+)
+from agent_runtime.file_resource.north_gateway.resource_create_contracts import (
+    Base64CreateRequest,
+)
+from agent_runtime.file_resource.shared_service import (
+    get_file_resource_service,
+    resolve_file_resource_service,
+)
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+from agent_runtime.lasp_hub.infrastructure.attachment_storage import detect_attachment_kind
+from agent_runtime.lasp_hub.lasp_hub_service import LaspRpcError
+from agent_runtime.scene.north_gateway.scene_contracts import (
+    CreateSceneRequest,
+    OpenOrCreateProjectRequest,
+    SceneGateway,
+)
+
+logger = logging.getLogger(__name__)
+
+_MAX_ATTACHMENT_COUNT = 4
+_MAX_ATTACHMENT_TOTAL_BYTES = 2 * 1024 * 1024
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("LASP 附件下载禁止 HTTP 重定向。")
+
+
+def _same_origin(target_url: str, base_url: str | None) -> bool:
+    if not base_url:
+        return False
+    t = urlparse(target_url)
+    b = urlparse(base_url)
+    t_scheme = (t.scheme or "").lower()
+    b_scheme = (b.scheme or "").lower()
+    if t_scheme == "ws":
+        t_scheme = "http"
+    elif t_scheme == "wss":
+        t_scheme = "https"
+    if b_scheme == "ws":
+        b_scheme = "http"
+    elif b_scheme == "wss":
+        b_scheme = "https"
+    return (
+        t_scheme == b_scheme
+        and (t.hostname or "").lower() == (b.hostname or "").lower()
+        and (t.port or (443 if t_scheme == "https" else 80))
+        == (b.port or (443 if b_scheme == "https" else 80))
+    )
+
+
+def _download_attachment_bytes_no_redirect(
+    url: str,
+    *,
+    api_key: str | None,
+    max_bytes: int,
+) -> bytes:
+    headers = {"Accept": "*/*"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    with opener.open(req, timeout=10.0) as resp:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"附件大小超出上限 ({max_bytes} bytes)。")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+@dataclass(frozen=True, slots=True)
+class CreatedManagedSession:
+    scene_id: str
+    runtime_instance_id: str
+    project_id: str
+    workspace_path: str
+    agent_id: str
+    agent_name: str
+    nickname: str | None
+
+
+class AgentRuntimeLaspBridge:
+    """将 LASP Client 指令映射到 SceneGateway / AgentRuntimeGateway / AgentExecutionEngine。"""
+
+    def __init__(
+        self,
+        *,
+        runtime_gateway: AgentRuntimeGateway | None = None,
+        scene_gateway: SceneGateway | None = None,
+        agent_definition_gateway: AgentDefinitionNorthGateway | None = None,
+        execution_engine: AgentExecutionEngine | None = None,
+        file_resource_service_getter: Callable[[], Any] | None = None,
+    ) -> None:
+        self._runtime_gateway = runtime_gateway
+        self._scene_gateway = scene_gateway
+        self._agent_definition_gateway = agent_definition_gateway
+        self._execution_engine = execution_engine
+        self._file_resource_service_getter = file_resource_service_getter
+
+    async def list_exposed_agents(self) -> list[dict[str, Any]]:
+        if self._agent_definition_gateway is None:
+            return []
+
+        def _list() -> list[dict[str, Any]]:
+            definitions = self._agent_definition_gateway.list_agent_definitions(include_disabled=False)
+            exposed: list[dict[str, Any]] = []
+            for definition in definitions:
+                if not getattr(definition, "lasp_exposed", False) or getattr(definition, "disabled", False):
+                    continue
+                if not (definition.default_llm_policy_group_id or "").strip():
+                    continue
+                exposed.append(
+                    {
+                        "agent_id": definition.agent_id,
+                        "name": definition.name or definition.agent_id,
+                        "description": definition.description or "",
+                    }
+                )
+            return exposed
+
+        return await monitored_to_thread(
+            _list,
+            caller="lasp_client.bridge",
+            operation="list_exposed_agents",
+            pool=BlockingPool.DB_CORE,
+        )
+
+    async def _require_exposed_definition(self, agent_id: str):
+        if self._agent_definition_gateway is None:
+            raise LaspRpcError("AGENT_NOT_FOUND", f"未初始化 Agent 定义网关: {agent_id}")
+
+        def _get():
+            try:
+                definition = self._agent_definition_gateway.get_agent_definition(agent_id)
+            except Exception:
+                return None
+            if not getattr(definition, "lasp_exposed", False) or getattr(definition, "disabled", False):
+                return None
+            if not (definition.default_llm_policy_group_id or "").strip():
+                return None
+            return definition
+
+        definition = await monitored_to_thread(
+            _get,
+            caller="lasp_client.bridge",
+            operation="get_exposed_definition",
+            pool=BlockingPool.DB_CORE,
+        )
+        if definition is None:
+            raise LaspRpcError("AGENT_NOT_FOUND", f"Agent `{agent_id}` 未开启 LASP 暴露开关或已禁用。")
+        return definition
+
+    async def _validate_workspace_dir(self, workspace_path: str) -> str:
+        def _resolve() -> str:
+            text = (workspace_path or "").strip()
+            if not text:
+                raise LaspRpcError("WORKSPACE_NOT_FOUND", "workspace_path 不能为空。")
+            target = Path(text).expanduser().resolve()
+            if not target.exists() or not target.is_dir():
+                raise LaspRpcError("WORKSPACE_NOT_FOUND", f"目标工作目录不存在或不是文件夹: {target}")
+            return str(target)
+
+        return await monitored_to_thread(
+            _resolve,
+            caller="lasp_client.bridge",
+            operation="validate_workspace_dir",
+            pool=BlockingPool.FILE_RESOURCE,
+        )
+
+    async def create_managed_scene(
+        self,
+        *,
+        lasp_instance_id: str,
+        agent_id: str,
+        workspace_path: str,
+        nickname: str | None,
+    ) -> CreatedManagedSession:
+        if self._scene_gateway is None or self._runtime_gateway is None:
+            raise LaspRpcError("HOST_DISCONNECTED", "Spread AI 运行时网关未就绪。")
+        norm_ws = await self._validate_workspace_dir(workspace_path)
+        definition = await self._require_exposed_definition(agent_id)
+        project = await self._scene_gateway.aopen_or_create_project(
+            OpenOrCreateProjectRequest(workspace_path=norm_ws)
+        )
+        scene_name = (nickname or "").strip() or f"LASP · {definition.name or definition.agent_id}"
+        scene = await self._scene_gateway.acreate_scene(
+            CreateSceneRequest(
+                workspace_path=norm_ws,
+                project_id=project.project_id,
+                name=scene_name,
+                bound_agent_definition_id=definition.agent_id,
+                description="Managed via LASP Hub",
+                metadata={"lasp_managed": True, "lasp_instance_id": lasp_instance_id},
+            )
+        )
+        attached = await call_runtime_gateway_async(
+            self._runtime_gateway,
+            "aattach_scene",
+            "attach_scene",
+            scene.scene_id,
+            AttachSceneRequest(
+                workspace_path=norm_ws,
+                fallback_llm_policy_group_id=definition.default_llm_policy_group_id,
+            ),
+        )
+        return CreatedManagedSession(
+            scene_id=scene.scene_id,
+            runtime_instance_id=attached.instance.instance_id,
+            project_id=project.project_id,
+            workspace_path=norm_ws,
+            agent_id=definition.agent_id,
+            agent_name=definition.name or definition.agent_id,
+            nickname=nickname.strip() if isinstance(nickname, str) and nickname.strip() else None,
+        )
+
+    async def is_runtime_instance_running(self, runtime_instance_id: str) -> bool:
+        if self._runtime_gateway is None:
+            return False
+        try:
+            inst = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                runtime_instance_id,
+            )
+            return getattr(inst, "status", None) == AGENT_INSTANCE_STATUS_RUNNING
+        except Exception:
+            return False
+
+    async def interrupt_instance(self, runtime_instance_id: str, *, reason: str = "lasp_interrupt") -> None:
+        if self._execution_engine is None:
+            raise LaspRpcError("HOST_DISCONNECTED", "Agent 执行引擎未就绪。")
+        try:
+            await self._execution_engine.ainterrupt_agent_instance(runtime_instance_id, reason=reason)
+        except Exception as exc:
+            logger.debug("LASP 中断实例返回异常（可能本已停止）: %s err=%s", runtime_instance_id, exc)
+
+    async def delete_scene_quietly(self, workspace_path: str, scene_id: str) -> None:
+        if self._scene_gateway is None or not scene_id:
+            return
+        try:
+            await self._scene_gateway.adelete_scene(workspace_path, scene_id)
+        except Exception as exc:
+            logger.debug("LASP 删除旧 Scene 忽略异常: scene_id=%s err=%s", scene_id, exc)
+
+    async def _ingest_attachments(
+        self,
+        attachments: Sequence[dict[str, Any]],
+        *,
+        allowed_origin: str | None,
+        api_key: str | None,
+    ) -> tuple[PendingUserMessageAttachment, ...]:
+        if not attachments:
+            return ()
+        if len(attachments) > _MAX_ATTACHMENT_COUNT:
+            raise LaspRpcError("INVALID_PAYLOAD", f"单条消息最多允许 {_MAX_ATTACHMENT_COUNT} 个附件。")
+
+        service = await resolve_file_resource_service(
+            self._file_resource_service_getter,
+            caller="lasp_client",
+            standalone=get_file_resource_service,
+        )
+        create_reqs: list[Base64CreateRequest] = []
+        names: list[str | None] = []
+        expected_kinds: list[str] = []
+        total_bytes = 0
+
+        for idx, att in enumerate(attachments):
+            if not isinstance(att, dict):
+                raise LaspRpcError("INVALID_PAYLOAD", f"第 {idx + 1} 个附件格式非法。")
+            kind = str(att.get("kind") or "").strip().lower()
+            if kind not in ("image", "pdf"):
+                raise LaspRpcError("INVALID_PAYLOAD", f"不支持的附件类型: {kind}")
+            url = str(att.get("url") or "").strip()
+            if not url or not _same_origin(url, allowed_origin):
+                raise LaspRpcError("INVALID_PAYLOAD", f"附件来源未受当前 LASP Registry 同源信任: {url}")
+            declared_mime = str(att.get("mime_type")).strip() if att.get("mime_type") else None
+            try:
+                content_bytes = await monitored_to_thread(
+                    _download_attachment_bytes_no_redirect,
+                    url,
+                    api_key=api_key,
+                    max_bytes=_MAX_ATTACHMENT_TOTAL_BYTES,
+                    caller="lasp_client.bridge",
+                    operation="download_attachment",
+                    pool=BlockingPool.NETWORK,
+                )
+                actual_kind, actual_mime = detect_attachment_kind(
+                    content_bytes, kind, declared_mime,
+                )
+            except Exception as exc:
+                raise LaspRpcError("INVALID_PAYLOAD", f"下载或校验附件失败: {exc}") from exc
+            total_bytes += len(content_bytes)
+            if total_bytes > _MAX_ATTACHMENT_TOTAL_BYTES:
+                raise LaspRpcError("INVALID_PAYLOAD", "附件总大小超出 2 MiB 上限。")
+            create_reqs.append(
+                Base64CreateRequest(
+                    resource_base64_content=base64.b64encode(content_bytes).decode("ascii"),
+                    resource_mime_type=actual_mime,
+                )
+            )
+            names.append(str(att["name"]).strip() if isinstance(att.get("name"), str) and att["name"].strip() else None)
+            expected_kinds.append(actual_kind)
+
+        created = await call_file_resource_async(
+            service,
+            "create_resources_from_base64_contents",
+            create_reqs,
+            caller="lasp_client",
+        )
+        resources = await call_file_resource_async(
+            service,
+            "get_resource_metadata_batch",
+            [item.resource_id for item in created],
+            caller="lasp_client",
+        )
+        resolved: list[PendingUserMessageAttachment] = []
+        for idx, resource in enumerate(resources):
+            if resource is None:
+                raise LaspRpcError("INVALID_PAYLOAD", "附件建档后无法读取资源元数据。")
+            meta = resource.resource_metadata
+            resolved.append(
+                PendingUserMessageAttachment(
+                    kind=expected_kinds[idx],
+                    resource_id=resource.resource_id,
+                    name=names[idx],
+                    mime_type=resource.resource_mime_type,
+                    size_in_bytes=resource.resource_size_in_bytes,
+                    width=getattr(meta, "image_width", None),
+                    height=getattr(meta, "image_height", None),
+                    page_count=getattr(meta, "pdf_page_count", None),
+                )
+            )
+        return tuple(resolved)
+
+    async def submit_user_message(
+        self,
+        *,
+        runtime_instance_id: str,
+        lasp_instance_id: str,
+        epoch: int,
+        client_msg_id: str,
+        content: str,
+        attachments: Sequence[dict[str, Any]],
+        allowed_origin: str | None,
+        api_key: str | None,
+        pending_interaction_id: str | None,
+    ) -> None:
+        if self._execution_engine is None:
+            raise LaspRpcError("HOST_DISCONNECTED", "Agent 执行引擎未就绪。")
+        pending_atts = await self._ingest_attachments(
+            attachments,
+            allowed_origin=allowed_origin,
+            api_key=api_key,
+        )
+        metadata: dict[str, Any] = {
+            "source_type": "user",
+            "transport": "web",
+            "display_text": content,
+            "text_format": "markdown",
+            "lasp_origin": {
+                "instance_id": lasp_instance_id,
+                "epoch": epoch,
+                "client_msg_id": client_msg_id,
+            },
+        }
+        if pending_interaction_id:
+            metadata["lasp_resolved_interaction_id"] = pending_interaction_id
+        try:
+            await self._execution_engine.submit_agent_instance_message(
+                agent_instance_id=runtime_instance_id,
+                user_text=content,
+                client_message_id=client_msg_id,
+                attachments=pending_atts,
+                message_metadata=metadata,
+            )
+        except KeyError as exc:
+            raise LaspRpcError("INSTANCE_NOT_FOUND", f"底层 AgentInstance 不存在: {runtime_instance_id}") from exc
+        except ValueError as exc:
+            raise LaspRpcError("INVALID_PAYLOAD", str(exc)) from exc
+
+
+class LaspAgentInstanceLifecycleObserver:
+    """监听底层运行时实例释放，仅当未处于 LASP reset/delete 抑制集合内时上报 disconnected。"""
+
+    def __init__(self, client_accessor: Callable[[], Any | None]) -> None:
+        self._client_accessor = client_accessor
+
+    def on_agent_instance_created(self, instance_id: str, agent_definition_id: str) -> None:
+        del instance_id, agent_definition_id
+
+    def on_agent_instance_activated(self, instance_id: str, agent_definition_id: str) -> None:
+        del instance_id, agent_definition_id
+
+    def on_agent_instance_released(self, instance_ids: Sequence[str]) -> None:
+        client = self._client_accessor()
+        if client is not None and instance_ids:
+            client.notify_runtime_instances_released(tuple(instance_ids))

@@ -1,0 +1,284 @@
+# -*- coding: utf-8 -*-
+"""LASP 注册中心与全局聚合面板领域模型。"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+LaspInstanceState = Literal[
+    "idle_empty",
+    "executing",
+    "waiting_input",
+    "waiting_interaction",
+    "disconnected",
+]
+
+VALID_LASP_INSTANCE_STATES: frozenset[str] = frozenset({
+    "idle_empty",
+    "executing",
+    "waiting_input",
+    "waiting_interaction",
+    "disconnected",
+})
+
+LASP_STANDARD_ERROR_CODES: frozenset[str] = frozenset({
+    "INVALID_PAYLOAD",
+    "UNSUPPORTED_CAPABILITY",
+    "AGENT_NOT_FOUND",
+    "WORKSPACE_NOT_FOUND",
+    "INSTANCE_NOT_FOUND",
+    "INSTANCE_ALREADY_EXISTS",
+    "EPOCH_MISMATCH",
+    "INSTANCE_BUSY",
+    "INTERACTION_PENDING",
+    "NATIVE_DRAFT_CONFLICT",
+    "HOST_DISCONNECTED",
+    "DELIVERY_UNCERTAIN",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class LaspHubSettings:
+    """LASP 注册中心本机持久化设置。"""
+
+    router_llm_policy_group_id: str | None = None
+    api_key: str = ""
+    require_api_key_on_loopback: bool = False
+    updated_at: str | None = None
+
+    def to_public_dict(self, *, expose_secret: bool = False) -> dict[str, Any]:
+        preview = (
+            f"{self.api_key[:8]}...{self.api_key[-4:]}"
+            if len(self.api_key) >= 14
+            else ("已配置" if self.api_key else "")
+        )
+        return {
+            "router_llm_policy_group_id": self.router_llm_policy_group_id,
+            "api_key_configured": bool(self.api_key),
+            "api_key_preview": preview,
+            "api_key": self.api_key if expose_secret else None,
+            "require_api_key_on_loopback": self.require_api_key_on_loopback,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class LaspAgentDescriptor:
+    agent_id: str
+    name: str
+    description: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"agent_id": self.agent_id, "name": self.name}
+        if self.description is not None:
+            data["description"] = self.description
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LaspAgentDescriptor:
+        agent_id = str(data.get("agent_id") or "").strip()
+        if not agent_id:
+            raise ValueError("agent_id 不能为空。")
+        name = str(data.get("name") or agent_id).strip() or agent_id
+        raw_desc = data.get("description")
+        desc = str(raw_desc).strip() if isinstance(raw_desc, str) and raw_desc.strip() else None
+        return cls(agent_id=agent_id, name=name, description=desc)
+
+
+@dataclass(frozen=True, slots=True)
+class RegisteredLaspClient:
+    client_id: str
+    client_type: str
+    capabilities: dict[str, Any] = field(default_factory=dict)
+    agents: tuple[LaspAgentDescriptor, ...] = field(default_factory=tuple)
+    online: bool = False
+    connected_at: str | None = None
+    updated_at: str | None = None
+    last_error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "client_id": self.client_id,
+            "client_type": self.client_type,
+            "capabilities": dict(self.capabilities),
+            "agents": [item.to_dict() for item in self.agents],
+            "online": self.online,
+            "connected_at": self.connected_at,
+            "updated_at": self.updated_at,
+            "last_error": self.last_error,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedLaspInstance:
+    instance_id: str
+    client_id: str
+    client_type: str
+    agent_id: str
+    agent_name: str
+    workspace_path: str
+    nickname: str | None = None
+    active_epoch: int = 1
+    acked_seq: int = 0
+    state: LaspInstanceState = "idle_empty"
+    deleted: bool = False
+    created_at: str | None = None
+    updated_at: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "instance_id": self.instance_id,
+            "client_id": self.client_id,
+            "client_type": self.client_type,
+            "agent_id": self.agent_id,
+            "agent_name": self.agent_name,
+            "workspace_path": self.workspace_path,
+            "nickname": self.nickname,
+            "active_epoch": self.active_epoch,
+            "acked_seq": self.acked_seq,
+            "state": self.state,
+            "deleted": self.deleted,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class HubAttachmentRef:
+    kind: Literal["image", "pdf"]
+    url: str
+    name: str | None = None
+    mime_type: str | None = None
+    attachment_id: str | None = None
+    size_bytes: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"kind": self.kind, "url": self.url}
+        if self.name is not None:
+            data["name"] = self.name
+        if self.mime_type is not None:
+            data["mime_type"] = self.mime_type
+        if self.attachment_id is not None:
+            data["attachment_id"] = self.attachment_id
+        if self.size_bytes is not None:
+            data["size_bytes"] = self.size_bytes
+        return data
+
+    def to_protocol_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"kind": self.kind, "url": self.url}
+        if self.name is not None:
+            data["name"] = self.name
+        if self.mime_type is not None:
+            data["mime_type"] = self.mime_type
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> HubAttachmentRef:
+        kind = str(data.get("kind") or "").strip().lower()
+        if kind not in ("image", "pdf"):
+            raise ValueError(f"不支持的附件类型: {kind}")
+        url = str(data.get("url") or "").strip()
+        if not url:
+            raise ValueError("附件 url 不能为空。")
+        raw_size = data.get("size_bytes")
+        return cls(
+            kind=kind,  # type: ignore[arg-type]
+            url=url,
+            name=str(data["name"]).strip() if isinstance(data.get("name"), str) and data["name"].strip() else None,
+            mime_type=str(data["mime_type"]).strip() if isinstance(data.get("mime_type"), str) and data["mime_type"].strip() else None,
+            attachment_id=str(data["attachment_id"]).strip() if isinstance(data.get("attachment_id"), str) and data["attachment_id"].strip() else None,
+            size_bytes=int(raw_size) if raw_size is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HubGroupMessage:
+    entry_id: str
+    role: Literal["user", "assistant", "router", "interaction", "system"]
+    kind: str
+    source: str
+    content: str
+    created_at: str
+    instance_id: str | None = None
+    client_id: str | None = None
+    client_type: str | None = None
+    workspace_path: str | None = None
+    agent_name: str | None = None
+    nickname: str | None = None
+    epoch: int | None = None
+    seq: int | None = None
+    attachments: tuple[HubAttachmentRef, ...] = field(default_factory=tuple)
+    interaction_id: str | None = None
+    interaction_subtype: str | None = None
+    interaction_options: tuple[str, ...] = field(default_factory=tuple)
+    interaction_resolved: bool = False
+    target_instance_id: str | None = None
+    routed_by_steward: bool = False
+    routing_summary: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entry_id": self.entry_id,
+            "role": self.role,
+            "kind": self.kind,
+            "source": self.source,
+            "content": self.content,
+            "created_at": self.created_at,
+            "instance_id": self.instance_id,
+            "client_id": self.client_id,
+            "client_type": self.client_type,
+            "workspace_path": self.workspace_path,
+            "agent_name": self.agent_name,
+            "nickname": self.nickname,
+            "epoch": self.epoch,
+            "seq": self.seq,
+            "attachments": [att.to_dict() for att in self.attachments],
+            "interaction_id": self.interaction_id,
+            "interaction_subtype": self.interaction_subtype,
+            "interaction_options": list(self.interaction_options),
+            "interaction_resolved": self.interaction_resolved,
+            "target_instance_id": self.target_instance_id,
+            "routed_by_steward": self.routed_by_steward,
+            "routing_summary": self.routing_summary,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> HubGroupMessage:
+        return cls(
+            entry_id=str(data["entry_id"]),
+            role=str(data["role"]),  # type: ignore[arg-type]
+            kind=str(data["kind"]),
+            source=str(data["source"]),
+            content=str(data.get("content") or ""),
+            created_at=str(data["created_at"]),
+            instance_id=data.get("instance_id"),
+            client_id=data.get("client_id"),
+            client_type=data.get("client_type"),
+            workspace_path=data.get("workspace_path"),
+            agent_name=data.get("agent_name"),
+            nickname=data.get("nickname"),
+            epoch=int(data["epoch"]) if data.get("epoch") is not None else None,
+            seq=int(data["seq"]) if data.get("seq") is not None else None,
+            attachments=tuple(HubAttachmentRef.from_dict(a) for a in (data.get("attachments") or ())),
+            interaction_id=data.get("interaction_id"),
+            interaction_subtype=data.get("interaction_subtype"),
+            interaction_options=tuple(str(o) for o in (data.get("interaction_options") or ())),
+            interaction_resolved=bool(data.get("interaction_resolved", False)),
+            target_instance_id=data.get("target_instance_id"),
+            routed_by_steward=bool(data.get("routed_by_steward", False)),
+            routing_summary=data.get("routing_summary"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HubAttachmentRecord:
+    attachment_id: str
+    access_token: str
+    kind: Literal["image", "pdf"]
+    name: str
+    mime_type: str
+    size_bytes: int
+    rel_path: str
+    instance_id: str | None
+    epoch: int | None
+    created_at: str

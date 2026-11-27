@@ -87,6 +87,7 @@ class AgentDefinitionResponse(BaseModel):
     allowed_llm_policy_group_ids: list[str] = Field(default_factory=list)
     builtin_background_agent: bool = False
     disabled: bool = False
+    lasp_exposed: bool = False
 
 
 class AgentDefinitionCreateBody(BaseModel):
@@ -106,6 +107,7 @@ class AgentDefinitionCreateBody(BaseModel):
     allowed_llm_policy_group_ids: list[str] = Field(default_factory=list)
     builtin_background_agent: bool = False
     disabled: bool = False
+    lasp_exposed: bool = False
 
 
 class AgentDefinitionUpdateBody(BaseModel):
@@ -127,6 +129,7 @@ class AgentDefinitionUpdateBody(BaseModel):
     allowed_llm_policy_group_ids: list[str] | None = None
     builtin_background_agent: bool | None = None
     disabled: bool | None = None
+    lasp_exposed: bool | None = None
 
 
 class StatusResponse(BaseModel):
@@ -173,6 +176,7 @@ def create_agent_definition_router(
                     "disabled": item.disabled,
                     "builtin_background_agent": item.builtin_background_agent,
                     "default_llm_policy_group_id": item.default_llm_policy_group_id,
+                    "lasp_exposed": item.lasp_exposed,
                 }
                 for item in definitions
             ]
@@ -506,6 +510,7 @@ def _body_to_create_request(
         allowed_llm_policy_group_ids=tuple(body.allowed_llm_policy_group_ids),
         builtin_background_agent=body.builtin_background_agent,
         disabled=body.disabled,
+        lasp_exposed=body.lasp_exposed,
     )
 
 
@@ -547,4 +552,5 @@ def _body_to_update_request(
         ),
         builtin_background_agent=body.builtin_background_agent,
         disabled=body.disabled,
+        lasp_exposed=body.lasp_exposed,
     )

@@ -269,6 +269,18 @@ def create_app(
     )
     from agent_runtime.lacp.lacp_factory import LacpFactory
     from agent_runtime.lacp.north_gateway.lacp_rest_adapter import create_lacp_router
+    from agent_runtime.lasp_client.bridge import LaspAgentInstanceLifecycleObserver
+    from agent_runtime.lasp_client.lasp_client_factory import LaspClientFactory
+    from agent_runtime.lasp_client.north_gateway.lasp_client_rest_adapter import (
+        create_lasp_client_router,
+    )
+    from agent_runtime.lasp_hub.lasp_hub_factory import LaspHubFactory
+    from agent_runtime.lasp_hub.north_gateway.lasp_hub_discovery_adapter import (
+        create_lasp_discovery_router,
+    )
+    from agent_runtime.lasp_hub.north_gateway.lasp_hub_rest_adapter import (
+        create_lasp_hub_router,
+    )
     from agent_runtime.codex_oauth.factory import CodexOAuthFactory
     from agent_runtime.codex_oauth.models import CODEX_PROVIDER_ID
     from agent_runtime.codex_oauth.north_gateway.codex_oauth_rest_adapter import (
@@ -452,6 +464,7 @@ def create_app(
     # Bootstrap can be promoted once. Routing changes target; already accepted work still
     # belongs to the original engine. Both use this application's storage lifetime.
     owned_execution_engines = []
+    lasp_client_holder: list[Any] = [None]
 
     def _new_execution_engine(*, install_templates: bool = True):
         engine = AgentExecutionFactory.create(
@@ -466,6 +479,7 @@ def create_app(
             conversation_repository=conversation_repository,
             communication_gateway=communication_gateway,
             file_resource_service_getter=current_resources,
+            lasp_client_accessor=lambda: lasp_client_holder[0],
             install_templates=install_templates,
         )
         owned_execution_engines.append(engine)
@@ -485,6 +499,63 @@ def create_app(
     lacp_client = LacpFactory.create_client(sqlite_engine=sqlite_engine, file_io_service=file_io_service)
     lacp_settings_repository = _SwitchableRuntimeComponent(
         LacpFactory.create_settings_repository(sqlite_engine=sqlite_engine)
+    )
+    lasp_hub_settings_repository = _SwitchableRuntimeComponent(
+        LaspHubFactory.create_settings_repository(sqlite_engine=sqlite_engine)
+    )
+
+    def _new_lasp_hub_service():
+        return LaspHubFactory.create_service(
+            settings_repository=lasp_hub_settings_repository.target,
+            communication_gateway=communication_gateway,
+            llm_model_registry_gateway=llm_model_registry_gateway,
+            sqlite_engine=sqlite_engine,
+            file_io_service=file_io_service,
+            effective_bind_host_accessor=lambda: (
+                runtime_bind_host or ConfigRegistry.instance().agent_runtime_service.service_host
+            ),
+            effective_port_accessor=lambda: int(
+                ConfigRegistry.instance().agent_runtime_service.service_port
+            ),
+            runtime_ready_checker=lambda: runtime_full_mode_active and not runtime_stopping,
+        )
+
+    def _new_lasp_client():
+        return LaspClientFactory.create_client(
+            runtime_gateway=agent_runtime_gateway,
+            scene_gateway=scene_gateway,
+            agent_definition_gateway=agent_definition_gateway,
+            execution_engine=agent_execution_engine,
+            file_resource_service_getter=current_resources,
+            sqlite_engine=sqlite_engine,
+            file_io_service=file_io_service,
+            local_port_accessor=lambda: int(
+                ConfigRegistry.instance().agent_runtime_service.service_port
+            ),
+            local_hub_settings_repository=lasp_hub_settings_repository,
+        )
+
+    lasp_hub_service = _SwitchableRuntimeComponent(_new_lasp_hub_service())
+    lasp_hub_gateway = _SwitchableRuntimeComponent(
+        LaspHubFactory.create_gateway(lasp_hub_service.target)
+    )
+    lasp_client_component = _new_lasp_client()
+    lasp_client_holder[0] = lasp_client_component
+    lasp_client_gateway = _SwitchableRuntimeComponent(
+        LaspClientFactory.create_gateway(lasp_client_component)
+    )
+    agent_runtime_gateway.add_agent_instance_lifecycle_observer(
+        LaspAgentInstanceLifecycleObserver(lambda: lasp_client_holder[0])
+    )
+    agent_definition_gateway.add_change_listener(
+        lambda: lasp_client_holder[0].notify_agents_changed() if lasp_client_holder[0] is not None else None
+    )
+    unsubscribe_lasp_cloud_revision = PostgresUserConfigStore.subscribe_revision_published(
+        lambda _rev, _cats: (
+            lasp_client_holder[0].notify_agents_changed()
+            if lasp_client_holder[0] is not None
+            else None
+        )
     )
     terminal_gateway = TerminalFactory.create(
         agent_runtime_gateway=agent_runtime_gateway,
@@ -512,6 +583,7 @@ def create_app(
     mcp_metadata_start_task: asyncio.Task | None = None
     mcp_metadata_management_started = False
     lacp_start_task: asyncio.Task | None = None
+    lasp_start_task: asyncio.Task | None = None
     config_cache_poll_task: asyncio.Task | None = None
     codex_provider_task: asyncio.Task | None = None
     codex_provider_ready = False
@@ -621,6 +693,18 @@ def create_app(
             )
         )
         lacp_settings_repository.set_target(LacpFactory.create_settings_repository(sqlite_engine=sqlite_engine))
+        lasp_hub_settings_repository.set_target(
+            LaspHubFactory.create_settings_repository(sqlite_engine=sqlite_engine)
+        )
+        new_hub_service = _new_lasp_hub_service()
+        lasp_hub_service.set_target(new_hub_service)
+        lasp_hub_gateway.set_target(LaspHubFactory.create_gateway(new_hub_service))
+        new_lasp_cli = _new_lasp_client()
+        lasp_client_holder[0] = new_lasp_cli
+        lasp_client_gateway.set_target(LaspClientFactory.create_gateway(new_lasp_cli))
+        agent_definition_gateway.add_change_listener(
+            lambda: lasp_client_holder[0].notify_agents_changed() if lasp_client_holder[0] is not None else None
+        )
         llm_client_settings_repository.set_target(
             create_llm_client_settings_repository(
                 lambda: ConfigRegistry.instance().llm_model_registry.registry_dir,
@@ -767,6 +851,19 @@ def create_app(
                 owner_type="server",
                 owner_id="runtime_lifespan",
                 task_class="lacp_client_start",
+            )
+        if lasp_start_task is None or lasp_start_task.done():
+            async def _start_lasp_stack() -> None:
+                await lasp_hub_service.start()
+                if lasp_client_holder[0] is not None:
+                    await lasp_client_holder[0].start()
+
+            lasp_start_task = get_runtime_task_registry().create_task(
+                _start_lasp_stack(),
+                task_name="lasp-stack-start",
+                owner_type="server",
+                owner_id="runtime_lifespan",
+                task_class="lasp_start",
             )
 
     from agent_runtime.agent.north_gateway.agent_runtime_contracts import DetachSceneRequest
@@ -1020,6 +1117,27 @@ def create_app(
                 )
                 with suppress(Exception, asyncio.CancelledError):
                     await lacp_start_task
+            if lasp_start_task is not None and not lasp_start_task.done():
+                get_runtime_task_registry().cancel(
+                    lasp_start_task,
+                    message="runtime lifespan shutdown",
+                    diagnostic_context={"component": "lasp_stack", "phase": "shutdown"},
+                )
+                with suppress(Exception, asyncio.CancelledError):
+                    await lasp_start_task
+            try:
+                unsubscribe_lasp_cloud_revision()
+            except Exception:
+                pass
+            try:
+                if lasp_client_holder[0] is not None:
+                    await lasp_client_holder[0].stop()
+            except (Exception, asyncio.CancelledError):
+                logger.exception("LASP client 关闭失败。")
+            try:
+                await lasp_hub_service.close()
+            except (Exception, asyncio.CancelledError):
+                logger.exception("LASP Hub 关闭失败。")
             if config_cache_poll_task is not None and not config_cache_poll_task.done():
                 get_runtime_task_registry().cancel(
                     config_cache_poll_task,
@@ -1559,6 +1677,8 @@ def create_app(
             references.append("上下文压缩设置: 内脑压缩策略组")
         if compression_settings.openai_responses_compaction_policy_group_id == policy_group_id:
             references.append("上下文压缩设置: 云端压缩策略组")
+        if lasp_hub_settings_repository.get_settings().router_llm_policy_group_id == policy_group_id:
+            references.append("LASP 消息路由管家: 路由策略组")
         return references
 
     def _probe_image_generation_policy_references(policy_group_id: str) -> list[str]:
@@ -1698,6 +1818,20 @@ def create_app(
         prefix="/api/scene",
         tags=["Scene Terminal"],
     )
+    app.include_router(
+        create_lasp_hub_router(lasp_hub_gateway),
+        prefix="/api/lasp-hub",
+        tags=["LASP Hub"],
+    )
+    app.include_router(
+        create_lasp_client_router(lasp_client_gateway),
+        prefix="/api/lasp-client",
+        tags=["LASP Client"],
+    )
+    app.include_router(
+        create_lasp_discovery_router(lasp_hub_gateway),
+        tags=["LASP Discovery & WS"],
+    )
     mount_frontend_static(app, frontend_dist_dir)
     return app
 
@@ -1807,6 +1941,8 @@ def _runtime_auth_query_token_allowed(request) -> bool:
     if method == "GET" and path.startswith("/api/file-resources/upload-tasks/") and path.endswith("/events"):
         return True
     if method == "GET" and path.startswith("/api/file-resources/") and path.endswith("/content"):
+        return True
+    if method == "GET" and path.startswith("/api/lasp-hub/attachments/") and path.endswith("/content"):
         return True
     if method == "POST" and path.startswith("/api/agent-runtime/scenes/") and path.endswith("/detach"):
         return True

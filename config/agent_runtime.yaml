@@ -129,3 +129,21 @@ lacp:
   request_timeout_seconds: 5
   reconnect_initial_delay_seconds: 1
   reconnect_max_delay_seconds: 30
+
+lasp_hub:
+  enabled: true
+  data_dir: "${SPREAD_AI_DATA_ROOT:-~/.spread-ai}/lasp-hub"
+  global_stream_id: "lasp-hub-global"
+  heartbeat_interval_seconds: 20
+  heartbeat_timeout_seconds: 60
+  request_timeout_seconds: 15
+
+lasp_client:
+  enabled: true
+  data_dir: "${SPREAD_AI_DATA_ROOT:-~/.spread-ai}/lasp-client"
+  client_type: "spread-ai"
+  connect_timeout_seconds: 10
+  request_timeout_seconds: 10
+  reconnect_initial_delay_seconds: 1
+  reconnect_max_delay_seconds: 30
+  heartbeat_interval_seconds: 20

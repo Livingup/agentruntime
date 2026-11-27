@@ -6,7 +6,9 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import logging
+from threading import RLock
 
 from agent_runtime.agent_definition.agent_definition import AgentDefinition
 from agent_runtime.agent_definition.agent_definition_repository import (
@@ -34,6 +36,30 @@ class AgentDefinitionService:
         # Agent 定义仓储。该仓储负责静态 Agent 模板 YAML 的持久化与查询，
         # 是 Agent 执行引擎后续按 agent_id 装配系统提示词、工具、Skill 和子 Agent 的数据基础。
         self._repository = repository
+        self._listener_lock = RLock()
+        self._change_listeners: list[Callable[[], None]] = []
+
+    def add_change_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """订阅定义增删改启停变更事件，返回取消订阅回调。"""
+        with self._listener_lock:
+            if listener not in self._change_listeners:
+                self._change_listeners.append(listener)
+
+        def _unsubscribe() -> None:
+            with self._listener_lock:
+                if listener in self._change_listeners:
+                    self._change_listeners.remove(listener)
+
+        return _unsubscribe
+
+    def _notify_changed(self) -> None:
+        with self._listener_lock:
+            listeners = tuple(self._change_listeners)
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                logger.exception("AgentDefinition 变更监听回调执行失败。")
 
     def list_definitions(
         self,
@@ -71,6 +97,7 @@ class AgentDefinitionService:
         definition = request.to_definition()
         self._repository.save(definition)
         logger.info("创建 Agent 定义: %s", request.agent_id)
+        self._notify_changed()
         return definition
 
     def update_definition(
@@ -83,12 +110,14 @@ class AgentDefinitionService:
         updated = request.apply_to(current)
         self._repository.save(updated)
         logger.info("更新 Agent 定义: %s", agent_id)
+        self._notify_changed()
         return updated
 
     def delete_definition(self, agent_id: str) -> None:
         """删除 Agent 定义。不存在时静默跳过，便于幂等清理。"""
         if self._repository.delete(agent_id):
             logger.info("删除 Agent 定义: %s", agent_id)
+            self._notify_changed()
 
     def enable_definition(self, agent_id: str) -> AgentDefinition:
         """启用 Agent 定义。
@@ -111,9 +140,11 @@ class AgentDefinitionService:
             group=current.group,
             builtin_background_agent=current.builtin_background_agent,
             disabled=False,
+            lasp_exposed=current.lasp_exposed,
         )
         self._repository.save(updated)
         logger.info("启用 Agent 定义: %s", agent_id)
+        self._notify_changed()
         return updated
 
     def disable_definition(self, agent_id: str) -> AgentDefinition:
@@ -137,7 +168,9 @@ class AgentDefinitionService:
             group=current.group,
             builtin_background_agent=current.builtin_background_agent,
             disabled=True,
+            lasp_exposed=current.lasp_exposed,
         )
         self._repository.save(updated)
         logger.info("禁用 Agent 定义: %s", agent_id)
+        self._notify_changed()
         return updated
