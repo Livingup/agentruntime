@@ -19,3 +19,7 @@ class LaspHubConfig:
     max_attachment_total_bytes: int = 2 * 1024 * 1024
     router_max_tool_rounds: int = 8
     router_context_window_messages: int = 24
+    router_active_preview_instances: int = 5
+    router_active_preview_messages_per_instance: int = 6
+    router_active_preview_message_max_chars: int = 400
+    router_active_preview_total_chars: int = 10_000

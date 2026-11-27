@@ -22,6 +22,7 @@ class LaspCreateInstanceBody(BaseModel):
     agent_id: str = Field(min_length=1)
     workspace_path: str = Field(min_length=1)
     nickname: str | None = None
+    task_summary: str | None = None
 
 
 class LaspResetInstanceBody(BaseModel):
@@ -149,6 +150,7 @@ def create_lasp_hub_router(gateway: LaspHubGateway) -> APIRouter:
                 agent_id=body.agent_id,
                 workspace_path=body.workspace_path,
                 nickname=body.nickname,
+                task_summary=body.task_summary,
             )
         except LaspRpcError as exc:
             raise _rpc_http_exception(exc) from exc

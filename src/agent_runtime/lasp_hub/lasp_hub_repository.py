@@ -2,11 +2,13 @@
 """LASP 注册中心存储仓储协议。"""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Protocol
 
 from agent_runtime.lasp_hub.models import (
     HubAttachmentRecord,
     HubGroupMessage,
+    HubMessagePageResult,
     LaspHubSettings,
     ManagedLaspInstance,
     RegisteredLaspClient,
@@ -43,6 +45,22 @@ class LaspHubStoreRepository(Protocol):
         limit: int = 50,
         before_seq: int | None = None,
     ) -> list[HubGroupMessage]: ...
+    def list_instance_epoch_messages_page(
+        self,
+        instance_id: str,
+        epoch: int,
+        *,
+        limit: int = 20,
+        before_order_ns: int | None = None,
+        before_entry_id: str | None = None,
+    ) -> HubMessagePageResult: ...
+    def list_recent_active_instance_messages(
+        self,
+        instances: Sequence[ManagedLaspInstance],
+        *,
+        top_instances: int = 5,
+        per_instance_limit: int = 6,
+    ) -> list[tuple[ManagedLaspInstance, list[HubGroupMessage]]]: ...
     def mark_interaction_resolved(self, instance_id: str, epoch: int, interaction_id: str) -> None: ...
 
     def append_router_message(self, message_json: str, created_at: str) -> None: ...

@@ -844,6 +844,14 @@ def _build_lasp_hub_config(data: dict[str, Any]) -> LaspHubConfig:
         max_attachment_total_bytes=int(data.get("max_attachment_total_bytes", 2 * 1024 * 1024)),
         router_max_tool_rounds=int(data.get("router_max_tool_rounds", 8)),
         router_context_window_messages=int(data.get("router_context_window_messages", 24)),
+        router_active_preview_instances=int(data.get("router_active_preview_instances", 5)),
+        router_active_preview_messages_per_instance=int(
+            data.get("router_active_preview_messages_per_instance", 6)
+        ),
+        router_active_preview_message_max_chars=int(
+            data.get("router_active_preview_message_max_chars", 400)
+        ),
+        router_active_preview_total_chars=int(data.get("router_active_preview_total_chars", 10_000)),
     )
 
 

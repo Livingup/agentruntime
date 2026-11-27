@@ -118,6 +118,7 @@ class ManagedLaspInstance:
     agent_name: str
     workspace_path: str
     nickname: str | None = None
+    task_summary: str | None = None
     active_epoch: int = 1
     acked_seq: int = 0
     state: LaspInstanceState = "idle_empty"
@@ -134,6 +135,7 @@ class ManagedLaspInstance:
             "agent_name": self.agent_name,
             "workspace_path": self.workspace_path,
             "nickname": self.nickname,
+            "task_summary": self.task_summary,
             "active_epoch": self.active_epoch,
             "acked_seq": self.acked_seq,
             "state": self.state,
@@ -141,6 +143,14 @@ class ManagedLaspInstance:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class HubMessagePageResult:
+    messages: list[HubGroupMessage]
+    has_more: bool = False
+    next_before_order_ns: int | None = None
+    next_before_entry_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

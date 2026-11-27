@@ -44,6 +44,7 @@ from agent_runtime.lasp_hub.models import (
     HubAttachmentRecord,
     HubAttachmentRef,
     HubGroupMessage,
+    HubMessagePageResult,
     LaspAgentDescriptor,
     LaspHubSettings,
     ManagedLaspInstance,
@@ -53,6 +54,7 @@ from agent_runtime.lasp_hub.models import (
 from agent_runtime.lasp_hub.router_agent import RouterAgentRunner, RouterTurnResult
 
 logger = logging.getLogger(__name__)
+_UNSET = object()
 
 LASP_PROTOCOL_NAME = "lasp"
 LASP_PROTOCOL_VERSION = "0.1"
@@ -439,11 +441,14 @@ class LaspHubService:
                         )
                         continue
                     acked_seq = existing.acked_seq if rep_epoch == existing.active_epoch else 0
+                    epoch_changed = rep_epoch != existing.active_epoch
                     reconciled = replace(
                         existing,
                         active_epoch=rep_epoch,
                         acked_seq=acked_seq,
                         state=rep_state,  # type: ignore[arg-type]
+                        nickname=None if epoch_changed else existing.nickname,
+                        task_summary=None if epoch_changed else existing.task_summary,
                         updated_at=now,
                     )
                     self._store_repository.upsert_instance(reconciled)
@@ -802,6 +807,7 @@ class LaspHubService:
         agent_id: str,
         workspace_path: str,
         nickname: str | None = None,
+        task_summary: str | None = None,
         instance_id: str | None = None,
     ) -> ManagedLaspInstance:
         client = await self._db_call(
@@ -818,6 +824,8 @@ class LaspHubService:
 
         resolved_id = (instance_id or f"lasp-{uuid.uuid4().hex[:10]}").strip()
         norm_ws = workspace_path.strip()
+        clean_nickname = nickname.strip() if isinstance(nickname, str) and nickname.strip() else None
+        clean_summary = task_summary.strip() if isinstance(task_summary, str) and task_summary.strip() else None
         ack, _ = await self._send_rpc(
             client_id,
             {
@@ -825,7 +833,7 @@ class LaspHubService:
                 "instance_id": resolved_id,
                 "agent_id": agent_id,
                 "workspace_path": norm_ws,
-                "nickname": nickname.strip() if isinstance(nickname, str) and nickname.strip() else None,
+                "nickname": clean_nickname,
             },
             expected_ack_type="instance.create_ack",
         )
@@ -838,7 +846,8 @@ class LaspHubService:
             agent_id=agent_desc.agent_id,
             agent_name=agent_desc.name,
             workspace_path=str(ack_inst.get("workspace_path") or norm_ws),
-            nickname=nickname.strip() if isinstance(nickname, str) and nickname.strip() else None,
+            nickname=clean_nickname,
+            task_summary=clean_summary,
             active_epoch=int(ack_inst.get("epoch") or 1),
             acked_seq=0,
             state=str(ack_inst.get("state") or "idle_empty"),  # type: ignore[arg-type]
@@ -869,6 +878,7 @@ class LaspHubService:
                 "instance_id": existing.instance_id,
                 "expected_epoch": existing.active_epoch,
                 "force_abort": bool(force_abort),
+                "clear_nickname": True,
             },
             expected_ack_type="instance.reset_ack",
         )
@@ -876,6 +886,8 @@ class LaspHubService:
         new_state = str(ack.get("state") or "idle_empty")
         updated = replace(
             existing,
+            nickname=None,
+            task_summary=None,
             active_epoch=new_epoch,
             acked_seq=0,
             state=new_state,  # type: ignore[arg-type]
@@ -896,6 +908,40 @@ class LaspHubService:
             "lasp.instance.reset",
             {"instance": updated.to_dict(), "previous_epoch": old_epoch},
         )
+        return updated
+
+    async def update_instance_metadata(
+        self,
+        instance_id: str,
+        *,
+        nickname: Any = _UNSET,
+        task_summary: Any = _UNSET,
+    ) -> ManagedLaspInstance:
+        now = _utc_now_iso()
+
+        def _update() -> ManagedLaspInstance:
+            existing = self._store_repository.get_instance(instance_id)
+            if existing is None or existing.deleted:
+                raise LaspRpcError("INSTANCE_NOT_FOUND", f"受管实例不存在: {instance_id}")
+            next_nickname = (
+                (nickname.strip() or None) if isinstance(nickname, str)
+                else (None if nickname is None else existing.nickname)
+            ) if nickname is not _UNSET else existing.nickname
+            next_summary = (
+                (task_summary.strip() or None) if isinstance(task_summary, str)
+                else (None if task_summary is None else existing.task_summary)
+            ) if task_summary is not _UNSET else existing.task_summary
+            updated = replace(
+                existing,
+                nickname=next_nickname,
+                task_summary=next_summary,
+                updated_at=now,
+            )
+            self._store_repository.upsert_instance(updated)
+            return updated
+
+        updated = await self._db_call(_update, operation="update_instance_metadata")
+        await self._publish_sse("lasp.instance.updated", {"instance": updated.to_dict()})
         return updated
 
     async def delete_instance(self, instance_id: str) -> ManagedLaspInstance | None:
@@ -968,6 +1014,8 @@ class LaspHubService:
         client_msg_id: str | None = None,
         interaction_id: str | None = None,
         record_hub_bubble: bool = True,
+        task_summary: Any = _UNSET,
+        nickname: Any = _UNSET,
     ) -> HubGroupMessage:
         existing = await self._db_call(
             lambda: self._store_repository.get_instance(instance_id),
@@ -1021,6 +1069,16 @@ class LaspHubService:
         )
 
         now = _utc_now_iso()
+        next_nickname = (
+            (nickname.strip() or None) if isinstance(nickname, str)
+            else (None if nickname is None else existing.nickname)
+        ) if nickname is not _UNSET else existing.nickname
+        next_summary = (
+            (task_summary.strip() or None) if isinstance(task_summary, str)
+            else (None if task_summary is None else existing.task_summary)
+        ) if task_summary is not _UNSET else existing.task_summary
+        metadata_changed = (next_nickname != existing.nickname) or (next_summary != existing.task_summary)
+
         entry = HubGroupMessage(
             entry_id=f"hub-user:{msg_id}",
             role="user",
@@ -1033,21 +1091,32 @@ class LaspHubService:
             client_type=existing.client_type,
             workspace_path=existing.workspace_path,
             agent_name=existing.agent_name,
-            nickname=existing.nickname,
+            nickname=next_nickname,
             epoch=existing.active_epoch,
             attachments=tuple(resolved_atts),
             target_instance_id=existing.instance_id,
         )
 
-        def _commit_after_ack() -> None:
+        def _commit_after_ack() -> ManagedLaspInstance:
+            latest = self._store_repository.get_instance(existing.instance_id) or existing
+            updated_inst = replace(
+                latest,
+                nickname=next_nickname,
+                task_summary=next_summary,
+                updated_at=now,
+            )
+            self._store_repository.upsert_instance(updated_inst)
             if record_hub_bubble:
                 self._store_repository.append_group_message(entry)
             if interaction_id:
                 self._store_repository.mark_interaction_resolved(
                     existing.instance_id, existing.active_epoch, interaction_id,
                 )
+            return updated_inst
 
-        await self._db_call(_commit_after_ack, operation="inject_user.commit")
+        updated_inst = await self._db_call(_commit_after_ack, operation="inject_user.commit")
+        if metadata_changed:
+            await self._publish_sse("lasp.instance.updated", {"instance": updated_inst.to_dict()})
         if record_hub_bubble:
             await self._publish_sse("lasp.message.appended", {"message": entry.to_dict()})
         if interaction_id:
@@ -1290,6 +1359,34 @@ class LaspHubService:
             operation="list_instances",
         )
 
+    async def router_get_context_snapshot(
+        self,
+    ) -> tuple[
+        list[RegisteredLaspClient],
+        list[ManagedLaspInstance],
+        list[tuple[ManagedLaspInstance, list[HubGroupMessage]]],
+        dict[str, int],
+    ]:
+        config = self._config_accessor()
+
+        def _read():
+            clients = self._store_repository.list_clients()
+            instances = self._store_repository.list_instances(include_deleted=False)
+            previews = self._store_repository.list_recent_active_instance_messages(
+                instances,
+                top_instances=config.router_active_preview_instances,
+                per_instance_limit=config.router_active_preview_messages_per_instance,
+            )
+            budgets = {
+                "top_instances": config.router_active_preview_instances,
+                "per_instance_limit": config.router_active_preview_messages_per_instance,
+                "message_max_chars": config.router_active_preview_message_max_chars,
+                "total_chars": config.router_active_preview_total_chars,
+            }
+            return clients, instances, previews, budgets
+
+        return await self._db_call(_read, operation="router_context_snapshot")
+
     async def router_create_instance(
         self,
         *,
@@ -1297,12 +1394,14 @@ class LaspHubService:
         agent_id: str,
         workspace_path: str,
         nickname: str | None = None,
+        task_summary: str | None = None,
     ) -> dict[str, Any]:
         inst = await self.create_instance(
             client_id=client_id,
             agent_id=agent_id,
             workspace_path=workspace_path,
             nickname=nickname,
+            task_summary=task_summary,
         )
         return {"success": True, "instance": inst.to_dict()}
 
@@ -1312,14 +1411,32 @@ class LaspHubService:
         instance_id: str,
         content: str,
         attachments: tuple[HubAttachmentRef, ...] = (),
+        task_summary: str | None = None,
+        nickname: str | None = None,
     ) -> dict[str, Any]:
         entry = await self.inject_user_message(
             instance_id=instance_id,
             content=content,
             attachments=attachments,
             record_hub_bubble=True,
+            task_summary=task_summary if task_summary is not None else _UNSET,
+            nickname=nickname if nickname is not None else _UNSET,
         )
         return {"success": True, "instance_id": instance_id, "entry_id": entry.entry_id}
+
+    async def router_update_instance_summary(
+        self,
+        instance_id: str,
+        *,
+        task_summary: str | None = None,
+        nickname: str | None = None,
+    ) -> dict[str, Any]:
+        inst = await self.update_instance_metadata(
+            instance_id,
+            task_summary=task_summary if task_summary is not None else _UNSET,
+            nickname=nickname if nickname is not None else _UNSET,
+        )
+        return {"success": True, "instance": inst.to_dict()}
 
     async def router_interrupt_instance(self, instance_id: str) -> dict[str, Any]:
         inst = await self.interrupt_instance(instance_id)
@@ -1336,20 +1453,26 @@ class LaspHubService:
         return {"success": True, "deleted": inst is not None, "instance_id": instance_id}
 
     async def router_read_instance_messages(
-        self, instance_id: str, *, limit: int = 20,
-    ) -> list[HubGroupMessage]:
-        inst = await self._db_call(
-            lambda: self._store_repository.get_instance(instance_id),
-            operation="router_read_messages.get_inst",
-        )
-        if inst is None or inst.deleted:
-            raise LaspRpcError("INSTANCE_NOT_FOUND", f"受管实例不存在: {instance_id}")
-        return await self._db_call(
-            lambda: self._store_repository.list_instance_epoch_messages(
-                inst.instance_id, inst.active_epoch, limit=limit,
-            ),
-            operation="router_read_messages.query",
-        )
+        self,
+        instance_id: str,
+        *,
+        limit: int = 20,
+        before_order_ns: int | None = None,
+        before_entry_id: str | None = None,
+    ) -> HubMessagePageResult:
+        def _query() -> HubMessagePageResult:
+            inst = self._store_repository.get_instance(instance_id)
+            if inst is None or inst.deleted:
+                raise LaspRpcError("INSTANCE_NOT_FOUND", f"受管实例不存在: {instance_id}")
+            return self._store_repository.list_instance_epoch_messages_page(
+                inst.instance_id,
+                inst.active_epoch,
+                limit=limit,
+                before_order_ns=before_order_ns,
+                before_entry_id=before_entry_id,
+            )
+
+        return await self._db_call(_query, operation="router_read_messages.query")
 
     async def get_snapshot(
         self, *, instance_id: str | None = None, limit: int = 200,

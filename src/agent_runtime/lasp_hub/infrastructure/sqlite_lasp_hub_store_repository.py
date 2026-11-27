@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 from threading import RLock
@@ -25,6 +26,7 @@ from agent_runtime.lasp_hub.config import LaspHubConfig
 from agent_runtime.lasp_hub.models import (
     HubAttachmentRecord,
     HubGroupMessage,
+    HubMessagePageResult,
     LaspAgentDescriptor,
     ManagedLaspInstance,
     RegisteredLaspClient,
@@ -63,6 +65,7 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         agent_name TEXT NOT NULL,
         workspace_path TEXT NOT NULL,
         nickname TEXT,
+        task_summary TEXT,
         active_epoch INTEGER NOT NULL DEFAULT 1,
         acked_seq INTEGER NOT NULL DEFAULT 0,
         state TEXT NOT NULL,
@@ -111,12 +114,18 @@ _MESSAGE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_lasp_msg_order ON lasp_group_messages(order_ns, entry_id)",
     "CREATE INDEX IF NOT EXISTS idx_lasp_msg_inst_epoch_seq ON lasp_group_messages(instance_id, epoch, seq)",
+    "CREATE INDEX IF NOT EXISTS idx_lasp_msg_inst_epoch_order ON lasp_group_messages(instance_id, epoch, order_ns, entry_id)",
 )
 
 
 def _init_state_schema(conn: sqlite3.Connection) -> None:
     for stmt in _STATE_SCHEMA_STATEMENTS:
         conn.execute(stmt.strip())
+    existing_cols = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(lasp_instances)").fetchall()
+    }
+    if "task_summary" not in existing_cols:
+        conn.execute("ALTER TABLE lasp_instances ADD COLUMN task_summary TEXT")
 
 
 def _init_message_schema(conn: sqlite3.Connection) -> None:
@@ -148,12 +157,13 @@ def _instance_from_row(row: tuple[Any, ...]) -> ManagedLaspInstance:
         agent_name=str(row[4]),
         workspace_path=str(row[5]),
         nickname=str(row[6]) if row[6] else None,
-        active_epoch=int(row[7]),
-        acked_seq=int(row[8]),
-        state=str(row[9]),  # type: ignore[arg-type]
-        deleted=bool(row[10]),
-        created_at=str(row[11]) if row[11] else None,
-        updated_at=str(row[12]) if row[12] else None,
+        task_summary=str(row[7]) if row[7] else None,
+        active_epoch=int(row[8]),
+        acked_seq=int(row[9]),
+        state=str(row[10]),  # type: ignore[arg-type]
+        deleted=bool(row[11]),
+        created_at=str(row[12]) if row[12] else None,
+        updated_at=str(row[13]) if row[13] else None,
     )
 
 
@@ -350,9 +360,9 @@ class SqliteLaspHubStoreRepository:
                 """
                 INSERT INTO lasp_instances (
                     instance_id, client_id, client_type, agent_id, agent_name,
-                    workspace_path, nickname, active_epoch, acked_seq, state,
+                    workspace_path, nickname, task_summary, active_epoch, acked_seq, state,
                     deleted, resolved_interactions_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)
                 ON CONFLICT(instance_id) DO UPDATE SET
                     client_id = excluded.client_id,
                     client_type = excluded.client_type,
@@ -360,6 +370,7 @@ class SqliteLaspHubStoreRepository:
                     agent_name = excluded.agent_name,
                     workspace_path = excluded.workspace_path,
                     nickname = excluded.nickname,
+                    task_summary = excluded.task_summary,
                     active_epoch = excluded.active_epoch,
                     acked_seq = excluded.acked_seq,
                     state = excluded.state,
@@ -380,6 +391,7 @@ class SqliteLaspHubStoreRepository:
                     instance.agent_name,
                     instance.workspace_path,
                     instance.nickname,
+                    instance.task_summary,
                     instance.active_epoch,
                     instance.acked_seq,
                     instance.state,
@@ -395,7 +407,7 @@ class SqliteLaspHubStoreRepository:
         where = "" if include_deleted else "WHERE deleted = 0"
         rows = self._query_state_rows(
             "SELECT instance_id, client_id, client_type, agent_id, agent_name, "
-            "workspace_path, nickname, active_epoch, acked_seq, state, deleted, "
+            "workspace_path, nickname, task_summary, active_epoch, acked_seq, state, deleted, "
             f"created_at, updated_at FROM lasp_instances {where} "
             "ORDER BY client_id, workspace_path, instance_id",
             operation="lasp_hub.list_instances",
@@ -405,7 +417,7 @@ class SqliteLaspHubStoreRepository:
     def get_instance(self, instance_id: str) -> ManagedLaspInstance | None:
         rows = self._query_state_rows(
             "SELECT instance_id, client_id, client_type, agent_id, agent_name, "
-            "workspace_path, nickname, active_epoch, acked_seq, state, deleted, "
+            "workspace_path, nickname, task_summary, active_epoch, acked_seq, state, deleted, "
             "created_at, updated_at FROM lasp_instances WHERE instance_id = ?",
             (instance_id,),
             operation="lasp_hub.get_instance",
@@ -775,6 +787,135 @@ class SqliteLaspHubStoreRepository:
         if len(collected) > limit:
             collected = collected[-limit:]
         return [entry for _, entry in collected]
+
+    def list_instance_epoch_messages_page(
+        self,
+        instance_id: str,
+        epoch: int,
+        *,
+        limit: int = 20,
+        before_order_ns: int | None = None,
+        before_entry_id: str | None = None,
+    ) -> HubMessagePageResult:
+        """基于确定性单调 (order_ns, entry_id) 复合游标的向前分页查询（包含 seq=None 人类消息）。"""
+        page_limit = max(1, min(int(limit), 50))
+        fetch_cap = page_limit + 1
+        _, resolved_map = self._active_instance_state_map()
+        shards = self._list_shards()
+        collected: list[tuple[int, HubGroupMessage]] = []
+        for shard in reversed(shards):
+            def _fetch(conn: sqlite3.Connection) -> list[tuple[int, str]]:
+                if before_order_ns is not None and before_entry_id is not None:
+                    return conn.execute(
+                        "SELECT order_ns, payload_json FROM lasp_group_messages "
+                        "WHERE instance_id = ? AND epoch = ? "
+                        "AND (order_ns < ? OR (order_ns = ? AND entry_id < ?)) "
+                        "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
+                        (instance_id, epoch, before_order_ns, before_order_ns, before_entry_id, fetch_cap),
+                    ).fetchall()
+                if before_order_ns is not None:
+                    return conn.execute(
+                        "SELECT order_ns, payload_json FROM lasp_group_messages "
+                        "WHERE instance_id = ? AND epoch = ? AND order_ns < ? "
+                        "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
+                        (instance_id, epoch, before_order_ns, fetch_cap),
+                    ).fetchall()
+                return conn.execute(
+                    "SELECT order_ns, payload_json FROM lasp_group_messages "
+                    "WHERE instance_id = ? AND epoch = ? "
+                    "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
+                    (instance_id, epoch, fetch_cap),
+                ).fetchall()
+
+            rows = self._read_shard(shard, _fetch) or []
+            for order_ns, payload_json in rows:
+                try:
+                    entry = HubGroupMessage.from_dict(json.loads(payload_json))
+                except (ValueError, KeyError, TypeError):
+                    continue
+                collected.append((int(order_ns), self._merge_interaction_resolved(entry, resolved_map)))
+            if len(collected) >= fetch_cap:
+                break
+
+        collected.sort(key=lambda item: (item[0], item[1].entry_id), reverse=True)
+        has_more = len(collected) > page_limit
+        selected_desc = collected[:page_limit]
+        selected_asc = list(reversed(selected_desc))
+        next_order_ns = selected_asc[0][0] if (has_more and selected_asc) else None
+        next_entry_id = selected_asc[0][1].entry_id if (has_more and selected_asc) else None
+        return HubMessagePageResult(
+            messages=[entry for _, entry in selected_asc],
+            has_more=has_more,
+            next_before_order_ns=next_order_ns,
+            next_before_entry_id=next_entry_id,
+        )
+
+    def list_recent_active_instance_messages(
+        self,
+        instances: Sequence[ManagedLaspInstance],
+        *,
+        top_instances: int = 5,
+        per_instance_limit: int = 6,
+    ) -> list[tuple[ManagedLaspInstance, list[HubGroupMessage]]]:
+        """单轮跨分片批量读取最近活跃的 Top-K 非空实例及其近期 M 条消息。"""
+        top_k = max(0, int(top_instances))
+        msg_k = max(0, int(per_instance_limit))
+        if top_k == 0 or msg_k == 0:
+            return []
+        active = [item for item in instances if not item.deleted]
+        if not active:
+            return []
+        active.sort(
+            key=lambda item: (item.updated_at or item.created_at or "", item.instance_id),
+            reverse=True,
+        )
+        candidate_cap = min(len(active), max(top_k * 2, top_k + 4))
+        candidates = active[:candidate_cap]
+        _, resolved_map = self._active_instance_state_map()
+        buckets: dict[str, list[tuple[int, HubGroupMessage]]] = {item.instance_id: [] for item in candidates}
+
+        shards = self._list_shards()
+        for shard in reversed(shards):
+            pending = [item for item in candidates if len(buckets[item.instance_id]) < msg_k]
+            if not pending:
+                break
+
+            def _fetch_batch(conn: sqlite3.Connection) -> dict[str, list[tuple[int, str]]]:
+                out: dict[str, list[tuple[int, str]]] = {}
+                for inst in pending:
+                    need = msg_k - len(buckets[inst.instance_id])
+                    if need <= 0:
+                        continue
+                    out[inst.instance_id] = conn.execute(
+                        "SELECT order_ns, payload_json FROM lasp_group_messages "
+                        "WHERE instance_id = ? AND epoch = ? "
+                        "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
+                        (inst.instance_id, inst.active_epoch, need),
+                    ).fetchall()
+                return out
+
+            batch_rows = self._read_shard(shard, _fetch_batch) or {}
+            for inst_id, rows in batch_rows.items():
+                bucket = buckets[inst_id]
+                for order_ns, payload_json in rows:
+                    try:
+                        entry = HubGroupMessage.from_dict(json.loads(payload_json))
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    bucket.append((int(order_ns), self._merge_interaction_resolved(entry, resolved_map)))
+
+        result: list[tuple[ManagedLaspInstance, list[HubGroupMessage]]] = []
+        for inst in candidates:
+            items = buckets.get(inst.instance_id) or []
+            if not items:
+                continue
+            items.sort(key=lambda item: (item[0], item[1].entry_id))
+            if len(items) > msg_k:
+                items = items[-msg_k:]
+            result.append((inst, [entry for _, entry in items]))
+            if len(result) >= top_k:
+                break
+        return result
 
     def mark_interaction_resolved(self, instance_id: str, epoch: int, interaction_id: str) -> None:
         if not interaction_id:

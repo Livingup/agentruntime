@@ -52,12 +52,14 @@ class LaspHubGatewayImpl:
         agent_id: str,
         workspace_path: str,
         nickname: str | None = None,
+        task_summary: str | None = None,
     ) -> ManagedLaspInstance:
         return await self._service.create_instance(
             client_id=client_id,
             agent_id=agent_id,
             workspace_path=workspace_path,
             nickname=nickname,
+            task_summary=task_summary,
         )
 
     async def reset_instance(self, instance_id: str, *, force_abort: bool = False) -> ManagedLaspInstance:

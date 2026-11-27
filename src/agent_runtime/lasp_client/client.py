@@ -635,11 +635,13 @@ class LaspClient:
 
         self._suppressed_release_ids.add(rec.runtime_instance_id)
         await self._bridge.delete_scene_quietly(rec.workspace_path, rec.scene_id)
+        clear_nickname = bool(frame.get("clear_nickname", True))
+        next_nickname = None if clear_nickname else rec.nickname
         created = await self._bridge.create_managed_scene(
             lasp_instance_id=inst_id,
             agent_id=rec.agent_id,
             workspace_path=rec.workspace_path,
-            nickname=rec.nickname,
+            nickname=next_nickname,
         )
         new_epoch = rec.epoch + 1
         updated = ManagedClientSessionRecord(
