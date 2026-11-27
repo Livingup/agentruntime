@@ -9,9 +9,11 @@ import logging
 import re
 from collections.abc import Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Protocol
+
+from agent_runtime.llm_api_protocol import API_FORMAT_ANTHROPIC_MESSAGES
 
 from agent_runtime.conversation_message.message.json_value import thaw_json
 from agent_runtime.conversation_message.message.message_codec import (
@@ -353,6 +355,124 @@ def _extract_assistant_text(assistant_message: Any) -> str:
     return "\n".join(chunks).strip()
 
 
+def _sanitize_tool_choice_dict(
+    params: dict[str, Any],
+    *,
+    api_format: str,
+) -> tuple[dict[str, Any], bool]:
+    """Strip forced tool-calling directives while preserving safe auto/parallel flags."""
+    sanitized = dict(params)
+    changed = False
+
+    for cfg_key in ("toolConfig", "tool_config"):
+        cfg_val = sanitized.get(cfg_key)
+        if not isinstance(cfg_val, dict):
+            continue
+        next_cfg = dict(cfg_val)
+        cfg_changed = False
+        for fc_key in ("functionCallingConfig", "function_calling_config"):
+            fc_val = next_cfg.get(fc_key)
+            if not isinstance(fc_val, dict):
+                continue
+            mode = str(fc_val.get("mode") or "").strip().upper()
+            has_allowed = bool(
+                fc_val.get("allowedFunctionNames") or fc_val.get("allowed_function_names")
+            )
+            if mode != "AUTO" or has_allowed:
+                next_cfg.pop(fc_key, None)
+                cfg_changed = True
+        if cfg_changed:
+            changed = True
+            if next_cfg:
+                sanitized[cfg_key] = next_cfg
+            else:
+                sanitized.pop(cfg_key, None)
+
+    if "tool_choice" in sanitized:
+        tc_val = sanitized["tool_choice"]
+        if isinstance(tc_val, str):
+            if tc_val.strip().lower() != "auto":
+                sanitized.pop("tool_choice", None)
+                changed = True
+        elif isinstance(tc_val, dict):
+            tc_type = str(tc_val.get("type") or "").strip().lower()
+            if tc_type != "auto":
+                if (
+                    api_format == API_FORMAT_ANTHROPIC_MESSAGES
+                    and "disable_parallel_tool_use" in tc_val
+                ):
+                    sanitized["tool_choice"] = {
+                        "type": "auto",
+                        "disable_parallel_tool_use": tc_val["disable_parallel_tool_use"],
+                    }
+                else:
+                    sanitized.pop("tool_choice", None)
+                changed = True
+        elif tc_val is not None:
+            sanitized.pop("tool_choice", None)
+            changed = True
+
+    return sanitized, changed
+
+
+def _sanitize_tool_choice_json(
+    raw_json: str | None,
+    *,
+    fallback_key: str,
+    api_format: str,
+) -> tuple[str | None, bool]:
+    if not isinstance(raw_json, str) or not raw_json.strip():
+        return raw_json, False
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError:
+        return raw_json, False
+
+    if isinstance(parsed, dict):
+        sanitized, changed = _sanitize_tool_choice_dict(parsed, api_format=api_format)
+        if not changed:
+            return raw_json, False
+        if not sanitized:
+            return None, True
+        return json.dumps(sanitized, ensure_ascii=False), True
+
+    sanitized, changed = _sanitize_tool_choice_dict({fallback_key: parsed}, api_format=api_format)
+    if not changed:
+        return raw_json, False
+    if fallback_key not in sanitized:
+        return None, True
+    return json.dumps(sanitized[fallback_key], ensure_ascii=False), True
+
+
+def _relax_forced_tool_choice_for_router(
+    resolved_model: ResolvedLlmProviderModel,
+) -> tuple[ResolvedLlmProviderModel, bool]:
+    """RouterAgentRunner terminates via plain-text replies and cannot use forced tool modes."""
+    api_format = getattr(resolved_model, "api_format", "")
+    next_tool_choice, tc_changed = _sanitize_tool_choice_json(
+        getattr(resolved_model, "tool_choice", None),
+        fallback_key="tool_choice",
+        api_format=api_format,
+    )
+    next_custom_params, cp_changed = _sanitize_tool_choice_json(
+        getattr(resolved_model, "custom_request_params", None),
+        fallback_key="custom_request_params",
+        api_format=api_format,
+    )
+    if not (tc_changed or cp_changed):
+        return resolved_model, False
+    if not is_dataclass(resolved_model):
+        return resolved_model, False
+    return (
+        replace(
+            resolved_model,
+            tool_choice=next_tool_choice,
+            custom_request_params=next_custom_params,
+        ),
+        True,
+    )
+
+
 def _parse_tool_args(raw_input: Any) -> dict[str, Any]:
     if isinstance(raw_input, Mapping):
         thawed = thaw_json(raw_input)
@@ -415,12 +535,25 @@ class RouterAgentRunner:
     ) -> Any:
         last_error: Exception | None = None
         for idx, candidate in enumerate(candidates):
-            next_model = candidates[idx + 1].resolved_model if idx + 1 < len(candidates) else None
+            effective_model, relaxed = _relax_forced_tool_choice_for_router(candidate.resolved_model)
+            if relaxed:
+                logger.info(
+                    "LASP 路由管家已放宽候选模型的强制工具调用约束以便支持纯文本收尾: candidate=%s/%s provider=%s model=%s api_format=%s",
+                    idx + 1,
+                    len(candidates),
+                    getattr(effective_model, "provider_id", "?"),
+                    getattr(effective_model, "model_id", "?"),
+                    getattr(effective_model, "api_format", "?"),
+                )
+            next_raw = candidates[idx + 1].resolved_model if idx + 1 < len(candidates) else None
+            next_model = (
+                _relax_forced_tool_choice_for_router(next_raw)[0] if next_raw is not None else None
+            )
             try:
                 return await llm_service.send_prompt(
                     LlmPromptRequest(
                         conversation=conversation,
-                        resolved_model=candidate.resolved_model,
+                        resolved_model=effective_model,
                         render_options={},
                         request_overrides={},
                         communication_context=None,
@@ -453,7 +586,7 @@ class RouterAgentRunner:
         persist_message: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> RouterTurnResult:
         if not policy_group_id or not policy_group_id.strip():
-            raise ValueError("尚未在「消息路由中心」顶栏配置路由管家所使用的 LLM 策略组。")
+            raise ValueError("尚未在「消息路由中心」输入栏左下角配置路由管家所使用的 LLM 策略组。")
         if self._llm_model_registry_gateway is None:
             raise RuntimeError("LLM 模型注册网关未初始化，无法执行全局消息路由。")
 
@@ -471,6 +604,16 @@ class RouterAgentRunner:
         clients = await hub.list_clients_snapshot()
         instances = await hub.list_instances_snapshot()
         self._current_catalog_snapshot = _format_catalog_snapshot(clients, instances, attachments)
+        active_instance_count = sum(1 for item in instances if not item.deleted)
+        logger.info(
+            "LASP 路由管家开始处理消息: policy_group_id=%s candidates=%s clients=%s active_instances=%s history=%s attachments=%s",
+            policy_group_id.strip(),
+            len(candidates),
+            len(clients),
+            active_instance_count,
+            len(history_records),
+            len(attachments),
+        )
 
         restored_messages = []
         for raw in history_records:
@@ -499,8 +642,10 @@ class RouterAgentRunner:
         turn_ctx = _RouterTurnContext(hub=hub, user_attachments=attachments)
         token = _current_turn.set(turn_ctx)
         final_text = ""
+        rounds_executed = 0
         try:
-            for _round in range(self._max_tool_rounds):
+            for round_idx in range(self._max_tool_rounds):
+                rounds_executed = round_idx + 1
                 response = await self._send_prompt_with_candidates(
                     conversation=conversation,
                     candidates=candidates,
@@ -522,10 +667,21 @@ class RouterAgentRunner:
                         )
                     break
 
+                logger.info(
+                    "LASP 路由管家执行工具批次: round=%s/%s tools=%s",
+                    rounds_executed,
+                    self._max_tool_rounds,
+                    [call.name for call in calls],
+                )
                 results: list[ToolResultPart] = []
                 for call in calls:
                     tool_def = self._tool_map.get(call.name)
                     if tool_def is None:
+                        logger.warning(
+                            "LASP 路由管家请求了未知工具: round=%s tool=%s",
+                            rounds_executed,
+                            call.name,
+                        )
                         results.append(
                             ToolResultPart(
                                 tool_use_id=call.tool_use_id,
@@ -541,6 +697,18 @@ class RouterAgentRunner:
                         out = tool_def.fn(**kwargs)
                         if inspect.isawaitable(out):
                             out = await out
+                        logger.info(
+                            "LASP 路由管家工具执行成功: round=%s tool=%s target_client=%s target_instance=%s",
+                            rounds_executed,
+                            call.name,
+                            kwargs.get("client_id"),
+                            kwargs.get("instance_id")
+                            or (
+                                out.get("instance", {}).get("instance_id")
+                                if isinstance(out, Mapping) and isinstance(out.get("instance"), Mapping)
+                                else None
+                            ),
+                        )
                         results.append(
                             ToolResultPart(
                                 tool_use_id=call.tool_use_id,
@@ -551,6 +719,13 @@ class RouterAgentRunner:
                             )
                         )
                     except Exception as exc:
+                        logger.warning(
+                            "LASP 路由管家工具执行失败: round=%s tool=%s err=%s",
+                            rounds_executed,
+                            call.name,
+                            exc,
+                            exc_info=True,
+                        )
                         results.append(
                             ToolResultPart(
                                 tool_use_id=call.tool_use_id,
@@ -566,6 +741,11 @@ class RouterAgentRunner:
                 instances = await hub.list_instances_snapshot()
                 self._current_catalog_snapshot = _format_catalog_snapshot(clients, instances, attachments)
             else:
+                logger.warning(
+                    "LASP 路由管家达到单轮工具调用上限: max_rounds=%s forwarded=%s",
+                    self._max_tool_rounds,
+                    turn_ctx.forwarded_instance_ids,
+                )
                 final_text = final_text or "路由管家达到了单轮工具调用上限，请确认后补充指令。"
                 if persist_message is not None:
                     await persist_message(
@@ -581,6 +761,12 @@ class RouterAgentRunner:
             f"已路由至 {', '.join(turn_ctx.forwarded_instance_ids)}"
             if turn_ctx.forwarded_instance_ids
             else None
+        )
+        logger.info(
+            "LASP 路由管家轮次结束: rounds=%s forwarded=%s reply_len=%s",
+            rounds_executed,
+            turn_ctx.forwarded_instance_ids,
+            len(final_text),
         )
         return RouterTurnResult(
             reply_text=final_text or "已处理完成。",

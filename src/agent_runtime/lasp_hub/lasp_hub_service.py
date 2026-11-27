@@ -244,7 +244,7 @@ class LaspHubService:
             return
         stream_id = await self._ensure_global_stream()
         try:
-            await self._communication_gateway.apublish_message(
+            await self._communication_gateway.publish_message(
                 PublishCommunicationMessageRequest(
                     stream_id=stream_id,
                     message_type=message_type,
