@@ -525,6 +525,7 @@ def create_app(
             runtime_gateway=agent_runtime_gateway,
             scene_gateway=scene_gateway,
             agent_definition_gateway=agent_definition_gateway,
+            llm_model_registry_gateway=llm_model_registry_gateway,
             execution_engine=agent_execution_engine,
             file_resource_service_getter=current_resources,
             sqlite_engine=sqlite_engine,

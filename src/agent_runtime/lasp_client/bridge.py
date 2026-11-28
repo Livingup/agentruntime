@@ -34,6 +34,9 @@ from agent_runtime.file_resource.shared_service import (
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.lasp_hub.infrastructure.attachment_storage import detect_attachment_kind
 from agent_runtime.lasp_hub.lasp_hub_service import LaspRpcError
+from agent_runtime.llm_model_registry.north_gateway.llm_model_registry_contracts import (
+    LlmModelRegistryGateway,
+)
 from agent_runtime.scene.north_gateway.scene_contracts import (
     CreateSceneRequest,
     OpenOrCreateProjectRequest,
@@ -119,12 +122,14 @@ class AgentRuntimeLaspBridge:
         runtime_gateway: AgentRuntimeGateway | None = None,
         scene_gateway: SceneGateway | None = None,
         agent_definition_gateway: AgentDefinitionNorthGateway | None = None,
+        llm_model_registry_gateway: LlmModelRegistryGateway | None = None,
         execution_engine: AgentExecutionEngine | None = None,
         file_resource_service_getter: Callable[[], Any] | None = None,
     ) -> None:
         self._runtime_gateway = runtime_gateway
         self._scene_gateway = scene_gateway
         self._agent_definition_gateway = agent_definition_gateway
+        self._llm_model_registry_gateway = llm_model_registry_gateway
         self._execution_engine = execution_engine
         self._file_resource_service_getter = file_resource_service_getter
 
@@ -198,6 +203,42 @@ class AgentRuntimeLaspBridge:
             pool=BlockingPool.FILE_RESOURCE,
         )
 
+    async def _resolve_fallback_llm(
+        self,
+        definition: Any,
+    ) -> tuple[str | None, str | None, str | None]:
+        policy_group_id = (getattr(definition, "default_llm_policy_group_id", None) or "").strip()
+        if not policy_group_id:
+            raise LaspRpcError(
+                "INVALID_PAYLOAD",
+                f"Agent `{definition.agent_id}` 未配置默认 LLM 执行策略组。",
+            )
+        allowed_groups = getattr(definition, "allowed_llm_policy_group_ids", ()) or ()
+        if allowed_groups and policy_group_id not in allowed_groups:
+            raise LaspRpcError(
+                "INVALID_PAYLOAD",
+                f"Agent `{definition.agent_id}` 默认 LLM 执行策略组未获授权: {policy_group_id}",
+            )
+        if self._llm_model_registry_gateway is None:
+            return None, None, policy_group_id
+
+        def _resolve() -> tuple[str, str, str]:
+            resolved = self._llm_model_registry_gateway.resolve_execution_policy(policy_group_id)
+            if not resolved.candidates:
+                raise ValueError(f"LLM 执行策略组没有可用候选项: {policy_group_id}")
+            first = resolved.candidates[0]
+            return first.provider_id, first.model_binding_id, resolved.policy_group_id
+
+        try:
+            return await monitored_to_thread(
+                _resolve,
+                caller="lasp_client.bridge",
+                operation="resolve_fallback_llm",
+                pool=BlockingPool.DB_CORE,
+            )
+        except (KeyError, ValueError) as exc:
+            raise LaspRpcError("INVALID_PAYLOAD", str(exc)) from exc
+
     async def create_managed_scene(
         self,
         *,
@@ -210,6 +251,11 @@ class AgentRuntimeLaspBridge:
             raise LaspRpcError("HOST_DISCONNECTED", "Spread AI 运行时网关未就绪。")
         norm_ws = await self._validate_workspace_dir(workspace_path)
         definition = await self._require_exposed_definition(agent_id)
+        (
+            fallback_provider_id,
+            fallback_model_binding_id,
+            fallback_policy_group_id,
+        ) = await self._resolve_fallback_llm(definition)
         project = await self._scene_gateway.aopen_or_create_project(
             OpenOrCreateProjectRequest(workspace_path=norm_ws)
         )
@@ -224,16 +270,22 @@ class AgentRuntimeLaspBridge:
                 metadata={"lasp_managed": True, "lasp_instance_id": lasp_instance_id},
             )
         )
-        attached = await call_runtime_gateway_async(
-            self._runtime_gateway,
-            "aattach_scene",
-            "attach_scene",
-            scene.scene_id,
-            AttachSceneRequest(
-                workspace_path=norm_ws,
-                fallback_llm_policy_group_id=definition.default_llm_policy_group_id,
-            ),
-        )
+        try:
+            attached = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aattach_scene",
+                "attach_scene",
+                scene.scene_id,
+                AttachSceneRequest(
+                    workspace_path=norm_ws,
+                    fallback_llm_provider_id=fallback_provider_id,
+                    fallback_llm_model_binding_id=fallback_model_binding_id,
+                    fallback_llm_policy_group_id=fallback_policy_group_id,
+                ),
+            )
+        except Exception:
+            await self.delete_scene_quietly(norm_ws, scene.scene_id)
+            raise
         return CreatedManagedSession(
             scene_id=scene.scene_id,
             runtime_instance_id=attached.instance.instance_id,

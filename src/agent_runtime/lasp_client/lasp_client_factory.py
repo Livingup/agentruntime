@@ -23,6 +23,9 @@ from agent_runtime.lasp_client.lasp_client_repository import (
 )
 from agent_runtime.lasp_client.north_gateway.lasp_client_gateway_impl import LaspClientGatewayImpl
 from agent_runtime.lasp_hub.lasp_hub_repository import LaspHubSettingsRepository
+from agent_runtime.llm_model_registry.north_gateway.llm_model_registry_contracts import (
+    LlmModelRegistryGateway,
+)
 from agent_runtime.scene.north_gateway.scene_contracts import SceneGateway
 
 
@@ -72,6 +75,7 @@ class LaspClientFactory:
         runtime_gateway: AgentRuntimeGateway | None = None,
         scene_gateway: SceneGateway | None = None,
         agent_definition_gateway: AgentDefinitionNorthGateway | None = None,
+        llm_model_registry_gateway: LlmModelRegistryGateway | None = None,
         execution_engine: AgentExecutionEngine | None = None,
         file_resource_service_getter: Callable[[], Any] | None = None,
         settings_repository: LaspClientSettingsRepository | None = None,
@@ -98,6 +102,7 @@ class LaspClientFactory:
             runtime_gateway=runtime_gateway,
             scene_gateway=scene_gateway,
             agent_definition_gateway=agent_definition_gateway,
+            llm_model_registry_gateway=llm_model_registry_gateway,
             execution_engine=execution_engine,
             file_resource_service_getter=file_resource_service_getter,
         )
