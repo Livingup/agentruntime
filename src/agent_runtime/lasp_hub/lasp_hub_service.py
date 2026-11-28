@@ -2251,6 +2251,7 @@ class LaspHubService:
         list[ManagedLaspInstance],
         list[tuple[ManagedLaspInstance, list[HubGroupMessage]]],
         dict[str, int],
+        dict[str, int],
     ]:
         config = self._config_accessor()
 
@@ -2262,13 +2263,14 @@ class LaspHubService:
                 top_instances=config.router_active_preview_instances,
                 per_instance_limit=config.router_active_preview_messages_per_instance,
             )
+            message_counts = self._store_repository.count_active_instance_messages(instances)
             budgets = {
                 "top_instances": config.router_active_preview_instances,
                 "per_instance_limit": config.router_active_preview_messages_per_instance,
                 "message_max_chars": config.router_active_preview_message_max_chars,
                 "total_chars": config.router_active_preview_total_chars,
             }
-            return clients, instances, previews, budgets
+            return clients, instances, previews, budgets, message_counts
 
         return await self._db_call(_read, operation="router_context_snapshot")
 

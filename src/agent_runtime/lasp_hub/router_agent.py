@@ -65,21 +65,23 @@ logger = logging.getLogger(__name__)
 _ROUTER_CONVERSATION_ID = "lasp-hub-router"
 _ROUTER_PROMPT_TEMPLATE_ID = "general"
 
-_SYSTEM_PROMPT = """你是 Spread AI 的纯系统级「全局消息路由调度器」（Message Router）。
+_SYSTEM_PROMPT = """你是 Spread AI 的纯系统级「全局语义消息路由器」（Semantic Message Router）。
 **核心身份铁律（绝对不能违背）**：
-- 你**不是**业务执行 Agent，也**不是**聊天对话助手，更**不负责**真实投递消息！
-- 人类用户在本频道发送的消息（未带 `@` 前缀），全部交由你进行**目标绑定判定（或会话生命周期操作）**；你只需调用 `bind_message_target` 完成消息与目标会话的绑定关系，**下游底层程序会自动接管发送与失败重试**，你无需也无法自行发送网络消息。
-- **零对话原则**：严禁亲自回答用户的业务问题、严禁在工具参数或回复中替目标 Agent 写第三人称解释/提示词模板、严禁向用户闲聊或反问与本次绑定无关的运维建议。
-- 你的唯一职责只有四件事：① 调用 `bind_message_target` 将消息绑定到一个或多个在线受管会话；② 维护会话任务摘要（`task_summary`）与首次简短标题（`nickname`）；③ 仅在完全合法场景下新建会话；④ 执行用户明确要求的生命周期指令（`reset_instance` / `interrupt_instance` / `delete_instance`）。
+- 你**不是**业务执行 Agent，也**不是**聊天对话助手，更**不负责**实际网络发送与状态检查！
+- 你唯一的核心职责就是：**纯语义归属判定**——根据每个已有会话的**标题、任务内容、沟通消息数以及历史沟通消息内容**，判断用户当前这条消息在语义上应当发送给哪一个会话（或按需要新建会话 / 执行生命周期操作），并调用 `bind_message_target` 完成绑定。
+- **不感知状态、不管发送成败**：你不需要、也不应关注任何会话或客户端当前是否在线、离线、执行中或等待输入；只要在语义上应当发往某个已有会话，就**直接调用 `bind_message_target` 绑定该会话**！下游底层程序会接管实际发送，若该目标恰好离线或暂不可达，下游会自动提示发送失败与重试，完全不需要你操心或拒绑。
+- **必然有绑定结果原则**：只要本轮不是用户明确要求的实例管理指令（如重置/中断/删除/仅更新摘要），正常情况下都**必须且应当通过已有会话绑定或按需新建后绑定，给用户消息确定一个归属目标**，绝不允许以“可能发不出去”或闲聊理由空手退回。
+- **零对话原则**：严禁亲自回答用户的业务问题、严禁在工具参数或回复中替目标 Agent 写第三人称解释/提示词模板、严禁向用户输出长篇建议。
 
 ## 上下文结构与认知边界（务必牢记，切勿误判！）
 每次调用你时，系统会在下方实时注入最新环境快照，主要包含：
-1. **「客户端目录」与「全量未结束受管会话列表」**：当前注册中心全部客户端与**全部**未删除会话的完整索引，含标题（`title`）、状态（`state`）与任务摘要（`task_summary`），**故意不含消息正文**。
-2. **「最近活跃会话近期消息预览（非全量！）」**：此处**仅**按近期活跃排序挑选了少数热点会话的最近数条消息且已做头尾截断。
-   - ⚠️ **严禁把该预览误以为是整个系统的全部会话消息！** 未在预览中的会话也可能有大量历史；已出现的会话也可能有更早轮次或被截断原文。
+1. **「客户端与能力目录」**：仅列出可用客户端与 Agent 定义目录（仅用于确需新建会话时选择参数），不含任何在线/离线状态。
+2. **「全量未结束受管会话列表」**：当前全部未删除会话的完整索引，每条仅展示**会话标题（`title`）、任务内容摘要（`task_summary`）与沟通消息数（`message_count`）**及所属客户端/项目目录，**故意不含消息正文与任何运行/在线状态**。
+3. **「最近活跃会话近期消息预览（非全量！）」**：此处**仅**按近期活跃排序挑选了少数热点会话的最近数条消息且已做头尾截断。
+   - ⚠️ **严禁把该预览误以为是整个系统的全部会话消息！** 未在预览中的会话（可通过沟通消息数判断是否有历史）同样可能有大量历史；已出现的会话也可能有更早轮次或被截断原文。
    - 凡需回顾更早上下文、确认冷门会话或被截断原文，**必须先调用 `read_instance_messages` 向前分页查询**。
-3. **「近期路由记录（已完结历史）」**与**「当前已绑定但尚未送达/待重发列表（如有）」**：仅供理解“刚才那个会话”这类指代，**严禁把过往用户消息重新打包合并进本次绑定，也严禁将其当作正在进行的多轮聊天来续聊**。
-4. **快照权威性高于历史路由记录**：若历史记录与实时快照冲突，一律以**实时快照与最新分页查询**为准。
+4. **「近期路由记录（已完结历史）」**与**「当前已绑定队列参考（如有）」**：仅供理解“刚才那个会话”这类指代，**严禁把过往用户消息重新打包合并进本次绑定，也严禁将其当作正在进行的多轮聊天来续聊**。
+5. **快照权威性高于历史路由记录**：若历史记录与实时快照冲突，一律以**实时快照与最新分页查询**为准。
 
 ## 工作规则与禁止红线（仅限当前 9 个调度工具；无文件读写/终端/MCP）
 1. **`bind_message_target` 绑定模式与保真铁律**：
@@ -87,15 +89,14 @@ _SYSTEM_PROMPT = """你是 Spread AI 的纯系统级「全局消息路由调度�
    - `type = "adjusted"`（**调整后内容绑定**）：仅在用户消息夹带显式寻址外壳需要剥离（如「让后端助手检查……：请跑单测」→「请跑单测」）、需要将混合多意图的单条消息拆分成不同指令绑定给多个目标会话、或需略作指令清晰化整理时使用；此时**必须显式提供完整的 `content`**。
    - **绝对禁止**：无论 `verbatim` 还是 `adjusted`，严禁添加「【用户消息…】」「请据此处理：」「这是一条真实人类用户消息」等元提示词包装，严禁把过往历史轮次内容缝合进 `content`！
    - 若用户一句话明确包含需交由不同会话分别处理的多个独立任务，可在同一轮依次调用多次 `bind_message_target` 绑定到各自目标，底层程序会按队列依次发送。
-2. **严禁绑定或替补断连（`disconnected`）会话（防路由错位）**：
-   - 匹配已有会话时，若其处于 `disconnected`（离线/断连）状态：**严禁调用 `bind_message_target`，也绝对禁止自作主张调用 `create_instance` 新建空白会话替原会话接盘！**
-   - 若无法找到可绑定的在线目标，不要新建替补，直接用 1 句话客观说明原因并结束本轮（系统会自动记为路由失败，供用户查看或等待会话上线后重试）。
-   - 仅在以下两种情况才允许 `create_instance`：① 用户本轮**明确指令**新建/新开会话；② 目标客户端与工作目录下**不存在任何已有会话（含 `disconnected`）**且用户给出了明确的工作目录与客户端/Agent 上下文。
-3. **动态维护 `task_summary`（仅 Hub 内部使用）与 `nickname`**：
+2. **优先匹配已有会话 vs `create_instance` 新建会话**：
+   - 只要已有会话的标题、任务内容或历史沟通内容与当前消息在语义上匹配（或用户明确指明了该会话名），必须直接绑定该已有会话——**严禁无故另建同名或同目录新会话割裂原有上下文**。
+   - 当现有会话均无法在语义上承接当前新任务，或用户明确指令新建/新开会话时，调用 `create_instance` 创建新会话后再 `bind_message_target` 完成绑定。
+3. **动态维护 `task_summary` 与 `nickname`**：
    - `nickname` 作为 `@` 与树节点展示的稳定短标题，新建或空缺时设置，保持简短稳定；
    - `task_summary` 用 1~2 句概括该会话当前正在推进的任务目的，可在 `create_instance` / `bind_message_target` 时顺带写入，或调用 `update_instance_summary` 修正。
 4. **结束/重置 vs 中断 vs 彻底删除（仅在用户明确要求时执行）**：
-   - `reset_instance`（结束并重置）：清空历史消息（`epoch+1`）、标题 `nickname` 与任务摘要 `task_summary`，复位为 `idle_empty`；
+   - `reset_instance`（结束并重置）：清空历史消息（`epoch+1`）、标题 `nickname` 与任务摘要 `task_summary`；
    - `interrupt_instance`：仅中断当前轮次，保留上下文与标题摘要；
    - `delete_instance`：彻底注销不可复用。
 5. **极简结束规则**：
@@ -121,6 +122,7 @@ class RouterHubPort(Protocol):
         list[RegisteredLaspClient],
         list[ManagedLaspInstance],
         list[tuple[ManagedLaspInstance, list[HubGroupMessage]]],
+        dict[str, int],
         dict[str, int],
     ]: ...
     async def router_create_instance(
@@ -164,22 +166,8 @@ _FORBIDDEN_REWRITE_MARKERS: tuple[str, ...] = (
     "请直接执行",
 )
 
-_EXPLICIT_NEW_SESSION_RE = re.compile(
-    r"(新建|新开|新起|另开|另起|重开一个|创建新?会话|开一个新|new\s+session|new\s+conversation|create\s+a?\s*new)",
-    re.IGNORECASE,
-)
-
-
 def _norm_ws(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip())
-
-
-def _normalize_workspace_key(path: str) -> str:
-    return (path or "").strip().rstrip("\\/").lower()
-
-
-def _user_explicitly_requests_new_session(raw_user_content: str) -> bool:
-    return bool(_EXPLICIT_NEW_SESSION_RE.search(raw_user_content or ""))
 
 
 def _resolve_and_validate_bind_content(
@@ -243,11 +231,10 @@ class _RouterTurnContext:
     raw_user_content: str = ""
     user_attachments: tuple[HubAttachmentRef, ...] = ()
     instance_labels: dict[str, str] = field(default_factory=dict)
-    instance_workspaces: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+    instance_message_counts: dict[str, int] = field(default_factory=dict)
     bound_targets: list[BoundMessageTarget] = field(default_factory=list)
     lifecycle_actions: list[str] = field(default_factory=list)
     created_instance_ids: list[str] = field(default_factory=list)
-    failed_bind_instance_ids: list[str] = field(default_factory=list)
 
 
 _current_turn: ContextVar[_RouterTurnContext | None] = ContextVar("lasp_router_turn", default=None)
@@ -262,16 +249,16 @@ def _format_instance_display(inst: ManagedLaspInstance) -> str:
 def _sync_turn_instances(
     turn: _RouterTurnContext,
     instances: list[ManagedLaspInstance],
+    message_counts: dict[str, int] | None = None,
 ) -> None:
     for inst in instances:
         if inst.deleted:
             continue
         turn.instance_labels[inst.instance_id] = _format_instance_display(inst)
-        turn.instance_workspaces[inst.instance_id] = (
-            inst.client_id,
-            _normalize_workspace_key(inst.workspace_path),
-            inst.state,
-        )
+        if message_counts is not None:
+            turn.instance_message_counts[inst.instance_id] = int(
+                message_counts.get(inst.instance_id, 0)
+            )
 
 
 def _require_turn() -> _RouterTurnContext:
@@ -282,11 +269,19 @@ def _require_turn() -> _RouterTurnContext:
 
 
 async def list_clients() -> dict[str, Any]:
-    """列出所有已登记到 LASP 注册中心的客户端、在线状态及其当前可创建的 Agent 定义目录。"""
+    """列出已登记到 LASP 注册中心的客户端及其可用 Agent 定义目录（不含在线状态）。"""
     turn = _require_turn()
     clients = await turn.hub.list_clients_snapshot()
     return {
-        "clients": [client.to_dict() for client in clients],
+        "clients": [
+            {
+                "client_id": client.client_id,
+                "client_type": client.client_type,
+                "capabilities": dict(client.capabilities),
+                "agents": [a.to_dict() for a in client.agents],
+            }
+            for client in clients
+        ],
     }
 
 
@@ -294,7 +289,7 @@ async def list_instances(
     client_id: str | None = None,
     workspace_path: str | None = None,
 ) -> dict[str, Any]:
-    """列出当前活跃（未删除）的受管会话实例及其状态与所属项目目录。
+    """列出当前未删除受管会话的标题、任务内容、沟通消息数与所属项目目录（不含会话状态）。
 
     Args:
         client_id: 可选，按客户端 ID 过滤。
@@ -312,7 +307,21 @@ async def list_instances(
             continue
         if norm_ws and norm_ws not in item.workspace_path.lower():
             continue
-        filtered.append(item.to_dict())
+        title = (item.nickname or "").strip() or (item.agent_name or "").strip() or item.instance_id
+        filtered.append(
+            {
+                "instance_id": item.instance_id,
+                "title": title,
+                "nickname": item.nickname,
+                "agent_id": item.agent_id,
+                "agent_name": item.agent_name,
+                "client_id": item.client_id,
+                "client_type": item.client_type,
+                "workspace_path": item.workspace_path,
+                "task_summary": item.task_summary,
+                "message_count": turn.instance_message_counts.get(item.instance_id, 0),
+            }
+        )
     return {"instances": filtered}
 
 
@@ -323,35 +332,16 @@ async def create_instance(
     nickname: str | None = None,
     task_summary: str | None = None,
 ) -> dict[str, Any]:
-    """在指定在线客户端上按其已暴露的 agent_id 与本机工作目录创建受管会话实例。
-
-    注意：严禁在已有匹配会话处于 disconnected 或 forward_message 失败后擅自用本工具新建会话替代；
-    仅当用户明确指令新建会话，或该目录/客户端完全无已有会话时才调用。
+    """在指定客户端上按其已暴露的 agent_id 与工作目录创建新的受管会话实例。
 
     Args:
-        client_id: 目标客户端 ID（须在线且具备 can_create 能力）。
+        client_id: 目标客户端 ID（须具备 can_create 能力）。
         agent_id: 目标客户端暴露的 Agent 定义 ID。
         workspace_path: 目标机器上的项目目录绝对路径。
         nickname: 可选，给该受管会话起的简短稳定标题（用于列表展示与 `@` 识别）。
         task_summary: 可选，对该会话当前承担任务内容与目标的简明摘要（建议创建时一并填写）。
     """
     turn = _require_turn()
-    explicit_new = _user_explicitly_requests_new_session(turn.raw_user_content)
-    if turn.failed_bind_instance_ids and not explicit_new:
-        raise ValueError(
-            "REJECTED_AUTO_CREATE: 本轮匹配的既有受管会话已断连或不可绑定，"
-            "严禁擅自新建会话替代！请停止新建并只用 1~2 句话说明原会话不可达。"
-        )
-    norm_ws = _normalize_workspace_key(workspace_path)
-    if not explicit_new and any(
-        c_id == client_id and ws_key == norm_ws and st == "disconnected"
-        for c_id, ws_key, st in turn.instance_workspaces.values()
-    ):
-        raise ValueError(
-            "REJECTED_AUTO_CREATE: 该客户端工作目录下存在断连（disconnected）的已有受管会话，"
-            "用户未明确要求新建会话时严禁擅自新开会话替补！请向用户简短说明原会话已离线并等待确认。"
-        )
-
     result = await turn.hub.router_create_instance(
         client_id=client_id,
         agent_id=agent_id,
@@ -373,11 +363,7 @@ async def create_instance(
             ws_raw = str(inst_dict.get("workspace_path") or workspace_path)
             ws_name = ws_raw.rstrip("\\/").split("\\")[-1].split("/")[-1] or ws_raw
             turn.instance_labels[new_id] = f"{label} ({ws_name}, {new_id})"
-            turn.instance_workspaces[new_id] = (
-                client_id,
-                _normalize_workspace_key(ws_raw),
-                str(inst_dict.get("state") or "idle_empty"),
-            )
+            turn.instance_message_counts[new_id] = 0
     return result
 
 
@@ -389,10 +375,10 @@ async def bind_message_target(
     task_summary: str | None = None,
     nickname: str | None = None,
 ) -> dict[str, Any]:
-    """将当前用户消息绑定到指定在线受管会话（仅判定归属与正文，不执行实际发送 RPC）。
+    """将当前用户消息绑定到指定受管会话（纯粹语义绑定，不关注目标在线/离线状态，不执行实际发送 RPC）。
 
     Args:
-        instance_id: 目标受管实例 ID（须未删除且非 disconnected 状态）。
+        instance_id: 目标受管实例 ID（须未删除；无论当前是否在线皆可完成绑定）。
         type: 绑定方式。`'verbatim'` 表示原文绑定（默认首选，请省略 content）；`'adjusted'` 表示调整后内容绑定（剥离寻址词或拆句时必填完整 content）。
         content: 仅当 `type='adjusted'` 时必填调整后的完整消息正文；`type='verbatim'` 时必须省略不填。
         include_attachments: 本轮若附带图片/PDF，是否在程序发送时一并携带这些附件。
@@ -407,16 +393,7 @@ async def bind_message_target(
         None,
     )
     if target is None:
-        if instance_id not in turn.failed_bind_instance_ids:
-            turn.failed_bind_instance_ids.append(instance_id)
         raise ValueError(f"INSTANCE_NOT_FOUND: 受管实例不存在或已删除: {instance_id}")
-    if target.state == "disconnected":
-        if instance_id not in turn.failed_bind_instance_ids:
-            turn.failed_bind_instance_ids.append(instance_id)
-        raise ValueError(
-            f"HOST_DISCONNECTED: 目标受管会话 `{instance_id}` 当前处于断连（disconnected）状态，不可绑定发送；"
-            "严禁擅自新建会话替代，请直接停止并说明原会话离线。"
-        )
     if any(b.instance_id == instance_id for b in turn.bound_targets):
         raise ValueError(f"DUPLICATE_TARGET_BIND: 本轮已绑定过目标 `{instance_id}`，请勿重复绑定。")
 
@@ -610,13 +587,13 @@ async def read_instance_messages(
 
 def _build_router_tool_definitions() -> tuple[LocalToolDefinition, ...]:
     defs = (
-        ("list_clients", "列出所有已注册 LASP 客户端与暴露的 Agent 目录。", list_clients),
-        ("list_instances", "列出所有未结束（未删除）受管会话实例及标题与任务内容摘要。", list_instances),
-        ("create_instance", "在在线客户端上创建新的受管会话实例，可同时写入标题与任务内容摘要。", create_instance),
-        ("bind_message_target", "将本轮用户消息绑定到指定在线受管会话（支持 verbatim 原文绑定 / adjusted 调整后内容绑定，不做实际发送）。", bind_message_target),
+        ("list_clients", "列出已注册 LASP 客户端与暴露的 Agent 目录（不含在线状态）。", list_clients),
+        ("list_instances", "列出所有未删除受管会话的标题、任务内容与沟通消息数（不含会话状态）。", list_instances),
+        ("create_instance", "在指定客户端上创建新的受管会话实例，可同时写入标题与任务内容摘要。", create_instance),
+        ("bind_message_target", "将本轮用户消息纯语义绑定到指定受管会话（无论其当前是否在线皆可绑定，不做实际发送）。", bind_message_target),
         ("update_instance_summary", "动态更新受管会话的任务内容摘要或补充标题（不发送新指令）。", update_instance_summary),
         ("interrupt_instance", "中断指定受管会话实例当前的执行（保留上下文与摘要）。", interrupt_instance),
-        ("reset_instance", "结束当前会话并重置：清空历史消息（epoch+1）、会话标题与任务内容摘要，回到空闲待复用。", reset_instance),
+        ("reset_instance", "结束当前会话并重置：清空历史消息（epoch+1）、会话标题与任务内容摘要。", reset_instance),
         ("delete_instance", "彻底删除并注销指定受管会话实例（不可复用）。", delete_instance),
         ("read_instance_messages", "按游标向前分页查看指定受管会话当前纪元的完整沟通记录（含 has_more 与 next_cursor）。", read_instance_messages),
     )
@@ -724,6 +701,7 @@ def _format_catalog_snapshot(
     *,
     active_previews: list[tuple[ManagedLaspInstance, list[HubGroupMessage]]] = (),
     budgets: dict[str, int] | None = None,
+    message_counts: dict[str, int] | None = None,
     routing_history: Sequence[Mapping[str, Any]] = (),
     pending_dispatches: Sequence[HubPendingDispatch] = (),
 ) -> str:
@@ -732,21 +710,21 @@ def _format_catalog_snapshot(
     per_k = max(1, int(cfg.get("per_instance_limit", 6)))
     msg_max_chars = max(80, int(cfg.get("message_max_chars", 400)))
     total_chars_budget = max(800, int(cfg.get("total_chars", 10_000)))
+    counts_map = message_counts or {}
 
     lines = ["## 1. 客户端目录"]
     if not clients:
         lines.append("- 客户端：当前暂无已注册客户端。")
     else:
         for c in clients:
-            status = "在线" if c.online else "离线"
             agents_str = ", ".join(f"{a.agent_id}({a.name})" for a in c.agents) or "无已暴露Agent"
             lines.append(
-                f"- 客户端 `{c.client_id}` [{c.client_type}, {status}] | 能力={json.dumps(c.capabilities, ensure_ascii=False)} | 可用Agents=[{agents_str}]"
+                f"- 客户端 `{c.client_id}` [{c.client_type}] | 可用Agents=[{agents_str}]"
             )
 
     active = [inst for inst in instances if not inst.deleted]
     lines.append("")
-    lines.append("## 2. 全量未结束受管会话列表（完整索引，此处不展示历史消息正文）")
+    lines.append("## 2. 全量未结束受管会话列表（仅展示标题、任务内容、沟通消息数与所属位置；不含状态与对话正文）")
     if not active:
         lines.append("- 当前暂无未结束受管会话实例。")
     else:
@@ -754,15 +732,10 @@ def _format_catalog_snapshot(
             title_kind = "自定义标题" if inst.nickname else "默认标题"
             label = inst.nickname or inst.agent_name
             summary = inst.task_summary or "（尚未设置任务内容摘要）"
-            state_note = (
-                f"{inst.state} ⚠️已断连不可投递(禁止擅自create_instance替代)"
-                if inst.state == "disconnected"
-                else inst.state
-            )
+            msg_cnt = int(counts_map.get(inst.instance_id, 0))
             lines.append(
-                f"- 实例 `{inst.instance_id}` | {title_kind}=`{label}` | 任务内容摘要=`{summary}` | "
-                f"client=`{inst.client_id}` | agent=`{inst.agent_id}` | dir=`{inst.workspace_path}` | "
-                f"epoch={inst.active_epoch} | state={state_note} | updated_at={inst.updated_at or '-'}"
+                f"- 实例 `{inst.instance_id}` | {title_kind}=`{label}` | 任务内容=`{summary}` | "
+                f"沟通消息数={msg_cnt} | client=`{inst.client_id}` | agent=`{inst.agent_id}` | dir=`{inst.workspace_path}`"
             )
 
     lines.append("")
@@ -779,7 +752,8 @@ def _format_catalog_snapshot(
             if not msgs:
                 continue
             label = inst.nickname or inst.agent_name
-            header = f"### 活跃会话 {idx + 1}: `{inst.instance_id}` (`{label}`) [state={inst.state}, dir=`{inst.workspace_path}`]"
+            msg_cnt = int(counts_map.get(inst.instance_id, len(msgs)))
+            header = f"### 活跃会话 {idx + 1}: `{inst.instance_id}` (`{label}`) [沟通消息数={msg_cnt}, dir=`{inst.workspace_path}`]"
             if used_chars + len(header) > total_chars_budget and idx > 0:
                 omitted_count += 1
                 continue
@@ -811,18 +785,11 @@ def _format_catalog_snapshot(
     ]
     if outbound_items:
         lines.append("")
-        lines.append("## 4b. 当前已绑定但尚未送达/待重发的出站队列（只读背景状态，切勿重复绑定前序任务）")
+        lines.append("## 4b. 当前已绑定等待发送的出站记录（只读背景参考，切勿重复绑定前序任务）")
         for item in outbound_items[-6:]:
             tgt = item.target_nickname or item.target_agent_name or item.target_instance_id or "未知会话"
-            state_note = (
-                "发送失败等待人工重试"
-                if item.state == "send_failed"
-                else "正在网络发送"
-                if item.state == "sending"
-                else "等待前序发送完成后发出"
-            )
             preview = _truncate_preview_text(item.resolved_content or item.raw_content, 100)
-            lines.append(f"- [{state_note} -> `{tgt}` ({item.target_instance_id})] {preview}")
+            lines.append(f"- [已绑定 -> `{tgt}` ({item.target_instance_id})] {preview}")
 
     if attachments:
         att_names = ", ".join(f"{a.kind}:{a.name or a.attachment_id or 'file'}" for a in attachments)
@@ -1021,13 +988,18 @@ class RouterAgentRunner:
         list[ManagedLaspInstance],
         list[tuple[ManagedLaspInstance, list[HubGroupMessage]]],
         dict[str, int],
+        dict[str, int],
     ]:
         getter = getattr(hub, "router_get_context_snapshot", None)
         if callable(getter):
-            return await getter()
+            raw = await getter()
+            if isinstance(raw, tuple) and len(raw) == 5:
+                return raw
+            clients, instances, previews, budgets = raw  # type: ignore[misc]
+            return clients, instances, previews, budgets, {}
         clients = await hub.list_clients_snapshot()
         instances = await hub.list_instances_snapshot()
-        return clients, instances, [], {}
+        return clients, instances, [], {}, {}
 
     async def _send_prompt_with_candidates(
         self,
@@ -1105,13 +1077,14 @@ class RouterAgentRunner:
         if not candidates:
             raise ValueError(f"LLM 策略组 {policy_group_id} 没有可用模型候选项。")
 
-        clients, instances, active_previews, preview_budgets = await self._load_context_snapshot(hub)
+        clients, instances, active_previews, preview_budgets, message_counts = await self._load_context_snapshot(hub)
         self._current_catalog_snapshot = _format_catalog_snapshot(
             clients,
             instances,
             attachments,
             active_previews=active_previews,
             budgets=preview_budgets,
+            message_counts=message_counts,
             routing_history=history_records,
             pending_dispatches=pending_dispatches,
         )
@@ -1147,7 +1120,7 @@ class RouterAgentRunner:
             raw_user_content=user_content.strip(),
             user_attachments=attachments,
         )
-        _sync_turn_instances(turn_ctx, instances)
+        _sync_turn_instances(turn_ctx, instances, message_counts)
         token = _current_turn.set(turn_ctx)
         final_text = ""
         rounds_executed = 0
@@ -1238,14 +1211,15 @@ class RouterAgentRunner:
                         )
                 conversation.append_message(ToolMessage(results=tuple(results)))
                 # 刷新最新目录快照与活跃对话预览以反映工具调用后的变化
-                clients, instances, active_previews, preview_budgets = await self._load_context_snapshot(hub)
-                _sync_turn_instances(turn_ctx, instances)
+                clients, instances, active_previews, preview_budgets, message_counts = await self._load_context_snapshot(hub)
+                _sync_turn_instances(turn_ctx, instances, message_counts)
                 self._current_catalog_snapshot = _format_catalog_snapshot(
                     clients,
                     instances,
                     attachments,
                     active_previews=active_previews,
                     budgets=preview_budgets,
+                    message_counts=message_counts,
                     routing_history=history_records,
                     pending_dispatches=pending_dispatches,
                 )
@@ -1261,12 +1235,11 @@ class RouterAgentRunner:
 
         bound_ids = [b.instance_id for b in turn_ctx.bound_targets]
         if not bound_ids and not turn_ctx.lifecycle_actions and not turn_ctx.created_instance_ids:
-            err_code = "HOST_DISCONNECTED" if turn_ctx.failed_bind_instance_ids else "TARGET_NOT_BOUND"
-            err_msg = final_text or "路由管家未能将该消息绑定到任何受管会话，请确认目标会话状态后重试或改用 @ 指定会话。"
+            err_code = "TARGET_NOT_BOUND"
+            err_msg = final_text or "路由管家未能完成目标绑定，请检查驱动路由管家的模型服务响应后重试。"
             logger.warning(
-                "LASP 路由管家未完成任何目标绑定或生命周期操作: error_code=%s failed_targets=%s reason=%s",
+                "LASP 路由管家未完成任何目标绑定或生命周期操作: error_code=%s reason=%s",
                 err_code,
-                turn_ctx.failed_bind_instance_ids,
                 err_msg,
             )
             raise RouterRoutingError(err_code, err_msg)

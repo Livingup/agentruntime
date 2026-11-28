@@ -62,6 +62,10 @@ class LaspHubStoreRepository(Protocol):
         top_instances: int = 5,
         per_instance_limit: int = 6,
     ) -> list[tuple[ManagedLaspInstance, list[HubGroupMessage]]]: ...
+    def count_active_instance_messages(
+        self,
+        instances: Sequence[ManagedLaspInstance],
+    ) -> dict[str, int]: ...
     def find_interaction_message(
         self,
         instance_id: str,

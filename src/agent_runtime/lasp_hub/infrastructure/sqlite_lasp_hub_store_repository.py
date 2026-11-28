@@ -1248,6 +1248,37 @@ class SqliteLaspHubStoreRepository:
                 break
         return result
 
+    def count_active_instance_messages(
+        self,
+        instances: Sequence[ManagedLaspInstance],
+    ) -> dict[str, int]:
+        """统计各未删除受管会话在当前活跃 epoch 下的沟通消息总数（供纯语义路由参考）。"""
+        active_epochs = {
+            inst.instance_id: int(inst.active_epoch)
+            for inst in instances
+            if not inst.deleted
+        }
+        counts: dict[str, int] = {iid: 0 for iid in active_epochs}
+        if not active_epochs:
+            return counts
+        for shard in self._list_shards():
+            def _count_shard(conn: sqlite3.Connection) -> list[tuple[str, int, int]]:
+                return [
+                    (str(r[0]), int(r[1]), int(r[2]))
+                    for r in conn.execute(
+                        "SELECT instance_id, epoch, COUNT(*) FROM lasp_group_messages "
+                        "WHERE instance_id IS NOT NULL AND epoch IS NOT NULL "
+                        "GROUP BY instance_id, epoch"
+                    ).fetchall()
+                ]
+
+            rows = self._read_shard(shard, _count_shard) or ()
+            for inst_id, ep, cnt in rows:
+                target_ep = active_epochs.get(inst_id)
+                if target_ep is not None and ep == target_ep:
+                    counts[inst_id] = counts.get(inst_id, 0) + cnt
+        return counts
+
     def mark_interaction_resolved(
         self,
         instance_id: str,
