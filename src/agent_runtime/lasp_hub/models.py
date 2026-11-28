@@ -13,6 +13,34 @@ LaspInstanceState = Literal[
     "disconnected",
 ]
 
+HubTextFormat = Literal["plain_text", "markdown", "html"]
+
+_HUB_TEXT_FORMAT_ALIASES: dict[str, HubTextFormat] = {
+    "html": "html",
+    "htm": "html",
+    "markdown": "markdown",
+    "md": "markdown",
+    "plain_text": "plain_text",
+    "plaintext": "plain_text",
+    "plain": "plain_text",
+    "txt": "plain_text",
+    "text": "plain_text",
+}
+
+
+def normalize_hub_text_format(
+    value: Any,
+    *,
+    default: HubTextFormat = "markdown",
+) -> HubTextFormat:
+    """将上行或历史消息文本格式声明归一为 html / markdown / plain_text 三态。"""
+    if not isinstance(value, str):
+        return default
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return default
+    return _HUB_TEXT_FORMAT_ALIASES.get(cleaned, default)
+
 VALID_LASP_INSTANCE_STATES: frozenset[str] = frozenset({
     "idle_empty",
     "executing",
@@ -225,6 +253,7 @@ class HubGroupMessage:
     target_instance_id: str | None = None
     routed_by_steward: bool = False
     routing_summary: str | None = None
+    text_format: HubTextFormat = "markdown"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -250,13 +279,16 @@ class HubGroupMessage:
             "target_instance_id": self.target_instance_id,
             "routed_by_steward": self.routed_by_steward,
             "routing_summary": self.routing_summary,
+            "text_format": self.text_format,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> HubGroupMessage:
+        role = str(data["role"])
+        default_fmt: HubTextFormat = "plain_text" if role == "user" else "markdown"
         return cls(
             entry_id=str(data["entry_id"]),
-            role=str(data["role"]),  # type: ignore[arg-type]
+            role=role,  # type: ignore[arg-type]
             kind=str(data["kind"]),
             source=str(data["source"]),
             content=str(data.get("content") or ""),
@@ -277,6 +309,7 @@ class HubGroupMessage:
             target_instance_id=data.get("target_instance_id"),
             routed_by_steward=bool(data.get("routed_by_steward", False)),
             routing_summary=data.get("routing_summary"),
+            text_format=normalize_hub_text_format(data.get("text_format"), default=default_fmt),
         )
 
 

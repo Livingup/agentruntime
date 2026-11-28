@@ -38,6 +38,27 @@ logger = logging.getLogger(__name__)
 _SEEN_INJECTION_TTL_SECONDS = 300.0
 _SEEN_INJECTION_MAX_ITEMS = 512
 
+_LASP_TEXT_FORMAT_ALIASES: dict[str, str] = {
+    "html": "html",
+    "htm": "html",
+    "markdown": "markdown",
+    "md": "markdown",
+    "plain_text": "plain_text",
+    "plaintext": "plain_text",
+    "plain": "plain_text",
+    "txt": "plain_text",
+    "text": "plain_text",
+}
+
+
+def _normalize_lasp_text_format(value: Any, *, default: str = "markdown") -> str:
+    if not isinstance(value, str):
+        return default
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return default
+    return _LASP_TEXT_FORMAT_ALIASES.get(cleaned, default)
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -132,6 +153,7 @@ class LaspClient:
         self._buffered_events: dict[str, list[dict[str, Any]]] = {}
         self._turn_suppressed: dict[str, bool] = {}
         self._pending_assistant_text: dict[str, str | None] = {}
+        self._pending_assistant_text_format: dict[str, str | None] = {}
         self._pending_interaction_id: dict[str, str | None] = {}
         self._suppressed_release_ids: set[str] = set()
         self._seen_injections: dict[tuple[str, int, str], tuple[str, float]] = {}
@@ -598,6 +620,7 @@ class LaspClient:
             self._runtime_to_lasp[created.runtime_instance_id] = inst_id
             self._turn_suppressed[inst_id] = False
             self._pending_assistant_text[inst_id] = None
+            self._pending_assistant_text_format[inst_id] = None
             self._pending_interaction_id[inst_id] = None
             await self._persist()
         return {
@@ -667,6 +690,7 @@ class LaspClient:
             self._buffered_events.pop(inst_id, None)
             self._turn_suppressed[inst_id] = False
             self._pending_assistant_text[inst_id] = None
+            self._pending_assistant_text_format[inst_id] = None
             self._pending_interaction_id[inst_id] = None
             for k in [k for k in self._seen_injections if k[0] == inst_id and k[1] < new_epoch]:
                 self._seen_injections.pop(k, None)
@@ -685,6 +709,7 @@ class LaspClient:
                 self._buffered_events.pop(inst_id, None)
                 self._turn_suppressed.pop(inst_id, None)
                 self._pending_assistant_text.pop(inst_id, None)
+                self._pending_assistant_text_format.pop(inst_id, None)
                 self._pending_interaction_id.pop(inst_id, None)
                 self._suppressed_release_ids.add(rec.runtime_instance_id)
                 await self._persist()
@@ -838,6 +863,7 @@ class LaspClient:
                 # 经 LASP 注入的人类消息：屏蔽 user_message 回声，仅必要时补发 interaction_resolved
                 self._turn_suppressed[lasp_id] = False
                 self._pending_assistant_text[lasp_id] = None
+                self._pending_assistant_text_format[lasp_id] = None
                 if resolved_interaction_id:
                     await self._emit_conversation_event(
                         lasp_id,
@@ -856,10 +882,12 @@ class LaspClient:
                 # LACP 同行协作轮次：严格隔离，绝不上报 LASP 人机流
                 self._turn_suppressed[lasp_id] = True
                 self._pending_assistant_text[lasp_id] = None
+                self._pending_assistant_text_format[lasp_id] = None
                 return
 
             self._turn_suppressed[lasp_id] = False
             self._pending_assistant_text[lasp_id] = None
+            self._pending_assistant_text_format[lasp_id] = None
             if resolved_interaction_id:
                 await self._emit_conversation_event(
                     lasp_id,
@@ -876,12 +904,17 @@ class LaspClient:
                 for a in atts_raw
                 if isinstance(a, dict) and (a.get("url") or a.get("object_storage_url"))
             ]
+            user_fmt = _normalize_lasp_text_format(
+                meta.get("text_format") or payload.get("text_format"),
+                default="plain_text",
+            )
             await self._emit_conversation_event(
                 lasp_id,
                 {
                     "kind": "user_message",
                     "source": "native_app",
                     "content": text,
+                    "text_format": user_fmt,
                     "attachments": safe_atts,
                 },
             )
@@ -891,6 +924,7 @@ class LaspClient:
             if event_type in ("agent.task.paused", "agent.task.completed", "agent.task.failed"):
                 self._turn_suppressed[lasp_id] = False
                 self._pending_assistant_text[lasp_id] = None
+                self._pending_assistant_text_format[lasp_id] = None
             return
 
         if event_type in ("agent.task.started", "llm.request.started", "tool.call.started"):
@@ -902,17 +936,32 @@ class LaspClient:
             if tool_count == 0:
                 text = str(payload.get("text") or "").strip()
                 if text:
+                    fmsg_obj = payload.get("frontend_message")
+                    raw_fmt = (
+                        (fmsg_obj.get("text_format") if isinstance(fmsg_obj, dict) else None)
+                        or payload.get("text_format")
+                    )
                     self._pending_assistant_text[lasp_id] = text
+                    self._pending_assistant_text_format[lasp_id] = _normalize_lasp_text_format(
+                        raw_fmt,
+                        default="markdown",
+                    )
             else:
                 self._pending_assistant_text[lasp_id] = None
+                self._pending_assistant_text_format[lasp_id] = None
             return
 
         if event_type == "agent.interaction.requested":
             self._pending_assistant_text[lasp_id] = None
+            self._pending_assistant_text_format[lasp_id] = None
             iid = str(payload.get("interaction_id") or correlation_id or f"int-{uuid.uuid4().hex[:8]}")
             self._pending_interaction_id[lasp_id] = iid
             q_obj = payload.get("question")
             prompt = str(q_obj.get("text") if isinstance(q_obj, dict) else (q_obj or payload.get("prompt") or "")).strip()
+            prompt_fmt = _normalize_lasp_text_format(
+                (q_obj.get("text_format") if isinstance(q_obj, dict) else None) or payload.get("text_format"),
+                default="markdown",
+            )
             options = [str(opt) for opt in (payload.get("options") or ()) if str(opt).strip()]
             await self._emit_conversation_event(
                 lasp_id,
@@ -921,6 +970,7 @@ class LaspClient:
                     "interaction_id": iid,
                     "subtype": "question",
                     "prompt": prompt,
+                    "text_format": prompt_fmt,
                     "options": options,
                 },
             )
@@ -929,10 +979,15 @@ class LaspClient:
 
         if event_type in ("agent.task.paused", "agent.task.completed", "agent.task.failed"):
             pending_text = self._pending_assistant_text.pop(lasp_id, None)
+            pending_fmt = self._pending_assistant_text_format.pop(lasp_id, None)
             if not pending_text and event_type == "agent.task.completed":
                 for fmsg in (payload.get("frontend_messages") or ()):
                     if isinstance(fmsg, dict) and str(fmsg.get("text") or "").strip():
                         pending_text = str(fmsg["text"]).strip()
+                        pending_fmt = _normalize_lasp_text_format(
+                            fmsg.get("text_format"),
+                            default="markdown",
+                        )
                         break
             if pending_text:
                 await self._emit_conversation_event(
@@ -941,6 +996,7 @@ class LaspClient:
                         "kind": "assistant_message",
                         "source": "agent",
                         "content": pending_text,
+                        "text_format": _normalize_lasp_text_format(pending_fmt, default="markdown"),
                     },
                 )
             elif event_type == "agent.task.failed" and payload.get("failure_message"):
@@ -950,6 +1006,7 @@ class LaspClient:
                         "kind": "assistant_message",
                         "source": "agent",
                         "content": f"[执行异常] {payload['failure_message']}",
+                        "text_format": "plain_text",
                     },
                 )
             self._turn_suppressed[lasp_id] = False

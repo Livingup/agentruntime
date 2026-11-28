@@ -51,6 +51,7 @@ from agent_runtime.lasp_hub.models import (
     ManagedLaspInstance,
     RegisteredLaspClient,
     VALID_LASP_INSTANCE_STATES,
+    normalize_hub_text_format,
 )
 from agent_runtime.lasp_hub.router_agent import (
     BoundMessageTarget,
@@ -726,6 +727,10 @@ class LaspHubService:
                         for item in (payload.get("attachments") or ())
                         if isinstance(item, dict) and item.get("url")
                     ),
+                    text_format=normalize_hub_text_format(
+                        payload.get("text_format"),
+                        default="plain_text",
+                    ),
                 )
             elif kind == "assistant_message":
                 group_msg = HubGroupMessage(
@@ -743,6 +748,10 @@ class LaspHubService:
                     nickname=inst.nickname,
                     epoch=epoch,
                     seq=seq,
+                    text_format=normalize_hub_text_format(
+                        payload.get("text_format"),
+                        default="markdown",
+                    ),
                 )
             elif kind == "interaction_request":
                 iid = str(payload.get("interaction_id") or f"int-{seq}")
@@ -767,6 +776,10 @@ class LaspHubService:
                     interaction_subtype=subtype,
                     interaction_options=options,
                     interaction_resolved=False,
+                    text_format=normalize_hub_text_format(
+                        payload.get("text_format"),
+                        default="markdown",
+                    ),
                 )
 
             inserted = False
@@ -1140,6 +1153,7 @@ class LaspHubService:
             epoch=existing.active_epoch,
             attachments=tuple(resolved_atts),
             target_instance_id=existing.instance_id,
+            text_format="plain_text",
         )
 
         def _commit_after_ack() -> ManagedLaspInstance:
