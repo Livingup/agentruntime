@@ -1081,7 +1081,7 @@ class LaspHubService:
         stale_paths = await self._db_call(_mark_deleted, operation="delete_instance.save")
         for rel in stale_paths:
             await self._attachment_storage.delete_attachment(rel)
-        await self._mark_dispatches_target_deleted(existing.instance_id)
+        await self._delete_bound_dispatches_for_instance(existing.instance_id)
         await self._publish_sse("lasp.instance.deleted", {"instance_id": existing.instance_id})
         return updated
 
@@ -1608,41 +1608,40 @@ class LaspHubService:
             },
         )
 
-    async def _mark_dispatches_target_deleted(self, instance_id: str) -> None:
-        affected: list[HubPendingDispatch] = []
-        now = _utc_now_iso()
+    async def _delete_bound_dispatches_for_instance(self, instance_id: str) -> None:
+        """删除目标会话时，清理所有已绑定到该会话的待发送及发送失败气泡（未绑定的全局队列项保留不动）。"""
+        removed_ids: list[str] = []
+        orphan_att_ids: list[str] = []
         async with self._dispatch_lock:
-            def _op() -> list[HubPendingDispatch]:
-                changed: list[HubPendingDispatch] = []
+            def _op() -> tuple[list[str], list[str]]:
+                deleted_ids: list[str] = []
+                att_ids: list[str] = []
                 for item in self._store_repository.list_pending_dispatches():
-                    if item.target_instance_id == instance_id and item.state == "queued_send":
-                        upd = replace(
-                            item,
-                            state="send_failed",
-                            error_code="INSTANCE_NOT_FOUND",
-                            error_message="目标受管会话已被删除，请取消该待发消息。",
-                            updated_at=now,
-                        )
-                        self._store_repository.save_dispatch(upd)
-                        changed.append(upd)
-                return changed
+                    if (
+                        item.target_instance_id == instance_id
+                        and item.state in ("queued_send", "send_failed")
+                    ):
+                        deleted = self._store_repository.delete_dispatch(item.dispatch_id)
+                        if deleted is not None:
+                            deleted_ids.append(deleted.dispatch_id)
+                            for att in deleted.attachments:
+                                if att.attachment_id:
+                                    att_ids.append(att.attachment_id)
+                return deleted_ids, att_ids
 
-            affected = await self._db_call(_op, operation="delete_instance.fail_dispatches")
-        for upd in affected:
-            await self._publish_sse("lasp.dispatch.updated", {"dispatch": upd.to_dict()})
-            await self._publish_ephemeral_system_error(
-                dispatch_id=upd.dispatch_id,
-                stage="send",
-                error_code="INSTANCE_NOT_FOUND",
-                message=upd.error_message or "目标受管会话已被删除。",
-                target_instance_id=upd.target_instance_id,
-                target_label=self._format_dispatch_target_label(
-                    client_type=upd.target_client_type,
-                    workspace_path=upd.target_workspace_path,
-                    nickname=upd.target_nickname,
-                    agent_name=upd.target_agent_name,
-                    instance_id=upd.target_instance_id,
-                ),
+            removed_ids, orphan_att_ids = await self._db_call(
+                _op, operation="delete_instance.purge_bound_dispatches",
+            )
+        if orphan_att_ids:
+            await self._cleanup_unreferenced_attachments(orphan_att_ids)
+        for dispatch_id in removed_ids:
+            await self._publish_sse(
+                "lasp.dispatch.removed",
+                {"dispatch_id": dispatch_id, "reason": "instance_deleted"},
+            )
+            await self._publish_sse(
+                "lasp.system_error.cleared",
+                {"dispatch_id": dispatch_id},
             )
 
     async def _cleanup_unreferenced_attachments(self, attachment_ids: Sequence[str]) -> None:
@@ -1959,6 +1958,28 @@ class LaspHubService:
                         if isinstance(delivery_error, LaspRpcError)
                         else "SEND_FAILED"
                     )
+                    target_inst = await self._db_call(
+                        lambda: self._store_repository.get_instance(target_instance_id),
+                        operation="delivery_worker.check_target",
+                    )
+                    if err_code == "INSTANCE_NOT_FOUND" or target_inst is None or target_inst.deleted:
+                        att_ids = [a.attachment_id for a in current.attachments if a.attachment_id]
+                        await self._db_call(
+                            lambda did=current.dispatch_id: self._store_repository.delete_dispatch(did),
+                            operation="delivery_worker.remove_deleted_target",
+                        )
+                        if att_ids:
+                            await self._cleanup_unreferenced_attachments(att_ids)
+                        await self._publish_sse(
+                            "lasp.dispatch.removed",
+                            {"dispatch_id": current.dispatch_id, "reason": "instance_deleted"},
+                        )
+                        await self._publish_sse(
+                            "lasp.system_error.cleared",
+                            {"dispatch_id": current.dispatch_id},
+                        )
+                        continue
+
                     err_msg = str(delivery_error)
                     failed = replace(
                         current,
@@ -2342,8 +2363,26 @@ class LaspHubService:
 
         return await self._db_call(_query, operation="router_read_messages.query")
 
+    async def list_group_messages_page(
+        self,
+        *,
+        instance_id: str | None = None,
+        limit: int = 50,
+        before_order_ns: int | None = None,
+        before_entry_id: str | None = None,
+    ) -> HubMessagePageResult:
+        return await self._db_call(
+            lambda: self._store_repository.list_active_group_messages_page(
+                instance_id=instance_id,
+                limit=limit,
+                before_order_ns=before_order_ns,
+                before_entry_id=before_entry_id,
+            ),
+            operation="list_group_messages_page",
+        )
+
     async def get_snapshot(
-        self, *, instance_id: str | None = None, limit: int = 200,
+        self, *, instance_id: str | None = None, limit: int = 50,
     ) -> dict[str, Any]:
         config = self._config_accessor()
         stream_id = await self._ensure_global_stream()
@@ -2352,27 +2391,28 @@ class LaspHubService:
             LaspHubSettings,
             list[RegisteredLaspClient],
             list[ManagedLaspInstance],
-            list[HubGroupMessage],
+            HubMessagePageResult,
             list[HubPendingDispatch],
         ]:
             return (
                 self._settings_repository.get_settings(),
                 self._store_repository.list_clients(),
                 self._store_repository.list_instances(include_deleted=False),
-                self._store_repository.list_active_group_messages(
+                self._store_repository.list_active_group_messages_page(
                     instance_id=instance_id, limit=limit,
                 ),
                 self._store_repository.list_pending_dispatches(),
             )
 
-        settings, clients, instances, messages, dispatches = await self._db_call(_read, operation="get_snapshot")
+        settings, clients, instances, message_page, dispatches = await self._db_call(_read, operation="get_snapshot")
         return {
             "stream_id": stream_id,
             "event_stream_url": f"/api/communication/streams/{stream_id}/events",
             "settings": settings.to_public_dict(expose_secret=False),
             "clients": [c.to_dict() for c in clients],
             "instances": [i.to_dict() for i in instances],
-            "messages": [m.to_dict() for m in messages],
+            "messages": [m.to_dict() for m in message_page.messages],
+            "message_page": message_page.to_meta_dict(),
             "dispatches": [d.to_dict() for d in dispatches],
             "limits": {
                 "max_attachments_per_message": config.max_attachments_per_message,

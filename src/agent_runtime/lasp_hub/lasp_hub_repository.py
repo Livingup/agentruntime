@@ -38,6 +38,14 @@ class LaspHubStoreRepository(Protocol):
         instance_id: str | None = None,
         limit: int = 200,
     ) -> list[HubGroupMessage]: ...
+    def list_active_group_messages_page(
+        self,
+        *,
+        instance_id: str | None = None,
+        limit: int = 50,
+        before_order_ns: int | None = None,
+        before_entry_id: str | None = None,
+    ) -> HubMessagePageResult: ...
     def list_instance_epoch_messages(
         self,
         instance_id: str,

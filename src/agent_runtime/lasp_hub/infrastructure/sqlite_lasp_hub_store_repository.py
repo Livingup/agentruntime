@@ -1032,51 +1032,123 @@ class SqliteLaspHubStoreRepository:
                 return self._merge_interaction_resolved(entry, resolved_map)
         return None
 
+    @staticmethod
+    def _build_before_cursor_clause(
+        before_order_ns: int | None,
+        before_entry_id: str | None,
+    ) -> tuple[str, tuple[Any, ...]]:
+        if before_order_ns is not None and before_entry_id is not None:
+            return (
+                "AND (order_ns < ? OR (order_ns = ? AND entry_id < ?)) ",
+                (before_order_ns, before_order_ns, before_entry_id),
+            )
+        if before_order_ns is not None:
+            return "AND order_ns < ? ", (before_order_ns,)
+        return "", ()
+
     def list_active_group_messages(
         self,
         *,
         instance_id: str | None = None,
         limit: int = 200,
     ) -> list[HubGroupMessage]:
+        return self.list_active_group_messages_page(
+            instance_id=instance_id,
+            limit=limit,
+        ).messages
+
+    def list_active_group_messages_page(
+        self,
+        *,
+        instance_id: str | None = None,
+        limit: int = 50,
+        before_order_ns: int | None = None,
+        before_entry_id: str | None = None,
+    ) -> HubMessagePageResult:
+        """按 (order_ns, entry_id) 倒序游标分页查询活跃受管会话的群聊消息，严格排除已删除实例、旧 epoch 及无归属孤儿记录。"""
         active_epochs, resolved_map = self._active_instance_state_map()
+        if instance_id is not None:
+            if instance_id not in active_epochs:
+                return HubMessagePageResult(messages=[], has_more=False)
+        elif not active_epochs:
+            return HubMessagePageResult(messages=[], has_more=False)
+
+        page_limit = max(1, min(int(limit), 500))
+        fetch_cap = page_limit + 1
+        batch_size = max(fetch_cap * 2, 128)
         shards = self._list_shards()
         collected: list[tuple[int, HubGroupMessage]] = []
-        for shard in reversed(shards):
-            def _fetch(conn: sqlite3.Connection) -> list[tuple[int, str]]:
-                if instance_id is not None:
-                    active_ep = active_epochs.get(instance_id)
-                    if active_ep is None:
-                        return []
-                    return conn.execute(
-                        "SELECT order_ns, payload_json FROM lasp_group_messages "
-                        "WHERE instance_id = ? AND epoch = ? ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
-                        (instance_id, active_ep, limit),
-                    ).fetchall()
-                return conn.execute(
-                    "SELECT order_ns, payload_json FROM lasp_group_messages "
-                    "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
-                    (limit * 3,),
-                ).fetchall()
 
-            rows = self._read_shard(shard, _fetch) or []
-            for order_ns, payload_json in rows:
-                try:
-                    entry = HubGroupMessage.from_dict(json.loads(payload_json))
-                except (ValueError, KeyError, TypeError):
-                    continue
-                if entry.role in ("router", "system"):
-                    continue
-                if entry.instance_id is not None:
-                    active_ep = active_epochs.get(entry.instance_id)
-                    if active_ep is None or entry.epoch != active_ep:
+        for shard in reversed(shards):
+            cursor_order_ns = before_order_ns
+            cursor_entry_id = before_entry_id
+            while len(collected) < fetch_cap:
+                cursor_sql, cursor_params = self._build_before_cursor_clause(
+                    cursor_order_ns,
+                    cursor_entry_id,
+                )
+
+                def _fetch(conn: sqlite3.Connection) -> list[tuple[int, str, str, int, str]]:
+                    if instance_id is not None:
+                        target_ep = active_epochs[instance_id]
+                        return conn.execute(
+                            "SELECT order_ns, entry_id, instance_id, epoch, payload_json "
+                            "FROM lasp_group_messages "
+                            "WHERE instance_id = ? AND epoch = ? "
+                            f"{cursor_sql}"
+                            "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
+                            (instance_id, target_ep, *cursor_params, batch_size),
+                        ).fetchall()
+                    return conn.execute(
+                        "SELECT order_ns, entry_id, instance_id, epoch, payload_json "
+                        "FROM lasp_group_messages "
+                        "WHERE instance_id IS NOT NULL AND epoch IS NOT NULL "
+                        f"{cursor_sql}"
+                        "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
+                        (*cursor_params, batch_size),
+                    ).fetchall()
+
+                rows = self._read_shard(shard, _fetch) or []
+                if not rows:
+                    break
+                cursor_order_ns = int(rows[-1][0])
+                cursor_entry_id = str(rows[-1][1])
+                for row_order_ns, _, row_inst_id, row_epoch, payload_json in rows:
+                    inst_key = str(row_inst_id) if row_inst_id is not None else ""
+                    active_ep = active_epochs.get(inst_key)
+                    if active_ep is None or row_epoch is None or int(row_epoch) != active_ep:
                         continue
-                collected.append((int(order_ns), self._merge_interaction_resolved(entry, resolved_map)))
-            if len(collected) >= limit:
+                    try:
+                        entry = HubGroupMessage.from_dict(json.loads(payload_json))
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    if entry.role in ("router", "system") or entry.instance_id is None:
+                        continue
+                    entry_active_ep = active_epochs.get(entry.instance_id)
+                    if entry_active_ep is None or entry.epoch != entry_active_ep:
+                        continue
+                    collected.append(
+                        (int(row_order_ns), self._merge_interaction_resolved(entry, resolved_map))
+                    )
+                    if len(collected) >= fetch_cap:
+                        break
+                if len(rows) < batch_size:
+                    break
+            if len(collected) >= fetch_cap:
                 break
-        collected.sort(key=lambda item: (item[0], item[1].entry_id))
-        if len(collected) > limit:
-            collected = collected[-limit:]
-        return [entry for _, entry in collected]
+
+        collected.sort(key=lambda item: (item[0], item[1].entry_id), reverse=True)
+        has_more = len(collected) > page_limit
+        selected_desc = collected[:page_limit]
+        selected_asc = list(reversed(selected_desc))
+        next_order_ns = selected_asc[0][0] if (has_more and selected_asc) else None
+        next_entry_id = selected_asc[0][1].entry_id if (has_more and selected_asc) else None
+        return HubMessagePageResult(
+            messages=[entry for _, entry in selected_asc],
+            has_more=has_more,
+            next_before_order_ns=next_order_ns,
+            next_before_entry_id=next_entry_id,
+        )
 
     def list_instance_epoch_messages(
         self,
@@ -1135,27 +1207,18 @@ class SqliteLaspHubStoreRepository:
         shards = self._list_shards()
         collected: list[tuple[int, HubGroupMessage]] = []
         for shard in reversed(shards):
+            cursor_sql, cursor_params = self._build_before_cursor_clause(
+                before_order_ns,
+                before_entry_id,
+            )
+
             def _fetch(conn: sqlite3.Connection) -> list[tuple[int, str]]:
-                if before_order_ns is not None and before_entry_id is not None:
-                    return conn.execute(
-                        "SELECT order_ns, payload_json FROM lasp_group_messages "
-                        "WHERE instance_id = ? AND epoch = ? "
-                        "AND (order_ns < ? OR (order_ns = ? AND entry_id < ?)) "
-                        "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
-                        (instance_id, epoch, before_order_ns, before_order_ns, before_entry_id, fetch_cap),
-                    ).fetchall()
-                if before_order_ns is not None:
-                    return conn.execute(
-                        "SELECT order_ns, payload_json FROM lasp_group_messages "
-                        "WHERE instance_id = ? AND epoch = ? AND order_ns < ? "
-                        "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
-                        (instance_id, epoch, before_order_ns, fetch_cap),
-                    ).fetchall()
                 return conn.execute(
                     "SELECT order_ns, payload_json FROM lasp_group_messages "
                     "WHERE instance_id = ? AND epoch = ? "
+                    f"{cursor_sql}"
                     "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
-                    (instance_id, epoch, fetch_cap),
+                    (instance_id, epoch, *cursor_params, fetch_cap),
                 ).fetchall()
 
             rows = self._read_shard(shard, _fetch) or []
@@ -1372,9 +1435,8 @@ class SqliteLaspHubStoreRepository:
             for inst_id, ep in conn.execute(
                 "SELECT DISTINCT instance_id, epoch FROM lasp_group_messages"
             ):
-                if inst_id is None:
-                    # 管家交互记录随上限轮转淘汰，不视为死实例
-                    return True
+                if inst_id is None or ep is None:
+                    continue
                 active_ep = active_epochs.get(str(inst_id))
                 if active_ep is not None and ep == active_ep:
                     return True

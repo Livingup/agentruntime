@@ -84,9 +84,23 @@ def create_lasp_hub_router(gateway: LaspHubGateway) -> APIRouter:
     @router.get("/snapshot")
     async def get_snapshot(
         instance_id: str | None = Query(default=None),
-        limit: int = Query(default=200, ge=1, le=500),
+        limit: int = Query(default=50, ge=1, le=500),
     ) -> dict[str, Any]:
         return await gateway.get_snapshot(instance_id=instance_id, limit=limit)
+
+    @router.get("/messages")
+    async def list_group_messages(
+        instance_id: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+        before_order_ns: int | None = Query(default=None),
+        before_entry_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return await gateway.list_group_messages_page(
+            instance_id=instance_id,
+            limit=limit,
+            before_order_ns=before_order_ns,
+            before_entry_id=before_entry_id,
+        )
 
     @router.get("/settings")
     async def get_settings(expose_secret: bool = Query(default=False)) -> dict[str, Any]:

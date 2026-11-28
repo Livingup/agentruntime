@@ -26,8 +26,24 @@ class LaspHubGatewayImpl:
     async def handle_ws_connection(self, websocket: Any) -> None:
         await self._service.handle_ws_connection(websocket)
 
-    async def get_snapshot(self, *, instance_id: str | None = None, limit: int = 200) -> dict[str, Any]:
+    async def get_snapshot(self, *, instance_id: str | None = None, limit: int = 50) -> dict[str, Any]:
         return await self._service.get_snapshot(instance_id=instance_id, limit=limit)
+
+    async def list_group_messages_page(
+        self,
+        *,
+        instance_id: str | None = None,
+        limit: int = 50,
+        before_order_ns: int | None = None,
+        before_entry_id: str | None = None,
+    ) -> dict[str, Any]:
+        page = await self._service.list_group_messages_page(
+            instance_id=instance_id,
+            limit=limit,
+            before_order_ns=before_order_ns,
+            before_entry_id=before_entry_id,
+        )
+        return page.to_dict()
 
     async def get_settings(self, *, expose_secret: bool = False) -> dict[str, Any]:
         return await self._service.get_settings_public(expose_secret=expose_secret)

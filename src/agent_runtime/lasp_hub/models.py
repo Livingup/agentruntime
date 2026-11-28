@@ -584,6 +584,19 @@ class HubMessagePageResult:
     next_before_order_ns: int | None = None
     next_before_entry_id: str | None = None
 
+    def to_meta_dict(self) -> dict[str, Any]:
+        return {
+            "has_more": self.has_more,
+            "next_before_order_ns": self.next_before_order_ns,
+            "next_before_entry_id": self.next_before_entry_id,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "messages": [m.to_dict() for m in self.messages],
+            **self.to_meta_dict(),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class HubAttachmentRef:
