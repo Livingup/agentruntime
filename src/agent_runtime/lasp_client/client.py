@@ -1111,6 +1111,7 @@ class LaspClient:
                     "prompt": prompt,
                     "text_format": prompt_fmt,
                     "allow_skip": allow_skip,
+                    "timeout_seconds": -1,
                     "options": list(legacy_options),
                     "questions": [q.to_dict() for q in questions],
                 },

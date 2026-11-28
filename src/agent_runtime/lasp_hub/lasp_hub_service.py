@@ -52,8 +52,11 @@ from agent_runtime.lasp_hub.models import (
     RegisteredLaspClient,
     VALID_INTERACTION_RESOLUTIONS,
     VALID_LASP_INSTANCE_STATES,
+    format_expired_interaction_summary,
+    is_interaction_expired,
     normalize_hub_text_format,
     normalize_interaction_request_structure,
+    normalize_interaction_timeout,
     summarize_interaction_resolution,
     validate_and_normalize_interaction_answers,
 )
@@ -717,6 +720,8 @@ class LaspHubService:
                         if isinstance(raw_sum, str) and raw_sum.strip()
                         else None
                     )
+                    if res == "expired" and res_summary is None:
+                        res_summary = format_expired_interaction_summary(None)
                     resolved_meta = self._store_repository.mark_interaction_resolved(
                         inst_id,
                         epoch,
@@ -780,6 +785,7 @@ class LaspHubService:
                 iid = str(payload.get("interaction_id") or f"int-{seq}")
                 subtype = str(payload.get("subtype") or "question")
                 questions, options, allow_skip = normalize_interaction_request_structure(payload)
+                timeout_seconds, expires_at = normalize_interaction_timeout(payload, created_at=ts)
                 top_prompt = str(payload.get("prompt") or "").strip() or (
                     questions[0].prompt if questions else ""
                 )
@@ -803,6 +809,8 @@ class LaspHubService:
                     interaction_options=options,
                     interaction_questions=questions,
                     interaction_allow_skip=allow_skip,
+                    interaction_timeout_seconds=timeout_seconds,
+                    interaction_expires_at=expires_at,
                     interaction_resolved=False,
                     text_format=normalize_hub_text_format(
                         payload.get("text_format"),
@@ -1280,6 +1288,30 @@ class LaspHubService:
             raise LaspRpcError("INTERACTION_NOT_FOUND", f"未找到对应的交互询问 `{interaction_id}`。")
         if req_msg.interaction_resolved:
             raise LaspRpcError("INTERACTION_NOT_FOUND", f"交互询问 `{interaction_id}` 已处理或已关闭。")
+        if is_interaction_expired(req_msg):
+            exp_summary = format_expired_interaction_summary(req_msg.interaction_expires_at)
+            resolved_meta = await self._db_call(
+                lambda: self._store_repository.mark_interaction_resolved(
+                    existing.instance_id,
+                    existing.active_epoch,
+                    interaction_id,
+                    resolution="expired",
+                    resolved_summary=exp_summary,
+                ),
+                operation="respond_interaction.mark_expired",
+            )
+            await self._publish_sse(
+                "lasp.interaction.resolved",
+                {
+                    "instance_id": existing.instance_id,
+                    "epoch": existing.active_epoch,
+                    "interaction_id": interaction_id,
+                    "resolution": (resolved_meta or {}).get("resolution", "expired"),
+                    "resolved_summary": (resolved_meta or {}).get("resolved_summary", exp_summary),
+                    "answers": (resolved_meta or {}).get("answers", []),
+                },
+            )
+            raise LaspRpcError("INTERACTION_NOT_FOUND", exp_summary)
 
         questions = req_msg.interaction_questions
         if not questions:

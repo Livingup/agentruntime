@@ -42,6 +42,8 @@ from agent_runtime.lasp_hub.models import (
     HubPendingDispatch,
     ManagedLaspInstance,
     RegisteredLaspClient,
+    format_expired_interaction_summary,
+    is_interaction_expired,
 )
 from agent_runtime.llm_client.llm_client_factory import LlmClientFactory
 from agent_runtime.llm_client.llm_request_models import LlmPromptRequest
@@ -508,6 +510,38 @@ async def delete_instance(instance_id: str) -> dict[str, Any]:
     return res
 
 
+def _describe_interaction_for_router(msg: HubGroupMessage) -> tuple[str, str | None, bool, str | None]:
+    """统一生成路由管家可见的交互状态标签与作答/作废摘要。"""
+    if msg.role != "interaction":
+        return (
+            "Agent" if msg.role == "assistant" else "用户" if msg.role == "user" else msg.role,
+            None,
+            False,
+            None,
+        )
+    expired = is_interaction_expired(msg)
+    is_settled = bool(msg.interaction_resolved or expired)
+    eff_res = msg.interaction_resolution or ("expired" if expired else ("submitted" if msg.interaction_resolved else None))
+    if not is_settled:
+        hint = f"等待截止: {msg.interaction_expires_at}" if msg.interaction_expires_at else None
+        return "提问卡(待答复)", hint, False, None
+    label_map = {
+        "submitted": "提问卡(已答复)",
+        "skipped": "提问卡(已跳过)",
+        "external": "提问卡(已在原端处理)",
+        "expired": "提问卡(已超时作废)",
+    }
+    label = label_map.get(eff_res or "", "提问卡(已答复)")
+    summary = (msg.interaction_resolved_summary or "").strip() or (
+        format_expired_interaction_summary(msg.interaction_expires_at)
+        if eff_res == "expired"
+        else "已跳过此询问"
+        if eff_res == "skipped"
+        else None
+    )
+    return label, summary, True, eff_res
+
+
 async def read_instance_messages(
     instance_id: str,
     limit: int = 20,
@@ -545,20 +579,30 @@ async def read_instance_messages(
         messages = list(page)
         has_more = False
         next_cursor = None
+    serialized_messages: list[dict[str, Any]] = []
+    for msg in messages:
+        item: dict[str, Any] = {
+            "entry_id": msg.entry_id,
+            "role": msg.role,
+            "kind": msg.kind,
+            "source": msg.source,
+            "seq": msg.seq,
+            "created_at": msg.created_at,
+            "content": msg.content,
+        }
+        if msg.role == "interaction":
+            _, summary, settled, eff_res = _describe_interaction_for_router(msg)
+            item["interaction_resolved"] = settled
+            if eff_res is not None:
+                item["interaction_resolution"] = eff_res
+            if summary is not None:
+                item["interaction_resolved_summary"] = summary
+            if msg.interaction_expires_at is not None:
+                item["interaction_expires_at"] = msg.interaction_expires_at
+        serialized_messages.append(item)
     return {
         "instance_id": instance_id,
-        "messages": [
-            {
-                "entry_id": msg.entry_id,
-                "role": msg.role,
-                "kind": msg.kind,
-                "source": msg.source,
-                "seq": msg.seq,
-                "created_at": msg.created_at,
-                "content": msg.content,
-            }
-            for msg in messages
-        ],
+        "messages": serialized_messages,
         "has_more": has_more,
         "next_cursor": next_cursor,
     }
@@ -743,14 +787,10 @@ def _format_catalog_snapshot(
             used_chars += len(header)
             formatted_msgs: list[str] = []
             for msg in msgs:
-                role_label = (
-                    "提问卡(已答复)" if msg.role == "interaction" and msg.interaction_resolved
-                    else "提问卡(待答复)" if msg.role == "interaction"
-                    else "Agent" if msg.role == "assistant"
-                    else "用户" if msg.role == "user"
-                    else msg.role
-                )
+                role_label, outcome_note, _, _ = _describe_interaction_for_router(msg)
                 body = _truncate_preview_text(msg.content, msg_max_chars)
+                if outcome_note:
+                    body = f"{body} -> [{_truncate_preview_text(outcome_note, 140)}]"
                 formatted_msgs.append(f"  - [{role_label} | {msg.created_at}] {body}")
             block_chars = sum(len(line) + 1 for line in formatted_msgs)
             if used_chars + block_chars > total_chars_budget and len(formatted_msgs) > 1:

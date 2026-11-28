@@ -2,8 +2,9 @@
 """LASP 注册中心与全局聚合面板领域模型。"""
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 LaspInstanceState = Literal[
@@ -66,12 +67,78 @@ LASP_STANDARD_ERROR_CODES: frozenset[str] = frozenset({
     "DELIVERY_UNCERTAIN",
 })
 
-HubInteractionResolution = Literal["submitted", "skipped", "external"]
+HubInteractionResolution = Literal["submitted", "skipped", "external", "expired"]
 VALID_INTERACTION_RESOLUTIONS: frozenset[str] = frozenset({
     "submitted",
     "skipped",
     "external",
+    "expired",
 })
+
+
+def _parse_utc_datetime(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def normalize_interaction_timeout(
+    payload: Mapping[str, Any],
+    *,
+    created_at: str,
+) -> tuple[int | None, str | None]:
+    """归一交互超时配置：-1/None 表示无限期等待；正整数 >= 1 记录绝对过期 UTC 时间。"""
+    raw_timeout = payload.get("timeout_seconds")
+    if raw_timeout is None:
+        return None, None
+    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int):
+        return None, None
+    if raw_timeout == -1:
+        return -1, None
+    if raw_timeout < 1:
+        return None, None
+
+    deadline_dt = _parse_utc_datetime(payload.get("expires_at"))
+    if deadline_dt is None:
+        base_dt = _parse_utc_datetime(created_at) or datetime.now(timezone.utc)
+        deadline_dt = base_dt + timedelta(seconds=raw_timeout)
+    return raw_timeout, deadline_dt.isoformat()
+
+
+def format_expired_interaction_summary(expires_at: str | None = None) -> str:
+    dt = _parse_utc_datetime(expires_at)
+    if dt is not None:
+        local_str = dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        return f"已超过等待时限（截止 {local_str}），本次询问已作废，未提交任何回答"
+    return "已超过等待时限，本次询问已作废，未提交任何回答"
+
+
+def is_interaction_expired(
+    message: HubGroupMessage,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """判断交互询问是否已超时作废（无超时配置 -1/None 永不自动过期）。"""
+    if message.interaction_resolved:
+        return message.interaction_resolution == "expired"
+    if message.interaction_timeout_seconds is not None and message.interaction_timeout_seconds < 1:
+        return False
+    deadline_dt = _parse_utc_datetime(message.interaction_expires_at)
+    if deadline_dt is None:
+        return False
+    current_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    return current_dt >= deadline_dt
 
 
 @dataclass(frozen=True, slots=True)
@@ -588,6 +655,8 @@ class HubGroupMessage:
     interaction_options: tuple[str, ...] = field(default_factory=tuple)
     interaction_questions: tuple[HubInteractionQuestion, ...] = field(default_factory=tuple)
     interaction_allow_skip: bool = False
+    interaction_timeout_seconds: int | None = None
+    interaction_expires_at: str | None = None
     interaction_resolved: bool = False
     interaction_resolution: HubInteractionResolution | None = None
     interaction_resolved_summary: str | None = None
@@ -619,6 +688,8 @@ class HubGroupMessage:
             "interaction_options": list(self.interaction_options),
             "interaction_questions": [q.to_dict() for q in self.interaction_questions],
             "interaction_allow_skip": self.interaction_allow_skip,
+            "interaction_timeout_seconds": self.interaction_timeout_seconds,
+            "interaction_expires_at": self.interaction_expires_at,
             "interaction_resolved": self.interaction_resolved,
             "interaction_resolution": self.interaction_resolution,
             "interaction_resolved_summary": self.interaction_resolved_summary,
@@ -656,6 +727,20 @@ class HubGroupMessage:
         )
         raw_answers = data.get("interaction_answers") or ()
         parsed_answers = tuple(dict(a) for a in raw_answers if isinstance(a, dict))
+        raw_timeout = data.get("interaction_timeout_seconds")
+        parsed_timeout = (
+            raw_timeout
+            if isinstance(raw_timeout, int)
+            and not isinstance(raw_timeout, bool)
+            and (raw_timeout == -1 or raw_timeout >= 1)
+            else None
+        )
+        raw_expires = data.get("interaction_expires_at")
+        parsed_expires = (
+            str(raw_expires).strip()
+            if isinstance(raw_expires, str) and raw_expires.strip()
+            else None
+        )
         return cls(
             entry_id=str(data["entry_id"]),
             role=role,  # type: ignore[arg-type]
@@ -677,6 +762,8 @@ class HubGroupMessage:
             interaction_options=tuple(str(o) for o in (data.get("interaction_options") or ())),
             interaction_questions=parsed_questions,
             interaction_allow_skip=bool(data.get("interaction_allow_skip", False)),
+            interaction_timeout_seconds=parsed_timeout,
+            interaction_expires_at=parsed_expires,
             interaction_resolved=bool(data.get("interaction_resolved", False)),
             interaction_resolution=resolution,
             interaction_resolved_summary=resolved_summary,

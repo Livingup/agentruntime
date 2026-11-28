@@ -33,6 +33,7 @@ from agent_runtime.lasp_hub.models import (
     LaspAgentDescriptor,
     ManagedLaspInstance,
     RegisteredLaspClient,
+    VALID_INTERACTION_RESOLUTIONS,
 )
 from agent_runtime.sqlite_engine import (
     CallContext,
@@ -1260,7 +1261,7 @@ class SqliteLaspHubStoreRepository:
         if not interaction_id:
             return None
 
-        clean_resolution = resolution if resolution in ("submitted", "skipped", "external") else None
+        clean_resolution = resolution if resolution in VALID_INTERACTION_RESOLUTIONS else None
         clean_summary = resolved_summary.strip() if isinstance(resolved_summary, str) and resolved_summary.strip() else None
         clean_answers = [dict(a) for a in answers if isinstance(a, dict)]
 
