@@ -142,6 +142,23 @@ def create_lasp_hub_router(gateway: LaspHubGateway) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.post("/dispatches/{dispatch_id}/retry")
+    async def retry_dispatch(dispatch_id: str) -> dict[str, Any]:
+        try:
+            return await gateway.retry_dispatch(dispatch_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/dispatches/{dispatch_id}")
+    async def cancel_dispatch(
+        dispatch_id: str,
+        keep_attachments: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return await gateway.cancel_dispatch(dispatch_id, keep_attachments=keep_attachments)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @router.post("/instances")
     async def create_instance(body: LaspCreateInstanceBody) -> dict[str, Any]:
         try:

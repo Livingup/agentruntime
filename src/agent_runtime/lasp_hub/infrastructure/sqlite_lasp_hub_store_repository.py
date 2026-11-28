@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import Sequence
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from threading import RLock
 from typing import Any, Callable
@@ -25,8 +26,10 @@ from agent_runtime.infrastructure.sqlite_repository_binding import ColdDatabaseS
 from agent_runtime.lasp_hub.config import LaspHubConfig
 from agent_runtime.lasp_hub.models import (
     HubAttachmentRecord,
+    HubAttachmentRef,
     HubGroupMessage,
     HubMessagePageResult,
+    HubPendingDispatch,
     LaspAgentDescriptor,
     ManagedLaspInstance,
     RegisteredLaspClient,
@@ -96,6 +99,40 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_at TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS lasp_dispatch_cursor (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_seq_no INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS lasp_pending_dispatches (
+        dispatch_id TEXT PRIMARY KEY,
+        seq_no INTEGER NOT NULL,
+        sub_index INTEGER NOT NULL DEFAULT 0,
+        mode TEXT NOT NULL,
+        state TEXT NOT NULL,
+        client_msg_id TEXT NOT NULL,
+        raw_content TEXT NOT NULL,
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        target_instance_id TEXT,
+        target_client_id TEXT,
+        target_client_type TEXT,
+        target_workspace_path TEXT,
+        target_agent_name TEXT,
+        target_nickname TEXT,
+        bind_type TEXT,
+        resolved_content TEXT,
+        pending_task_summary TEXT,
+        pending_nickname TEXT,
+        include_attachments INTEGER NOT NULL DEFAULT 1,
+        error_code TEXT,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_lasp_dispatch_order ON lasp_pending_dispatches(seq_no, sub_index, dispatch_id)",
 )
 
 _MESSAGE_SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -179,6 +216,111 @@ def _attachment_from_row(row: tuple[Any, ...]) -> HubAttachmentRecord:
         instance_id=str(row[7]) if row[7] else None,
         epoch=int(row[8]) if row[8] is not None else None,
         created_at=str(row[9]),
+    )
+
+
+_DISPATCH_COLUMNS = (
+    "dispatch_id, seq_no, sub_index, mode, state, client_msg_id, raw_content, attachments_json, "
+    "target_instance_id, target_client_id, target_client_type, target_workspace_path, "
+    "target_agent_name, target_nickname, bind_type, resolved_content, "
+    "pending_task_summary, pending_nickname, include_attachments, error_code, error_message, "
+    "created_at, updated_at"
+)
+
+
+def _dispatch_from_row(row: tuple[Any, ...]) -> HubPendingDispatch:
+    try:
+        raw_atts = json.loads(row[7] or "[]")
+    except ValueError:
+        raw_atts = []
+    atts = tuple(
+        HubAttachmentRef.from_dict(item)
+        for item in raw_atts
+        if isinstance(item, dict)
+    )
+    raw_bind = str(row[14]) if row[14] else None
+    bind_type = raw_bind if raw_bind in ("verbatim", "adjusted") else None
+    return HubPendingDispatch(
+        dispatch_id=str(row[0]),
+        seq_no=int(row[1]),
+        sub_index=int(row[2]),
+        mode=str(row[3]),  # type: ignore[arg-type]
+        state=str(row[4]),  # type: ignore[arg-type]
+        client_msg_id=str(row[5] or ""),
+        raw_content=str(row[6] or ""),
+        attachments=atts,
+        target_instance_id=str(row[8]) if row[8] else None,
+        target_client_id=str(row[9]) if row[9] else None,
+        target_client_type=str(row[10]) if row[10] else None,
+        target_workspace_path=str(row[11]) if row[11] else None,
+        target_agent_name=str(row[12]) if row[12] else None,
+        target_nickname=str(row[13]) if row[13] else None,
+        bind_type=bind_type,  # type: ignore[arg-type]
+        resolved_content=str(row[15]) if row[15] is not None else None,
+        pending_task_summary=str(row[16]) if row[16] is not None else None,
+        pending_nickname=str(row[17]) if row[17] is not None else None,
+        include_attachments=bool(row[18]),
+        error_code=str(row[19]) if row[19] else None,
+        error_message=str(row[20]) if row[20] else None,
+        created_at=str(row[21] or ""),
+        updated_at=str(row[22] or ""),
+    )
+
+
+def _upsert_dispatch_tx(conn: sqlite3.Connection, dispatch: HubPendingDispatch) -> None:
+    conn.execute(
+        f"""
+        INSERT INTO lasp_pending_dispatches ({_DISPATCH_COLUMNS})
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(dispatch_id) DO UPDATE SET
+            seq_no = excluded.seq_no,
+            sub_index = excluded.sub_index,
+            mode = excluded.mode,
+            state = excluded.state,
+            client_msg_id = excluded.client_msg_id,
+            raw_content = excluded.raw_content,
+            attachments_json = excluded.attachments_json,
+            target_instance_id = excluded.target_instance_id,
+            target_client_id = excluded.target_client_id,
+            target_client_type = excluded.target_client_type,
+            target_workspace_path = excluded.target_workspace_path,
+            target_agent_name = excluded.target_agent_name,
+            target_nickname = excluded.target_nickname,
+            bind_type = excluded.bind_type,
+            resolved_content = excluded.resolved_content,
+            pending_task_summary = excluded.pending_task_summary,
+            pending_nickname = excluded.pending_nickname,
+            include_attachments = excluded.include_attachments,
+            error_code = excluded.error_code,
+            error_message = excluded.error_message,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at
+        """,
+        (
+            dispatch.dispatch_id,
+            dispatch.seq_no,
+            dispatch.sub_index,
+            dispatch.mode,
+            dispatch.state,
+            dispatch.client_msg_id,
+            dispatch.raw_content,
+            json.dumps([a.to_dict() for a in dispatch.attachments], ensure_ascii=False),
+            dispatch.target_instance_id,
+            dispatch.target_client_id,
+            dispatch.target_client_type,
+            dispatch.target_workspace_path,
+            dispatch.target_agent_name,
+            dispatch.target_nickname,
+            dispatch.bind_type,
+            dispatch.resolved_content,
+            dispatch.pending_task_summary,
+            dispatch.pending_nickname,
+            1 if dispatch.include_attachments else 0,
+            dispatch.error_code,
+            dispatch.error_message,
+            dispatch.created_at,
+            dispatch.updated_at,
+        ),
     )
 
 
@@ -551,6 +693,153 @@ class SqliteLaspHubStoreRepository:
         )
         return [_attachment_from_row(r) for r in rows]
 
+    def bind_attachments_to_instance_epoch(
+        self, attachment_ids: Sequence[str], instance_id: str, epoch: int,
+    ) -> None:
+        clean_ids = [str(aid).strip() for aid in attachment_ids if str(aid).strip()]
+        if not clean_ids:
+            return
+
+        def _op(conn: sqlite3.Connection) -> None:
+            for aid in clean_ids:
+                conn.execute(
+                    "UPDATE lasp_attachments SET instance_id = ?, epoch = ? "
+                    "WHERE attachment_id = ? AND instance_id IS NULL",
+                    (instance_id, epoch, aid),
+                )
+
+        self._write_state(_op, operation="lasp_hub.bind_attachments")
+
+    def delete_orphaned_attachments(self, attachment_ids: Sequence[str]) -> list[str]:
+        clean_ids = list(dict.fromkeys(str(aid).strip() for aid in attachment_ids if str(aid).strip()))
+        if not clean_ids:
+            return []
+
+        def _op(conn: sqlite3.Connection) -> list[str]:
+            still_referenced: set[str] = set()
+            for (atts_json,) in conn.execute("SELECT attachments_json FROM lasp_pending_dispatches"):
+                try:
+                    items = json.loads(atts_json or "[]")
+                except ValueError:
+                    continue
+                for item in items:
+                    if isinstance(item, dict) and item.get("attachment_id"):
+                        still_referenced.add(str(item["attachment_id"]))
+
+            rel_paths: list[str] = []
+            for aid in clean_ids:
+                if aid in still_referenced:
+                    continue
+                row = conn.execute(
+                    "SELECT rel_path, instance_id FROM lasp_attachments WHERE attachment_id = ?",
+                    (aid,),
+                ).fetchone()
+                if row is None or row[1] is not None:
+                    continue
+                conn.execute("DELETE FROM lasp_attachments WHERE attachment_id = ?", (aid,))
+                rel_paths.append(str(row[0]))
+            return rel_paths
+
+        return self._write_state(_op, operation="lasp_hub.delete_orphaned_attachments")
+
+    def enqueue_dispatch(self, dispatch: HubPendingDispatch) -> HubPendingDispatch:
+        def _op(conn: sqlite3.Connection) -> HubPendingDispatch:
+            row = conn.execute(
+                "SELECT last_seq_no FROM lasp_dispatch_cursor WHERE id = 1"
+            ).fetchone()
+            max_existing_row = conn.execute(
+                "SELECT COALESCE(MAX(seq_no), 0) FROM lasp_pending_dispatches"
+            ).fetchone()
+            last_cursor = int(row[0]) if row else 0
+            max_existing = int(max_existing_row[0]) if max_existing_row else 0
+            next_seq = max(last_cursor, max_existing) + 1
+            conn.execute(
+                """
+                INSERT INTO lasp_dispatch_cursor (id, last_seq_no) VALUES (1, ?)
+                ON CONFLICT(id) DO UPDATE SET last_seq_no = excluded.last_seq_no
+                """,
+                (next_seq,),
+            )
+            persisted = replace(dispatch, seq_no=next_seq)
+            _upsert_dispatch_tx(conn, persisted)
+            return persisted
+
+        return self._write_state(_op, operation="lasp_hub.enqueue_dispatch")
+
+    def save_dispatch(self, dispatch: HubPendingDispatch) -> None:
+        def _op(conn: sqlite3.Connection) -> None:
+            _upsert_dispatch_tx(conn, dispatch)
+
+        self._write_state(_op, operation="lasp_hub.save_dispatch")
+
+    def replace_dispatch_batch(
+        self, primary: HubPendingDispatch, derived: Sequence[HubPendingDispatch],
+    ) -> None:
+        def _op(conn: sqlite3.Connection) -> None:
+            _upsert_dispatch_tx(conn, primary)
+            for item in derived:
+                _upsert_dispatch_tx(conn, item)
+
+        self._write_state(_op, operation="lasp_hub.replace_dispatch_batch")
+
+    def list_pending_dispatches(self) -> list[HubPendingDispatch]:
+        rows = self._query_state_rows(
+            f"SELECT {_DISPATCH_COLUMNS} FROM lasp_pending_dispatches "
+            "ORDER BY seq_no ASC, sub_index ASC, dispatch_id ASC",
+            operation="lasp_hub.list_pending_dispatches",
+        )
+        return [_dispatch_from_row(r) for r in rows]
+
+    def get_dispatch(self, dispatch_id: str) -> HubPendingDispatch | None:
+        rows = self._query_state_rows(
+            f"SELECT {_DISPATCH_COLUMNS} FROM lasp_pending_dispatches WHERE dispatch_id = ?",
+            (dispatch_id,),
+            operation="lasp_hub.get_dispatch",
+        )
+        return _dispatch_from_row(rows[0]) if rows else None
+
+    def delete_dispatch(self, dispatch_id: str) -> HubPendingDispatch | None:
+        def _op(conn: sqlite3.Connection) -> HubPendingDispatch | None:
+            row = conn.execute(
+                f"SELECT {_DISPATCH_COLUMNS} FROM lasp_pending_dispatches WHERE dispatch_id = ?",
+                (dispatch_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "DELETE FROM lasp_pending_dispatches WHERE dispatch_id = ?",
+                (dispatch_id,),
+            )
+            return _dispatch_from_row(row)
+
+        return self._write_state(_op, operation="lasp_hub.delete_dispatch")
+
+    def recover_pending_dispatches_on_startup(self, updated_at: str) -> list[HubPendingDispatch]:
+        def _op(conn: sqlite3.Connection) -> list[HubPendingDispatch]:
+            conn.execute(
+                "UPDATE lasp_pending_dispatches "
+                "SET state = 'queued', error_code = NULL, error_message = NULL, updated_at = ? "
+                "WHERE state = 'routing'",
+                (updated_at,),
+            )
+            conn.execute(
+                "UPDATE lasp_pending_dispatches "
+                "SET state = 'send_failed', error_code = 'DELIVERY_UNCERTAIN', "
+                "error_message = ?, updated_at = ? "
+                "WHERE state = 'sending'",
+                (
+                    "服务重启中断了正在发送中的投递，无法确认目标是否已收包；若目标未收到，请点击重试（复用同一幂等 ID）。",
+                    updated_at,
+                ),
+            )
+            rows = conn.execute(
+                f"SELECT {_DISPATCH_COLUMNS} FROM lasp_pending_dispatches "
+                "ORDER BY seq_no ASC, sub_index ASC, dispatch_id ASC"
+            ).fetchall()
+            return [_dispatch_from_row(r) for r in rows]
+
+        return self._write_state(_op, operation="lasp_hub.recover_pending_dispatches")
+
     # ── Rolling HOT Sharded Group Messages (Zero DELETE, R-17) ──
 
     def _retire_active_shard_locked(self) -> None:
@@ -734,6 +1023,8 @@ class SqliteLaspHubStoreRepository:
                 try:
                     entry = HubGroupMessage.from_dict(json.loads(payload_json))
                 except (ValueError, KeyError, TypeError):
+                    continue
+                if entry.role in ("router", "system"):
                     continue
                 if entry.instance_id is not None:
                     active_ep = active_epochs.get(entry.instance_id)

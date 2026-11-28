@@ -84,6 +84,14 @@ class LaspHubGatewayImpl:
             attachment_ids=attachment_ids,
         )
 
+    async def retry_dispatch(self, dispatch_id: str) -> dict[str, Any]:
+        return await self._service.retry_dispatch(dispatch_id)
+
+    async def cancel_dispatch(
+        self, dispatch_id: str, *, keep_attachments: bool = False,
+    ) -> dict[str, Any]:
+        return await self._service.cancel_dispatch(dispatch_id, keep_attachments=keep_attachments)
+
     async def reply_interaction(
         self,
         *,

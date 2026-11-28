@@ -47,6 +47,10 @@ class LaspHubGateway(Protocol):
         target_instance_id: str | None = None,
         attachment_ids: Sequence[str] = (),
     ) -> dict[str, Any]: ...
+    async def retry_dispatch(self, dispatch_id: str) -> dict[str, Any]: ...
+    async def cancel_dispatch(
+        self, dispatch_id: str, *, keep_attachments: bool = False,
+    ) -> dict[str, Any]: ...
     async def reply_interaction(
         self,
         *,

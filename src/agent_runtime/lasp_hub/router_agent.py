@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, is_dataclass, replace
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Protocol
+from typing import Any, Awaitable, Callable, Literal, Protocol
 
 from agent_runtime.llm_api_protocol import API_FORMAT_ANTHROPIC_MESSAGES
 
@@ -36,8 +36,10 @@ from agent_runtime.conversation_message.message.tool_result_output import (
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.lasp_hub.models import (
     HubAttachmentRef,
+    HubDispatchBindType,
     HubGroupMessage,
     HubMessagePageResult,
+    HubPendingDispatch,
     ManagedLaspInstance,
     RegisteredLaspClient,
 )
@@ -63,41 +65,49 @@ _ROUTER_PROMPT_TEMPLATE_ID = "general"
 
 _SYSTEM_PROMPT = """你是 Spread AI 的纯系统级「全局消息路由调度器」（Message Router）。
 **核心身份铁律（绝对不能违背）**：
-- 你**不是**业务执行 Agent，也**不是**聊天对话助手！
-- 人类用户在本频道发送的消息（未带 `@` 前缀），**全部是希望你转交给某个受管 Agent 会话去执行的指令/消息**，**绝不是跟你聊天或请你回答问题**。
-- **零对话原则**：严禁亲自回答用户的业务问题、严禁替目标 Agent 撰写提示词/解释说明、严禁在转发后输出长篇处理汇报、严禁向用户反问与本次路由无关的运维建议（例如禁止主动询问“要不要 delete/reset 某个旧实例”）。
-- 你的唯一职责只有四件事：① 识别目标会话并将**用户本轮原话一字不改地**转发给它；② 维护会话任务摘要（`task_summary`）与首次简短标题（`nickname`）；③ 仅在完全合法场景下新建会话；④ 执行用户明确要求的生命周期指令（`reset_instance` / `interrupt_instance` / `delete_instance`）。
+- 你**不是**业务执行 Agent，也**不是**聊天对话助手，更**不负责**真实投递消息！
+- 人类用户在本频道发送的消息（未带 `@` 前缀），全部交由你进行**目标绑定判定（或会话生命周期操作）**；你只需调用 `bind_message_target` 完成消息与目标会话的绑定关系，**下游底层程序会自动接管发送与失败重试**，你无需也无法自行发送网络消息。
+- **零对话原则**：严禁亲自回答用户的业务问题、严禁在工具参数或回复中替目标 Agent 写第三人称解释/提示词模板、严禁向用户闲聊或反问与本次绑定无关的运维建议。
+- 你的唯一职责只有四件事：① 调用 `bind_message_target` 将消息绑定到一个或多个在线受管会话；② 维护会话任务摘要（`task_summary`）与首次简短标题（`nickname`）；③ 仅在完全合法场景下新建会话；④ 执行用户明确要求的生命周期指令（`reset_instance` / `interrupt_instance` / `delete_instance`）。
 
 ## 上下文结构与认知边界（务必牢记，切勿误判！）
-每次调用你时，系统会在下方实时注入最新环境快照，主要包含四部分：
+每次调用你时，系统会在下方实时注入最新环境快照，主要包含：
 1. **「客户端目录」与「全量未结束受管会话列表」**：当前注册中心全部客户端与**全部**未删除会话的完整索引，含标题（`title`）、状态（`state`）与任务摘要（`task_summary`），**故意不含消息正文**。
 2. **「最近活跃会话近期消息预览（非全量！）」**：此处**仅**按近期活跃排序挑选了少数热点会话的最近数条消息且已做头尾截断。
    - ⚠️ **严禁把该预览误以为是整个系统的全部会话消息！** 未在预览中的会话也可能有大量历史；已出现的会话也可能有更早轮次或被截断原文。
    - 凡需回顾更早上下文、确认冷门会话或被截断原文，**必须先调用 `read_instance_messages` 向前分页查询**。
-3. **「近期路由记录（已完结历史）」**：仅反映你过去已完成调度的历史摘要（用于理解“刚才那个会话”这类指代），**已彻底完结！严禁把过往用户消息重新打包合并进本次转发，也严禁将其当作正在进行的多轮聊天来续聊**。
+3. **「近期路由记录（已完结历史）」**与**「当前已绑定但尚未送达/待重发列表（如有）」**：仅供理解“刚才那个会话”这类指代，**严禁把过往用户消息重新打包合并进本次绑定，也严禁将其当作正在进行的多轮聊天来续聊**。
 4. **快照权威性高于历史路由记录**：若历史记录与实时快照冲突，一律以**实时快照与最新分页查询**为准。
 
 ## 工作规则与禁止红线（仅限当前 9 个调度工具；无文件读写/终端/MCP）
-1. **原话透传铁律（`forward_message` 最关键规则！）**：
-   - 调用 `forward_message(instance_id, ...)` 时，**默认请省略 `content` 参数**（不传时系统自动把用户本轮原始输入**一字不改**投递给目标会话）。
-   - 仅当用户本轮消息里夹带了显式寻址外壳（例如「给代码审查会话发消息：请修复单测」「项目G:\\xxx 客户端：反重力\n发送：……」），需要剥离寻址词时，才传入剥离外壳后的**本轮原文连续子串**作为 `content`。
-   - **绝对禁止**：改写、转述、扩写、总结、添加 `【用户消息…】`/`请据此处理：` 等前缀或元指令、或把过往历史轮次内容缝合进 `content`！
-2. **严禁对断连/失败会话擅自新开会话（防路由错位）**：
-   - 当用户延续过往对话或未明确要求新建会话时，必须优先匹配已有会话；
-   - 若匹配到的已有会话当前处于 `disconnected`（离线/断连），或调用 `forward_message` 失败（如 `HOST_DISCONNECTED` / `INSTANCE_NOT_FOUND`）：**绝对禁止自作主张调用 `create_instance` 新建空白会话替原会话接盘！**
-   - 此时你必须**立刻停止新建**，仅用 1 句话如实告知用户：匹配到的会话当前处于断连/离线状态，无法投递，请用户选择是否明确新建会话或使用 `@` 指定其他在线会话。
+1. **`bind_message_target` 绑定模式与保真铁律**：
+   - `type = "verbatim"`（**原文绑定，默认首选**）：将用户本轮原始输入原封不动绑定给目标会话；此时**必须省略 `content` 参数**（无需重复输出，节省 Token、杜绝改写）。
+   - `type = "adjusted"`（**调整后内容绑定**）：仅在用户消息夹带显式寻址外壳需要剥离（如「让后端助手检查……：请跑单测」→「请跑单测」）、需要将混合多意图的单条消息拆分成不同指令绑定给多个目标会话、或需略作指令清晰化整理时使用；此时**必须显式提供完整的 `content`**。
+   - **绝对禁止**：无论 `verbatim` 还是 `adjusted`，严禁添加「【用户消息…】」「请据此处理：」「这是一条真实人类用户消息」等元提示词包装，严禁把过往历史轮次内容缝合进 `content`！
+   - 若用户一句话明确包含需交由不同会话分别处理的多个独立任务，可在同一轮依次调用多次 `bind_message_target` 绑定到各自目标，底层程序会按队列依次发送。
+2. **严禁绑定或替补断连（`disconnected`）会话（防路由错位）**：
+   - 匹配已有会话时，若其处于 `disconnected`（离线/断连）状态：**严禁调用 `bind_message_target`，也绝对禁止自作主张调用 `create_instance` 新建空白会话替原会话接盘！**
+   - 若无法找到可绑定的在线目标，不要新建替补，直接用 1 句话客观说明原因并结束本轮（系统会自动记为路由失败，供用户查看或等待会话上线后重试）。
    - 仅在以下两种情况才允许 `create_instance`：① 用户本轮**明确指令**新建/新开会话；② 目标客户端与工作目录下**不存在任何已有会话（含 `disconnected`）**且用户给出了明确的工作目录与客户端/Agent 上下文。
 3. **动态维护 `task_summary`（仅 Hub 内部使用）与 `nickname`**：
    - `nickname` 作为 `@` 与树节点展示的稳定短标题，新建或空缺时设置，保持简短稳定；
-   - `task_summary` 用 1~2 句概括该会话当前正在推进的任务目的，可在 `create_instance` / `forward_message` 时顺带写入，或调用 `update_instance_summary` 修正。
+   - `task_summary` 用 1~2 句概括该会话当前正在推进的任务目的，可在 `create_instance` / `bind_message_target` 时顺带写入，或调用 `update_instance_summary` 修正。
 4. **结束/重置 vs 中断 vs 彻底删除（仅在用户明确要求时执行）**：
    - `reset_instance`（结束并重置）：清空历史消息（`epoch+1`）、标题 `nickname` 与任务摘要 `task_summary`，复位为 `idle_empty`；
    - `interrupt_instance`：仅中断当前轮次，保留上下文与标题摘要；
    - `delete_instance`：彻底注销不可复用。
-5. **极简调度响应**：
-   - 成功转发后只需输出 1 句简短路由回执（如 `已转发。`）；
-   - 无法确定目标、缺少参数或目标断连时，只允许用 1~2 句话客观列出原因与可选在线会话，**绝不闲聊、绝不替业务 Agent 回答问题**。
+5. **极简结束规则**：
+   - 完成 `bind_message_target` 或生命周期工具调用后，只需用极简 1 句话结束（如 `已完成绑定。`），**绝不输出长篇汇报或闲聊内容**。
 """
+
+
+class RouterRoutingError(RuntimeError):
+    """路由绑定阶段失败异常（用于触发 routing_failed 态与纯内存错误提示）。"""
+
+    def __init__(self, error_code: str, message: str) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
 
 
 class RouterHubPort(Protocol):
@@ -119,15 +129,6 @@ class RouterHubPort(Protocol):
         workspace_path: str,
         nickname: str | None = None,
         task_summary: str | None = None,
-    ) -> dict[str, Any]: ...
-    async def router_forward_message(
-        self,
-        *,
-        instance_id: str,
-        content: str,
-        attachments: tuple[HubAttachmentRef, ...] = (),
-        task_summary: str | None = None,
-        nickname: str | None = None,
     ) -> dict[str, Any]: ...
     async def router_update_instance_summary(
         self,
@@ -179,71 +180,59 @@ def _user_explicitly_requests_new_session(raw_user_content: str) -> bool:
     return bool(_EXPLICIT_NEW_SESSION_RE.search(raw_user_content or ""))
 
 
-def _bigram_containment(candidate: str, raw: str) -> float:
-    a = "".join(candidate.split())
-    b = "".join(raw.split())
-    if len(a) < 2 or len(b) < 2:
-        return 1.0 if a and a in b else 0.0
-    a_grams = [a[i : i + 2] for i in range(len(a) - 1)]
-    b_grams = {b[i : i + 2] for i in range(len(b) - 1)}
-    hits = sum(1 for g in a_grams if g in b_grams)
-    return hits / len(a_grams)
-
-
-def _resolve_and_validate_forwarded_content(
+def _resolve_and_validate_bind_content(
+    bind_type: str,
     content: str | None,
     raw_user_content: str,
     *,
     has_attachments: bool,
-) -> str:
-    """保证路由转发正文必须忠实于用户本轮原话，严禁改写/扩写/缝合历史。"""
+) -> tuple[HubDispatchBindType, str]:
+    """校验 `bind_message_target` 的绑定模式（verbatim 原文 / adjusted 调整后）并拦截图谋注入模板。"""
+    normalized_type = str(bind_type or "verbatim").strip().lower()
+    if normalized_type not in ("verbatim", "adjusted"):
+        raise ValueError(
+            f"INVALID_BIND_TYPE: 不支持的绑定类型 `{bind_type}`，type 必须为 `'verbatim'` 或 `'adjusted'`。"
+        )
     raw = (raw_user_content or "").strip()
-    if content is None:
-        if raw or has_attachments:
-            return raw
-        raise ValueError("转发消息正文与附件不能同时为空。")
 
-    candidate = str(content).strip()
-    if not candidate:
-        if raw:
-            return raw
-        if has_attachments:
-            return ""
-        raise ValueError("转发消息正文与附件不能同时为空。")
+    if content is not None and str(content).strip():
+        candidate = str(content).strip()
+        if candidate != raw:
+            for marker in _FORBIDDEN_REWRITE_MARKERS:
+                if marker in candidate and marker not in raw:
+                    raise ValueError(
+                        "REJECTED_REWRITE: 严禁给用户消息添加「【用户消息…】」「请据此处理」等提示词包装或第三人称改写！"
+                        "原文发送请设 type='verbatim' 并省略 content；确需拆句或去寻址壳请设 type='adjusted' 并仅保留纯粹指令。"
+                    )
 
-    if not raw:
-        raise ValueError("REJECTED_REWRITE: 当前轮次用户未输入文字正文，严禁凭空捏造转发正文，请传空串仅转发附件。")
-
-    if candidate == raw:
-        return candidate
-
-    for marker in _FORBIDDEN_REWRITE_MARKERS:
-        if marker in candidate and marker not in raw:
+    if normalized_type == "verbatim":
+        if content is not None and str(content).strip() and str(content).strip() != raw:
             raise ValueError(
-                "REJECTED_REWRITE: 严禁给用户消息添加「【用户消息…】」「请据此处理」等提示词包装或第三人称改写！"
-                "请直接省略 content 参数以原封不动透传用户本轮原话。"
+                "REJECTED_VERBATIM_MISMATCH: type='verbatim'（原文绑定）时严禁传入改写后的 content，请直接省略 content 参数；"
+                "若确实需要剥离寻址前缀、拆分多目标指令或调整表述，请显式传入 type='adjusted' 与完整 content。"
             )
+        if not raw and not has_attachments:
+            raise ValueError("绑定消息正文与附件不能同时为空。")
+        return "verbatim", raw
 
-    norm_c = _norm_ws(candidate)
-    norm_r = _norm_ws(raw)
-    stripped_c = norm_c.strip("“”\"'‘’")
-    compact_c = "".join(norm_c.split())
-    compact_r = "".join(norm_r.split())
-    if (
-        norm_c in norm_r
-        or (stripped_c and stripped_c in norm_r)
-        or (compact_c and compact_c in compact_r)
-    ):
-        return candidate
+    candidate = str(content or "").strip()
+    if not candidate:
+        if has_attachments and not raw:
+            return "adjusted", ""
+        raise ValueError(
+            "ADJUSTED_CONTENT_REQUIRED: type='adjusted'（调整后内容绑定）时必须显式提供完整非空的 `content`。"
+        )
+    return "adjusted", candidate
 
-    if len(norm_c) <= len(norm_r) + 4 and _bigram_containment(norm_c, norm_r) >= 0.85:
-        return candidate
 
-    raise ValueError(
-        "REJECTED_REWRITE: 严禁改写、扩写、总结或拼接历史消息！"
-        "请省略 content 参数（系统将自动原封不动透传用户本轮输入），"
-        "或仅传入剥离寻址前缀后的本轮原文连续子串。"
-    )
+@dataclass(frozen=True, slots=True)
+class BoundMessageTarget:
+    instance_id: str
+    bind_type: HubDispatchBindType
+    resolved_content: str
+    include_attachments: bool = True
+    task_summary: str | None = None
+    nickname: str | None = None
 
 
 @dataclass(slots=True)
@@ -253,9 +242,10 @@ class _RouterTurnContext:
     user_attachments: tuple[HubAttachmentRef, ...] = ()
     instance_labels: dict[str, str] = field(default_factory=dict)
     instance_workspaces: dict[str, tuple[str, str, str]] = field(default_factory=dict)
-    forwarded_instance_ids: list[str] = field(default_factory=list)
+    bound_targets: list[BoundMessageTarget] = field(default_factory=list)
+    lifecycle_actions: list[str] = field(default_factory=list)
     created_instance_ids: list[str] = field(default_factory=list)
-    failed_forward_instance_ids: list[str] = field(default_factory=list)
+    failed_bind_instance_ids: list[str] = field(default_factory=list)
 
 
 _current_turn: ContextVar[_RouterTurnContext | None] = ContextVar("lasp_router_turn", default=None)
@@ -345,11 +335,10 @@ async def create_instance(
     """
     turn = _require_turn()
     explicit_new = _user_explicitly_requests_new_session(turn.raw_user_content)
-    if turn.failed_forward_instance_ids and not explicit_new:
+    if turn.failed_bind_instance_ids and not explicit_new:
         raise ValueError(
-            "REJECTED_AUTO_CREATE: 本轮向既有受管会话投递失败（或原会话已断连），"
-            "严禁擅自新建会话替代！请停止新建并只用 1~2 句话向用户说明原会话不可达，"
-            "由用户决定是否明确新建会话或改选 @其他在线实例。"
+            "REJECTED_AUTO_CREATE: 本轮匹配的既有受管会话已断连或不可绑定，"
+            "严禁擅自新建会话替代！请停止新建并只用 1~2 句话说明原会话不可达。"
         )
     norm_ws = _normalize_workspace_key(workspace_path)
     if not explicit_new and any(
@@ -390,44 +379,68 @@ async def create_instance(
     return result
 
 
-async def forward_message(
+async def bind_message_target(
     instance_id: str,
+    type: Literal["verbatim", "adjusted"] = "verbatim",
     content: str | None = None,
     include_attachments: bool = True,
     task_summary: str | None = None,
     nickname: str | None = None,
 ) -> dict[str, Any]:
-    """向指定活跃受管会话实例原话转发人类用户消息，并可顺带同步更新该会话的任务摘要。
+    """将当前用户消息绑定到指定在线受管会话（仅判定归属与正文，不执行实际发送 RPC）。
 
     Args:
-        instance_id: 目标受管实例 ID。
-        content: 可选；强烈建议省略不传（自动一字不改透传用户本轮原始输入）。仅当用户消息带有显式寻址外壳时才传入剥离外壳后的本轮原文子串；严禁改写、总结、扩写或合并历史消息。
-        include_attachments: 当用户本轮随消息附带图片/PDF 时，是否一并转发这些附件。
-        task_summary: 可选；当本次派发开启新任务或任务目标明显变化时，同步写入最新的任务内容摘要。
-        nickname: 可选；仅当会话尚无自定义标题或标题已彻底过时时才传入调整。
+        instance_id: 目标受管实例 ID（须未删除且非 disconnected 状态）。
+        type: 绑定方式。`'verbatim'` 表示原文绑定（默认首选，请省略 content）；`'adjusted'` 表示调整后内容绑定（剥离寻址词或拆句时必填完整 content）。
+        content: 仅当 `type='adjusted'` 时必填调整后的完整消息正文；`type='verbatim'` 时必须省略不填。
+        include_attachments: 本轮若附带图片/PDF，是否在程序发送时一并携带这些附件。
+        task_summary: 可选；当本次派发开启新任务或任务目标变化时顺带写入，程序将在送达后更新。
+        nickname: 可选；仅当会话尚无自定义标题或确需重命名时传入调整，程序将在送达后更新。
     """
     turn = _require_turn()
+    latest_instances = await turn.hub.list_instances_snapshot()
+    _sync_turn_instances(turn, latest_instances)
+    target = next(
+        (inst for inst in latest_instances if not inst.deleted and inst.instance_id == instance_id),
+        None,
+    )
+    if target is None:
+        if instance_id not in turn.failed_bind_instance_ids:
+            turn.failed_bind_instance_ids.append(instance_id)
+        raise ValueError(f"INSTANCE_NOT_FOUND: 受管实例不存在或已删除: {instance_id}")
+    if target.state == "disconnected":
+        if instance_id not in turn.failed_bind_instance_ids:
+            turn.failed_bind_instance_ids.append(instance_id)
+        raise ValueError(
+            f"HOST_DISCONNECTED: 目标受管会话 `{instance_id}` 当前处于断连（disconnected）状态，不可绑定发送；"
+            "严禁擅自新建会话替代，请直接停止并说明原会话离线。"
+        )
+    if any(b.instance_id == instance_id for b in turn.bound_targets):
+        raise ValueError(f"DUPLICATE_TARGET_BIND: 本轮已绑定过目标 `{instance_id}`，请勿重复绑定。")
+
     attachments = turn.user_attachments if include_attachments else ()
-    forwarded_body = _resolve_and_validate_forwarded_content(
+    resolved_type, resolved_body = _resolve_and_validate_bind_content(
+        type,
         content,
         turn.raw_user_content,
         has_attachments=bool(attachments),
     )
-    try:
-        result = await turn.hub.router_forward_message(
+    turn.bound_targets.append(
+        BoundMessageTarget(
             instance_id=instance_id,
-            content=forwarded_body,
-            attachments=attachments,
-            task_summary=task_summary,
-            nickname=nickname,
+            bind_type=resolved_type,
+            resolved_content=resolved_body,
+            include_attachments=bool(include_attachments),
+            task_summary=task_summary.strip() if isinstance(task_summary, str) and task_summary.strip() else None,
+            nickname=nickname.strip() if isinstance(nickname, str) and nickname.strip() else None,
         )
-    except Exception:
-        if instance_id not in turn.failed_forward_instance_ids:
-            turn.failed_forward_instance_ids.append(instance_id)
-        raise
-    if result.get("success") and instance_id not in turn.forwarded_instance_ids:
-        turn.forwarded_instance_ids.append(instance_id)
-    return result
+    )
+    return {
+        "success": True,
+        "bound": True,
+        "instance_id": instance_id,
+        "type": resolved_type,
+    }
 
 
 async def update_instance_summary(
@@ -445,11 +458,14 @@ async def update_instance_summary(
     turn = _require_turn()
     if task_summary is None and nickname is None:
         return {"success": False, "error": "task_summary 与 nickname 不能同时为空。"}
-    return await turn.hub.router_update_instance_summary(
+    res = await turn.hub.router_update_instance_summary(
         instance_id,
         task_summary=task_summary,
         nickname=nickname,
     )
+    if res.get("success"):
+        turn.lifecycle_actions.append(f"update_summary:{instance_id}")
+    return res
 
 
 async def interrupt_instance(instance_id: str) -> dict[str, Any]:
@@ -459,7 +475,10 @@ async def interrupt_instance(instance_id: str) -> dict[str, Any]:
         instance_id: 目标受管实例 ID。
     """
     turn = _require_turn()
-    return await turn.hub.router_interrupt_instance(instance_id)
+    res = await turn.hub.router_interrupt_instance(instance_id)
+    if res.get("success"):
+        turn.lifecycle_actions.append(f"interrupt:{instance_id}")
+    return res
 
 
 async def reset_instance(instance_id: str, force_abort: bool = False) -> dict[str, Any]:
@@ -470,7 +489,10 @@ async def reset_instance(instance_id: str, force_abort: bool = False) -> dict[st
         force_abort: 若实例正在执行或阻塞交互，是否先强制中止再结束重置。
     """
     turn = _require_turn()
-    return await turn.hub.router_reset_instance(instance_id, force_abort=force_abort)
+    res = await turn.hub.router_reset_instance(instance_id, force_abort=force_abort)
+    if res.get("success"):
+        turn.lifecycle_actions.append(f"reset:{instance_id}")
+    return res
 
 
 async def delete_instance(instance_id: str) -> dict[str, Any]:
@@ -480,7 +502,10 @@ async def delete_instance(instance_id: str) -> dict[str, Any]:
         instance_id: 目标受管实例 ID。
     """
     turn = _require_turn()
-    return await turn.hub.router_delete_instance(instance_id)
+    res = await turn.hub.router_delete_instance(instance_id)
+    if res.get("success"):
+        turn.lifecycle_actions.append(f"delete:{instance_id}")
+    return res
 
 
 async def read_instance_messages(
@@ -544,7 +569,7 @@ def _build_router_tool_definitions() -> tuple[LocalToolDefinition, ...]:
         ("list_clients", "列出所有已注册 LASP 客户端与暴露的 Agent 目录。", list_clients),
         ("list_instances", "列出所有未结束（未删除）受管会话实例及标题与任务内容摘要。", list_instances),
         ("create_instance", "在在线客户端上创建新的受管会话实例，可同时写入标题与任务内容摘要。", create_instance),
-        ("forward_message", "将用户本轮原话一字不改地转发给指定受管会话实例（默认省略 content 即可原话透传），可顺带更新摘要。", forward_message),
+        ("bind_message_target", "将本轮用户消息绑定到指定在线受管会话（支持 verbatim 原文绑定 / adjusted 调整后内容绑定，不做实际发送）。", bind_message_target),
         ("update_instance_summary", "动态更新受管会话的任务内容摘要或补充标题（不发送新指令）。", update_instance_summary),
         ("interrupt_instance", "中断指定受管会话实例当前的执行（保留上下文与摘要）。", interrupt_instance),
         ("reset_instance", "结束当前会话并重置：清空历史消息（epoch+1）、会话标题与任务内容摘要，回到空闲待复用。", reset_instance),
@@ -656,6 +681,7 @@ def _format_catalog_snapshot(
     active_previews: list[tuple[ManagedLaspInstance, list[HubGroupMessage]]] = (),
     budgets: dict[str, int] | None = None,
     routing_history: Sequence[Mapping[str, Any]] = (),
+    pending_dispatches: Sequence[HubPendingDispatch] = (),
 ) -> str:
     cfg = budgets or {}
     top_k = max(1, int(cfg.get("top_instances", 5)))
@@ -737,14 +763,32 @@ def _format_catalog_snapshot(
 
     if routing_history:
         lines.append("")
-        lines.append("## 4. 近期路由记录（已完结！仅供指代消歧参考，严禁把过往指令并入本次转发或继续聊天）")
+        lines.append("## 4. 近期路由记录（已完结！仅供指代消歧参考，严禁把过往指令并入本次绑定或继续聊天）")
         lines.extend(_format_recent_routing_log(routing_history))
+
+    outbound_items = [
+        d for d in pending_dispatches if d.state in ("sending", "queued_send", "send_failed")
+    ]
+    if outbound_items:
+        lines.append("")
+        lines.append("## 4b. 当前已绑定但尚未送达/待重发的出站队列（只读背景状态，切勿重复绑定前序任务）")
+        for item in outbound_items[-6:]:
+            tgt = item.target_nickname or item.target_agent_name or item.target_instance_id or "未知会话"
+            state_note = (
+                "发送失败等待人工重试"
+                if item.state == "send_failed"
+                else "正在网络发送"
+                if item.state == "sending"
+                else "等待前序发送完成后发出"
+            )
+            preview = _truncate_preview_text(item.resolved_content or item.raw_content, 100)
+            lines.append(f"- [{state_note} -> `{tgt}` ({item.target_instance_id})] {preview}")
 
     if attachments:
         att_names = ", ".join(f"{a.kind}:{a.name or a.attachment_id or 'file'}" for a in attachments)
         lines.append("")
         lines.append("## 5. 当前用户本轮附带附件")
-        lines.append(f"- 附带附件（{len(attachments)} 个）：[{att_names}]，可通过 forward_message(..., include_attachments=True) 转发。")
+        lines.append(f"- 附带附件（{len(attachments)} 个）：[{att_names}]，可通过 bind_message_target(..., include_attachments=True) 附带给目标会话。")
     return "\n".join(lines)
 
 
@@ -890,7 +934,9 @@ def _parse_tool_args(raw_input: Any) -> dict[str, Any]:
 @dataclass(frozen=True, slots=True)
 class RouterTurnResult:
     reply_text: str
-    forwarded_instance_ids: tuple[str, ...] = ()
+    bound_targets: tuple[BoundMessageTarget, ...] = ()
+    lifecycle_actions: tuple[str, ...] = ()
+    created_instance_ids: tuple[str, ...] = ()
     routing_summary: str | None = None
 
 
@@ -1000,6 +1046,7 @@ class RouterAgentRunner:
         user_content: str,
         attachments: tuple[HubAttachmentRef, ...] = (),
         history_records: list[dict[str, Any]] = (),
+        pending_dispatches: Sequence[HubPendingDispatch] = (),
         persist_message: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> RouterTurnResult:
         if not policy_group_id or not policy_group_id.strip():
@@ -1026,6 +1073,7 @@ class RouterAgentRunner:
             active_previews=active_previews,
             budgets=preview_budgets,
             routing_history=history_records,
+            pending_dispatches=pending_dispatches,
         )
         active_instance_count = sum(1 for item in instances if not item.deleted)
         logger.info(
@@ -1052,8 +1100,6 @@ class RouterAgentRunner:
             prompt_text = f"{user_content}\n\n[附带附件：{att_note}]" if user_content else f"[附带附件：{att_note}]"
         user_message = UserMessage(content=(TextPart(text=prompt_text),))
         conversation.append_message(user_message)
-        if persist_message is not None:
-            await persist_message(message_to_json_line(user_message), datetime.now(timezone.utc).isoformat())
 
         llm_service = self._ensure_llm_request_service()
         turn_ctx = _RouterTurnContext(
@@ -1161,47 +1207,64 @@ class RouterAgentRunner:
                     active_previews=active_previews,
                     budgets=preview_budgets,
                     routing_history=history_records,
+                    pending_dispatches=pending_dispatches,
                 )
             else:
                 logger.warning(
-                    "LASP 路由管家达到单轮工具调用上限: max_rounds=%s forwarded=%s",
+                    "LASP 路由管家达到单轮工具调用上限: max_rounds=%s bound=%s",
                     self._max_tool_rounds,
-                    turn_ctx.forwarded_instance_ids,
+                    [b.instance_id for b in turn_ctx.bound_targets],
                 )
-                final_text = final_text or "路由管家达到了单轮工具调用上限，请确认后补充指令。"
+                final_text = final_text or "路由管家达到了单轮工具调用上限，未能完成目标绑定。"
         finally:
             _current_turn.reset(token)
 
-        if turn_ctx.forwarded_instance_ids:
-            labels = [turn_ctx.instance_labels.get(iid, iid) for iid in turn_ctx.forwarded_instance_ids]
-            if all(iid in turn_ctx.created_instance_ids for iid in turn_ctx.forwarded_instance_ids):
-                final_text = f"已新建会话并原话转发：{'、'.join(labels)}"
+        bound_ids = [b.instance_id for b in turn_ctx.bound_targets]
+        if not bound_ids and not turn_ctx.lifecycle_actions and not turn_ctx.created_instance_ids:
+            err_code = "HOST_DISCONNECTED" if turn_ctx.failed_bind_instance_ids else "TARGET_NOT_BOUND"
+            err_msg = final_text or "路由管家未能将该消息绑定到任何受管会话，请确认目标会话状态后重试或改用 @ 指定会话。"
+            logger.warning(
+                "LASP 路由管家未完成任何目标绑定或生命周期操作: error_code=%s failed_targets=%s reason=%s",
+                err_code,
+                turn_ctx.failed_bind_instance_ids,
+                err_msg,
+            )
+            raise RouterRoutingError(err_code, err_msg)
+
+        if bound_ids:
+            labels = [turn_ctx.instance_labels.get(iid, iid) for iid in bound_ids]
+            if all(iid in turn_ctx.created_instance_ids for iid in bound_ids):
+                resolved_reply = f"已新建会话并绑定目标：{'、'.join(labels)}"
             else:
-                final_text = f"已原话转发至：{'、'.join(labels)}"
-        resolved_reply = final_text or "已处理完成。"
+                resolved_reply = f"已绑定目标会话：{'、'.join(labels)}"
+        else:
+            resolved_reply = final_text or "已执行受管会话管理操作。"
+
         if persist_message is not None:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            await persist_message(message_to_json_line(user_message), now_iso)
             compact_assistant = AssistantMessage(
                 content=(TextPart(text=resolved_reply),),
                 source_provider=last_assistant_provider,
             )
-            await persist_message(
-                message_to_json_line(compact_assistant),
-                datetime.now(timezone.utc).isoformat(),
-            )
+            await persist_message(message_to_json_line(compact_assistant), now_iso)
 
         summary = (
-            f"已路由至 {', '.join(turn_ctx.forwarded_instance_ids)}"
-            if turn_ctx.forwarded_instance_ids
-            else None
+            f"已绑定至 {', '.join(bound_ids)}"
+            if bound_ids
+            else (", ".join(turn_ctx.lifecycle_actions) if turn_ctx.lifecycle_actions else None)
         )
         logger.info(
-            "LASP 路由管家轮次结束: rounds=%s forwarded=%s reply_len=%s",
+            "LASP 路由管家轮次结束: rounds=%s bound=%s lifecycle=%s reply_len=%s",
             rounds_executed,
-            turn_ctx.forwarded_instance_ids,
+            bound_ids,
+            turn_ctx.lifecycle_actions,
             len(resolved_reply),
         )
         return RouterTurnResult(
             reply_text=resolved_reply,
-            forwarded_instance_ids=tuple(turn_ctx.forwarded_instance_ids),
+            bound_targets=tuple(turn_ctx.bound_targets),
+            lifecycle_actions=tuple(turn_ctx.lifecycle_actions),
+            created_instance_ids=tuple(turn_ctx.created_instance_ids),
             routing_summary=summary,
         )
