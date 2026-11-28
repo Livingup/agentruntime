@@ -99,6 +99,7 @@ class LaspClientStatus:
     reconnect_attempt: int = 0
     managed_count: int = 0
     exposed_agent_count: int = 0
+    desktop_connected: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -115,4 +116,5 @@ class LaspClientStatus:
             "reconnect_attempt": self.reconnect_attempt,
             "managed_count": self.managed_count,
             "exposed_agent_count": self.exposed_agent_count,
+            "desktop_connected": self.desktop_connected,
         }

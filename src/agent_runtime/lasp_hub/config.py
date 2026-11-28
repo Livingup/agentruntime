@@ -12,7 +12,7 @@ class LaspHubConfig:
     global_stream_id: str = "lasp-hub-global"
     heartbeat_interval_seconds: float = 20.0
     heartbeat_timeout_seconds: float = 60.0
-    request_timeout_seconds: float = 15.0
+    request_timeout_seconds: float = 30.0
     shard_max_bytes: int = 32 * 1024 * 1024
     retention_max_shards: int = 8
     max_attachments_per_message: int = 4

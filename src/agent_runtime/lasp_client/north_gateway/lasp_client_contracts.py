@@ -2,6 +2,7 @@
 """LASP Client 北向网关契约。"""
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Protocol
 
 from agent_runtime.lasp_client.models import LaspClientStatus
@@ -19,3 +20,14 @@ class LaspClientGateway(Protocol):
         api_key: str | None = None,
     ) -> dict[str, Any]: ...
     def notify_agents_changed(self) -> None: ...
+    def open_desktop_bridge_session(self) -> tuple[str, asyncio.Queue[dict[str, Any] | None]]: ...
+    def close_desktop_bridge_session(self, session_id: str) -> None: ...
+    def acknowledge_desktop_command(
+        self,
+        command_id: str,
+        *,
+        success: bool,
+        result: dict[str, Any] | None = None,
+        error_code: str | None = None,
+        message: str | None = None,
+    ) -> bool: ...

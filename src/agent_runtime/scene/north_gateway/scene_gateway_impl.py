@@ -2,6 +2,9 @@
 """Scene 北向网关实现。"""
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 from agent_runtime.scene.project import Project
 from agent_runtime.scene.recent_workspaces import RecentWorkspaceEntry
 from agent_runtime.scene.scene import Scene
@@ -28,6 +31,26 @@ class SceneGatewayImpl:
 
     def __init__(self, service: SceneService) -> None:
         self._service = service
+        self._archive_listeners: list[Callable[[str, str], Any]] = []
+
+    def add_archive_listener(self, listener: Callable[[str, str], Any]) -> Callable[[], None]:
+        """注册 Scene 归档回调（参数为 workspace_path, scene_id）；返回取消注册函数。"""
+        self._archive_listeners.append(listener)
+
+        def _unsubscribe() -> None:
+            try:
+                self._archive_listeners.remove(listener)
+            except ValueError:
+                pass
+
+        return _unsubscribe
+
+    def _notify_archived(self, workspace_path: str, scene_id: str) -> None:
+        for listener in list(self._archive_listeners):
+            try:
+                listener(workspace_path, scene_id)
+            except Exception:
+                pass
 
     # ── Project ────────────────────────────────────────────────────
 
@@ -132,7 +155,10 @@ class SceneGatewayImpl:
 
     def delete_scene(self, workspace_path: str, scene_id: str) -> bool:
         """删除场景。"""
-        return self._service.delete_scene(workspace_path, scene_id)
+        archived = self._service.delete_scene(workspace_path, scene_id)
+        if archived:
+            self._notify_archived(workspace_path, scene_id)
+        return archived
 
 
     async def aopen_or_create_project(self, request: OpenOrCreateProjectRequest) -> ProjectInfo:
@@ -184,7 +210,10 @@ class SceneGatewayImpl:
         return _scene_to_info(await self._service.atouch_scene_active(workspace_path, scene_id))
 
     async def adelete_scene(self, workspace_path: str, scene_id: str) -> bool:
-        return await self._service.adelete_scene(workspace_path, scene_id)
+        archived = await self._service.adelete_scene(workspace_path, scene_id)
+        if archived:
+            self._notify_archived(workspace_path, scene_id)
+        return archived
 
 
 # ── 实体到 DTO 的转换 ─────────────────────────────────────────────

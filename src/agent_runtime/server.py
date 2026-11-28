@@ -548,6 +548,13 @@ def create_app(
     agent_runtime_gateway.add_agent_instance_lifecycle_observer(
         LaspAgentInstanceLifecycleObserver(lambda: lasp_client_holder[0])
     )
+    scene_gateway.add_archive_listener(
+        lambda workspace_path, scene_id: (
+            lasp_client_holder[0].notify_scene_archived(workspace_path, scene_id)
+            if lasp_client_holder[0] is not None
+            else None
+        )
+    )
     agent_definition_gateway.add_change_listener(
         lambda: lasp_client_holder[0].notify_agents_changed() if lasp_client_holder[0] is not None else None
     )

@@ -21,6 +21,7 @@ from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monit
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 from agent_runtime.lasp_client.bridge import AgentRuntimeLaspBridge
 from agent_runtime.lasp_client.config import LaspClientConfig
+from agent_runtime.lasp_client.desktop_bridge import LaspDesktopBridge
 from agent_runtime.lasp_client.lasp_client_repository import (
     LaspClientSettingsRepository,
     ManagedLaspSessionRepository,
@@ -42,6 +43,8 @@ logger = logging.getLogger(__name__)
 
 _SEEN_INJECTION_TTL_SECONDS = 300.0
 _SEEN_INJECTION_MAX_ITEMS = 512
+_DISPATCHED_MSG_TTL_SECONDS = 600.0
+_DISPATCHED_MSG_MAX_ITEMS = 4096
 
 _LASP_TEXT_FORMAT_ALIASES: dict[str, str] = {
     "html": "html",
@@ -124,6 +127,7 @@ class LaspClient:
         settings_repository: LaspClientSettingsRepository,
         session_store: ManagedLaspSessionRepository,
         bridge: AgentRuntimeLaspBridge,
+        desktop_bridge: LaspDesktopBridge | None = None,
         config_accessor: Callable[[], LaspClientConfig] | None = None,
         local_port_accessor: Callable[[], int] | None = None,
         local_hub_settings_repository: LaspHubSettingsRepository | None = None,
@@ -131,6 +135,7 @@ class LaspClient:
         self._settings_repository = settings_repository
         self._session_store = session_store
         self._bridge = bridge
+        self._desktop_bridge = desktop_bridge or LaspDesktopBridge()
         self._config_accessor = config_accessor or LaspClientConfig
         self._local_port_accessor = local_port_accessor or (lambda: 12590)
         self._local_hub_settings_repository = local_hub_settings_repository
@@ -162,9 +167,16 @@ class LaspClient:
         self._pending_interaction_id: dict[str, str | None] = {}
         self._pending_interaction_meta: dict[str, dict[str, Any]] = {}
         self._suppressed_release_ids: set[str] = set()
+        self._suppress_manual_complete_scenes: set[str] = set()
+        self._suppress_manual_archive_scenes: set[str] = set()
+        self._dispatched_client_msg_ids: dict[str, dict[str, Any]] = {}
         self._seen_injections: dict[tuple[str, int, str], tuple[str, float]] = {}
         self._seen_interaction_responses: dict[tuple[str, int, str, str], tuple[dict[str, Any], float]] = {}
         self._loaded = False
+
+    @property
+    def desktop_bridge(self) -> LaspDesktopBridge:
+        return self._desktop_bridge
 
     def _ensure_loaded_sync(self) -> None:
         if self._loaded:
@@ -243,6 +255,7 @@ class LaspClient:
         self._loop = None
         self._wake_event.set()
         self._agents_dirty_event.set()
+        self._desktop_bridge.close_all()
         ws = self._ws
         if ws is not None:
             try:
@@ -307,6 +320,60 @@ class LaspClient:
             )
             await self._persist()
         await self._emit_state_changed(lasp_instance_id, "disconnected")
+
+    def notify_scene_archived(self, workspace_path: str, scene_id: str) -> None:
+        del workspace_path
+        clean_scene_id = (scene_id or "").strip()
+        if not clean_scene_id:
+            return
+        if clean_scene_id in self._suppress_manual_archive_scenes:
+            self._suppress_manual_archive_scenes.discard(clean_scene_id)
+            return
+        target_lasp_ids = [
+            rec.lasp_instance_id
+            for rec in list(self._sessions.values())
+            if rec.scene_id == clean_scene_id and not rec.deleted
+        ]
+        if not target_lasp_ids:
+            return
+        loop = self._loop
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None and (loop is None or running is loop):
+            for lasp_id in target_lasp_ids:
+                running.create_task(self._handle_scene_archived_async(lasp_id))
+            return
+        if loop is not None and not loop.is_closed():
+            for lasp_id in target_lasp_ids:
+                loop.call_soon_threadsafe(
+                    lambda lid=lasp_id: loop.create_task(self._handle_scene_archived_async(lid))
+                )
+
+    async def _handle_scene_archived_async(self, lasp_instance_id: str) -> None:
+        pending_iid = self._pending_interaction_id.pop(lasp_instance_id, None)
+        self._pending_interaction_meta.pop(lasp_instance_id, None)
+        if pending_iid:
+            await self._emit_conversation_event(
+                lasp_instance_id,
+                {
+                    "kind": "interaction_resolved",
+                    "interaction_id": pending_iid,
+                    "resolution": "external",
+                    "resolved_summary": "该对话场景已在 Spread AI 桌面端归档。",
+                },
+            )
+        await self._emit_state_changed(lasp_instance_id, "disconnected")
+        async with self._state_lock:
+            rec = self._sessions.pop(lasp_instance_id, None)
+            if rec is not None:
+                self._runtime_to_lasp.pop(rec.runtime_instance_id, None)
+                self._buffered_events.pop(lasp_instance_id, None)
+                self._turn_suppressed.pop(lasp_instance_id, None)
+                self._pending_assistant_text.pop(lasp_instance_id, None)
+                self._pending_assistant_text_format.pop(lasp_instance_id, None)
+                await self._persist()
 
     def _resolve_target_connection(self, settings: LaspClientSettings) -> tuple[str, str | None]:
         if settings.use_local_hub or not settings.registry_url.strip():
@@ -579,46 +646,143 @@ class LaspClient:
                     self._buffered_events.pop(inst_id, None)
                 await self._persist()
 
+    def _register_dispatched_client_msg_id(
+        self,
+        client_msg_id: str,
+        *,
+        instance_id: str,
+        epoch: int,
+        interaction_id: str | None = None,
+        resolution: str | None = None,
+    ) -> None:
+        clean_id = (client_msg_id or "").strip()
+        if not clean_id:
+            return
+        now = time.monotonic()
+        expired = [
+            key
+            for key, info in self._dispatched_client_msg_ids.items()
+            if now - float(info.get("registered_at") or 0.0) > _DISPATCHED_MSG_TTL_SECONDS
+        ]
+        for key in expired:
+            self._dispatched_client_msg_ids.pop(key, None)
+        while len(self._dispatched_client_msg_ids) >= _DISPATCHED_MSG_MAX_ITEMS:
+            oldest = next(iter(self._dispatched_client_msg_ids))
+            self._dispatched_client_msg_ids.pop(oldest, None)
+        self._dispatched_client_msg_ids[clean_id] = {
+            "instance_id": instance_id,
+            "epoch": epoch,
+            "interaction_id": interaction_id,
+            "resolution": resolution,
+            "registered_at": now,
+        }
+
+    def _untrack_dispatched_client_msg_id(self, client_msg_id: str) -> None:
+        clean_id = (client_msg_id or "").strip()
+        if clean_id:
+            self._dispatched_client_msg_ids.pop(clean_id, None)
+
+    def _consume_dispatched_client_msg_id(
+        self,
+        client_msg_id: str,
+        *,
+        instance_id: str,
+    ) -> dict[str, Any] | None:
+        clean_id = (client_msg_id or "").strip()
+        if not clean_id:
+            return None
+        entry = self._dispatched_client_msg_ids.get(clean_id)
+        if entry is None:
+            return None
+        if str(entry.get("instance_id") or "") != instance_id:
+            return None
+        return self._dispatched_client_msg_ids.pop(clean_id, None)
+
+    def _sync_session_runtime_instance(
+        self,
+        lasp_instance_id: str,
+        next_runtime_instance_id: Any,
+    ) -> None:
+        clean_rt = str(next_runtime_instance_id or "").strip()
+        if not clean_rt:
+            return
+        rec = self._sessions.get(lasp_instance_id)
+        if rec is None or rec.runtime_instance_id == clean_rt:
+            return
+        old_rt = rec.runtime_instance_id
+        if self._runtime_to_lasp.get(old_rt) == lasp_instance_id:
+            self._runtime_to_lasp.pop(old_rt, None)
+        self._sessions[lasp_instance_id] = replace(
+            rec,
+            runtime_instance_id=clean_rt,
+            updated_at=_utc_now_iso(),
+        )
+        self._runtime_to_lasp[clean_rt] = lasp_instance_id
+
     async def _cmd_create_instance(self, frame: dict[str, Any]) -> dict[str, Any]:
         self._ensure_loaded_sync()
-        inst_id = str(frame.get("instance_id") or "").strip()
+        req_inst_id = str(frame.get("instance_id") or "").strip()
         agent_id = str(frame.get("agent_id") or "").strip()
         workspace_path = str(frame.get("workspace_path") or "").strip()
         nickname = str(frame["nickname"]).strip() if isinstance(frame.get("nickname"), str) and frame["nickname"].strip() else None
-        if not inst_id or not agent_id or not workspace_path:
-            raise LaspRpcError("INVALID_PAYLOAD", "instance_id / agent_id / workspace_path 均为必填项。")
+        if not agent_id or not workspace_path:
+            raise LaspRpcError("INVALID_PAYLOAD", "agent_id / workspace_path 均为必填项。")
 
-        norm_ws = await self._bridge._validate_workspace_dir(workspace_path)
-        async with self._state_lock:
-            existing = self._sessions.get(inst_id)
-            if existing is not None and not existing.deleted:
-                if existing.agent_id == agent_id and existing.workspace_path == norm_ws:
-                    return {
-                        "instance": {
-                            "instance_id": existing.lasp_instance_id,
-                            "epoch": existing.epoch,
-                            "state": existing.state,
-                            "workspace_path": existing.workspace_path,
-                        }
-                    }
-                raise LaspRpcError("INSTANCE_ALREADY_EXISTS", f"实例 `{inst_id}` 已存在但绑定参数不一致。")
-
-        created = await self._bridge.create_managed_scene(
-            lasp_instance_id=inst_id,
+        prep = await self._bridge.prepare_create_context(
             agent_id=agent_id,
-            workspace_path=norm_ws,
-            nickname=nickname,
+            workspace_path=workspace_path,
         )
+        norm_ws = str(prep["workspace_path"])
+        if req_inst_id:
+            async with self._state_lock:
+                existing = self._sessions.get(req_inst_id)
+                if existing is not None and not existing.deleted:
+                    if existing.agent_id == agent_id and existing.workspace_path == norm_ws:
+                        return {
+                            "instance": {
+                                "instance_id": existing.lasp_instance_id,
+                                "epoch": existing.epoch,
+                                "state": existing.state,
+                                "workspace_path": existing.workspace_path,
+                            }
+                        }
+                    raise LaspRpcError("INSTANCE_ALREADY_EXISTS", f"实例 `{req_inst_id}` 已存在但绑定参数不一致。")
+
+        scene_name = nickname or f"LASP · {prep['agent_name']}"
+        created = await self._desktop_bridge.send_command(
+            "session.create",
+            {
+                "workspace_path": norm_ws,
+                "agent_definition_id": prep["agent_id"],
+                "agent_name": prep["agent_name"],
+                "scene_name": scene_name,
+                "llm_policy_group_id": prep["llm_policy_group_id"],
+                "nickname": nickname,
+            },
+            timeout_seconds=22.0,
+        )
+        scene_id = str(created.get("scene_id") or "").strip()
+        runtime_instance_id = str(created.get("root_agent_instance_id") or "").strip()
+        project_id = str(created.get("project_id") or "").strip()
+        canonical_ws = str(created.get("workspace_path") or norm_ws).strip() or norm_ws
+        if not scene_id or not runtime_instance_id or not project_id:
+            raise LaspRpcError(
+                "FRONTEND_COMMAND_FAILED",
+                "前端创建会话成功但未返回完整的 scene_id / project_id / root_agent_instance_id。",
+            )
+
+        # LASP 会话实例 ID 与 Spread AI Scene ID 保持 1:1 严格一致
+        lasp_id = scene_id
         now = _utc_now_iso()
         record = ManagedClientSessionRecord(
-            lasp_instance_id=inst_id,
-            scene_id=created.scene_id,
-            runtime_instance_id=created.runtime_instance_id,
-            project_id=created.project_id,
-            workspace_path=created.workspace_path,
-            agent_id=created.agent_id,
-            agent_name=created.agent_name,
-            nickname=created.nickname,
+            lasp_instance_id=lasp_id,
+            scene_id=scene_id,
+            runtime_instance_id=runtime_instance_id,
+            project_id=project_id,
+            workspace_path=canonical_ws,
+            agent_id=prep["agent_id"],
+            agent_name=prep["agent_name"],
+            nickname=nickname,
             epoch=1,
             seq=0,
             state="idle_empty",
@@ -627,13 +791,13 @@ class LaspClient:
             updated_at=now,
         )
         async with self._state_lock:
-            self._sessions[inst_id] = record
-            self._runtime_to_lasp[created.runtime_instance_id] = inst_id
-            self._turn_suppressed[inst_id] = False
-            self._pending_assistant_text[inst_id] = None
-            self._pending_assistant_text_format[inst_id] = None
-            self._pending_interaction_id[inst_id] = None
-            self._pending_interaction_meta.pop(inst_id, None)
+            self._sessions[lasp_id] = record
+            self._runtime_to_lasp[runtime_instance_id] = lasp_id
+            self._turn_suppressed[lasp_id] = False
+            self._pending_assistant_text[lasp_id] = None
+            self._pending_assistant_text_format[lasp_id] = None
+            self._pending_interaction_id[lasp_id] = None
+            self._pending_interaction_meta.pop(lasp_id, None)
             await self._persist()
         return {
             "instance": {
@@ -665,29 +829,32 @@ class LaspClient:
             if (running or rec.state in ("executing", "waiting_interaction")) and not force_abort:
                 raise LaspRpcError("INSTANCE_BUSY", f"实例 `{inst_id}` 正在执行或等待交互，请先中断或传入 force_abort。")
 
-        if force_abort:
-            await self._bridge.interrupt_instance(rec.runtime_instance_id, reason="lasp_reset")
+        self._suppress_manual_complete_scenes.add(rec.scene_id)
+        try:
+            reset_res = await self._desktop_bridge.send_command(
+                "session.reset",
+                {
+                    "workspace_path": rec.workspace_path,
+                    "scene_id": rec.scene_id,
+                    "force_abort": force_abort,
+                },
+            )
+        finally:
+            self._suppress_manual_complete_scenes.discard(rec.scene_id)
 
-        self._suppressed_release_ids.add(rec.runtime_instance_id)
-        await self._bridge.delete_scene_quietly(rec.workspace_path, rec.scene_id)
         clear_nickname = bool(frame.get("clear_nickname", True))
         next_nickname = None if clear_nickname else rec.nickname
-        created = await self._bridge.create_managed_scene(
-            lasp_instance_id=inst_id,
-            agent_id=rec.agent_id,
-            workspace_path=rec.workspace_path,
-            nickname=next_nickname,
-        )
         new_epoch = rec.epoch + 1
+        next_runtime_id = str(reset_res.get("root_agent_instance_id") or "").strip() or rec.runtime_instance_id
         updated = ManagedClientSessionRecord(
             lasp_instance_id=inst_id,
-            scene_id=created.scene_id,
-            runtime_instance_id=created.runtime_instance_id,
-            project_id=created.project_id,
-            workspace_path=created.workspace_path,
-            agent_id=created.agent_id,
-            agent_name=created.agent_name,
-            nickname=created.nickname,
+            scene_id=rec.scene_id,
+            runtime_instance_id=next_runtime_id,
+            project_id=rec.project_id,
+            workspace_path=rec.workspace_path,
+            agent_id=rec.agent_id,
+            agent_name=rec.agent_name,
+            nickname=next_nickname,
             epoch=new_epoch,
             seq=0,
             state="idle_empty",
@@ -698,7 +865,7 @@ class LaspClient:
         async with self._state_lock:
             self._runtime_to_lasp.pop(rec.runtime_instance_id, None)
             self._sessions[inst_id] = updated
-            self._runtime_to_lasp[created.runtime_instance_id] = inst_id
+            self._runtime_to_lasp[next_runtime_id] = inst_id
             self._buffered_events.pop(inst_id, None)
             self._turn_suppressed[inst_id] = False
             self._pending_assistant_text[inst_id] = None
@@ -717,21 +884,35 @@ class LaspClient:
         inst_id = str(frame.get("instance_id") or "").strip()
         if not inst_id:
             raise LaspRpcError("INVALID_PAYLOAD", "instance_id 不能为空。")
+        rec = self._sessions.get(inst_id)
+        if rec is None:
+            return {}
+        self._suppress_manual_archive_scenes.add(rec.scene_id)
+        self._suppressed_release_ids.add(rec.runtime_instance_id)
+        try:
+            await self._desktop_bridge.send_command(
+                "session.delete",
+                {
+                    "workspace_path": rec.workspace_path,
+                    "scene_id": rec.scene_id,
+                },
+            )
+        except Exception:
+            self._suppress_manual_archive_scenes.discard(rec.scene_id)
+            self._suppressed_release_ids.discard(rec.runtime_instance_id)
+            raise
+
         async with self._state_lock:
-            rec = self._sessions.pop(inst_id, None)
-            if rec is not None:
-                self._runtime_to_lasp.pop(rec.runtime_instance_id, None)
+            popped = self._sessions.pop(inst_id, None)
+            if popped is not None:
+                self._runtime_to_lasp.pop(popped.runtime_instance_id, None)
                 self._buffered_events.pop(inst_id, None)
                 self._turn_suppressed.pop(inst_id, None)
                 self._pending_assistant_text.pop(inst_id, None)
                 self._pending_assistant_text_format.pop(inst_id, None)
                 self._pending_interaction_id.pop(inst_id, None)
                 self._pending_interaction_meta.pop(inst_id, None)
-                self._suppressed_release_ids.add(rec.runtime_instance_id)
                 await self._persist()
-        if rec is not None:
-            await self._bridge.interrupt_instance(rec.runtime_instance_id, reason="lasp_delete")
-            await self._bridge.delete_scene_quietly(rec.workspace_path, rec.scene_id)
         return {}
 
     async def _cmd_interrupt_instance(self, frame: dict[str, Any]) -> dict[str, Any]:
@@ -743,7 +924,14 @@ class LaspClient:
             raise LaspRpcError("INSTANCE_NOT_FOUND", f"受管实例不存在: {inst_id}")
         if expected_epoch is not None and int(expected_epoch) != rec.epoch:
             raise LaspRpcError("EPOCH_MISMATCH", f"epoch 不匹配: {expected_epoch} != {rec.epoch}")
-        await self._bridge.interrupt_instance(rec.runtime_instance_id, reason="lasp_interrupt")
+        await self._desktop_bridge.send_command(
+            "session.interrupt",
+            {
+                "workspace_path": rec.workspace_path,
+                "scene_id": rec.scene_id,
+                "runtime_instance_id": rec.runtime_instance_id,
+            },
+        )
         return {}
 
     def _prune_seen_injections(self) -> None:
@@ -797,20 +985,48 @@ class LaspClient:
                 raise LaspRpcError("INVALID_PAYLOAD", f"幂等键 {client_msg_id} 存在不同正文内容。")
             return {"idempotent_reused": True}
 
-        # Spread AI 执行引擎原生支持在 executing 时安全排队入队，绝不拒收 executing
-        await self._bridge.submit_user_message(
-            runtime_instance_id=rec.runtime_instance_id,
-            lasp_instance_id=rec.lasp_instance_id,
-            epoch=rec.epoch,
-            client_msg_id=client_msg_id,
-            content=content,
-            attachments=attachments,
+        # 前端封装发送并透传已登记 client_message_id，确保不重复上报为原生 user_message
+        frontend_attachments = await self._bridge.ingest_attachments_for_frontend(
+            attachments,
             allowed_origin=self._active_origin,
             api_key=self._active_api_key,
-            pending_interaction_id=None,
         )
+        llm_policy_group_id = await self._bridge.resolve_agent_fallback_policy_group_id(rec.agent_id)
+        self._register_dispatched_client_msg_id(
+            client_msg_id,
+            instance_id=inst_id,
+            epoch=rec.epoch,
+        )
+        try:
+            send_res = await self._desktop_bridge.send_command(
+                "session.send_message",
+                {
+                    "workspace_path": rec.workspace_path,
+                    "scene_id": rec.scene_id,
+                    "expected_runtime_instance_id": rec.runtime_instance_id,
+                    "agent_definition_id": rec.agent_id,
+                    "llm_policy_group_id": llm_policy_group_id,
+                    "user_message": content,
+                    "client_message_id": client_msg_id,
+                    "attachments": frontend_attachments,
+                    "message_metadata": {
+                        "display_text": content,
+                        "text_format": "markdown",
+                        "lasp_origin": {
+                            "instance_id": inst_id,
+                            "epoch": rec.epoch,
+                            "client_msg_id": client_msg_id,
+                        },
+                    },
+                },
+            )
+        except Exception:
+            self._untrack_dispatched_client_msg_id(client_msg_id)
+            raise
+        async with self._state_lock:
+            self._sync_session_runtime_instance(inst_id, send_res.get("agent_instance_id"))
         self._seen_injections[idem_key] = (fp, time.monotonic())
-        return {"queued": True}
+        return {"queued": bool(send_res.get("queued_for_later", True))}
 
     async def _cmd_respond_interaction(self, frame: dict[str, Any]) -> dict[str, Any]:
         """处理结构化交互作答：严格仅缓存 success=True 回执，失败直接抛错允许重试。"""
@@ -875,21 +1091,57 @@ class LaspClient:
         else:
             submit_text = summary_text
 
+        selected_option_id: str | None = None
+        if len(normalized_answers) == 1:
+            selected_ids = normalized_answers[0].get("selected_option_ids") or []
+            if len(selected_ids) == 1 and not normalized_answers[0].get("write_in_text"):
+                selected_option_id = str(selected_ids[0])
+
+        llm_policy_group_id = await self._bridge.resolve_agent_fallback_policy_group_id(rec.agent_id)
         synthetic_msg_id = f"ir-{interaction_id}-{request_id or uuid.uuid4().hex[:8]}"
-        await self._bridge.submit_user_message(
-            runtime_instance_id=rec.runtime_instance_id,
-            lasp_instance_id=rec.lasp_instance_id,
+        resolution = "skipped" if action == "skip" else "submitted"
+        self._register_dispatched_client_msg_id(
+            synthetic_msg_id,
+            instance_id=inst_id,
             epoch=rec.epoch,
-            client_msg_id=synthetic_msg_id,
-            content=submit_text,
-            attachments=[],
-            allowed_origin=self._active_origin,
-            api_key=self._active_api_key,
-            pending_interaction_id=interaction_id,
+            interaction_id=interaction_id,
+            resolution=resolution,
         )
+        try:
+            respond_res = await self._desktop_bridge.send_command(
+                "session.respond_interaction",
+                {
+                    "workspace_path": rec.workspace_path,
+                    "scene_id": rec.scene_id,
+                    "expected_runtime_instance_id": rec.runtime_instance_id,
+                    "agent_definition_id": rec.agent_id,
+                    "llm_policy_group_id": llm_policy_group_id,
+                    "interaction_id": interaction_id,
+                    "action": action,
+                    "answers": normalized_answers,
+                    "selected_option_id": selected_option_id,
+                    "user_message": submit_text,
+                    "client_message_id": synthetic_msg_id,
+                    "message_metadata": {
+                        "display_text": submit_text,
+                        "text_format": "markdown",
+                        "lasp_resolved_interaction_id": interaction_id,
+                        "lasp_origin": {
+                            "instance_id": inst_id,
+                            "epoch": rec.epoch,
+                            "client_msg_id": synthetic_msg_id,
+                        },
+                    },
+                },
+            )
+        except Exception:
+            self._untrack_dispatched_client_msg_id(synthetic_msg_id)
+            raise
+        async with self._state_lock:
+            self._sync_session_runtime_instance(inst_id, respond_res.get("agent_instance_id"))
         self._pending_interaction_id[inst_id] = None
         self._pending_interaction_meta.pop(inst_id, None)
-        result = {"resolution": "submitted"}
+        result = {"resolution": resolution}
         if idem_key is not None:
             self._seen_interaction_responses[idem_key] = (result, time.monotonic())
         return result
@@ -967,23 +1219,35 @@ class LaspClient:
         if event_type == "user.message.accepted":
             meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
             text = str(payload.get("text") or "")
+            accepted_client_msg_id = str(payload.get("client_message_id") or "").strip()
+            dispatched = self._consume_dispatched_client_msg_id(
+                accepted_client_msg_id,
+                instance_id=lasp_id,
+            )
             resolved_interaction_id = self._pending_interaction_id.pop(lasp_id, None)
             self._pending_interaction_meta.pop(lasp_id, None)
             if meta.get("lasp_resolved_interaction_id"):
                 resolved_interaction_id = str(meta["lasp_resolved_interaction_id"])
+            elif dispatched and dispatched.get("interaction_id"):
+                resolved_interaction_id = str(dispatched["interaction_id"])
 
-            if meta.get("lasp_origin"):
-                # 经 LASP 注入的人类消息：屏蔽 user_message 回声，仅必要时补发 interaction_resolved
+            if dispatched is not None or meta.get("lasp_origin"):
+                # 经 LASP 调度前端发送的人类消息：屏蔽 user_message 回声，仅必要时补发 interaction_resolved
                 self._turn_suppressed[lasp_id] = False
                 self._pending_assistant_text[lasp_id] = None
                 self._pending_assistant_text_format[lasp_id] = None
                 if resolved_interaction_id:
+                    resolution = (
+                        str(dispatched.get("resolution") or "submitted")
+                        if dispatched
+                        else "submitted"
+                    )
                     await self._emit_conversation_event(
                         lasp_id,
                         {
                             "kind": "interaction_resolved",
                             "interaction_id": resolved_interaction_id,
-                            "resolution": "submitted",
+                            "resolution": resolution,
                         },
                     )
                     await self._emit_state_changed(lasp_id, "executing")
@@ -1120,6 +1384,31 @@ class LaspClient:
             return
 
         if event_type in ("agent.task.paused", "agent.task.completed", "agent.task.failed"):
+            if (
+                event_type == "agent.task.completed"
+                and str(payload.get("completion_source") or "").strip() == "user_action"
+            ):
+                rec = self._sessions.get(lasp_id)
+                self._pending_assistant_text.pop(lasp_id, None)
+                self._pending_assistant_text_format.pop(lasp_id, None)
+                self._turn_suppressed[lasp_id] = False
+                if rec is not None and rec.scene_id in self._suppress_manual_complete_scenes:
+                    return
+                pending_iid = self._pending_interaction_id.pop(lasp_id, None)
+                self._pending_interaction_meta.pop(lasp_id, None)
+                if pending_iid:
+                    await self._emit_conversation_event(
+                        lasp_id,
+                        {
+                            "kind": "interaction_resolved",
+                            "interaction_id": pending_iid,
+                            "resolution": "external",
+                            "resolved_summary": "用户已在桌面端手动结束当前任务。",
+                        },
+                    )
+                await self._emit_state_changed(lasp_id, "idle_empty")
+                return
+
             pending_text = self._pending_assistant_text.pop(lasp_id, None)
             pending_fmt = self._pending_assistant_text_format.pop(lasp_id, None)
             if not pending_text and event_type == "agent.task.completed":
@@ -1228,4 +1517,5 @@ class LaspClient:
             reconnect_attempt=self._reconnect_attempt,
             managed_count=len(self._sessions),
             exposed_agent_count=len(agents),
+            desktop_connected=self._desktop_bridge.is_connected,
         )

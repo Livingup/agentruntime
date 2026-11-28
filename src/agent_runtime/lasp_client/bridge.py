@@ -239,6 +239,61 @@ class AgentRuntimeLaspBridge:
         except (KeyError, ValueError) as exc:
             raise LaspRpcError("INVALID_PAYLOAD", str(exc)) from exc
 
+    async def prepare_create_context(
+        self,
+        *,
+        agent_id: str,
+        workspace_path: str,
+    ) -> dict[str, Any]:
+        """校验 workspace 与 exposed Agent，并解析附着所需的默认 LLM 策略组 ID。"""
+        norm_ws = await self._validate_workspace_dir(workspace_path)
+        definition = await self._require_exposed_definition(agent_id)
+        _, _, fallback_policy_group_id = await self._resolve_fallback_llm(definition)
+        return {
+            "workspace_path": norm_ws,
+            "agent_id": definition.agent_id,
+            "agent_name": definition.name or definition.agent_id,
+            "llm_policy_group_id": fallback_policy_group_id,
+        }
+
+    async def resolve_agent_fallback_policy_group_id(self, agent_id: str) -> str | None:
+        """尽力读取 Agent 定义默认策略组 ID，供前端关闭标签后重连附着兜底。"""
+        if self._agent_definition_gateway is None or not (agent_id or "").strip():
+            return None
+        try:
+            definition = await self._require_exposed_definition(agent_id)
+            _, _, policy_group_id = await self._resolve_fallback_llm(definition)
+            return policy_group_id
+        except Exception:
+            return None
+
+    async def ingest_attachments_for_frontend(
+        self,
+        attachments: Sequence[dict[str, Any]],
+        *,
+        allowed_origin: str | None,
+        api_key: str | None,
+    ) -> list[dict[str, Any]]:
+        """将 LASP Hub 附件下载并落盘到 file_resource 后，投影为前端 UserMessageAttachment DTO。"""
+        resolved = await self._ingest_attachments(
+            attachments,
+            allowed_origin=allowed_origin,
+            api_key=api_key,
+        )
+        return [
+            {
+                "kind": item.kind,
+                "resourceId": item.resource_id,
+                "name": item.name,
+                "mimeType": item.mime_type,
+                "sizeInBytes": item.size_in_bytes,
+                "width": item.width,
+                "height": item.height,
+                "pageCount": item.page_count,
+            }
+            for item in resolved
+        ]
+
     async def create_managed_scene(
         self,
         *,

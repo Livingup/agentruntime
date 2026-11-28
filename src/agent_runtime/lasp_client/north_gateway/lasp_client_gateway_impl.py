@@ -2,6 +2,7 @@
 """LASP Client 北向网关实现。"""
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from agent_runtime.lasp_client.client import LaspClient
@@ -35,3 +36,26 @@ class LaspClientGatewayImpl:
 
     def notify_agents_changed(self) -> None:
         self._client.notify_agents_changed()
+
+    def open_desktop_bridge_session(self) -> tuple[str, asyncio.Queue[dict[str, Any] | None]]:
+        return self._client.desktop_bridge.open_session()
+
+    def close_desktop_bridge_session(self, session_id: str) -> None:
+        self._client.desktop_bridge.close_session(session_id)
+
+    def acknowledge_desktop_command(
+        self,
+        command_id: str,
+        *,
+        success: bool,
+        result: dict[str, Any] | None = None,
+        error_code: str | None = None,
+        message: str | None = None,
+    ) -> bool:
+        return self._client.desktop_bridge.acknowledge_command(
+            command_id,
+            success=success,
+            result=result,
+            error_code=error_code,
+            message=message,
+        )
