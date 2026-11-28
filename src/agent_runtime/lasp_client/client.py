@@ -32,6 +32,11 @@ from agent_runtime.lasp_client.models import (
 )
 from agent_runtime.lasp_hub.lasp_hub_repository import LaspHubSettingsRepository
 from agent_runtime.lasp_hub.lasp_hub_service import LaspRpcError
+from agent_runtime.lasp_hub.models import (
+    normalize_interaction_request_structure,
+    summarize_interaction_resolution,
+    validate_and_normalize_interaction_answers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -155,8 +160,10 @@ class LaspClient:
         self._pending_assistant_text: dict[str, str | None] = {}
         self._pending_assistant_text_format: dict[str, str | None] = {}
         self._pending_interaction_id: dict[str, str | None] = {}
+        self._pending_interaction_meta: dict[str, dict[str, Any]] = {}
         self._suppressed_release_ids: set[str] = set()
         self._seen_injections: dict[tuple[str, int, str], tuple[str, float]] = {}
+        self._seen_interaction_responses: dict[tuple[str, int, str, str], tuple[dict[str, Any], float]] = {}
         self._loaded = False
 
     def _ensure_loaded_sync(self) -> None:
@@ -427,6 +434,7 @@ class LaspClient:
                     "can_reset": True,
                     "can_delete": True,
                     "can_interrupt": True,
+                    "can_respond_interaction": True,
                     "attachments": {
                         "kinds": ["image", "pdf"],
                         "max_count": 4,
@@ -518,6 +526,7 @@ class LaspClient:
             "instance.delete": "instance.delete_ack",
             "instance.interrupt": "instance.interrupt_ack",
             "message.inject_user": "message.inject_ack",
+            "interaction.respond": "interaction.respond_ack",
         }
         ack_type = ack_type_map.get(msg_type)
         if ack_type is None:
@@ -532,6 +541,8 @@ class LaspClient:
                 res = await self._cmd_delete_instance(frame)
             elif msg_type == "instance.interrupt":
                 res = await self._cmd_interrupt_instance(frame)
+            elif msg_type == "interaction.respond":
+                res = await self._cmd_respond_interaction(frame)
             else:
                 res = await self._cmd_inject_user(frame)
             await self._send_ack(ws, ack_type, req_id, {"success": True, **res})
@@ -622,6 +633,7 @@ class LaspClient:
             self._pending_assistant_text[inst_id] = None
             self._pending_assistant_text_format[inst_id] = None
             self._pending_interaction_id[inst_id] = None
+            self._pending_interaction_meta.pop(inst_id, None)
             await self._persist()
         return {
             "instance": {
@@ -692,8 +704,11 @@ class LaspClient:
             self._pending_assistant_text[inst_id] = None
             self._pending_assistant_text_format[inst_id] = None
             self._pending_interaction_id[inst_id] = None
+            self._pending_interaction_meta.pop(inst_id, None)
             for k in [k for k in self._seen_injections if k[0] == inst_id and k[1] < new_epoch]:
                 self._seen_injections.pop(k, None)
+            for k in [k for k in self._seen_interaction_responses if k[0] == inst_id and k[1] < new_epoch]:
+                self._seen_interaction_responses.pop(k, None)
             await self._persist()
         return {"new_epoch": new_epoch, "state": "idle_empty"}
 
@@ -711,6 +726,7 @@ class LaspClient:
                 self._pending_assistant_text.pop(inst_id, None)
                 self._pending_assistant_text_format.pop(inst_id, None)
                 self._pending_interaction_id.pop(inst_id, None)
+                self._pending_interaction_meta.pop(inst_id, None)
                 self._suppressed_release_ids.add(rec.runtime_instance_id)
                 await self._persist()
         if rec is not None:
@@ -739,6 +755,16 @@ class LaspClient:
             oldest = next(iter(self._seen_injections))
             self._seen_injections.pop(oldest, None)
 
+        expired_resp = [
+            k for k, (_, ts) in self._seen_interaction_responses.items()
+            if now - ts > _SEEN_INJECTION_TTL_SECONDS
+        ]
+        for k in expired_resp:
+            self._seen_interaction_responses.pop(k, None)
+        while len(self._seen_interaction_responses) > _SEEN_INJECTION_MAX_ITEMS:
+            oldest_resp = next(iter(self._seen_interaction_responses))
+            self._seen_interaction_responses.pop(oldest_resp, None)
+
     async def _cmd_inject_user(self, frame: dict[str, Any]) -> dict[str, Any]:
         self._ensure_loaded_sync()
         inst_id = str(frame.get("instance_id") or "").strip()
@@ -756,6 +782,11 @@ class LaspClient:
             raise LaspRpcError("HOST_DISCONNECTED", f"受管实例 `{inst_id}` 已失效。")
         if epoch != rec.epoch:
             raise LaspRpcError("EPOCH_MISMATCH", f"epoch 不匹配: request={epoch}, current={rec.epoch}")
+        if rec.state == "waiting_interaction" or self._pending_interaction_id.get(inst_id):
+            raise LaspRpcError(
+                "INTERACTION_PENDING",
+                f"受管实例 `{inst_id}` 正在等待交互询问确认，请使用 interaction.respond 作答。",
+            )
 
         self._prune_seen_injections()
         fp = json.dumps({"content": content, "attachments": attachments}, ensure_ascii=False, sort_keys=True)
@@ -766,8 +797,7 @@ class LaspClient:
                 raise LaspRpcError("INVALID_PAYLOAD", f"幂等键 {client_msg_id} 存在不同正文内容。")
             return {"idempotent_reused": True}
 
-        # Spread AI 执行引擎原生支持在 executing / waiting_interaction 时排队入队，绝不拒收 executing
-        pending_interaction_id = self._pending_interaction_id.get(inst_id)
+        # Spread AI 执行引擎原生支持在 executing 时安全排队入队，绝不拒收 executing
         await self._bridge.submit_user_message(
             runtime_instance_id=rec.runtime_instance_id,
             lasp_instance_id=rec.lasp_instance_id,
@@ -777,10 +807,92 @@ class LaspClient:
             attachments=attachments,
             allowed_origin=self._active_origin,
             api_key=self._active_api_key,
-            pending_interaction_id=pending_interaction_id,
+            pending_interaction_id=None,
         )
         self._seen_injections[idem_key] = (fp, time.monotonic())
         return {"queued": True}
+
+    async def _cmd_respond_interaction(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """处理结构化交互作答：严格仅缓存 success=True 回执，失败直接抛错允许重试。"""
+        self._ensure_loaded_sync()
+        inst_id = str(frame.get("instance_id") or "").strip()
+        epoch = int(frame.get("epoch") or 0)
+        request_id = str(frame.get("request_id") or "").strip()
+        interaction_id = str(frame.get("interaction_id") or "").strip()
+        action = str(frame.get("action") or "submit").strip()
+        answers = frame.get("answers") or []
+        if not inst_id or not interaction_id:
+            raise LaspRpcError("INVALID_PAYLOAD", "instance_id 与 interaction_id 不能为空。")
+
+        rec = self._sessions.get(inst_id)
+        if rec is None or rec.deleted:
+            raise LaspRpcError("INSTANCE_NOT_FOUND", f"受管实例不存在: {inst_id}")
+        if rec.state == "disconnected":
+            raise LaspRpcError("HOST_DISCONNECTED", f"受管实例 `{inst_id}` 已失效。")
+        if epoch != rec.epoch:
+            raise LaspRpcError("EPOCH_MISMATCH", f"epoch 不匹配: request={epoch}, current={rec.epoch}")
+
+        self._prune_seen_injections()
+        idem_key = (inst_id, epoch, interaction_id, request_id) if request_id else None
+        if idem_key is not None and idem_key in self._seen_interaction_responses:
+            cached, _ts = self._seen_interaction_responses[idem_key]
+            return {**cached, "idempotent_reused": True}
+
+        pending_iid = self._pending_interaction_id.get(inst_id)
+        pending_meta = self._pending_interaction_meta.get(inst_id)
+        if not pending_iid or pending_iid != interaction_id or not pending_meta:
+            raise LaspRpcError(
+                "INTERACTION_NOT_FOUND",
+                f"交互询问 `{interaction_id}` 不存在、已过期或已在原端处理。",
+            )
+
+        questions = pending_meta["questions"]
+        request_allow_skip = bool(pending_meta.get("allow_skip", False))
+        normalized_answers = validate_and_normalize_interaction_answers(
+            questions=questions,
+            request_allow_skip=request_allow_skip,
+            action=action,
+            answers=answers if isinstance(answers, list) else [],
+            error_factory=LaspRpcError,
+        )
+        summary_text = summarize_interaction_resolution(
+            questions=questions,
+            action=action,
+            answers=normalized_answers,
+        )
+        # 将结构化答案投影为底层 AgentExecutionEngine 可直接消费的人类回复文本
+        if len(normalized_answers) == 1 and questions:
+            q0 = questions[0]
+            ans0 = normalized_answers[0]
+            opt_lookup = {opt.option_id: opt.label for opt in q0.options}
+            if ans0.get("write_in_text") and not ans0.get("selected_option_ids"):
+                submit_text = str(ans0["write_in_text"]).strip()
+            else:
+                labels = [opt_lookup.get(oid, oid) for oid in ans0.get("selected_option_ids", [])]
+                if ans0.get("write_in_text"):
+                    labels.append(str(ans0["write_in_text"]).strip())
+                submit_text = "、".join(labels) if labels else summary_text
+        else:
+            submit_text = summary_text
+
+        synthetic_msg_id = f"ir-{interaction_id}-{request_id or uuid.uuid4().hex[:8]}"
+        await self._bridge.submit_user_message(
+            runtime_instance_id=rec.runtime_instance_id,
+            lasp_instance_id=rec.lasp_instance_id,
+            epoch=rec.epoch,
+            client_msg_id=synthetic_msg_id,
+            content=submit_text,
+            attachments=[],
+            allowed_origin=self._active_origin,
+            api_key=self._active_api_key,
+            pending_interaction_id=interaction_id,
+        )
+        self._pending_interaction_id[inst_id] = None
+        self._pending_interaction_meta.pop(inst_id, None)
+        result = {"resolution": "submitted"}
+        if idem_key is not None:
+            self._seen_interaction_responses[idem_key] = (result, time.monotonic())
+        return result
 
     # ── Uplink Event Purification & State Tracking ────────────────
 
@@ -856,6 +968,7 @@ class LaspClient:
             meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
             text = str(payload.get("text") or "")
             resolved_interaction_id = self._pending_interaction_id.pop(lasp_id, None)
+            self._pending_interaction_meta.pop(lasp_id, None)
             if meta.get("lasp_resolved_interaction_id"):
                 resolved_interaction_id = str(meta["lasp_resolved_interaction_id"])
 
@@ -867,7 +980,11 @@ class LaspClient:
                 if resolved_interaction_id:
                     await self._emit_conversation_event(
                         lasp_id,
-                        {"kind": "interaction_resolved", "interaction_id": resolved_interaction_id},
+                        {
+                            "kind": "interaction_resolved",
+                            "interaction_id": resolved_interaction_id,
+                            "resolution": "submitted",
+                        },
                     )
                     await self._emit_state_changed(lasp_id, "executing")
                 return
@@ -889,9 +1006,17 @@ class LaspClient:
             self._pending_assistant_text[lasp_id] = None
             self._pending_assistant_text_format[lasp_id] = None
             if resolved_interaction_id:
+                native_summary = (
+                    f"已在原端回复：{text.strip()[:120]}" if text.strip() else "已在原端窗口处理"
+                )
                 await self._emit_conversation_event(
                     lasp_id,
-                    {"kind": "interaction_resolved", "interaction_id": resolved_interaction_id},
+                    {
+                        "kind": "interaction_resolved",
+                        "interaction_id": resolved_interaction_id,
+                        "resolution": "external",
+                        "resolved_summary": native_summary,
+                    },
                 )
             atts_raw = payload.get("attachments") or ()
             safe_atts = [
@@ -955,23 +1080,39 @@ class LaspClient:
             self._pending_assistant_text[lasp_id] = None
             self._pending_assistant_text_format[lasp_id] = None
             iid = str(payload.get("interaction_id") or correlation_id or f"int-{uuid.uuid4().hex[:8]}")
-            self._pending_interaction_id[lasp_id] = iid
+            questions, legacy_options, allow_skip = normalize_interaction_request_structure(
+                {
+                    **payload,
+                    "allow_skip": bool(payload.get("allow_skip", False)),
+                }
+            )
             q_obj = payload.get("question")
-            prompt = str(q_obj.get("text") if isinstance(q_obj, dict) else (q_obj or payload.get("prompt") or "")).strip()
+            prompt = str(
+                (q_obj.get("text") if isinstance(q_obj, dict) else q_obj)
+                or payload.get("prompt")
+                or (questions[0].prompt if questions else "")
+            ).strip()
             prompt_fmt = _normalize_lasp_text_format(
                 (q_obj.get("text_format") if isinstance(q_obj, dict) else None) or payload.get("text_format"),
                 default="markdown",
             )
-            options = [str(opt) for opt in (payload.get("options") or ()) if str(opt).strip()]
+            self._pending_interaction_id[lasp_id] = iid
+            self._pending_interaction_meta[lasp_id] = {
+                "interaction_id": iid,
+                "questions": questions,
+                "allow_skip": allow_skip,
+            }
             await self._emit_conversation_event(
                 lasp_id,
                 {
                     "kind": "interaction_request",
                     "interaction_id": iid,
-                    "subtype": "question",
+                    "subtype": str(payload.get("subtype") or "question"),
                     "prompt": prompt,
                     "text_format": prompt_fmt,
-                    "options": options,
+                    "allow_skip": allow_skip,
+                    "options": list(legacy_options),
+                    "questions": [q.to_dict() for q in questions],
                 },
             )
             await self._emit_state_changed(lasp_id, "waiting_interaction")

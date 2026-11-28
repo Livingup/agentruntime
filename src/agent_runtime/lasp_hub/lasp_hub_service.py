@@ -50,8 +50,12 @@ from agent_runtime.lasp_hub.models import (
     LaspHubSettings,
     ManagedLaspInstance,
     RegisteredLaspClient,
+    VALID_INTERACTION_RESOLUTIONS,
     VALID_LASP_INSTANCE_STATES,
     normalize_hub_text_format,
+    normalize_interaction_request_structure,
+    summarize_interaction_resolution,
+    validate_and_normalize_interaction_answers,
 )
 from agent_runtime.lasp_hub.router_agent import (
     BoundMessageTarget,
@@ -685,14 +689,19 @@ class LaspHubService:
         kind = str(payload.get("kind") or "").strip()
         ts = str(msg.get("timestamp") or _utc_now_iso())
 
-        def _ingest() -> tuple[ManagedLaspInstance | None, HubGroupMessage | None, bool, str | None]:
+        def _ingest() -> tuple[
+            ManagedLaspInstance | None,
+            HubGroupMessage | None,
+            bool,
+            tuple[str, dict[str, Any] | None] | None,
+        ]:
             inst = self._store_repository.get_instance(inst_id)
             if inst is None or inst.deleted or inst.client_id != session.client_id:
                 return None, None, False, None
             if epoch != inst.active_epoch:
                 return inst, None, False, None
 
-            resolved_interaction_id: str | None = None
+            resolved_interaction: tuple[str, dict[str, Any] | None] | None = None
             group_msg: HubGroupMessage | None = None
             new_acked = max(inst.acked_seq, seq)
             updated_inst = replace(inst, acked_seq=new_acked, updated_at=_utc_now_iso())
@@ -700,10 +709,24 @@ class LaspHubService:
             if kind == "interaction_resolved":
                 iid = str(payload.get("interaction_id") or "").strip()
                 if iid:
-                    self._store_repository.mark_interaction_resolved(inst_id, epoch, iid)
-                    resolved_interaction_id = iid
+                    raw_res = str(payload.get("resolution") or "").strip()
+                    res = raw_res if raw_res in VALID_INTERACTION_RESOLUTIONS else None
+                    raw_sum = payload.get("resolved_summary")
+                    res_summary = (
+                        str(raw_sum).strip()
+                        if isinstance(raw_sum, str) and raw_sum.strip()
+                        else None
+                    )
+                    resolved_meta = self._store_repository.mark_interaction_resolved(
+                        inst_id,
+                        epoch,
+                        iid,
+                        resolution=res,
+                        resolved_summary=res_summary,
+                    )
+                    resolved_interaction = (iid, resolved_meta)
                 self._store_repository.upsert_instance(updated_inst)
-                return updated_inst, None, False, resolved_interaction_id
+                return updated_inst, None, False, resolved_interaction
 
             entry_id = f"uplink:{inst_id}:{epoch}:{seq}"
             if kind == "user_message":
@@ -755,14 +778,17 @@ class LaspHubService:
                 )
             elif kind == "interaction_request":
                 iid = str(payload.get("interaction_id") or f"int-{seq}")
-                options = tuple(str(opt) for opt in (payload.get("options") or ()) if str(opt).strip())
                 subtype = str(payload.get("subtype") or "question")
+                questions, options, allow_skip = normalize_interaction_request_structure(payload)
+                top_prompt = str(payload.get("prompt") or "").strip() or (
+                    questions[0].prompt if questions else ""
+                )
                 group_msg = HubGroupMessage(
                     entry_id=entry_id,
                     role="interaction",
                     kind="interaction_request",
                     source="agent",
-                    content=str(payload.get("prompt") or ""),
+                    content=top_prompt,
                     created_at=ts,
                     instance_id=inst.instance_id,
                     client_id=inst.client_id,
@@ -775,6 +801,8 @@ class LaspHubService:
                     interaction_id=iid,
                     interaction_subtype=subtype,
                     interaction_options=options,
+                    interaction_questions=questions,
+                    interaction_allow_skip=allow_skip,
                     interaction_resolved=False,
                     text_format=normalize_hub_text_format(
                         payload.get("text_format"),
@@ -786,9 +814,9 @@ class LaspHubService:
             if group_msg is not None:
                 inserted = self._store_repository.append_group_message(group_msg)
             self._store_repository.upsert_instance(updated_inst)
-            return updated_inst, group_msg, inserted, resolved_interaction_id
+            return updated_inst, group_msg, inserted, resolved_interaction
 
-        updated_inst, group_msg, inserted, resolved_iid = await self._db_call(
+        updated_inst, group_msg, inserted, resolved_info = await self._db_call(
             _ingest, operation="ws.conversation_event",
         )
         if updated_inst is None:
@@ -804,10 +832,18 @@ class LaspHubService:
             )
         if inserted and group_msg is not None:
             await self._publish_sse("lasp.message.appended", {"message": group_msg.to_dict()})
-        if resolved_iid:
+        if resolved_info is not None:
+            resolved_iid, resolved_meta = resolved_info
             await self._publish_sse(
                 "lasp.interaction.resolved",
-                {"instance_id": inst_id, "epoch": epoch, "interaction_id": resolved_iid},
+                {
+                    "instance_id": inst_id,
+                    "epoch": epoch,
+                    "interaction_id": resolved_iid,
+                    "resolution": resolved_meta.get("resolution") if resolved_meta else None,
+                    "resolved_summary": resolved_meta.get("resolved_summary") if resolved_meta else None,
+                    "answers": resolved_meta.get("answers", []) if resolved_meta else [],
+                },
             )
         # 绝不反向唤醒 RouterAgentRunner（单向唤醒铁律）
 
@@ -819,13 +855,17 @@ class LaspHubService:
         payload: dict[str, Any],
         *,
         expected_ack_type: str,
+        request_id: str | None = None,
     ) -> tuple[dict[str, Any], _ActiveWsSession]:
         async with self._sessions_lock:
             session = self._sessions.get(client_id)
         if session is None:
             raise LaspRpcError("HOST_DISCONNECTED", f"客户端 `{client_id}` 当前不在线。")
 
-        req_id = f"req-{uuid.uuid4().hex[:12]}"
+        clean_req = request_id.strip()[:64] if isinstance(request_id, str) and request_id.strip() else ""
+        req_id = clean_req or f"req-{uuid.uuid4().hex[:12]}"
+        if req_id in session.pending_rpcs:
+            raise LaspRpcError("INVALID_PAYLOAD", f"请求 `{req_id}` 仍在处理中，请勿重复并发提交。")
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         session.pending_rpcs[req_id] = (expected_ack_type, fut)
@@ -1174,7 +1214,11 @@ class LaspHubService:
                 )
             if interaction_id:
                 self._store_repository.mark_interaction_resolved(
-                    existing.instance_id, existing.active_epoch, interaction_id,
+                    existing.instance_id,
+                    existing.active_epoch,
+                    interaction_id,
+                    resolution="submitted",
+                    resolved_summary=content.strip() or None,
                 )
             return updated_inst
 
@@ -1190,9 +1234,159 @@ class LaspHubService:
                     "instance_id": existing.instance_id,
                     "epoch": existing.active_epoch,
                     "interaction_id": interaction_id,
+                    "resolution": "submitted",
+                    "resolved_summary": content.strip() or None,
+                    "answers": [],
                 },
             )
         return entry
+
+    async def respond_interaction(
+        self,
+        *,
+        instance_id: str,
+        interaction_id: str,
+        action: str = "submit",
+        answers: Sequence[dict[str, Any]] = (),
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """通过专用下行协议 interaction.respond 提交结构化询问作答或跳过（绝不降级成聊天文本）。"""
+        existing = await self._db_call(
+            lambda: self._store_repository.get_instance(instance_id),
+            operation="respond_interaction.lookup_inst",
+        )
+        if existing is None or existing.deleted:
+            raise LaspRpcError("INSTANCE_NOT_FOUND", f"受管实例不存在: {instance_id}")
+        if existing.state == "disconnected":
+            raise LaspRpcError("HOST_DISCONNECTED", f"受管实例 `{instance_id}` 当前处于离线状态，请在原端处理或等待重连。")
+
+        client, req_msg = await self._db_call(
+            lambda: (
+                self._store_repository.get_client(existing.client_id),
+                self._store_repository.find_interaction_message(
+                    existing.instance_id, existing.active_epoch, interaction_id,
+                ),
+            ),
+            operation="respond_interaction.lookup_context",
+        )
+        if client is None or not client.online:
+            raise LaspRpcError("HOST_DISCONNECTED", f"客户端 `{existing.client_id}` 不在线。")
+        if not bool(client.capabilities.get("can_respond_interaction", False)):
+            raise LaspRpcError(
+                "UNSUPPORTED_CAPABILITY",
+                f"客户端 `{existing.client_id}` 未开启结构化作答能力（can_respond_interaction），请在原端处理。",
+            )
+        if req_msg is None:
+            raise LaspRpcError("INTERACTION_NOT_FOUND", f"未找到对应的交互询问 `{interaction_id}`。")
+        if req_msg.interaction_resolved:
+            raise LaspRpcError("INTERACTION_NOT_FOUND", f"交互询问 `{interaction_id}` 已处理或已关闭。")
+
+        questions = req_msg.interaction_questions
+        if not questions:
+            questions, _, _ = normalize_interaction_request_structure(
+                {
+                    "prompt": req_msg.content,
+                    "text_format": req_msg.text_format,
+                    "subtype": req_msg.interaction_subtype,
+                    "options": list(req_msg.interaction_options),
+                    "allow_skip": req_msg.interaction_allow_skip,
+                }
+            )
+
+        normalized_answers = validate_and_normalize_interaction_answers(
+            questions=questions,
+            request_allow_skip=req_msg.interaction_allow_skip,
+            action=action,
+            answers=answers,
+            error_factory=LaspRpcError,
+        )
+
+        wire_answers = [
+            {
+                "question_id": item["question_id"],
+                "selected_option_ids": list(item["selected_option_ids"]),
+                "write_in_text": item["write_in_text"],
+                **({"skipped": True} if item.get("skipped") else {}),
+            }
+            for item in normalized_answers
+        ]
+        wire_payload = {
+            "type": "interaction.respond",
+            "instance_id": existing.instance_id,
+            "epoch": existing.active_epoch,
+            "interaction_id": interaction_id,
+            "action": action,
+            "answers": wire_answers,
+        }
+        try:
+            await self._send_rpc(
+                existing.client_id,
+                wire_payload,
+                expected_ack_type="interaction.respond_ack",
+                request_id=request_id,
+            )
+        except LaspRpcError as exc:
+            if exc.error_code == "INTERACTION_NOT_FOUND":
+                ext_summary = "该询问已在原端处理或已关闭。"
+                resolved_meta = await self._db_call(
+                    lambda: self._store_repository.mark_interaction_resolved(
+                        existing.instance_id,
+                        existing.active_epoch,
+                        interaction_id,
+                        resolution="external",
+                        resolved_summary=ext_summary,
+                    ),
+                    operation="respond_interaction.mark_external",
+                )
+                await self._publish_sse(
+                    "lasp.interaction.resolved",
+                    {
+                        "instance_id": existing.instance_id,
+                        "epoch": existing.active_epoch,
+                        "interaction_id": interaction_id,
+                        "resolution": (resolved_meta or {}).get("resolution", "external"),
+                        "resolved_summary": (resolved_meta or {}).get("resolved_summary", ext_summary),
+                        "answers": (resolved_meta or {}).get("answers", []),
+                    },
+                )
+            raise
+
+        resolution = "skipped" if action == "skip" else "submitted"
+        summary = summarize_interaction_resolution(
+            questions=questions,
+            action=action,
+            answers=normalized_answers,
+        )
+        await self._db_call(
+            lambda: self._store_repository.mark_interaction_resolved(
+                existing.instance_id,
+                existing.active_epoch,
+                interaction_id,
+                resolution=resolution,
+                resolved_summary=summary,
+                answers=normalized_answers,
+            ),
+            operation="respond_interaction.commit",
+        )
+        await self._publish_sse(
+            "lasp.interaction.resolved",
+            {
+                "instance_id": existing.instance_id,
+                "epoch": existing.active_epoch,
+                "interaction_id": interaction_id,
+                "resolution": resolution,
+                "resolved_summary": summary,
+                "answers": normalized_answers,
+            },
+        )
+        return {
+            "instance_id": existing.instance_id,
+            "epoch": existing.active_epoch,
+            "interaction_id": interaction_id,
+            "resolution": resolution,
+            "resolved_summary": summary,
+            "answers": normalized_answers,
+        }
 
     # ── Composer Binary Routing & Snapshot REST Operations ────────
 

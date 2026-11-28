@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Protocol
+from typing import Any, Protocol
 
 from agent_runtime.lasp_hub.models import (
     HubAttachmentRecord,
@@ -62,7 +62,22 @@ class LaspHubStoreRepository(Protocol):
         top_instances: int = 5,
         per_instance_limit: int = 6,
     ) -> list[tuple[ManagedLaspInstance, list[HubGroupMessage]]]: ...
-    def mark_interaction_resolved(self, instance_id: str, epoch: int, interaction_id: str) -> None: ...
+    def find_interaction_message(
+        self,
+        instance_id: str,
+        epoch: int,
+        interaction_id: str,
+    ) -> HubGroupMessage | None: ...
+    def mark_interaction_resolved(
+        self,
+        instance_id: str,
+        epoch: int,
+        interaction_id: str,
+        *,
+        resolution: str | None = None,
+        resolved_summary: str | None = None,
+        answers: Sequence[dict[str, Any]] = (),
+    ) -> dict[str, Any] | None: ...
 
     def append_router_message(self, message_json: str, created_at: str) -> None: ...
     def list_recent_router_messages(self, *, limit: int = 24) -> list[dict]: ...

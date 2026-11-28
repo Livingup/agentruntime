@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, Field
@@ -35,9 +35,18 @@ class LaspComposerMessageBody(BaseModel):
     attachment_ids: list[str] = Field(default_factory=list)
 
 
-class LaspInteractionReplyBody(BaseModel):
+class LaspInteractionAnswerBody(BaseModel):
+    question_id: str = ""
+    selected_option_ids: list[str] = Field(default_factory=list)
+    write_in_text: str | None = None
+    skipped: bool = False
+
+
+class LaspInteractionRespondBody(BaseModel):
     interaction_id: str = Field(min_length=1)
-    reply_text: str = Field(min_length=1)
+    action: Literal["submit", "skip"] = "submit"
+    answers: list[LaspInteractionAnswerBody] = Field(default_factory=list)
+    request_id: str | None = None
 
 
 class LaspAttachmentUploadBody(BaseModel):
@@ -58,6 +67,7 @@ def _rpc_http_exception(exc: LaspRpcError) -> HTTPException:
         "EPOCH_MISMATCH": 409,
         "INSTANCE_BUSY": 409,
         "INTERACTION_PENDING": 409,
+        "INTERACTION_NOT_FOUND": 404,
         "NATIVE_DRAFT_CONFLICT": 409,
         "HOST_DISCONNECTED": 503,
         "DELIVERY_UNCERTAIN": 504,
@@ -200,16 +210,17 @@ def create_lasp_hub_router(gateway: LaspHubGateway) -> APIRouter:
             raise _rpc_http_exception(exc) from exc
         return {"instance": inst.to_dict()}
 
-    @router.post("/instances/{instance_id}/interaction-reply")
-    async def reply_interaction(instance_id: str, body: LaspInteractionReplyBody) -> dict[str, Any]:
+    @router.post("/instances/{instance_id}/interaction-respond")
+    async def respond_interaction(instance_id: str, body: LaspInteractionRespondBody) -> dict[str, Any]:
         try:
-            entry = await gateway.reply_interaction(
+            return await gateway.respond_interaction(
                 instance_id=instance_id,
                 interaction_id=body.interaction_id,
-                reply_text=body.reply_text,
+                action=body.action,
+                answers=[item.model_dump() for item in body.answers],
+                request_id=body.request_id,
             )
         except LaspRpcError as exc:
             raise _rpc_http_exception(exc) from exc
-        return {"message": entry.to_dict()}
 
     return router

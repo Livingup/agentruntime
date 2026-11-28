@@ -2,6 +2,7 @@
 """LASP 注册中心与全局聚合面板领域模型。"""
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -59,10 +60,346 @@ LASP_STANDARD_ERROR_CODES: frozenset[str] = frozenset({
     "EPOCH_MISMATCH",
     "INSTANCE_BUSY",
     "INTERACTION_PENDING",
+    "INTERACTION_NOT_FOUND",
     "NATIVE_DRAFT_CONFLICT",
     "HOST_DISCONNECTED",
     "DELIVERY_UNCERTAIN",
 })
+
+HubInteractionResolution = Literal["submitted", "skipped", "external"]
+VALID_INTERACTION_RESOLUTIONS: frozenset[str] = frozenset({
+    "submitted",
+    "skipped",
+    "external",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class HubInteractionOption:
+    option_id: str
+    label: str
+    description: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "option_id": self.option_id,
+            "label": self.label,
+        }
+        if self.description is not None:
+            data["description"] = self.description
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], *, fallback_index: int = 1) -> HubInteractionOption:
+        raw_id = data.get("option_id") if data.get("option_id") is not None else data.get("id")
+        option_id = str(raw_id if raw_id is not None else fallback_index).strip() or str(fallback_index)
+        raw_label = data.get("label") if data.get("label") is not None else option_id
+        label = str(raw_label).strip() or option_id
+        raw_desc = data.get("description")
+        desc = str(raw_desc).strip() if isinstance(raw_desc, str) and raw_desc.strip() else None
+        return cls(option_id=option_id, label=label, description=desc)
+
+
+@dataclass(frozen=True, slots=True)
+class HubInteractionQuestion:
+    question_id: str
+    prompt: str
+    text_format: HubTextFormat = "markdown"
+    is_multi_select: bool = False
+    allow_write_in: bool = True
+    allow_skip: bool | None = None
+    write_in_placeholder: str | None = None
+    options: tuple[HubInteractionOption, ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "question_id": self.question_id,
+            "prompt": self.prompt,
+            "text_format": self.text_format,
+            "is_multi_select": self.is_multi_select,
+            "allow_write_in": self.allow_write_in,
+            "options": [opt.to_dict() for opt in self.options],
+        }
+        if self.allow_skip is not None:
+            data["allow_skip"] = self.allow_skip
+        if self.write_in_placeholder is not None:
+            data["write_in_placeholder"] = self.write_in_placeholder
+        return data
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        *,
+        fallback_index: int = 1,
+        default_text_format: HubTextFormat = "markdown",
+        default_allow_write_in: bool = True,
+    ) -> HubInteractionQuestion:
+        qid = str(data.get("question_id") or f"q{fallback_index}").strip() or f"q{fallback_index}"
+        prompt = str(data.get("prompt") or data.get("text") or "").strip()
+        fmt = normalize_hub_text_format(data.get("text_format"), default=default_text_format)
+        is_multi = bool(data.get("is_multi_select", False))
+        if isinstance(data.get("allow_write_in"), bool):
+            allow_write_in = bool(data["allow_write_in"])
+        elif isinstance(data.get("allow_free_text"), bool):
+            allow_write_in = bool(data["allow_free_text"])
+        else:
+            allow_write_in = default_allow_write_in
+        allow_skip: bool | None = (
+            bool(data["allow_skip"]) if isinstance(data.get("allow_skip"), bool) else None
+        )
+        raw_placeholder = data.get("write_in_placeholder")
+        placeholder = (
+            str(raw_placeholder).strip()
+            if isinstance(raw_placeholder, str) and raw_placeholder.strip()
+            else None
+        )
+        options = parse_interaction_options(data.get("options") or ())
+        return cls(
+            question_id=qid,
+            prompt=prompt,
+            text_format=fmt,
+            is_multi_select=is_multi,
+            allow_write_in=allow_write_in,
+            allow_skip=allow_skip,
+            write_in_placeholder=placeholder,
+            options=options,
+        )
+
+
+def parse_interaction_options(raw_options: Any) -> tuple[HubInteractionOption, ...]:
+    if not isinstance(raw_options, (list, tuple)):
+        return ()
+    parsed: list[HubInteractionOption] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_options, start=1):
+        if isinstance(item, dict):
+            opt = HubInteractionOption.from_dict(item, fallback_index=idx)
+        else:
+            text = str(item).strip()
+            if not text:
+                continue
+            opt = HubInteractionOption(option_id=str(idx), label=text)
+        if opt.option_id in seen_ids:
+            continue
+        seen_ids.add(opt.option_id)
+        parsed.append(opt)
+    return tuple(parsed)
+
+
+def normalize_interaction_request_structure(
+    payload: dict[str, Any],
+) -> tuple[tuple[HubInteractionQuestion, ...], tuple[str, ...], bool]:
+    """将上行/本地询问载荷统一规范为 (questions, legacy_options, request_allow_skip)。"""
+    subtype = str(payload.get("subtype") or "question").strip().lower() or "question"
+    top_fmt = normalize_hub_text_format(payload.get("text_format"), default="markdown")
+    q_obj = payload.get("question")
+    top_prompt = str(
+        (q_obj.get("text") if isinstance(q_obj, dict) else q_obj)
+        or payload.get("prompt")
+        or ""
+    ).strip()
+    if isinstance(q_obj, dict) and q_obj.get("text_format"):
+        top_fmt = normalize_hub_text_format(q_obj.get("text_format"), default=top_fmt)
+
+    request_allow_skip = (
+        bool(payload["allow_skip"]) if isinstance(payload.get("allow_skip"), bool) else False
+    )
+    default_write_in = (
+        bool(payload["allow_write_in"])
+        if isinstance(payload.get("allow_write_in"), bool)
+        else (
+            bool(payload["allow_free_text"])
+            if isinstance(payload.get("allow_free_text"), bool)
+            else (subtype != "approval")
+        )
+    )
+
+    raw_questions = payload.get("questions")
+    questions: list[HubInteractionQuestion] = []
+    if isinstance(raw_questions, (list, tuple)) and len(raw_questions) > 0:
+        seen_qids: set[str] = set()
+        for idx, item in enumerate(raw_questions[:20], start=1):
+            if not isinstance(item, dict):
+                continue
+            q = HubInteractionQuestion.from_dict(
+                item,
+                fallback_index=idx,
+                default_text_format=top_fmt,
+                default_allow_write_in=default_write_in,
+            )
+            if q.question_id in seen_qids:
+                continue
+            seen_qids.add(q.question_id)
+            questions.append(q)
+
+    if not questions:
+        raw_placeholder = payload.get("write_in_placeholder")
+        placeholder = (
+            str(raw_placeholder).strip()
+            if isinstance(raw_placeholder, str) and raw_placeholder.strip()
+            else None
+        )
+        questions.append(
+            HubInteractionQuestion(
+                question_id="q1",
+                prompt=top_prompt,
+                text_format=top_fmt,
+                is_multi_select=False,
+                allow_write_in=default_write_in,
+                allow_skip=None,
+                write_in_placeholder=placeholder,
+                options=parse_interaction_options(payload.get("options") or ()),
+            )
+        )
+
+    legacy_opts = (
+        tuple(opt.label for opt in questions[0].options)
+        if questions and questions[0].options
+        else tuple(opt.label for opt in parse_interaction_options(payload.get("options") or ()))
+    )
+    return tuple(questions), legacy_opts, request_allow_skip
+
+
+def validate_and_normalize_interaction_answers(
+    *,
+    questions: Sequence[HubInteractionQuestion],
+    request_allow_skip: bool,
+    action: str,
+    answers: Sequence[dict[str, Any]],
+    error_factory: type[Exception] | Callable[[str, str], Exception],
+) -> list[dict[str, Any]]:
+    """按 LASP v0.1 通用五准则校验整组/单题提交、单选互斥、自定义输入与双粒度跳过。"""
+    clean_action = str(action or "").strip()
+    if clean_action not in ("submit", "skip"):
+        raise error_factory("INVALID_PAYLOAD", f"不支持的交互动作: {clean_action}")
+
+    if clean_action == "skip":
+        if not request_allow_skip:
+            raise error_factory("INVALID_PAYLOAD", "当前交互询问未开放整组跳过能力。")
+        return []
+
+    if not questions:
+        raise error_factory("INVALID_PAYLOAD", "当前询问缺少可作答题目定义。")
+    if not isinstance(answers, Sequence) or isinstance(answers, (str, bytes)):
+        raise error_factory("INVALID_PAYLOAD", "answers 必须为题目作答列表。")
+
+    by_qid: dict[str, dict[str, Any]] = {}
+    valid_qids = {q.question_id for q in questions}
+    for idx, raw_item in enumerate(answers):
+        if not isinstance(raw_item, dict):
+            raise error_factory("INVALID_PAYLOAD", "answers 条目格式无效。")
+        raw_qid = str(raw_item.get("question_id") or "").strip()
+        if len(questions) == 1 and (not raw_qid or raw_qid in ("0", "q1")):
+            qid = questions[0].question_id
+        else:
+            qid = raw_qid or f"q{idx + 1}"
+        if qid not in valid_qids:
+            raise error_factory("INVALID_PAYLOAD", f"未知的题目 ID: {qid}")
+        if qid in by_qid:
+            raise error_factory("INVALID_PAYLOAD", f"重复提交题目 ID: {qid}")
+        by_qid[qid] = raw_item
+
+    normalized: list[dict[str, Any]] = []
+    for q in questions:
+        raw_item = by_qid.get(q.question_id)
+        if raw_item is None:
+            raise error_factory("INVALID_PAYLOAD", f"题目 `{q.question_id}` 尚未提供作答。")
+
+        skipped = bool(raw_item.get("skipped", False))
+        raw_selected = raw_item.get("selected_option_ids") or ()
+        if not isinstance(raw_selected, (list, tuple)):
+            raise error_factory("INVALID_PAYLOAD", f"题目 `{q.question_id}` 的 selected_option_ids 必须为数组。")
+        selected_ids: list[str] = []
+        seen_oids: set[str] = set()
+        for oid in raw_selected:
+            clean_oid = str(oid or "").strip()
+            if clean_oid and clean_oid not in seen_oids:
+                seen_oids.add(clean_oid)
+                selected_ids.append(clean_oid)
+
+        raw_write_in = raw_item.get("write_in_text")
+        write_in = (
+            raw_write_in.strip()
+            if isinstance(raw_write_in, str) and raw_write_in.strip()
+            else None
+        )
+
+        eff_allow_skip = q.allow_skip if q.allow_skip is not None else bool(request_allow_skip)
+        if skipped:
+            if not eff_allow_skip:
+                raise error_factory("INVALID_PAYLOAD", f"题目 `{q.question_id}` 不支持跳过。")
+            if selected_ids or write_in is not None:
+                raise error_factory("INVALID_PAYLOAD", f"题目 `{q.question_id}` 标记跳过时不得同时提交选项或输入内容。")
+            normalized.append(
+                {
+                    "question_id": q.question_id,
+                    "selected_option_ids": [],
+                    "write_in_text": None,
+                    "skipped": True,
+                }
+            )
+            continue
+
+        if not selected_ids and write_in is None:
+            raise error_factory("INVALID_PAYLOAD", f"题目 `{q.question_id}` 至少选择一项或填写回答。")
+        if write_in is not None and not q.allow_write_in:
+            raise error_factory("INVALID_PAYLOAD", f"题目 `{q.question_id}` 不允许自定义自由输入。")
+        if q.options:
+            allowed_oids = {opt.option_id for opt in q.options}
+            unknown_oids = [oid for oid in selected_ids if oid not in allowed_oids]
+            if unknown_oids:
+                raise error_factory(
+                    "INVALID_PAYLOAD",
+                    f"题目 `{q.question_id}` 包含无效选项 ID: {', '.join(unknown_oids)}",
+                )
+        if not q.is_multi_select:
+            if len(selected_ids) > 1:
+                raise error_factory("INVALID_PAYLOAD", f"单选题目 `{q.question_id}` 不可多选。")
+            if selected_ids and write_in is not None:
+                raise error_factory("INVALID_PAYLOAD", f"单选题目 `{q.question_id}` 不得同时选择预设与填写自定义输入。")
+
+        normalized.append(
+            {
+                "question_id": q.question_id,
+                "selected_option_ids": selected_ids,
+                "write_in_text": write_in,
+                "skipped": False,
+            }
+        )
+    return normalized
+
+
+def summarize_interaction_resolution(
+    *,
+    questions: Sequence[HubInteractionQuestion],
+    action: str,
+    answers: Sequence[dict[str, Any]],
+) -> str:
+    """生成用于 Hub 只读卡片与刷新持久化的可读作答摘要。"""
+    if action == "skip":
+        return "已跳过该询问，会话已继续执行"
+    q_map = {q.question_id: q for q in questions}
+    parts: list[str] = []
+    for idx, ans in enumerate(answers, start=1):
+        qid = str(ans.get("question_id") or "")
+        q = q_map.get(qid)
+        prefix = f"{idx}. " if len(questions) > 1 else ""
+        if ans.get("skipped"):
+            parts.append(f"{prefix}已跳过此题")
+            continue
+        opt_labels: list[str] = []
+        opt_lookup = {opt.option_id: opt.label for opt in q.options} if q is not None else {}
+        for oid in (ans.get("selected_option_ids") or ()):
+            opt_labels.append(opt_lookup.get(str(oid), str(oid)))
+        write_in = str(ans.get("write_in_text") or "").strip()
+        if opt_labels and write_in:
+            parts.append(f"{prefix}{'、'.join(opt_labels)}（补充：{write_in}）")
+        elif opt_labels:
+            parts.append(f"{prefix}{'、'.join(opt_labels)}")
+        elif write_in:
+            parts.append(f"{prefix}{write_in}")
+    return " | ".join(parts) if parts else "已提交作答"
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,7 +586,12 @@ class HubGroupMessage:
     interaction_id: str | None = None
     interaction_subtype: str | None = None
     interaction_options: tuple[str, ...] = field(default_factory=tuple)
+    interaction_questions: tuple[HubInteractionQuestion, ...] = field(default_factory=tuple)
+    interaction_allow_skip: bool = False
     interaction_resolved: bool = False
+    interaction_resolution: HubInteractionResolution | None = None
+    interaction_resolved_summary: str | None = None
+    interaction_answers: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     target_instance_id: str | None = None
     routed_by_steward: bool = False
     routing_summary: str | None = None
@@ -275,7 +617,12 @@ class HubGroupMessage:
             "interaction_id": self.interaction_id,
             "interaction_subtype": self.interaction_subtype,
             "interaction_options": list(self.interaction_options),
+            "interaction_questions": [q.to_dict() for q in self.interaction_questions],
+            "interaction_allow_skip": self.interaction_allow_skip,
             "interaction_resolved": self.interaction_resolved,
+            "interaction_resolution": self.interaction_resolution,
+            "interaction_resolved_summary": self.interaction_resolved_summary,
+            "interaction_answers": [dict(a) for a in self.interaction_answers],
             "target_instance_id": self.target_instance_id,
             "routed_by_steward": self.routed_by_steward,
             "routing_summary": self.routing_summary,
@@ -286,6 +633,29 @@ class HubGroupMessage:
     def from_dict(cls, data: dict[str, Any]) -> HubGroupMessage:
         role = str(data["role"])
         default_fmt: HubTextFormat = "plain_text" if role == "user" else "markdown"
+        raw_questions = data.get("interaction_questions") or ()
+        parsed_questions = tuple(
+            HubInteractionQuestion.from_dict(
+                q,
+                fallback_index=idx,
+                default_text_format=normalize_hub_text_format(data.get("text_format"), default=default_fmt),
+                default_allow_write_in=(str(data.get("interaction_subtype") or "question") != "approval"),
+            )
+            for idx, q in enumerate(raw_questions, start=1)
+            if isinstance(q, dict)
+        )
+        raw_res = data.get("interaction_resolution")
+        resolution: HubInteractionResolution | None = (
+            raw_res if raw_res in VALID_INTERACTION_RESOLUTIONS else None  # type: ignore[assignment]
+        )
+        raw_summary = data.get("interaction_resolved_summary")
+        resolved_summary = (
+            str(raw_summary).strip()
+            if isinstance(raw_summary, str) and raw_summary.strip()
+            else None
+        )
+        raw_answers = data.get("interaction_answers") or ()
+        parsed_answers = tuple(dict(a) for a in raw_answers if isinstance(a, dict))
         return cls(
             entry_id=str(data["entry_id"]),
             role=role,  # type: ignore[arg-type]
@@ -305,7 +675,12 @@ class HubGroupMessage:
             interaction_id=data.get("interaction_id"),
             interaction_subtype=data.get("interaction_subtype"),
             interaction_options=tuple(str(o) for o in (data.get("interaction_options") or ())),
+            interaction_questions=parsed_questions,
+            interaction_allow_skip=bool(data.get("interaction_allow_skip", False)),
             interaction_resolved=bool(data.get("interaction_resolved", False)),
+            interaction_resolution=resolution,
+            interaction_resolved_summary=resolved_summary,
+            interaction_answers=parsed_answers,
             target_instance_id=data.get("target_instance_id"),
             routed_by_steward=bool(data.get("routed_by_steward", False)),
             routing_summary=data.get("routing_summary"),

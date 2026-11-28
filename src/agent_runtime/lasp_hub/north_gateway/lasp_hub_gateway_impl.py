@@ -92,18 +92,21 @@ class LaspHubGatewayImpl:
     ) -> dict[str, Any]:
         return await self._service.cancel_dispatch(dispatch_id, keep_attachments=keep_attachments)
 
-    async def reply_interaction(
+    async def respond_interaction(
         self,
         *,
         instance_id: str,
         interaction_id: str,
-        reply_text: str,
-    ) -> HubGroupMessage:
-        return await self._service.inject_user_message(
+        action: str = "submit",
+        answers: Sequence[dict[str, Any]] = (),
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._service.respond_interaction(
             instance_id=instance_id,
-            content=reply_text,
             interaction_id=interaction_id,
-            record_hub_bubble=True,
+            action=action,
+            answers=answers,
+            request_id=request_id,
         )
 
     async def upload_attachment(

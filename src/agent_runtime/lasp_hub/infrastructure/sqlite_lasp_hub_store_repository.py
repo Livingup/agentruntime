@@ -9,12 +9,12 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from threading import RLock
-from typing import Any, Callable
+from typing import Any
 
 from agent_runtime.infrastructure.sqlite_maintenance import (
     configure_sqlite_connection,
@@ -566,23 +566,32 @@ class SqliteLaspHubStoreRepository:
         )
         return _instance_from_row(rows[0]) if rows else None
 
-    def _active_instance_state_map(self) -> tuple[dict[str, int], dict[tuple[str, int], set[str]]]:
+    def _active_instance_state_map(self) -> tuple[dict[str, int], dict[tuple[str, int], dict[str, dict[str, Any]]]]:
         rows = self._query_state_rows(
             "SELECT instance_id, active_epoch, resolved_interactions_json "
             "FROM lasp_instances WHERE deleted = 0",
             operation="lasp_hub.active_instance_state_map",
         )
         epochs: dict[str, int] = {}
-        resolved: dict[tuple[str, int], set[str]] = {}
+        resolved: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
         for inst_id, active_epoch, resolved_json in rows:
             inst_key = str(inst_id)
             ep = int(active_epoch)
             epochs[inst_key] = ep
+            parsed_map: dict[str, dict[str, Any]] = {}
             try:
                 items = json.loads(resolved_json or "[]")
-                resolved[(inst_key, ep)] = {str(item) for item in items if item}
             except ValueError:
-                resolved[(inst_key, ep)] = set()
+                items = []
+            for item in items if isinstance(items, list) else ():
+                if isinstance(item, str) and item.strip():
+                    iid = item.strip()
+                    parsed_map[iid] = {"interaction_id": iid}
+                elif isinstance(item, dict):
+                    iid = str(item.get("interaction_id") or "").strip()
+                    if iid:
+                        parsed_map[iid] = dict(item)
+            resolved[(inst_key, ep)] = parsed_map
         return epochs, resolved
 
     def append_router_message(self, message_json: str, created_at: str) -> None:
@@ -978,19 +987,49 @@ class SqliteLaspHubStoreRepository:
     def _merge_interaction_resolved(
         self,
         entry: HubGroupMessage,
-        resolved_map: dict[tuple[str, int], set[str]],
+        resolved_map: dict[tuple[str, int], dict[str, dict[str, Any]]],
     ) -> HubGroupMessage:
-        if (
-            entry.interaction_id
-            and entry.instance_id is not None
-            and entry.epoch is not None
-            and not entry.interaction_resolved
-            and entry.interaction_id in resolved_map.get((entry.instance_id, entry.epoch), set())
-        ):
-            data = entry.to_dict()
-            data["interaction_resolved"] = True
-            return HubGroupMessage.from_dict(data)
+        if entry.interaction_id and entry.instance_id is not None and entry.epoch is not None:
+            resolved_meta = resolved_map.get((entry.instance_id, entry.epoch), {}).get(entry.interaction_id)
+            if resolved_meta is not None:
+                data = entry.to_dict()
+                data["interaction_resolved"] = True
+                if not data.get("interaction_resolution") and resolved_meta.get("resolution"):
+                    data["interaction_resolution"] = resolved_meta["resolution"]
+                if not data.get("interaction_resolved_summary") and resolved_meta.get("resolved_summary"):
+                    data["interaction_resolved_summary"] = resolved_meta["resolved_summary"]
+                if not data.get("interaction_answers") and resolved_meta.get("answers"):
+                    data["interaction_answers"] = resolved_meta["answers"]
+                return HubGroupMessage.from_dict(data)
         return entry
+
+    def find_interaction_message(
+        self,
+        instance_id: str,
+        epoch: int,
+        interaction_id: str,
+    ) -> HubGroupMessage | None:
+        if not instance_id or not interaction_id:
+            return None
+        _, resolved_map = self._active_instance_state_map()
+        for shard in reversed(self._list_shards()):
+            def _fetch(conn: sqlite3.Connection) -> str | None:
+                row = conn.execute(
+                    "SELECT payload_json FROM lasp_group_messages "
+                    "WHERE instance_id = ? AND epoch = ? AND interaction_id = ? "
+                    "ORDER BY order_ns DESC, entry_id DESC LIMIT 1",
+                    (instance_id, epoch, interaction_id),
+                ).fetchone()
+                return str(row[0]) if row and row[0] else None
+
+            payload_json = self._read_shard(shard, _fetch)
+            if payload_json:
+                try:
+                    entry = HubGroupMessage.from_dict(json.loads(payload_json))
+                except (ValueError, KeyError, TypeError):
+                    continue
+                return self._merge_interaction_resolved(entry, resolved_map)
+        return None
 
     def list_active_group_messages(
         self,
@@ -1208,30 +1247,85 @@ class SqliteLaspHubStoreRepository:
                 break
         return result
 
-    def mark_interaction_resolved(self, instance_id: str, epoch: int, interaction_id: str) -> None:
+    def mark_interaction_resolved(
+        self,
+        instance_id: str,
+        epoch: int,
+        interaction_id: str,
+        *,
+        resolution: str | None = None,
+        resolved_summary: str | None = None,
+        answers: Sequence[dict[str, Any]] = (),
+    ) -> dict[str, Any] | None:
         if not interaction_id:
-            return
+            return None
 
-        def _op(conn: sqlite3.Connection) -> None:
+        clean_resolution = resolution if resolution in ("submitted", "skipped", "external") else None
+        clean_summary = resolved_summary.strip() if isinstance(resolved_summary, str) and resolved_summary.strip() else None
+        clean_answers = [dict(a) for a in answers if isinstance(a, dict)]
+
+        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
             row = conn.execute(
                 "SELECT active_epoch, resolved_interactions_json "
                 "FROM lasp_instances WHERE instance_id = ?",
                 (instance_id,),
             ).fetchone()
             if row is None or int(row[0]) != int(epoch):
-                return
+                return None
             try:
-                items = [str(item) for item in json.loads(row[1] or "[]") if item]
+                raw_items = json.loads(row[1] or "[]")
             except ValueError:
-                items = []
-            if interaction_id not in items:
-                items.append(interaction_id)
+                raw_items = []
+
+            records: list[dict[str, Any]] = []
+            by_id: dict[str, dict[str, Any]] = {}
+            for item in raw_items if isinstance(raw_items, list) else ():
+                if isinstance(item, str) and item.strip():
+                    rec: dict[str, Any] = {"interaction_id": item.strip()}
+                elif isinstance(item, dict) and str(item.get("interaction_id") or "").strip():
+                    rec = dict(item)
+                    rec["interaction_id"] = str(rec["interaction_id"]).strip()
+                else:
+                    continue
+                iid = rec["interaction_id"]
+                if iid not in by_id:
+                    by_id[iid] = rec
+                    records.append(rec)
+
+            existing = by_id.get(interaction_id)
+            if existing is None:
+                merged: dict[str, Any] = {"interaction_id": interaction_id}
+                if clean_resolution is not None:
+                    merged["resolution"] = clean_resolution
+                if clean_summary is not None:
+                    merged["resolved_summary"] = clean_summary
+                if clean_answers:
+                    merged["answers"] = clean_answers
+                records.append(merged)
                 conn.execute(
                     "UPDATE lasp_instances SET resolved_interactions_json = ? WHERE instance_id = ?",
-                    (json.dumps(items, ensure_ascii=False), instance_id),
+                    (json.dumps(records, ensure_ascii=False), instance_id),
                 )
+                return dict(merged)
 
-        self._write_state(_op, operation="lasp_hub.mark_interaction_resolved")
+            changed = False
+            if clean_resolution is not None and not existing.get("resolution"):
+                existing["resolution"] = clean_resolution
+                changed = True
+            if clean_summary is not None and not existing.get("resolved_summary"):
+                existing["resolved_summary"] = clean_summary
+                changed = True
+            if clean_answers and not existing.get("answers"):
+                existing["answers"] = clean_answers
+                changed = True
+            if changed:
+                conn.execute(
+                    "UPDATE lasp_instances SET resolved_interactions_json = ? WHERE instance_id = ?",
+                    (json.dumps(records, ensure_ascii=False), instance_id),
+                )
+            return dict(existing)
+
+        return self._write_state(_op, operation="lasp_hub.mark_interaction_resolved")
 
     @staticmethod
     def _remove_shard_sidecars(path: Path) -> None:

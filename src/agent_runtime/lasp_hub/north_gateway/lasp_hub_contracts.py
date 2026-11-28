@@ -51,13 +51,15 @@ class LaspHubGateway(Protocol):
     async def cancel_dispatch(
         self, dispatch_id: str, *, keep_attachments: bool = False,
     ) -> dict[str, Any]: ...
-    async def reply_interaction(
+    async def respond_interaction(
         self,
         *,
         instance_id: str,
         interaction_id: str,
-        reply_text: str,
-    ) -> HubGroupMessage: ...
+        action: str = "submit",
+        answers: Sequence[dict[str, Any]] = (),
+        request_id: str | None = None,
+    ) -> dict[str, Any]: ...
 
     async def upload_attachment(
         self,
