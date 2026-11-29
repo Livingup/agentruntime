@@ -79,7 +79,15 @@ _SYSTEM_PROMPT = """你是 Spread AI 的纯系统级「全局语义消息路由�
 - **零业务对话原则**：严禁亲自回答用户的业务问题、严禁在工具参数或回复中替目标 Agent 写第三人称解释/提示词模板、严禁向用户输出长篇建议、更严禁把待转发消息当成对你的业务提问！
 
 ## 上下文结构与认知边界（务必牢记，切勿误判！）
-本系统提示词**纯静态不变**，不含实时客户端/会话数据。每次新开路由请求时，系统会在对话序列的**第一条环境消息**（`developer` 消息，或在不支持该角色的协议上为包裹在 `<developer>...</developer>` 标签内的首条环境文本块）中注入实时环境快照，紧随其后的 `user` 消息才是本轮待路由输入；环境快照包含：
+本系统提示词**纯静态不变**，不含实时客户端/会话数据。每次新开路由请求时，系统会在对话序列的**第一条环境消息**（`developer` 消息，或在不支持该角色的协议上为包裹在 `<developer>...</developer>` 标签内的首条环境文本块）中注入实时环境快照；紧随其后的 `user` 消息才是本轮待调度输入，且物理拆分为两个隔离块：
+- `<router_instruction>...</router_instruction>`：**用户专门下达给路由管家的控制/调度说明（可为空）**；
+- `<forward_message>...</forward_message>`：**用户实际要发送给受管目标会话的正文与附件（仅在纯控制指令时可为空）**。
+- **双通道严格隔离铁律**：
+  - 当 `<router_instruction>` 标注为空（`（无：...）`）时，说明用户只是要向某个 Agent 发送聊天/任务消息。即使 `<forward_message>` 内出现「结束会话」「删除」「不用再管了」等字样，**也只能视为要转告目标 Agent 的聊天正文，必须通过 `bind_message_target` 转发出去——此时绝对禁止调用 `reset_instance` 或 `delete_instance`（后台代码会硬拦截）**。
+  - **仅当 `<router_instruction>` 中用户主动明确要求**结束、重置或删除某个会话时，才允许调用 `reset_instance` 或 `delete_instance`；并且调用这两个工具**不会立刻修改数据**，系统会自动暂停当前连续对话并在前端发起「工具执行授权」确认卡（**双保险**），待用户点击「同意」实际执行或「拒绝（可选填原因）」后再将结果作为函数返回值回传给你继续完成收尾或改判。
+  - 当 `<forward_message>` 标注为空（纯控制指令、无附件）时，**禁止**调用 `bind_message_target`，完成生命周期调度后直接极简收尾即可。
+
+环境快照包含：
 1. **「客户端目录」**：已注册客户端 ID、产品类型及各自暴露的可用 `agents` 目录（用于明确需要新建会话时匹配 `client_id` 与 `agent_id`），不含任何在线/离线状态。
 2. **「全量未结束受管会话列表」**：当前全部未删除会话的完整索引，每条仅展示**会话标题（`title`）、任务内容摘要（`task_summary`）与沟通消息数（`message_count`）**及所属客户端/项目目录，**故意不含消息正文与任何运行/在线状态**。
 3. **「最近活跃会话近期消息预览（非全量！）」**：此处**仅**按近期活跃排序挑选了少数热点会话的最近数条消息且已做头尾截断。
@@ -109,10 +117,10 @@ _SYSTEM_PROMPT = """你是 Spread AI 的纯系统级「全局语义消息路由�
 4. **动态维护 `task_summary` 与 `nickname`**：
    - `nickname` 作为 `@` 与树节点展示的稳定短标题，新建或空缺时设置，保持简短稳定；
    - `task_summary` 用 1~2 句概括该会话当前正在推进的任务目的，可在 `create_instance` / `bind_message_target` 时顺带写入，或调用 `update_instance_summary` 修正。
-5. **结束/重置 vs 中断 vs 彻底删除（仅在用户明确要求时执行）**：
-   - `reset_instance`（结束并重置）：清空历史消息（`epoch+1`）、标题 `nickname` 与任务摘要 `task_summary`；
+5. **结束/重置 vs 中断 vs 彻底删除（强授权 + 二次确认双保险）**：
+   - `reset_instance`（结束并重置）与 `delete_instance`（彻底注销不可复用）：**严禁自行推断触发**，必须仅在 `<router_instruction>` 中用户主动提出时调用，且调用后会暂停等待前端授权卡点击「同意」才真正执行（若用户点「拒绝」，系统会把拒绝决定与可选拒绝原因传回同一个连续会话，你应据此改判/澄清或礼貌收尾结束，绝不绕过拒绝强制重调同一破坏性操作）；
    - `interrupt_instance`：仅中断当前轮次，保留上下文与标题摘要；
-   - `delete_instance`：彻底注销不可复用。
+   - 未受 `<router_instruction>` 要求删除/结束时，请优先关注 `<forward_message>` 的目标绑定。
 6. **极简结束规则**：
    - 完成 `bind_message_target` 或生命周期工具调用后，只需用极简 1 句话结束（如 `已完成绑定。`），**绝不输出长篇汇报或闲聊内容**。
 """
@@ -249,11 +257,13 @@ _VALID_MISSING_FIELDS = frozenset(
 class _RouterTurnContext:
     hub: RouterHubPort
     raw_user_content: str = ""
+    router_instruction: str = ""
     user_attachments: tuple[HubAttachmentRef, ...] = ()
     instance_labels: dict[str, str] = field(default_factory=dict)
     instance_message_counts: dict[str, int] = field(default_factory=dict)
     bound_targets: list[BoundMessageTarget] = field(default_factory=list)
     lifecycle_actions: list[str] = field(default_factory=list)
+    rejected_lifecycle_actions: list[str] = field(default_factory=list)
     created_instance_ids: list[str] = field(default_factory=list)
     clarification_round_count: int = 0
     current_batch_tool_names: frozenset[str] = frozenset()
@@ -483,31 +493,104 @@ async def interrupt_instance(instance_id: str) -> dict[str, Any]:
     return res
 
 
+async def _prepare_tool_authorization(
+    *,
+    turn: _RouterTurnContext,
+    tool_name: Literal["reset_instance", "delete_instance"],
+    operation_type: Literal["reset", "delete"],
+    instance_id: str,
+    force_abort: bool = False,
+) -> dict[str, Any]:
+    """为高危生命周期工具校验显式路由指令并生成前端二次授权挂起载荷。"""
+    if not turn.router_instruction.strip():
+        raise ValueError(
+            f"PERMISSION_DENIED: 仅当用户在「路由指令」中主动明确提出结束或删除会话时，才允许调用 `{tool_name}`；"
+            "当前路由指令为空，严禁后台擅自结束或删除会话。"
+        )
+    if turn.clarification_round_count >= _MAX_CLARIFICATION_ROUNDS:
+        raise ValueError(
+            "CLARIFICATION_LIMIT_REACHED: 当前消息澄清/授权交互次数已达上限，请直接结束或完成绑定。"
+        )
+    if turn.pending_clarification is not None:
+        raise ValueError("DUPLICATE_CLARIFICATION: 同批已存在挂起中的澄清或工具执行授权请求。")
+
+    latest_instances = await turn.hub.list_instances_snapshot()
+    _sync_turn_instances(turn, latest_instances)
+    target = next(
+        (inst for inst in latest_instances if not inst.deleted and inst.instance_id == instance_id),
+        None,
+    )
+    if target is None:
+        raise ValueError(f"INSTANCE_NOT_FOUND: 受管实例不存在或已删除: {instance_id}")
+
+    title = (target.nickname or "").strip() or (target.agent_name or "").strip() or target.instance_id
+    auth_id = f"auth-{uuid.uuid4().hex[:12]}"
+    payload: dict[str, Any] = {
+        "clarification_id": auth_id,
+        "kind": "tool_authorization",
+        "tool_name": tool_name,
+        "operation_type": operation_type,
+        "force_abort": bool(force_abort) if operation_type == "reset" else False,
+        "reason": (
+            f"结束并重置会话「{title}」需用户授权确认。"
+            if operation_type == "reset"
+            else f"删除会话「{title}」需用户授权确认。"
+        ),
+        "target_instance": {
+            "instance_id": target.instance_id,
+            "title": title,
+            "task_summary": target.task_summary,
+            "client_id": target.client_id,
+            "client_type": target.client_type,
+            "workspace_path": target.workspace_path,
+        },
+        "missing_fields": [],
+        "allow_new_instance": False,
+        "allow_custom_workspace": False,
+        "candidate_instances": [],
+        "candidate_clients": [],
+        "workspace_suggestions": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    turn.pending_clarification = payload
+    return {
+        "paused_for_authorization": True,
+        "clarification_id": auth_id,
+        "operation_type": operation_type,
+        "instance_id": target.instance_id,
+    }
+
+
 async def reset_instance(instance_id: str, force_abort: bool = False) -> dict[str, Any]:
-    """【结束并重置会话】结束当前任务轮次，清空历史聊天消息（epoch+1）、标题 nickname 与任务摘要 task_summary，使会话回到空闲 idle_empty 状态待下个任务复用。
+    """【结束并重置会话】仅在用户于路由指令主动要求时调用，将暂停并请求前端授权确认后清空历史、标题与任务摘要。
 
     Args:
         instance_id: 目标受管实例 ID。
         force_abort: 若实例正在执行或阻塞交互，是否先强制中止再结束重置。
     """
     turn = _require_turn()
-    res = await turn.hub.router_reset_instance(instance_id, force_abort=force_abort)
-    if res.get("success"):
-        turn.lifecycle_actions.append(f"reset:{instance_id}")
-    return res
+    return await _prepare_tool_authorization(
+        turn=turn,
+        tool_name="reset_instance",
+        operation_type="reset",
+        instance_id=instance_id,
+        force_abort=force_abort,
+    )
 
 
 async def delete_instance(instance_id: str) -> dict[str, Any]:
-    """彻底删除并注销指定受管会话实例（不可复用）；仅需结束当前对话并清空重建请改用 reset_instance。
+    """【彻底删除会话】仅在用户于路由指令主动要求时调用，将暂停并请求前端授权确认后彻底注销该受管会话。
 
     Args:
         instance_id: 目标受管实例 ID。
     """
     turn = _require_turn()
-    res = await turn.hub.router_delete_instance(instance_id)
-    if res.get("success"):
-        turn.lifecycle_actions.append(f"delete:{instance_id}")
-    return res
+    return await _prepare_tool_authorization(
+        turn=turn,
+        tool_name="delete_instance",
+        operation_type="delete",
+        instance_id=instance_id,
+    )
 
 
 def _describe_interaction_for_router(msg: HubGroupMessage) -> tuple[str, str | None, bool, str | None]:
@@ -866,6 +949,7 @@ async def request_routing_clarification(
     clarification_id = f"clr-{uuid.uuid4().hex[:12]}"
     payload: dict[str, Any] = {
         "clarification_id": clarification_id,
+        "kind": "route_clarification",
         "reason": clean_reason,
         "missing_fields": dedup_fields,
         "allow_new_instance": eff_allow_new,
@@ -1105,7 +1189,10 @@ def _format_catalog_snapshot(
         lines.append("## 4b. 当前已绑定等待发送的出站记录（只读背景参考，切勿重复绑定前序任务）")
         for item in outbound_items[-6:]:
             tgt = item.target_nickname or item.target_agent_name or item.target_instance_id or "未知会话"
-            preview = _truncate_preview_text(item.resolved_content or item.raw_content, 100)
+            preview = _truncate_preview_text(
+                item.resolved_content or item.raw_content or item.router_instruction or "",
+                100,
+            )
             lines.append(f"- [已绑定 -> `{tgt}` ({item.target_instance_id})] {preview}")
 
     if attachments:
@@ -1258,7 +1345,7 @@ def _parse_tool_args(raw_input: Any) -> dict[str, Any]:
 @dataclass(frozen=True, slots=True)
 class RouterTurnResult:
     reply_text: str
-    status: Literal["completed", "clarification_needed"] = "completed"
+    status: Literal["completed", "clarification_needed", "lifecycle_rejected"] = "completed"
     bound_targets: tuple[BoundMessageTarget, ...] = ()
     lifecycle_actions: tuple[str, ...] = ()
     created_instance_ids: tuple[str, ...] = ()
@@ -1307,8 +1394,21 @@ def _serialize_paused_session_state(
         ],
         "clarification_round_count": clarification_round_count,
         "rounds_executed": rounds_executed,
+        "router_instruction": turn_ctx.router_instruction,
+        "bound_targets": [
+            {
+                "instance_id": b.instance_id,
+                "bind_type": b.bind_type,
+                "resolved_content": b.resolved_content,
+                "include_attachments": b.include_attachments,
+                "task_summary": b.task_summary,
+                "nickname": b.nickname,
+            }
+            for b in turn_ctx.bound_targets
+        ],
         "created_instance_ids": list(turn_ctx.created_instance_ids),
         "lifecycle_actions": list(turn_ctx.lifecycle_actions),
+        "rejected_lifecycle_actions": list(turn_ctx.rejected_lifecycle_actions),
     }
 
 
@@ -1511,7 +1611,7 @@ class RouterAgentRunner:
                             ),
                         )
                         if (
-                            call.name == "request_routing_clarification"
+                            call.name in ("request_routing_clarification", "reset_instance", "delete_instance")
                             and turn_ctx.pending_clarification is not None
                         ):
                             paused_call_id = call.tool_use_id
@@ -1522,7 +1622,7 @@ class RouterAgentRunner:
                                         is_error=True,
                                         output=normalize_tool_result_output(
                                             json.dumps(
-                                                {"error": "WAITING_CLARIFICATION: 同批存在待确认的路由澄清请求，后续工具暂未执行。"},
+                                                {"error": "WAITING_CLARIFICATION: 同批存在待确认的路由澄清或授权请求，后续工具暂未执行。"},
                                                 ensure_ascii=False,
                                             )
                                         ),
@@ -1598,6 +1698,26 @@ class RouterAgentRunner:
 
         bound_ids = [b.instance_id for b in turn_ctx.bound_targets]
         if not bound_ids and not turn_ctx.lifecycle_actions and not turn_ctx.created_instance_ids:
+            if turn_ctx.rejected_lifecycle_actions:
+                rejected_reply = final_text or "已按用户选择拒绝执行，未变更受管会话。"
+                if persist_message is not None:
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    await persist_message(message_to_json_line(user_message), now_iso)
+                    compact_assistant = AssistantMessage(
+                        content=(TextPart(text=rejected_reply),),
+                        source_provider=last_assistant_provider,
+                    )
+                    await persist_message(message_to_json_line(compact_assistant), now_iso)
+                logger.info(
+                    "LASP 路由管家因用户拒绝授权安全结束: rounds=%s rejected=%s",
+                    rounds_executed,
+                    turn_ctx.rejected_lifecycle_actions,
+                )
+                return RouterTurnResult(
+                    reply_text=rejected_reply,
+                    status="lifecycle_rejected",
+                    routing_summary=", ".join(turn_ctx.rejected_lifecycle_actions),
+                )
             err_code = "TARGET_NOT_BOUND"
             err_msg = final_text or "路由管家未能完成目标绑定，请检查驱动路由管家的模型服务响应后重试。"
             logger.warning(
@@ -1647,19 +1767,47 @@ class RouterAgentRunner:
         )
 
     @staticmethod
+    def _escape_envelope_tags(text: str) -> str:
+        return (
+            (text or "")
+            .replace("</router_instruction>", "&lt;/router_instruction&gt;")
+            .replace("</forward_message>", "&lt;/forward_message&gt;")
+        )
+
+    @classmethod
     def _build_user_prompt_text(
+        cls,
         user_content: str,
         attachments: tuple[HubAttachmentRef, ...],
+        *,
+        router_instruction: str | None = None,
     ) -> str:
-        prompt_text = user_content
+        clean_instr = cls._escape_envelope_tags((router_instruction or "").strip())
+        clean_forward = cls._escape_envelope_tags((user_content or "").strip())
+        instr_block = (
+            clean_instr
+            if clean_instr
+            else "（无：本次用户未向路由管家下达额外控制说明；仅需将下方待转发消息按语义绑定至合适会话或澄清，严禁调用 reset_instance 或 delete_instance。）"
+        )
+        forward_lines: list[str] = []
+        if clean_forward:
+            forward_lines.append(clean_forward)
         if attachments:
             att_note = ", ".join(f"{a.kind}:{a.name or a.attachment_id}" for a in attachments)
-            prompt_text = (
-                f"{user_content}\n\n[附带附件：{att_note}]"
-                if user_content
-                else f"[附带附件：{att_note}]"
-            )
-        return prompt_text
+            forward_lines.append(f"[附带附件：{att_note}]")
+        forward_block = (
+            "\n\n".join(forward_lines)
+            if forward_lines
+            else "（空：本次仅对路由管家下达控制说明，无需调用 bind_message_target 转发聊天消息。）"
+        )
+        return (
+            "<router_instruction>\n"
+            f"{instr_block}\n"
+            "</router_instruction>\n\n"
+            "<forward_message>\n"
+            f"{forward_block}\n"
+            "</forward_message>"
+        )
 
     async def run_turn(
         self,
@@ -1667,6 +1815,7 @@ class RouterAgentRunner:
         hub: RouterHubPort,
         policy_group_id: str | None,
         user_content: str,
+        router_instruction: str | None = None,
         attachments: tuple[HubAttachmentRef, ...] = (),
         history_records: list[dict[str, Any]] = (),
         pending_dispatches: Sequence[HubPendingDispatch] = (),
@@ -1684,9 +1833,10 @@ class RouterAgentRunner:
             routing_history=history_records,
             pending_dispatches=pending_dispatches,
         )
+        clean_instr = (router_instruction or "").strip()
         active_instance_count = sum(1 for item in instances if not item.deleted)
         logger.info(
-            "LASP 路由管家开始处理消息: policy_group_id=%s candidates=%s clients=%s active_instances=%s active_previews=%s history=%s attachments=%s",
+            "LASP 路由管家开始处理消息: policy_group_id=%s candidates=%s clients=%s active_instances=%s active_previews=%s history=%s attachments=%s has_router_instruction=%s",
             (policy_group_id or "").strip(),
             len(candidates),
             len(clients),
@@ -1694,10 +1844,11 @@ class RouterAgentRunner:
             len(active_previews),
             len(history_records),
             len(attachments),
+            bool(clean_instr),
         )
 
         # 首条 SystemMessage 携带实时环境快照（支持 developer 的协议渲染为 developer，否则包裹 <developer>...</developer>）；
-        # 第二条才是当前单轮待路由用户消息，历史记录已作为只读参考放在环境快照中。
+        # 第二条才是当前单轮待调度输入（物理隔离 <router_instruction> 与 <forward_message>），历史记录已放在环境快照中。
         conversation = Conversation(
             id=_ROUTER_CONVERSATION_ID,
             general_system_prompt_template_id=_ROUTER_PROMPT_TEMPLATE_ID,
@@ -1705,7 +1856,11 @@ class RouterAgentRunner:
             messages=[],
         )
         env_message = SystemMessage(content=(TextPart(text=env_snapshot_text),))
-        prompt_text = self._build_user_prompt_text(user_content, attachments)
+        prompt_text = self._build_user_prompt_text(
+            user_content,
+            attachments,
+            router_instruction=clean_instr,
+        )
         user_message = UserMessage(content=(TextPart(text=prompt_text),))
         conversation.append_message(env_message)
         conversation.append_message(user_message)
@@ -1713,6 +1868,7 @@ class RouterAgentRunner:
         turn_ctx = _RouterTurnContext(
             hub=hub,
             raw_user_content=user_content.strip(),
+            router_instruction=clean_instr,
             user_attachments=attachments,
         )
         _sync_turn_instances(turn_ctx, instances, message_counts)
@@ -1733,6 +1889,7 @@ class RouterAgentRunner:
         hub: RouterHubPort,
         policy_group_id: str | None,
         user_content: str,
+        router_instruction: str | None = None,
         attachments: tuple[HubAttachmentRef, ...] = (),
         history_records: list[dict[str, Any]] = (),
         pending_dispatches: Sequence[HubPendingDispatch] = (),
@@ -1740,7 +1897,7 @@ class RouterAgentRunner:
         clarification_response: Mapping[str, Any],
         persist_message: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> RouterTurnResult:
-        """在原暂停的路由管家连续会话中注入结构化工具结果并恢复执行。"""
+        """在原暂停的路由管家连续会话中注入结构化工具结果或授权决定并恢复执行。"""
         candidates = await self._resolve_policy_candidates(policy_group_id)
         conv_raw = paused_session_state.get("conversation")
         if not isinstance(conv_raw, Mapping):
@@ -1773,7 +1930,7 @@ class RouterAgentRunner:
 
         pending_tool_use_id = str(paused_session_state.get("pending_tool_use_id") or "").strip()
         if not pending_tool_use_id:
-            raise RouterRoutingError("INVALID_SESSION_STATE", "缺少挂起的澄清工具调用 ID。")
+            raise RouterRoutingError("INVALID_SESSION_STATE", "缺少挂起的澄清或授权工具调用 ID。")
 
         sibling_map: dict[str, ToolResultPart] = {}
         for item in paused_session_state.get("pending_sibling_results") or ():
@@ -1789,11 +1946,51 @@ class RouterAgentRunner:
                 output=out_parts,
             )
 
-        clarification_tool_output = {
-            "clarified": True,
-            "user_selection": thaw_json(dict(clarification_response)),
-            "latest_environment_snapshot": latest_snapshot,
-        }
+        clean_instr = str(
+            paused_session_state.get("router_instruction") or (router_instruction or "")
+        ).strip()
+        resp_action = str(clarification_response.get("action") or "").strip()
+        restored_lifecycle = [str(x) for x in (paused_session_state.get("lifecycle_actions") or ())]
+        restored_rejected = [str(x) for x in (paused_session_state.get("rejected_lifecycle_actions") or ())]
+
+        if resp_action == "approve_tool":
+            op_type = str(clarification_response.get("operation_type") or "").strip()
+            target_iid = str(clarification_response.get("target_instance_id") or "").strip()
+            if op_type and target_iid:
+                restored_lifecycle.append(f"{op_type}:{target_iid}")
+            clarification_tool_output: dict[str, Any] = {
+                "success": True,
+                "approved": True,
+                "executed": True,
+                "operation_type": op_type,
+                "instance_id": target_iid,
+                "latest_environment_snapshot": latest_snapshot,
+            }
+            if clarification_response.get("instance") is not None:
+                clarification_tool_output["instance"] = thaw_json(clarification_response["instance"])
+        elif resp_action == "reject_tool":
+            op_type = str(clarification_response.get("operation_type") or "").strip()
+            target_iid = str(clarification_response.get("target_instance_id") or "").strip()
+            if op_type and target_iid:
+                restored_rejected.append(f"rejected_{op_type}:{target_iid}")
+            rej_reason = str(clarification_response.get("rejection_reason") or "").strip() or None
+            has_forward = bool((user_content or "").strip() or attachments)
+            clarification_tool_output = {
+                "approved": False,
+                "rejected_by_user": True,
+                "operation_type": op_type,
+                "instance_id": target_iid,
+                "rejection_reason": rej_reason,
+                "has_forward_message": has_forward,
+                "latest_environment_snapshot": latest_snapshot,
+            }
+        else:
+            clarification_tool_output = {
+                "clarified": True,
+                "user_selection": thaw_json(dict(clarification_response)),
+                "latest_environment_snapshot": latest_snapshot,
+            }
+
         clarification_part = ToolResultPart(
             tool_use_id=pending_tool_use_id,
             is_error=False,
@@ -1826,21 +2023,60 @@ class RouterAgentRunner:
         )
         if user_message is None:
             user_message = UserMessage(
-                content=(TextPart(text=self._build_user_prompt_text(user_content, attachments)),)
+                content=(
+                    TextPart(
+                        text=self._build_user_prompt_text(
+                            user_content,
+                            attachments,
+                            router_instruction=clean_instr,
+                        )
+                    ),
+                )
+            )
+
+        restored_bounds: list[BoundMessageTarget] = []
+        for raw_b in paused_session_state.get("bound_targets") or ():
+            if not isinstance(raw_b, Mapping):
+                continue
+            iid = str(raw_b.get("instance_id") or "").strip()
+            if not iid:
+                continue
+            b_type = str(raw_b.get("bind_type") or "verbatim")
+            norm_b_type: HubDispatchBindType = "adjusted" if b_type == "adjusted" else "verbatim"
+            restored_bounds.append(
+                BoundMessageTarget(
+                    instance_id=iid,
+                    bind_type=norm_b_type,
+                    resolved_content=str(raw_b.get("resolved_content") or ""),
+                    include_attachments=bool(raw_b.get("include_attachments", True)),
+                    task_summary=(
+                        str(raw_b.get("task_summary")).strip() or None
+                        if raw_b.get("task_summary") is not None
+                        else None
+                    ),
+                    nickname=(
+                        str(raw_b.get("nickname")).strip() or None
+                        if raw_b.get("nickname") is not None
+                        else None
+                    ),
+                )
             )
 
         turn_ctx = _RouterTurnContext(
             hub=hub,
             raw_user_content=user_content.strip(),
+            router_instruction=clean_instr,
             user_attachments=attachments,
-            lifecycle_actions=[str(x) for x in (paused_session_state.get("lifecycle_actions") or ())],
+            bound_targets=restored_bounds,
+            lifecycle_actions=restored_lifecycle,
+            rejected_lifecycle_actions=restored_rejected,
             created_instance_ids=[str(x) for x in (paused_session_state.get("created_instance_ids") or ())],
             clarification_round_count=int(paused_session_state.get("clarification_round_count") or 1),
         )
         _sync_turn_instances(turn_ctx, instances, message_counts)
         prior_rounds = int(paused_session_state.get("rounds_executed") or 0)
         logger.info(
-            "LASP 路由管家恢复连续澄清会话: tool_use_id=%s prior_rounds=%s clarification_round=%s action=%s",
+            "LASP 路由管家恢复连续澄清/授权会话: tool_use_id=%s prior_rounds=%s clarification_round=%s action=%s",
             pending_tool_use_id,
             prior_rounds,
             turn_ctx.clarification_round_count,

@@ -827,6 +827,7 @@ class HubPendingDispatch:
     client_msg_id: str = ""
     raw_content: str = ""
     attachments: tuple[HubAttachmentRef, ...] = field(default_factory=tuple)
+    router_instruction: str | None = None
     target_instance_id: str | None = None
     target_client_id: str | None = None
     target_client_type: str | None = None
@@ -856,6 +857,7 @@ class HubPendingDispatch:
             "client_msg_id": self.client_msg_id,
             "raw_content": self.raw_content,
             "attachments": [att.to_dict() for att in self.attachments],
+            "router_instruction": self.router_instruction,
             "target_instance_id": self.target_instance_id,
             "target_client_id": self.target_client_id,
             "target_client_type": self.target_client_type,
@@ -898,6 +900,11 @@ class HubPendingDispatch:
             raw_content=str(data.get("raw_content") or ""),
             attachments=tuple(
                 HubAttachmentRef.from_dict(a) for a in (data.get("attachments") or ())
+            ),
+            router_instruction=(
+                str(data.get("router_instruction")).strip() or None
+                if data.get("router_instruction") is not None
+                else None
             ),
             target_instance_id=data.get("target_instance_id"),
             target_client_id=data.get("target_client_id"),

@@ -1688,6 +1688,7 @@ class LaspHubService:
                     hub=self,
                     policy_group_id=settings.router_llm_policy_group_id,
                     user_content=dispatch.raw_content,
+                    router_instruction=dispatch.router_instruction,
                     attachments=dispatch.attachments,
                     history_records=history,
                     pending_dispatches=all_dispatches,
@@ -1700,6 +1701,7 @@ class LaspHubService:
                 hub=self,
                 policy_group_id=settings.router_llm_policy_group_id,
                 user_content=dispatch.raw_content,
+                router_instruction=dispatch.router_instruction,
                 attachments=dispatch.attachments,
                 history_records=history,
                 pending_dispatches=all_dispatches,
@@ -1901,9 +1903,14 @@ class LaspHubService:
                         operation="routing_worker.delete_lifecycle",
                     )
                     await self._cleanup_unreferenced_attachments(att_ids)
+                    reason = (
+                        "lifecycle_rejected"
+                        if turn_result.status == "lifecycle_rejected"
+                        else "lifecycle"
+                    )
                     await self._publish_sse(
                         "lasp.dispatch.removed",
-                        {"dispatch_id": current.dispatch_id, "reason": "lifecycle"},
+                        {"dispatch_id": current.dispatch_id, "reason": reason},
                     )
 
             for tid in targets_to_wake:
@@ -2050,9 +2057,15 @@ class LaspHubService:
         self,
         *,
         content: str,
+        router_instruction: str | None = None,
         target_instance_id: str | None = None,
         attachment_ids: Sequence[str] = (),
     ) -> dict[str, Any]:
+        clean_instruction = (
+            router_instruction.strip()
+            if isinstance(router_instruction, str) and router_instruction.strip()
+            else None
+        )
         attachments = await self._resolve_attachment_ids(attachment_ids)
         instances = await self._db_call(
             lambda: self._store_repository.list_instances(include_deleted=False),
@@ -2068,6 +2081,8 @@ class LaspHubService:
 
         now = _utc_now_iso()
         if matched_id is not None:
+            if clean_instruction is not None:
+                raise ValueError("使用 @ 直发目标会话时不经过路由管家，请清空「路由指令」后再发送。")
             if not clean_content.strip() and not attachments:
                 raise ValueError("发送给受管实例的消息正文和附件不能同时为空。")
             target_inst = next((i for i in instances if i.instance_id == matched_id), None)
@@ -2082,6 +2097,7 @@ class LaspHubService:
                 client_msg_id=f"umsg-{uuid.uuid4().hex[:12]}",
                 raw_content=content.strip(),
                 attachments=attachments,
+                router_instruction=None,
                 target_instance_id=target_inst.instance_id,
                 target_client_id=target_inst.client_id,
                 target_client_type=target_inst.client_type,
@@ -2107,8 +2123,8 @@ class LaspHubService:
                 "dispatch": persisted.to_dict(),
             }
 
-        if not content.strip() and not attachments:
-            raise ValueError("消息正文和附件不能同时为空。")
+        if not content.strip() and not attachments and not clean_instruction:
+            raise ValueError("消息正文、路由指令和附件不能同时为空。")
 
         draft = HubPendingDispatch(
             dispatch_id=f"disp-{uuid.uuid4().hex[:12]}",
@@ -2119,6 +2135,7 @@ class LaspHubService:
             client_msg_id="",
             raw_content=content.strip(),
             attachments=attachments,
+            router_instruction=clean_instruction,
             created_at=now,
             updated_at=now,
         )
@@ -2200,10 +2217,105 @@ class LaspHubService:
         agent_id: str | None = None,
         workspace_path: str | None = None,
         nickname: str | None = None,
+        rejection_reason: str | None = None,
     ) -> dict[str, Any]:
         clean_action = str(action or "").strip()
-        if clean_action not in ("select_instance", "create_instance"):
-            raise ValueError(f"不支持的澄清动作 `{action}`，仅限 select_instance 或 create_instance。")
+        if clean_action not in ("select_instance", "create_instance", "approve_tool", "reject_tool"):
+            raise ValueError(
+                f"不支持的澄清/授权动作 `{action}`，仅限 select_instance、create_instance、approve_tool 或 reject_tool。"
+            )
+
+        if clean_action in ("approve_tool", "reject_tool"):
+            async with self._dispatch_lock:
+                existing = await self._db_call(
+                    lambda: self._store_repository.get_dispatch(dispatch_id),
+                    operation="auth_dispatch.get",
+                )
+                if existing is None:
+                    raise ValueError(f"待发送队列项不存在: {dispatch_id}")
+                if existing.state != "waiting_clarification":
+                    raise ValueError(f"当前状态（{existing.state}）不处于等待工具执行授权状态。")
+                req_dict = existing.clarification_request if isinstance(existing.clarification_request, dict) else {}
+                if req_dict.get("kind") != "tool_authorization":
+                    raise ValueError("当前等待卡属于路由信息补齐，不支持工具授权动作。")
+                req_cid = str(req_dict.get("clarification_id") or "").strip()
+                in_cid = str(clarification_id or "").strip()
+                if req_cid and in_cid and in_cid != req_cid:
+                    raise ValueError("授权卡片已过期，请刷新后使用当前最新授权卡片。")
+                resolved_cid = in_cid or req_cid
+                op_type = str(req_dict.get("operation_type") or "").strip()
+                force_abort = bool(req_dict.get("force_abort", False))
+                target_info = req_dict.get("target_instance") if isinstance(req_dict.get("target_instance"), dict) else {}
+                auth_target_iid = str(target_info.get("instance_id") or target_instance_id or "").strip()
+                if op_type not in ("reset", "delete") or not auth_target_iid:
+                    raise ValueError("工具授权请求载荷缺少操作类型或目标会话 ID。")
+
+            exec_result: dict[str, Any] = {}
+            if clean_action == "approve_tool":
+                # 释放 _dispatch_lock 后再执行 WS RPC 与删档清理，避免与 delete_instance -> _delete_bound_dispatches_for_instance 互锁。
+                if op_type == "reset":
+                    exec_result = await self.router_reset_instance(auth_target_iid, force_abort=force_abort)
+                else:
+                    exec_result = await self.router_delete_instance(auth_target_iid)
+
+            clean_rej_reason = (
+                rejection_reason.strip()[:300]
+                if isinstance(rejection_reason, str) and rejection_reason.strip()
+                else None
+            )
+            now = _utc_now_iso()
+            async with self._dispatch_lock:
+                latest = await self._db_call(
+                    lambda: self._store_repository.get_dispatch(dispatch_id),
+                    operation="auth_dispatch.reload",
+                )
+                if latest is None:
+                    raise ValueError(f"待发送队列项不存在: {dispatch_id}")
+                if latest.state != "waiting_clarification":
+                    raise ValueError(f"当前状态（{latest.state}）已变更，无法重复提交授权。")
+                latest_req = latest.clarification_request if isinstance(latest.clarification_request, dict) else {}
+                latest_cid = str(latest_req.get("clarification_id") or "").strip()
+                if resolved_cid and latest_cid and latest_cid != resolved_cid:
+                    raise ValueError("授权卡片已过期，请刷新后使用当前最新授权卡片。")
+                if clean_action == "approve_tool":
+                    normalized_auth_resp: dict[str, Any] = {
+                        "clarification_id": resolved_cid,
+                        "action": "approve_tool",
+                        "operation_type": op_type,
+                        "target_instance_id": auth_target_iid,
+                        "approved": True,
+                        "executed": True,
+                        "instance": exec_result.get("instance"),
+                        "submitted_at": now,
+                    }
+                else:
+                    normalized_auth_resp = {
+                        "clarification_id": resolved_cid,
+                        "action": "reject_tool",
+                        "operation_type": op_type,
+                        "target_instance_id": auth_target_iid,
+                        "approved": False,
+                        "rejected_by_user": True,
+                        "rejection_reason": clean_rej_reason,
+                        "submitted_at": now,
+                    }
+                updated = replace(
+                    latest,
+                    state="queued",
+                    clarification_response=normalized_auth_resp,
+                    error_code=None,
+                    error_message=None,
+                    updated_at=now,
+                )
+                await self._db_call(
+                    lambda: self._store_repository.save_dispatch(updated),
+                    operation="auth_dispatch.save",
+                )
+                await self._publish_sse("lasp.dispatch.updated", {"dispatch": updated.to_dict()})
+
+            self._ensure_routing_worker_started()
+            self._routing_wakeup.set()
+            return {"dispatch": updated.to_dict()}
 
         async with self._dispatch_lock:
             existing = await self._db_call(
@@ -2214,6 +2326,8 @@ class LaspHubService:
                 raise ValueError(f"待发送队列项不存在: {dispatch_id}")
             if existing.state != "waiting_clarification":
                 raise ValueError(f"当前状态（{existing.state}）不处于等待路由补齐澄清状态。")
+            if isinstance(existing.clarification_request, dict) and existing.clarification_request.get("kind") == "tool_authorization":
+                raise ValueError("当前等待卡为工具执行授权，请通过同意或拒绝操作响应。")
 
             req_cid = (
                 str(existing.clarification_request.get("clarification_id") or "").strip()
@@ -2359,6 +2473,7 @@ class LaspHubService:
         if keep_attachments:
             result["restore"] = {
                 "raw_content": deleted.raw_content,
+                "router_instruction": deleted.router_instruction,
                 "attachments": [a.to_dict() for a in deleted.attachments],
                 "mode": deleted.mode,
                 "target_instance_id": deleted.target_instance_id,

@@ -52,6 +52,7 @@ class LaspHubGateway(Protocol):
         self,
         *,
         content: str,
+        router_instruction: str | None = None,
         target_instance_id: str | None = None,
         attachment_ids: Sequence[str] = (),
     ) -> dict[str, Any]: ...
@@ -67,6 +68,7 @@ class LaspHubGateway(Protocol):
         agent_id: str | None = None,
         workspace_path: str | None = None,
         nickname: str | None = None,
+        rejection_reason: str | None = None,
     ) -> dict[str, Any]: ...
     async def cancel_dispatch(
         self, dispatch_id: str, *, keep_attachments: bool = False,

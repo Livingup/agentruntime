@@ -91,11 +91,13 @@ class LaspHubGatewayImpl:
         self,
         *,
         content: str,
+        router_instruction: str | None = None,
         target_instance_id: str | None = None,
         attachment_ids: Sequence[str] = (),
     ) -> dict[str, Any]:
         return await self._service.submit_composer_message(
             content=content,
+            router_instruction=router_instruction,
             target_instance_id=target_instance_id,
             attachment_ids=attachment_ids,
         )
@@ -114,6 +116,7 @@ class LaspHubGatewayImpl:
         agent_id: str | None = None,
         workspace_path: str | None = None,
         nickname: str | None = None,
+        rejection_reason: str | None = None,
     ) -> dict[str, Any]:
         return await self._service.submit_dispatch_clarification(
             dispatch_id,
@@ -124,6 +127,7 @@ class LaspHubGatewayImpl:
             agent_id=agent_id,
             workspace_path=workspace_path,
             nickname=nickname,
+            rejection_reason=rejection_reason,
         )
 
     async def cancel_dispatch(

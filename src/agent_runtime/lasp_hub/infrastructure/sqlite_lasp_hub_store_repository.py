@@ -116,6 +116,7 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         client_msg_id TEXT NOT NULL,
         raw_content TEXT NOT NULL,
         attachments_json TEXT NOT NULL DEFAULT '[]',
+        router_instruction TEXT NOT NULL DEFAULT '',
         target_instance_id TEXT,
         target_client_id TEXT,
         target_client_type TEXT,
@@ -177,6 +178,8 @@ def _init_state_schema(conn: sqlite3.Connection) -> None:
     ):
         if col_name not in dispatch_cols:
             conn.execute(f"ALTER TABLE lasp_pending_dispatches ADD COLUMN {col_name} TEXT")
+    if "router_instruction" not in dispatch_cols:
+        conn.execute("ALTER TABLE lasp_pending_dispatches ADD COLUMN router_instruction TEXT NOT NULL DEFAULT ''")
 
 
 def _init_message_schema(conn: sqlite3.Connection) -> None:
@@ -235,7 +238,7 @@ def _attachment_from_row(row: tuple[Any, ...]) -> HubAttachmentRecord:
 
 _DISPATCH_COLUMNS = (
     "dispatch_id, seq_no, sub_index, mode, state, client_msg_id, raw_content, attachments_json, "
-    "target_instance_id, target_client_id, target_client_type, target_workspace_path, "
+    "router_instruction, target_instance_id, target_client_id, target_client_type, target_workspace_path, "
     "target_agent_name, target_nickname, bind_type, resolved_content, "
     "pending_task_summary, pending_nickname, include_attachments, "
     "clarification_request_json, clarification_response_json, router_session_state_json, "
@@ -263,7 +266,8 @@ def _dispatch_from_row(row: tuple[Any, ...]) -> HubPendingDispatch:
         for item in raw_atts
         if isinstance(item, dict)
     )
-    raw_bind = str(row[14]) if row[14] else None
+    raw_instr = str(row[8] or "").strip() or None
+    raw_bind = str(row[15]) if row[15] else None
     bind_type = raw_bind if raw_bind in ("verbatim", "adjusted") else None
     return HubPendingDispatch(
         dispatch_id=str(row[0]),
@@ -274,24 +278,25 @@ def _dispatch_from_row(row: tuple[Any, ...]) -> HubPendingDispatch:
         client_msg_id=str(row[5] or ""),
         raw_content=str(row[6] or ""),
         attachments=atts,
-        target_instance_id=str(row[8]) if row[8] else None,
-        target_client_id=str(row[9]) if row[9] else None,
-        target_client_type=str(row[10]) if row[10] else None,
-        target_workspace_path=str(row[11]) if row[11] else None,
-        target_agent_name=str(row[12]) if row[12] else None,
-        target_nickname=str(row[13]) if row[13] else None,
+        router_instruction=raw_instr,
+        target_instance_id=str(row[9]) if row[9] else None,
+        target_client_id=str(row[10]) if row[10] else None,
+        target_client_type=str(row[11]) if row[11] else None,
+        target_workspace_path=str(row[12]) if row[12] else None,
+        target_agent_name=str(row[13]) if row[13] else None,
+        target_nickname=str(row[14]) if row[14] else None,
         bind_type=bind_type,  # type: ignore[arg-type]
-        resolved_content=str(row[15]) if row[15] is not None else None,
-        pending_task_summary=str(row[16]) if row[16] is not None else None,
-        pending_nickname=str(row[17]) if row[17] is not None else None,
-        include_attachments=bool(row[18]),
-        clarification_request=_decode_json_object(row[19]),
-        clarification_response=_decode_json_object(row[20]),
-        router_session_state=_decode_json_object(row[21]),
-        error_code=str(row[22]) if row[22] else None,
-        error_message=str(row[23]) if row[23] else None,
-        created_at=str(row[24] or ""),
-        updated_at=str(row[25] or ""),
+        resolved_content=str(row[16]) if row[16] is not None else None,
+        pending_task_summary=str(row[17]) if row[17] is not None else None,
+        pending_nickname=str(row[18]) if row[18] is not None else None,
+        include_attachments=bool(row[19]),
+        clarification_request=_decode_json_object(row[20]),
+        clarification_response=_decode_json_object(row[21]),
+        router_session_state=_decode_json_object(row[22]),
+        error_code=str(row[23]) if row[23] else None,
+        error_message=str(row[24]) if row[24] else None,
+        created_at=str(row[25] or ""),
+        updated_at=str(row[26] or ""),
     )
 
 
@@ -299,7 +304,7 @@ def _upsert_dispatch_tx(conn: sqlite3.Connection, dispatch: HubPendingDispatch) 
     conn.execute(
         f"""
         INSERT INTO lasp_pending_dispatches ({_DISPATCH_COLUMNS})
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(dispatch_id) DO UPDATE SET
             seq_no = excluded.seq_no,
             sub_index = excluded.sub_index,
@@ -308,6 +313,7 @@ def _upsert_dispatch_tx(conn: sqlite3.Connection, dispatch: HubPendingDispatch) 
             client_msg_id = excluded.client_msg_id,
             raw_content = excluded.raw_content,
             attachments_json = excluded.attachments_json,
+            router_instruction = excluded.router_instruction,
             target_instance_id = excluded.target_instance_id,
             target_client_id = excluded.target_client_id,
             target_client_type = excluded.target_client_type,
@@ -336,6 +342,7 @@ def _upsert_dispatch_tx(conn: sqlite3.Connection, dispatch: HubPendingDispatch) 
             dispatch.client_msg_id,
             dispatch.raw_content,
             json.dumps([a.to_dict() for a in dispatch.attachments], ensure_ascii=False),
+            (dispatch.router_instruction or "").strip(),
             dispatch.target_instance_id,
             dispatch.target_client_id,
             dispatch.target_client_type,

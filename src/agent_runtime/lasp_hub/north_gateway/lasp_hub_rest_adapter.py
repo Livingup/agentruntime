@@ -31,6 +31,7 @@ class LaspResetInstanceBody(BaseModel):
 
 class LaspComposerMessageBody(BaseModel):
     content: str = ""
+    router_instruction: str | None = None
     target_instance_id: str | None = None
     attachment_ids: list[str] = Field(default_factory=list)
 
@@ -51,12 +52,13 @@ class LaspInteractionRespondBody(BaseModel):
 
 class LaspDispatchClarificationBody(BaseModel):
     clarification_id: str | None = None
-    action: Literal["select_instance", "create_instance"]
+    action: Literal["select_instance", "create_instance", "approve_tool", "reject_tool"]
     target_instance_id: str | None = None
     client_id: str | None = None
     agent_id: str | None = None
     workspace_path: str | None = None
     nickname: str | None = None
+    rejection_reason: str | None = None
 
 
 class LaspAttachmentUploadBody(BaseModel):
@@ -168,6 +170,7 @@ def create_lasp_hub_router(gateway: LaspHubGateway) -> APIRouter:
         try:
             return await gateway.submit_composer_message(
                 content=body.content,
+                router_instruction=body.router_instruction,
                 target_instance_id=body.target_instance_id,
                 attachment_ids=body.attachment_ids,
             )
@@ -198,7 +201,10 @@ def create_lasp_hub_router(gateway: LaspHubGateway) -> APIRouter:
                 agent_id=body.agent_id,
                 workspace_path=body.workspace_path,
                 nickname=body.nickname,
+                rejection_reason=body.rejection_reason,
             )
+        except LaspRpcError as exc:
+            raise _rpc_http_exception(exc) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
