@@ -1341,8 +1341,6 @@ class LaspClient:
             return
 
         if event_type == "agent.interaction.requested":
-            self._pending_assistant_text[lasp_id] = None
-            self._pending_assistant_text_format[lasp_id] = None
             iid = str(payload.get("interaction_id") or correlation_id or f"int-{uuid.uuid4().hex[:8]}")
             questions, legacy_options, allow_skip = normalize_interaction_request_structure(
                 {
@@ -1360,6 +1358,16 @@ class LaspClient:
                 (q_obj.get("text_format") if isinstance(q_obj, dict) else None) or payload.get("text_format"),
                 default="markdown",
             )
+            has_options = any(bool(q.options) for q in questions) or bool(legacy_options)
+            if not has_options:
+                # message_user(action="request_response", options=[]) 仅触发系统内部轮次暂停；
+                # 未提供选项时不视作 LASP 确认询问卡，暂存正文待停靠点（如 agent.task.paused）上行普通助手回复。
+                self._pending_assistant_text[lasp_id] = prompt or None
+                self._pending_assistant_text_format[lasp_id] = prompt_fmt if prompt else None
+                return
+
+            self._pending_assistant_text[lasp_id] = None
+            self._pending_assistant_text_format[lasp_id] = None
             self._pending_interaction_id[lasp_id] = iid
             self._pending_interaction_meta[lasp_id] = {
                 "interaction_id": iid,
@@ -1411,7 +1419,11 @@ class LaspClient:
 
             pending_text = self._pending_assistant_text.pop(lasp_id, None)
             pending_fmt = self._pending_assistant_text_format.pop(lasp_id, None)
-            if not pending_text and event_type == "agent.task.completed":
+            if (
+                not pending_text
+                and event_type in ("agent.task.paused", "agent.task.completed")
+                and not self._pending_interaction_id.get(lasp_id)
+            ):
                 for fmsg in (payload.get("frontend_messages") or ()):
                     if isinstance(fmsg, dict) and str(fmsg.get("text") or "").strip():
                         pending_text = str(fmsg["text"]).strip()
