@@ -1147,8 +1147,6 @@ class LaspClient:
                     self._last_ws_endpoint = ws_url
                     self._last_error = None
                     self._last_connected_at = _utc_now_iso()
-                    if self._reconnect_attempt > 0:
-                        self._reconnect_total += 1
                     attempt = 0
                     self._reconnect_attempt = 0
 
@@ -1230,6 +1228,8 @@ class LaspClient:
         self._uplink_generation += 1
         self._ws = ws
         self._connection_state = 'online'
+        # Generation 1 is the first session to finish registration and replay.
+        self._reconnect_total = self._uplink_generation - 1
         self._uplink_dirty = True
         await self._uplink_queue.put((self._uplink_generation, {}))
         self._agents_dirty_event.clear()
