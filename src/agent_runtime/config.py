@@ -880,6 +880,13 @@ def _build_lasp_client_config(data: dict[str, Any]) -> LaspClientConfig:
         reconnect_initial_delay_seconds=float(data.get("reconnect_initial_delay_seconds", 1.0)),
         reconnect_max_delay_seconds=float(data.get("reconnect_max_delay_seconds", 30.0)),
         heartbeat_interval_seconds=float(data.get("heartbeat_interval_seconds", 20.0)),
+        max_memory_buffered_events_per_instance=max(
+            1, int(data.get("max_memory_buffered_events_per_instance", 1000))
+        ),
+        max_memory_buffered_bytes=max(1, int(data.get("max_memory_buffered_bytes", 16 * 1024 * 1024))),
+        wal_compaction_threshold_records=max(1, int(data.get("wal_compaction_threshold_records", 500))),
+        max_inbound_inflight=max(1, int(data.get("max_inbound_inflight", 32))),
+        uplink_queue_maxsize=max(1, int(data.get("uplink_queue_maxsize", 2048))),
     )
 
 

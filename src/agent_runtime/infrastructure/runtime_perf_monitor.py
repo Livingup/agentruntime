@@ -97,7 +97,8 @@ class RuntimePerfMonitor:
     @classmethod
     def mount(cls, *, file_io: Any, sqlite_engine: Any, event_hub_snapshot: Callable[[], Mapping[str, Any]],
               runtime_config: Callable[[], Any], task_registry: RuntimeTaskRegistry,
-              terminal_capacity: Callable[[], Mapping[str, int]] | None = None) -> RuntimePerfMonitor:
+              terminal_capacity: Callable[[], Mapping[str, int]] | None = None,
+              lasp_client_snapshot: Callable[[], Mapping[str, Any]] | None = None) -> RuntimePerfMonitor:
         binding = cls()
         binding._capacity_source = terminal_capacity
         try:
@@ -123,7 +124,7 @@ class RuntimePerfMonitor:
         binding.hub = hub
 
         try:
-            from agent_runtime.infrastructure.runtime_perf_probes import BlockingPoolPerfProbe, EventHubPerfProbe
+            from agent_runtime.infrastructure.runtime_perf_probes import BlockingPoolPerfProbe, EventHubPerfProbe, LaspClientPerfProbe
         except Exception as exc:
             binding.failures['runtime_probes'] = type(exc).__name__
         else:
@@ -133,6 +134,11 @@ class RuntimePerfMonitor:
                     hub.register_probe(build())
                 except Exception as exc:
                     binding.failures[stage] = type(exc).__name__
+            if lasp_client_snapshot is not None:
+                try:
+                    hub.register_probe(LaspClientPerfProbe(snapshot_provider=lasp_client_snapshot))
+                except Exception as exc:
+                    binding.failures['lasp_client'] = type(exc).__name__
         try:
             from agent_runtime.infrastructure.runtime_perf_probes import ResourceStagesPerfProbe
             hub.register_probe(ResourceStagesPerfProbe(binding.resource_snapshot))

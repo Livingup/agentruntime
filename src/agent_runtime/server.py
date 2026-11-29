@@ -581,6 +581,9 @@ def create_app(
         event_hub_snapshot=lambda: communication_gateway.event_hub_snapshot(),
         terminal_capacity=lambda: terminal_gateway.capacity_snapshot(),
         runtime_config=ConfigRegistry.instance, task_registry=get_runtime_task_registry(),
+        lasp_client_snapshot=lambda: (
+            lasp_client_holder[0].perf_snapshot() if lasp_client_holder[0] is not None else {}
+        ),
     )
     runtime_loop: asyncio.AbstractEventLoop | None = None
     activation_check: asyncio.Task[bool] | None = None

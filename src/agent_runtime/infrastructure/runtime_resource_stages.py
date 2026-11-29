@@ -26,6 +26,11 @@ class ResourceStage(Enum):
     TERMINAL_READY = 'terminal.ready_wait'
     PG_CONNECT = 'postgres.connect'
     PG_SESSION = 'postgres.connection_use'
+    # LASP 受管客户端（R7·P13）：仅用于 _timed_lock 等锁计时与锁外阶段计时，零业务正文
+    LASP_STATE_LOCK_WAIT = 'lasp.state_lock_wait'
+    LASP_SEND_LOCK_WAIT = 'lasp.send_lock_wait'
+    LASP_PERSIST_WRITE = 'lasp.persist_write'
+    LASP_UPLINK_FLUSH = 'lasp.uplink_flush'
 
 
 _CAPACITY = 256

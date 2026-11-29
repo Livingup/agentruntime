@@ -10,7 +10,9 @@ import random
 import time
 import urllib.request
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
@@ -19,6 +21,7 @@ from urllib.parse import urljoin, urlparse, urlunparse
 from agent_runtime.auth.runtime_access_policy import is_loopback_client_host
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage
 from agent_runtime.lasp_client.bridge import AgentRuntimeLaspBridge
 from agent_runtime.lasp_client.config import LaspClientConfig
 from agent_runtime.lasp_client.desktop_bridge import LaspDesktopBridge
@@ -175,6 +178,50 @@ class LaspClient:
         self._seen_interaction_responses: dict[tuple[str, int, str, str], tuple[dict[str, Any], float]] = {}
         self._loaded = False
 
+        # F1：有界内存缓冲（实例条数 + 全局字节双预算）、字节账本与 WAL 溢写（spilled）标记
+        self._admitted_states: dict[str, dict[str, Any]] = {}
+        self._retiring: set[tuple[str, int]] = set()
+        self._acked: dict[str, int] = {}
+        self._sent: dict[str, int] = {}
+        self._resident_bytes = 0
+        self._buffered_bytes: dict[str, int] = {}
+        self._buffered_event_bytes: dict[tuple[str, int, int], int] = {}
+        self._spilled_instances: set[str] = set()
+        # 持久化：会话元数据合并写 + WAL 追加 / 压缩（后台任务，start() 时启动）
+        self._sessions_dirty = False
+        self._wal_compaction_scheduled = False
+        self._wal_compaction_watermark = 0
+        self._persist_admission = asyncio.Lock()
+        self._persist_room = asyncio.Condition()
+        self._persist_waiters: set[asyncio.Future] = set()
+        self._persist_failed_item: tuple[str, Any] | None = None
+        self._persist_error: Exception | None = None
+        self._persist_queue: asyncio.Queue[tuple[str, Any, asyncio.Future | None]] = asyncio.Queue(maxsize=1024)
+        self._persist_task: asyncio.Task[None] | None = None
+        # F2：上行发送队列（有界）与下行帧在途上限 / 同键串行锁
+        self._uplink_dirty = False
+        self._uplink_recovering = False
+        self._uplink_generation = 0
+        self._uplink_queue: asyncio.Queue[tuple[int, dict[str, Any]]] = asyncio.Queue(
+            maxsize=max(1, int(self._config_accessor().uplink_queue_maxsize)),
+        )
+        self._uplink_task: asyncio.Task[None] | None = None
+        self._inbound_semaphore = asyncio.Semaphore(
+            max(1, int(self._config_accessor().max_inbound_inflight)),
+        )
+        self._inbound_key_locks: dict[str, asyncio.Lock] = {}
+        self._inbound_key_refs: dict[str, int] = {}
+        self._inbound_tasks: set[asyncio.Task[None]] = set()
+        # 旁路监控计数（低基数，perf_snapshot 对外输出）
+        self._buffered_events_peak_per_instance = 0
+        self._buffered_events_spilled_total = 0
+        self._wal_compactions_total = 0
+        self._uplink_dropped_total = 0
+        self._uplink_send_failures_total = 0
+        self._replay_events_total = 0
+        self._reconnect_total = 0
+        self._inbound_inflight_peak = 0
+
     @property
     def desktop_bridge(self) -> LaspDesktopBridge:
         return self._desktop_bridge
@@ -199,37 +246,103 @@ class LaspClient:
         self._runtime_to_lasp = {
             r.runtime_instance_id: r.lasp_instance_id for r in self._sessions.values()
         }
-        self._buffered_events = {
-            k: list(v) for k, v in buffered.items() if k in self._sessions
-        }
+        self._install_loaded_buffers(buffered)
         self._loaded = True
 
-    def _persist_sync(self) -> None:
-        self._session_store.save_all(
-            list(self._sessions.values()),
-            self._buffered_events,
-        )
+    def _legacy_write(self, sessions: list[ManagedClientSessionRecord], ops: list[dict[str, Any]]) -> None:
+        # Legacy repository protocol has no append API. Apply changes to its full
+        # persisted log on the file pool, never to the bounded in-memory prefix.
+        _, events = self._session_store.load_all()
+        events = {k: list(v) for k, v in events.items()}
+        for op in ops:
+            if op["op"] == "ev":
+                ev = op["event"]
+                events.setdefault(ev["instance_id"], []).append(ev)
+            else:
+                inst = op["instance_id"]
+                events[inst] = [ev for ev in events.get(inst, ()) if
+                    ("epoch" in op and ev["epoch"] != op["epoch"]) or
+                    (op["op"] == "ack" and ev["seq"] > op["seq"])]
+        self._session_store.save_all(sessions, {k: v for k, v in events.items() if v})
 
     async def _persist(self) -> None:
-        asave = getattr(self._session_store, "asave_all", None)
-        if callable(asave):
-            await asave(
-                list(self._sessions.values()),
-                self._buffered_events,
-            )
-            return
-        await monitored_to_thread(
-            self._persist_sync,
-            caller="lasp_client",
-            operation="save_sessions",
-            pool=BlockingPool.FILE_RESOURCE,
-        )
+        """Compatibility entry point; even this explicit checkpoint follows the writer FIFO."""
+        await self._submit_persist("checkpoint", wait=True)
+
+    # ── 有界内存缓冲（F1）：以下方法均为锁内纯内存变更，零磁盘等待 ──
+    @staticmethod
+    def _event_bytes(ev: dict[str, Any]) -> int:
+        return len(json.dumps(ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    def _buffered_bytes_total(self) -> int:
+        return self._resident_bytes
+
+    def _try_buffer_event_locked(self, inst_id: str, ev: dict[str, Any], size: int) -> bool:
+        """锁内：在「实例条数 + 全局字节」双预算内把事件放入内存有序缓冲；超限返回 False（事件仍在 WAL，由调用方标记 spilled）。"""
+        cfg = self._config_accessor()
+        buf = self._buffered_events.get(inst_id)
+        if buf is None:
+            buf = self._buffered_events[inst_id] = []
+        if len(buf) >= max(1, int(cfg.max_memory_buffered_events_per_instance)):
+            return False
+        if self._resident_bytes + size > max(1, int(cfg.max_memory_buffered_bytes)):
+            return False
+        buf.append(ev)
+        self._resident_bytes += size
+        self._buffered_bytes[inst_id] = self._buffered_bytes.get(inst_id, 0) + size
+        self._buffered_event_bytes[(inst_id, int(ev.get("epoch") or 0), int(ev.get("seq") or 0))] = size
+        if len(buf) > self._buffered_events_peak_per_instance:
+            self._buffered_events_peak_per_instance = len(buf)
+        return True
+
+    def _trim_buffer_locked(self, inst_id: str, through: int | None) -> None:
+        buf = self._buffered_events.get(inst_id, [])
+        removed = 0
+        for ev in buf:
+            if through is not None and ev["seq"] > through:
+                break
+            size = self._buffered_event_bytes.pop((inst_id, ev["epoch"], ev["seq"]))
+            self._resident_bytes -= size
+            self._buffered_bytes[inst_id] -= size
+            removed += 1
+        del buf[:removed]
+        if not buf:
+            self._buffered_events.pop(inst_id, None)
+            self._buffered_bytes.pop(inst_id, None)
+
+    def _drop_buffer_locked(self, inst_id: str) -> None:
+        self._trim_buffer_locked(inst_id, None)
+        self._spilled_instances.discard(inst_id)
+        self._acked.pop(inst_id, None)
+        self._sent.pop(inst_id, None)
+        self._admitted_states.pop(inst_id, None)
+
+    def _install_loaded_buffers(self, buffered: dict[str, list[dict[str, Any]]]) -> None:
+        """加载：按内存预算安装每个实例最早的待重放事件（前缀）；超出部分留在 WAL 并标记 spilled，绝不丢弃。"""
+        self._buffered_events = {}
+        self._buffered_bytes = {}
+        self._buffered_event_bytes = {}
+        self._spilled_instances = set()
+        self._resident_bytes = 0
+        self._sent.clear()
+        self._acked.clear()
+        for inst_id, rec in self._sessions.items():
+            events = [ev for ev in buffered.get(inst_id, ()) if ev.get("epoch") == rec.epoch]
+            self._acked[inst_id] = int(events[0]["seq"]) - 1 if events else rec.seq
+            if events and events[-1]["seq"] > rec.seq:
+                self._sessions[inst_id] = replace(rec, seq=int(events[-1]["seq"]))
+                self._mark_sessions_dirty()
+            for ev in events:
+                if not self._try_buffer_event_locked(inst_id, ev, self._event_bytes(ev)):
+                    self._spilled_instances.add(inst_id)
+                    break
 
     def tracks_runtime_instance(self, runtime_instance_id: str) -> bool:
         self._ensure_loaded_sync()
         return runtime_instance_id in self._runtime_to_lasp
 
     async def start(self) -> None:
+        self._check_persist_health()
         if self._running:
             return
         self._closed = False
@@ -246,9 +359,10 @@ class LaspClient:
             self._runtime_to_lasp = {
                 r.runtime_instance_id: r.lasp_instance_id for r in self._sessions.values()
             }
-            self._buffered_events = {
-                k: list(v) for k, v in buffered.items() if k in self._sessions
-            }
+            await monitored_to_thread(
+                self._install_loaded_buffers, buffered, caller="lasp_client",
+                operation="size_loaded_prefix", pool=BlockingPool.FILE_RESOURCE,
+            )
             self._loaded = True
         else:
             await monitored_to_thread(
@@ -257,6 +371,7 @@ class LaspClient:
                 operation="load_sessions",
                 pool=BlockingPool.FILE_RESOURCE,
             )
+        self._ensure_background_workers()
         registry = get_runtime_task_registry()
         self._run_task = registry.create_task(
             self._connection_loop(),
@@ -267,25 +382,457 @@ class LaspClient:
         )
 
     async def stop(self) -> None:
+        await self.aclose()
+
+    def _ensure_background_workers(self) -> None:
+        """启动上行发送与持久化后台任务（均经 RuntimeTaskRegistry 登记；start() 与单测共用）。"""
+        registry = get_runtime_task_registry()
+        if self._uplink_task is None or self._uplink_task.done():
+            self._uplink_task = registry.create_task(
+                self._uplink_worker(),
+                task_name="lasp-client-uplink",
+                owner_type="lasp_client",
+                owner_id="main",
+                task_class="lasp_client_uplink",
+            )
+        if self._persist_task is None or self._persist_task.done():
+            self._persist_task = registry.create_task(
+                self._persist_worker(),
+                task_name="lasp-client-persist",
+                owner_type="lasp_client",
+                owner_id="main",
+                task_class="lasp_client_persist",
+            )
+
+    async def aclose(self) -> None:
+        """优雅停机：停收新事件 → 排空上行 / 持久化队列 → 关 WS → 取消并等待本 owner 登记的全部任务。"""
         self._closed = True
         self._running = False
-        self._loop = None
         self._wake_event.set()
         self._agents_dirty_event.set()
         self._desktop_bridge.close_all()
+        async with self._persist_room:
+            self._persist_room.notify_all()
+        persisted = await self.flush_persist()
+        if not persisted and self._persist_error is None:
+            await self._fail_writer(RuntimeError("LASP ledger shutdown fence failed"))
+        await self._flush_wire(2.0)
         ws = self._ws
         if ws is not None:
             try:
                 await ws.close()
             except Exception:
                 pass
-        if self._run_task is not None:
-            self._run_task.cancel()
+        for task in (self._uplink_task, self._persist_task, self._run_task):
+            if task is None:
+                continue
+            if not task.done():
+                task.cancel()
             try:
-                await self._run_task
+                await task
             except (asyncio.CancelledError, Exception):
                 pass
-            self._run_task = None
+        self._uplink_task = None
+        self._persist_task = None
+        self._run_task = None
+        self._loop = None
+        await get_runtime_task_registry().shutdown(owner_type="lasp_client", owner_id="main", timeout=5.0)
+        if not persisted:
+            raise RuntimeError("LASP client closed with unflushed ledger writes") from self._persist_error
+
+    @asynccontextmanager
+    async def _timed_lock(self, lock: asyncio.Lock, stage: ResourceStage) -> AsyncIterator[None]:
+        """只对「等锁」计时：observe_stage 仅包裹 acquire，函数体不进阶段统计（避免 body 内异常污染阶段计数）。"""
+        with observe_stage(stage):
+            await lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def _spawn_notify_task(self, awaitable: Awaitable[Any], *, task_name: str) -> None:
+        """通知类一次性任务统一经 RuntimeTaskRegistry 登记（禁止裸 asyncio.create_task）。"""
+        get_runtime_task_registry().create_task(
+            awaitable,
+            task_name=task_name,
+            owner_type="lasp_client",
+            owner_id="main",
+            task_class="lasp_client_notify",
+        )
+
+    # ── 持久化：会话元数据（合并写）+ WAL 追加 / 压缩（F1） ──
+    def _mark_sessions_dirty(self) -> None:
+        self._sessions_dirty = True
+
+    async def _save_sessions_now(self) -> None:
+        records = list(self._sessions.values())
+        asave = getattr(self._session_store, "asave_sessions", None)
+        if callable(asave):
+            with observe_stage(ResourceStage.LASP_PERSIST_WRITE):
+                await asave(records)
+            return
+        await monitored_to_thread(
+            self._legacy_write, records, [],
+            caller="lasp_client",
+            operation="save_sessions",
+            pool=BlockingPool.FILE_RESOURCE,
+        )
+
+    async def _schedule_persist_sessions(self) -> None:
+        self._mark_sessions_dirty()
+        await self._submit_persist("sessions", wait=True)
+
+    def _check_persist_health(self) -> None:
+        if self._persist_error is not None:
+            raise RuntimeError("LASP ledger write failed; refusing subsequent writes") from self._persist_error
+
+    async def _write_dirty_sessions(self) -> None:
+        while self._sessions_dirty:
+            self._sessions_dirty = False
+            try:
+                await self._save_sessions_now()
+            except BaseException:
+                self._sessions_dirty = True
+                raise
+
+    async def _append_wal(self, records: list[dict[str, Any]]) -> None:
+        if records:
+            await self._submit_persist("wal", records, wait=True)
+
+    async def _write_wal(self, records: list[dict[str, Any]]) -> None:
+        append = getattr(self._session_store, "aappend_wal_records", None)
+        with observe_stage(ResourceStage.LASP_PERSIST_WRITE):
+            if callable(append):
+                if await append(records) != len(records):
+                    raise OSError("incomplete LASP WAL append")
+            else:
+                await monitored_to_thread(self._legacy_write, list(self._sessions.values()), records,
+                    caller="lasp_client", operation="legacy_ledger_write", pool=BlockingPool.FILE_RESOURCE)
+
+    async def _submit_persist(self, kind: str, payload: Any = None, *, wait: bool = False) -> Any:
+        # No disk or socket await while holding admission in worker mode. If full,
+        # cancellation here is BEFORE acceptance: no sequence or state is reserved.
+        done = None
+        async with self._persist_admission:
+            worker = self._persist_task
+            if worker is not None and not worker.done():
+                async with self._persist_room:
+                    await self._persist_room.wait_for(lambda: not self._persist_queue.full()
+                        or self._persist_error is not None or (self._closed and kind != "fence"))
+                    self._accept_persist(kind, payload)
+                    if wait:
+                        done = asyncio.get_running_loop().create_future()
+                        self._persist_waiters.add(done)
+                    self._persist_queue.put_nowait((kind, payload, done))
+                    # After put_nowait the writer owns the job. Fire-and-forget
+                    # publishers return without a suspension or per-frame task.
+            else:
+                self._accept_persist(kind, payload)
+                try:
+                    result = await self._run_persist_item(kind, payload)
+                    await self._write_dirty_sessions()
+                    return result
+                except asyncio.CancelledError:
+                    # In direct (not started) mode a physical write may already
+                    # have happened. Never reuse a potentially committed sequence.
+                    await self._fail_writer(RuntimeError("direct ledger write interrupted"))
+                    raise
+                except LaspRpcError:
+                    raise
+                except Exception as exc:
+                    if kind not in ("sessions", "fence"):
+                        self._persist_failed_item = (kind, payload)
+                        await self._fail_writer(exc)
+                    raise
+                finally:
+                    self._finish_transition(kind, payload)
+        if done is not None:
+            try:
+                return await done
+            finally:
+                self._persist_waiters.discard(done)
+
+    def _accept_persist(self, kind: str, payload: Any) -> None:
+        self._check_persist_health()
+        if self._closed and kind != "fence":
+            raise RuntimeError("LASP client is closing; write not accepted")
+        if kind in ("event", "state"):
+            key = (payload["instance_id"], payload["epoch"])
+            if key in self._retiring or not self._current_epoch(*key):
+                raise RuntimeError("LASP generation is retiring; publication not accepted")
+            if kind == "state":
+                self._admitted_states[key[0]] = payload
+            else:
+                payload["payload"] = deepcopy(payload["payload"])
+        elif kind in ("reset", "forget"):
+            rec = payload[0]
+            key = (rec.lasp_instance_id, rec.epoch)
+            if key in self._retiring:
+                raise LaspRpcError("EPOCH_MISMATCH", "受管实例正在换代。")
+            self._retiring.add(key)
+
+    def _finish_transition(self, kind: str, payload: Any) -> None:
+        if kind in ("reset", "forget"):
+            rec = payload[0]
+            self._retiring.discard((rec.lasp_instance_id, rec.epoch))
+
+    async def _fail_writer(self, exc: Exception) -> None:
+        if self._persist_error is None:
+            self._persist_error = exc
+        for waiter in self._persist_waiters:
+            if not waiter.done():
+                waiter.set_exception(exc)
+        async with self._persist_room:
+            self._persist_room.notify_all()
+
+    async def _run_persist_item(self, kind: str, payload: Any) -> Any:
+        if kind == "event":
+            await self._commit_event(payload)
+        elif kind == "state":
+            await self._commit_state(payload)
+        elif kind == "ack":
+            await self._commit_ack(*payload)
+        elif kind == "wal":
+            await self._write_wal(payload)
+        elif kind == "reset":
+            return await self._commit_reset(*payload)
+        elif kind == "forget":
+            await self._commit_forget(*payload)
+        elif kind in ("sessions", "fence"):
+            await self._write_dirty_sessions()
+        elif kind == "checkpoint":
+            self._mark_sessions_dirty()
+            await self._write_dirty_sessions()
+            await self._compact_wal_now(count=False)
+        else:
+            raise ValueError(f"unknown LASP writer operation: {kind}")
+        if kind in ("event", "wal", "ack"):
+            await self._compact_if_needed()
+
+    async def _persist_worker(self) -> None:
+        while True:
+            kind, payload, done = await self._persist_queue.get()
+            try:
+                async with self._persist_room:
+                    self._persist_room.notify_all()
+                self._check_persist_health()
+                result = await self._run_persist_item(kind, payload)
+                if self._sessions_dirty and self._persist_queue.empty():
+                    try:
+                        await self._write_dirty_sessions()
+                    except Exception:
+                        logger.exception("LASP metadata remains dirty; next fence will retry")
+            except asyncio.CancelledError:
+                self._persist_failed_item = (kind, payload)
+                await self._fail_writer(RuntimeError("LASP writer stopped with an in-flight job"))
+                raise
+            except Exception as exc:
+                if done is not None and not done.done():
+                    done.set_exception(exc)
+                if kind not in ("sessions", "fence") and not isinstance(exc, LaspRpcError):
+                    self._persist_failed_item = (kind, payload)
+                    await self._fail_writer(exc)
+                    logger.exception("LASP writer stopped; accepted jobs are not durable: %s", kind)
+                    return
+            else:
+                if done is not None and not done.done():
+                    done.set_result(result)
+            finally:
+                self._finish_transition(kind, payload)
+                self._persist_queue.task_done()
+
+    async def _compact_if_needed(self) -> None:
+        if self._wal_compaction_scheduled:
+            return
+        threshold = max(1, int(self._config_accessor().wal_compaction_threshold_records))
+        pending = int(getattr(self._session_store, "wal_pending_records", 0) or 0)
+        # 距上次压缩至少新增 threshold 条才再次压缩，避免「活跃记录本身 ≥ 阈值」时每条追加都触发整文件重写
+        if pending < threshold or pending < self._wal_compaction_watermark + threshold:
+            return
+        self._wal_compaction_scheduled = True
+        try:
+            await self._compact_wal_now()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("LASP 客户端事件 WAL 后台压缩失败。")
+        finally:
+            self._wal_compaction_scheduled = False
+
+    async def _compact_wal_now(self, *, count: bool = True) -> None:
+        """以 WAL 回放结果为准整文件压缩（内存缓冲仅作 WAL 缺失时的兜底），锁外执行。"""
+        compact = getattr(self._session_store, "acompact_wal", None)
+        if not callable(compact):
+            return
+        with observe_stage(ResourceStage.LASP_PERSIST_WRITE):
+            compacted = await compact({})
+        self._wal_compaction_watermark = max(0, int(compacted or 0))
+        if count:
+            self._wal_compactions_total += 1
+
+    async def flush_persist(self, timeout: float = 2.0) -> bool:
+        """排空持久化队列并补齐会话脏写；返回是否已排空。"""
+        with observe_stage(ResourceStage.LASP_PERSIST_WRITE):
+            try:
+                await asyncio.wait_for(self._submit_persist("fence", wait=True), timeout=max(0.05, float(timeout)))
+            except asyncio.TimeoutError:
+                return False
+            except Exception:
+                logger.exception("LASP ledger did not flush")
+                return False
+        return True
+
+    # ── 上行发送队列（F2） ──
+    def _enqueue_uplink(self, payload: dict[str, Any]) -> None:
+        if self._ws is None:
+            return  # register publishes all states; replay uses the durable WAL
+        if self._uplink_dirty or self._uplink_recovering or self._uplink_queue.full():
+            if not self._uplink_dirty and not self._uplink_recovering:
+                logger.warning("LASP uplink full: switching to ordered WAL catch-up")
+            self._uplink_dirty = True
+            self._uplink_dropped_total += 1  # skipped fast-path hints, not skipped events
+            return
+        self._uplink_queue.put_nowait((self._uplink_generation, payload))
+
+    async def _dispatch_uplink(self, payload: dict[str, Any]) -> None:
+        """锁外调用：入上行队列；未 start()（无 worker，典型为直调单测）时立即排空以保持同步发送语义。"""
+        self._enqueue_uplink(payload)
+        if self._uplink_task is None or self._uplink_task.done():
+            await self._drain_uplink_once()
+
+    def _current_epoch(self, inst_id: str, epoch: int) -> bool:
+        rec = self._sessions.get(inst_id)
+        return rec is not None and not rec.deleted and rec.epoch == epoch
+
+    async def _wire_event(self, ws: Any, ev: dict[str, Any]) -> None:
+        inst, ep, seq = ev["instance_id"], ev["epoch"], ev["seq"]
+        if not self._current_epoch(inst, ep):
+            return
+        last = self._sent.get(inst, self._acked.get(inst, 0))
+        if seq <= last:
+            return
+        if seq != last + 1:
+            raise RuntimeError(f"LASP WAL sequence gap: expected {last + 1}, found {seq}")
+        await self._send_json(ws, ev)
+        if self._current_epoch(inst, ep):
+            self._sent[inst] = seq
+
+    async def _send_through(self, ws: Any, rec: ManagedClientSessionRecord) -> None:
+        inst, ep = rec.lasp_instance_id, rec.epoch
+        last = self._sent.get(inst, self._acked.get(inst, 0))
+        if last >= rec.seq:
+            return
+        if inst in self._spilled_instances:
+            events = await self._read_wal_for_replay(inst, epoch=ep, after_seq=last)
+        else:
+            events = list(self._buffered_events.get(inst, ()))
+        for ev in events:
+            if not self._current_epoch(inst, ep):
+                return
+            if ev["epoch"] == ep and last < ev["seq"] <= rec.seq:
+                await self._wire_event(ws, ev)
+                self._replay_events_total += 1
+        if self._current_epoch(inst, ep) and self._sent.get(inst, last) < rec.seq:
+            raise RuntimeError("LASP replay frontier missing from WAL; refusing to skip it")
+
+    async def _recover_uplink(self, ws: Any) -> None:
+        # Producers continue writing while a socket is slow. Snapshot one frontier
+        # per managed instance, not one pending object/task per missed frame.
+        self._uplink_recovering = True
+        try:
+            while self._uplink_dirty and self._ws is ws:
+                self._uplink_dirty = False
+                for rec in tuple(self._sessions.values()):
+                    if rec.deleted or self._ws is not ws:
+                        continue
+                    await self._send_through(ws, rec)
+                    if self._current_epoch(rec.lasp_instance_id, rec.epoch):
+                        await self._send_json(ws, {"type": "instance.state_changed",
+                            "instance_id": rec.lasp_instance_id, "epoch": rec.epoch,
+                            "timestamp": rec.updated_at or _utc_now_iso(), "state": rec.state})
+        finally:
+            self._uplink_recovering = False
+
+    async def _deliver_queued(self, generation: int, payload: dict[str, Any]) -> None:
+        ws = self._ws
+        if ws is None or generation != self._uplink_generation:
+            return
+        try:
+            if payload.get("type") == "conversation.event":
+                await self._wire_event(ws, payload)
+            elif payload and self._current_epoch(payload["instance_id"], payload["epoch"]):
+                await self._send_json(ws, payload)
+            if self._uplink_queue.empty() and self._uplink_dirty:
+                await self._recover_uplink(ws)
+        except Exception:
+            self._uplink_send_failures_total += 1
+            logger.exception("LASP uplink failed; withholding later frames until registration/replay")
+            if self._ws is ws:
+                self._ws = None
+                await ws.close()
+
+    async def _drain_uplink_once(self) -> None:
+        while True:
+            try:
+                item = self._uplink_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            try:
+                await self._deliver_queued(*item)
+            finally:
+                self._uplink_queue.task_done()
+
+    async def _uplink_worker(self) -> None:
+        while True:
+            item = await self._uplink_queue.get()
+            try:
+                await self._deliver_queued(*item)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("LASP 上行发送后台任务失败。")
+            finally:
+                self._uplink_queue.task_done()
+
+    async def flush_uplink(self, timeout: float = 2.0) -> bool:
+        deadline = asyncio.get_running_loop().time() + max(0.05, float(timeout))
+        if not await self.flush_persist(timeout):
+            return False
+        return await self._flush_wire(max(0, deadline - asyncio.get_running_loop().time()))
+
+    async def _flush_wire(self, timeout: float) -> bool:
+        with observe_stage(ResourceStage.LASP_UPLINK_FLUSH):
+            if self._uplink_task is not None and not self._uplink_task.done():
+                try:
+                    await asyncio.wait_for(self._uplink_queue.join(), timeout=max(0.05, float(timeout)))
+                except asyncio.TimeoutError:
+                    return False
+                return True
+            await self._drain_uplink_once()
+        return self._uplink_queue.empty()
+
+    def perf_snapshot(self) -> dict[str, Any]:
+        """旁路监控快照（低基数：零 instance_id / client_id / workspace_path / 业务正文）。"""
+        return {
+            "buffered_events_total": sum(len(v) for v in self._buffered_events.values()),
+            "buffered_events_bytes": int(self._buffered_bytes_total()),
+            "buffered_events_peak_per_instance": int(self._buffered_events_peak_per_instance),
+            "buffered_events_spilled_total": int(self._buffered_events_spilled_total),
+            "spilled_instance_count": len(self._spilled_instances),
+            "wal_compactions_total": int(self._wal_compactions_total),
+            "wal_pending_records": int(getattr(self._session_store, "wal_pending_records", 0) or 0),
+            "inbound_inflight_current": len(self._inbound_tasks),
+            "inbound_inflight_peak": int(self._inbound_inflight_peak),
+            "inbound_inflight_max": max(1, int(self._config_accessor().max_inbound_inflight)),
+            "uplink_queue_depth": int(self._uplink_queue.qsize()),
+            "uplink_queue_maxsize": int(self._uplink_queue.maxsize),
+            "uplink_dropped_total": int(self._uplink_dropped_total),
+            "uplink_send_failures_total": int(self._uplink_send_failures_total),
+            "replay_events_total": int(self._replay_events_total),
+            "reconnect_total": int(self._reconnect_total),
+            "managed_session_count": len(self._sessions),
+            "connected": self._ws is not None,
+        }
 
     def notify_settings_changed(self) -> None:
         self._wake_event.set()
@@ -293,7 +840,7 @@ class LaspClient:
         if ws is not None:
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(ws.close())
+                self._spawn_notify_task(ws.close(), task_name="lasp-client-ws-close")
             except RuntimeError:
                 pass
 
@@ -325,17 +872,12 @@ class LaspClient:
         except RuntimeError:
             return
         for lasp_id in released_lasp_ids:
-            loop.create_task(self._mark_disconnected_from_release(lasp_id))
+            self._spawn_notify_task(
+                self._mark_disconnected_from_release(lasp_id),
+                task_name="lasp-client-mark-disconnected",
+            )
 
     async def _mark_disconnected_from_release(self, lasp_instance_id: str) -> None:
-        async with self._state_lock:
-            rec = self._sessions.get(lasp_instance_id)
-            if rec is None or rec.deleted or rec.state == "disconnected":
-                return
-            self._sessions[lasp_instance_id] = replace(
-                rec, state="disconnected", updated_at=_utc_now_iso(),
-            )
-            await self._persist()
         await self._emit_state_changed(lasp_instance_id, "disconnected")
 
     def notify_scene_archived(self, workspace_path: str, scene_id: str) -> None:
@@ -360,12 +902,18 @@ class LaspClient:
             running = None
         if running is not None and (loop is None or running is loop):
             for lasp_id in target_lasp_ids:
-                running.create_task(self._handle_scene_archived_async(lasp_id))
+                self._spawn_notify_task(
+                    self._handle_scene_archived_async(lasp_id),
+                    task_name="lasp-client-scene-archived",
+                )
             return
         if loop is not None and not loop.is_closed():
             for lasp_id in target_lasp_ids:
                 loop.call_soon_threadsafe(
-                    lambda lid=lasp_id: loop.create_task(self._handle_scene_archived_async(lid))
+                    lambda lid=lasp_id: self._spawn_notify_task(
+                        self._handle_scene_archived_async(lid),
+                        task_name="lasp-client-scene-archived",
+                    )
                 )
 
     async def _handle_scene_archived_async(self, lasp_instance_id: str) -> None:
@@ -382,15 +930,11 @@ class LaspClient:
                 },
             )
         await self._emit_state_changed(lasp_instance_id, "disconnected")
-        async with self._state_lock:
-            rec = self._sessions.pop(lasp_instance_id, None)
-            if rec is not None:
-                self._runtime_to_lasp.pop(rec.runtime_instance_id, None)
-                self._buffered_events.pop(lasp_instance_id, None)
-                self._turn_suppressed.pop(lasp_instance_id, None)
-                self._pending_assistant_text.pop(lasp_instance_id, None)
-                self._pending_assistant_text_format.pop(lasp_instance_id, None)
-                await self._persist()
+        ws = self._ws
+        if ws is not None and not await self.flush_uplink():
+            logger.warning("LASP archive: resynchronizing terminal state via registration")
+            await ws.close()
+        await self._forget_session(lasp_instance_id)
 
     def _resolve_target_connection(self, settings: LaspClientSettings) -> tuple[str, str | None]:
         if settings.use_local_hub or not settings.registry_url.strip():
@@ -404,8 +948,12 @@ class LaspClient:
         return base, (settings.api_key.strip() or None)
 
     async def _send_json(self, ws: Any, payload: dict[str, Any]) -> None:
-        async with self._send_lock:
-            await ws.send(json.dumps(payload, ensure_ascii=False))
+        async with self._timed_lock(self._send_lock, ResourceStage.LASP_SEND_LOCK_WAIT):
+            await self._send_json_locked(ws, payload)
+
+    async def _send_json_locked(self, ws: Any, payload: dict[str, Any]) -> None:
+        # 调用方必须已持有 _send_lock（上行 worker 在 _timed_lock 内直接调用，避免重入死锁）
+        await ws.send(json.dumps(payload, ensure_ascii=False))
 
     async def _connection_loop(self) -> None:
         attempt = 0
@@ -458,12 +1006,13 @@ class LaspClient:
                     connect_kwargs[hdr_key] = headers
 
                 async with websockets.connect(ws_url, **connect_kwargs) as ws:
-                    self._ws = ws
                     self._active_origin = base_url
                     self._active_api_key = api_key
                     self._last_ws_endpoint = ws_url
                     self._last_error = None
                     self._last_connected_at = _utc_now_iso()
+                    if self._reconnect_attempt > 0:
+                        self._reconnect_total += 1
                     attempt = 0
                     self._reconnect_attempt = 0
 
@@ -471,6 +1020,7 @@ class LaspClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                self._ws = None
                 self._last_error = str(exc)
                 self._last_disconnected_at = _utc_now_iso()
                 attempt += 1
@@ -535,20 +1085,93 @@ class LaspClient:
             raise RuntimeError(f"LASP client.register 被拒绝: {ack}")
 
         await self._reconcile_cursors_and_replay(ws, ack.get("instance_cursors") or ())
+        self._uplink_generation += 1
+        self._ws = ws
+        self._uplink_dirty = True
+        await self._uplink_queue.put((self._uplink_generation, {}))
         self._agents_dirty_event.clear()
-        agents_push_task = asyncio.create_task(self._watch_agents_updates(ws))
+        agents_push_task = get_runtime_task_registry().create_task(
+            self._watch_agents_updates(ws),
+            task_name="lasp-client-agents-watch",
+            owner_type="lasp_client",
+            owner_id="main",
+            task_class="lasp_client_watcher",
+        )
         try:
             async for raw_frame in ws:
                 frame = json.loads(raw_frame)
                 if not isinstance(frame, dict):
                     continue
-                asyncio.create_task(self._dispatch_inbound_frame(ws, frame))
+                await self._submit_inbound_frame(ws, frame)
         finally:
             agents_push_task.cancel()
             try:
                 await agents_push_task
             except (asyncio.CancelledError, Exception):
                 pass
+            await self._cancel_inbound_tasks()
+
+    @staticmethod
+    def _inbound_key(frame: dict[str, Any]) -> str:
+        """串行化键：优先 instance_id，其次帧类型（同键 FIFO、跨键并发）。"""
+        inst = str(frame.get("instance_id") or "").strip()
+        return inst or str(frame.get("type") or "")
+
+    async def _submit_inbound_frame(self, ws: Any, frame: dict[str, Any]) -> None:
+        """下行帧有界、按序派发：在途受 max_inbound_inflight 约束（读循环侧背压），任务经 RuntimeTaskRegistry 登记。"""
+        key = self._inbound_key(frame)
+        await self._inbound_semaphore.acquire()
+        coro = self._run_inbound_frame(ws, frame, key)
+        try:
+            task = get_runtime_task_registry().create_task(
+                coro, task_name="lasp-client-inbound", owner_type="lasp_client",
+                owner_id="main", task_class="lasp_client_inbound",
+            )
+        except BaseException:
+            coro.close()
+            self._inbound_semaphore.release()
+            raise
+        self._inbound_tasks.add(task)
+        task.add_done_callback(self._on_inbound_task_done)
+        if len(self._inbound_tasks) > self._inbound_inflight_peak:
+            self._inbound_inflight_peak = len(self._inbound_tasks)
+
+    def _on_inbound_task_done(self, task: asyncio.Task[None]) -> None:
+        self._inbound_tasks.discard(task)
+        self._inbound_semaphore.release()
+
+    def _acquire_inbound_key(self, key: str) -> asyncio.Lock:
+        lock = self._inbound_key_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._inbound_key_locks[key] = lock
+        self._inbound_key_refs[key] = self._inbound_key_refs.get(key, 0) + 1
+        return lock
+
+    def _release_inbound_key(self, key: str) -> None:
+        refs = self._inbound_key_refs.get(key, 0) - 1
+        if refs <= 0:
+            self._inbound_key_refs.pop(key, None)
+            self._inbound_key_locks.pop(key, None)
+        else:
+            self._inbound_key_refs[key] = refs
+
+    async def _run_inbound_frame(self, ws: Any, frame: dict[str, Any], key: str) -> None:
+        # 同一键（同一受管实例 / 同一帧类型）严格 FIFO；跨键并发。_dispatch_inbound_frame 保持原签名与直接 await 语义。
+        lock = self._acquire_inbound_key(key)
+        try:
+            async with lock:
+                await self._dispatch_inbound_frame(ws, frame)
+        finally:
+            self._release_inbound_key(key)
+
+    async def _cancel_inbound_tasks(self) -> None:
+        tasks = [t for t in self._inbound_tasks if not t.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._inbound_tasks.clear()
 
     async def _watch_agents_updates(self, ws: Any) -> None:
         while not self._closed and self._ws is ws:
@@ -559,6 +1182,16 @@ class LaspClient:
             agents = await self._bridge.list_exposed_agents()
             await self._send_json(ws, {"type": "client.agents_updated", "agents": agents})
 
+    async def _read_wal_for_replay(self, inst_id: str, *, epoch: int, after_seq: int) -> list[dict[str, Any]]:
+        read = getattr(self._session_store, "aread_wal_events_for_instance", None)
+        if callable(read):
+            return await read(inst_id, epoch=epoch, after_seq=after_seq)
+        return await monitored_to_thread(
+            lambda: [ev for ev in self._session_store.load_all()[1].get(inst_id, ())
+                     if ev["epoch"] == epoch and ev["seq"] > after_seq],
+            caller="lasp_client", operation="legacy_ledger_replay", pool=BlockingPool.FILE_RESOURCE,
+        )
+
     async def _reconcile_cursors_and_replay(self, ws: Any, cursors: Sequence[dict[str, Any]]) -> None:
         acked_by_inst: dict[str, tuple[int, int]] = {}
         for item in cursors:
@@ -567,29 +1200,15 @@ class LaspClient:
                     int(item.get("epoch") or 1),
                     int(item.get("acked_seq") or 0),
                 )
-        pending_replay: list[dict[str, Any]] = []
-        async with self._state_lock:
-            changed = False
-            for inst_id, events in list(self._buffered_events.items()):
-                rec = self._sessions.get(inst_id)
-                if rec is None:
-                    self._buffered_events.pop(inst_id, None)
-                    changed = True
-                    continue
-                hub_ep, hub_acked = acked_by_inst.get(inst_id, (rec.epoch, 0))
-                kept = [
-                    ev for ev in events
-                    if int(ev.get("epoch") or 0) == rec.epoch
-                    and (hub_ep != rec.epoch or int(ev.get("seq") or 0) > hub_acked)
-                ]
-                if len(kept) != len(events):
-                    self._buffered_events[inst_id] = kept
-                    changed = True
-                pending_replay.extend(kept)
-            if changed:
-                await self._persist()
-        for ev in pending_replay:
-            await self._send_json(ws, ev)
+        self._sent.clear()
+        for inst, rec in tuple(self._sessions.items()):
+            ep, cursor = acked_by_inst.get(inst, (rec.epoch, 0))
+            if ep == rec.epoch and 0 < cursor <= rec.seq:
+                # Registration is authoritative across restarts. Ordinary frame ACKs
+                # must instead be <= the contiguous frontier actually sent.
+                self._sent[inst] = max(self._acked.get(inst, 0), cursor)
+                await self._handle_event_ack({"instance_id": inst, "epoch": ep, "seq": cursor})
+            await self._send_through(ws, rec)
 
     # ── Downlink Command Dispatch ─────────────────────────────────
 
@@ -644,24 +1263,57 @@ class LaspClient:
 
     async def _handle_event_ack(self, frame: dict[str, Any]) -> None:
         inst_id = str(frame.get("instance_id") or "").strip()
-        ep = int(frame.get("epoch") or 0)
-        seq = int(frame.get("seq") or 0)
-        if not inst_id or ep <= 0 or seq <= 0:
+        try:
+            ep, seq = int(frame.get("epoch") or 0), int(frame.get("seq") or 0)
+        except (TypeError, ValueError):
             return
-        async with self._state_lock:
-            buf = self._buffered_events.get(inst_id)
-            if not buf:
+        if self._valid_ack(inst_id, ep, seq):
+            await self._submit_persist("ack", (inst_id, ep, seq), wait=True)
+
+    def _valid_ack(self, inst_id: str, ep: int, seq: int) -> bool:
+        rec = self._sessions.get(inst_id)
+        return (rec is not None and not rec.deleted and ep == rec.epoch and
+                self._acked.get(inst_id, 0) < seq <= min(rec.seq, self._sent.get(inst_id, 0)))
+
+    async def _commit_ack(self, inst_id: str, ep: int, seq: int) -> None:
+        if not self._valid_ack(inst_id, ep, seq):
+            return
+        await self._write_dirty_sessions()
+        await self._write_wal([{"op": "ack", "instance_id": inst_id, "epoch": ep, "seq": seq}])
+        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
+            self._acked[inst_id] = seq
+            self._trim_buffer_locked(inst_id, seq)
+            if seq == self._sessions[inst_id].seq:
+                self._spilled_instances.discard(inst_id)
+        if inst_id in self._spilled_instances:
+            await self._reload_spilled_prefix(inst_id)
+
+    async def _reload_spilled_prefix(self, inst_id: str) -> None:
+        """溢写实例：ACK 腾出配额后，从 WAL 按 seq 升序补回最早的待重放事件；WAL 已无更多则解除 spilled。"""
+        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
+            rec = self._sessions.get(inst_id)
+            if rec is None or rec.deleted or inst_id not in self._spilled_instances:
                 return
-            kept = [
-                ev for ev in buf
-                if not (int(ev.get("epoch") or 0) == ep and int(ev.get("seq") or 0) <= seq)
-            ]
-            if len(kept) != len(buf):
-                if kept:
-                    self._buffered_events[inst_id] = kept
-                else:
-                    self._buffered_events.pop(inst_id, None)
-                await self._persist()
+            epoch = rec.epoch
+            current = self._buffered_events.get(inst_id) or []
+            last_seq = int(current[-1]["seq"]) if current else self._acked.get(inst_id, 0)
+            free = max(1, int(self._config_accessor().max_memory_buffered_events_per_instance)) - len(current)
+            if free <= 0:
+                return
+        events = await self._read_wal_for_replay(inst_id, epoch=epoch, after_seq=last_seq)
+        sizes = await monitored_to_thread(
+            lambda: [self._event_bytes(ev) for ev in events[:free]], caller="lasp_client",
+            operation="size_wal_prefix", pool=BlockingPool.FILE_RESOURCE,
+        )
+        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
+            if not self._current_epoch(inst_id, epoch):
+                return
+            for ev, size in zip(events, sizes):
+                if not self._try_buffer_event_locked(inst_id, ev, size):
+                    break
+                last_seq = ev["seq"]
+            if last_seq == self._sessions[inst_id].seq:
+                self._spilled_instances.discard(inst_id)
 
     def _register_dispatched_client_msg_id(
         self,
@@ -751,7 +1403,7 @@ class LaspClient:
         )
         norm_ws = str(prep["workspace_path"])
         if req_inst_id:
-            async with self._state_lock:
+            async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
                 existing = self._sessions.get(req_inst_id)
                 if existing is not None and not existing.deleted:
                     if existing.agent_id == agent_id and existing.workspace_path == norm_ws:
@@ -807,7 +1459,7 @@ class LaspClient:
             created_at=now,
             updated_at=now,
         )
-        async with self._state_lock:
+        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
             self._sessions[lasp_id] = record
             self._runtime_to_lasp[runtime_instance_id] = lasp_id
             self._turn_suppressed[lasp_id] = False
@@ -816,7 +1468,8 @@ class LaspClient:
             self._last_lifecycle_emitted.pop(lasp_id, None)
             self._pending_interaction_id[lasp_id] = None
             self._pending_interaction_meta.pop(lasp_id, None)
-            await self._persist()
+            self._mark_sessions_dirty()
+        await self._schedule_persist_sessions()
         return {
             "instance": {
                 "instance_id": record.lasp_instance_id,
@@ -834,7 +1487,7 @@ class LaspClient:
         if not inst_id:
             raise LaspRpcError("INVALID_PAYLOAD", "instance_id 不能为空。")
 
-        async with self._state_lock:
+        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
             rec = self._sessions.get(inst_id)
             if rec is None or rec.deleted:
                 raise LaspRpcError("INSTANCE_NOT_FOUND", f"受管实例不存在: {inst_id}")
@@ -843,8 +1496,11 @@ class LaspClient:
                     "EPOCH_MISMATCH",
                     f"实例 `{inst_id}` epoch 不匹配: expected={expected_epoch}, current={rec.epoch}",
                 )
-            running = await self._bridge.is_runtime_instance_running(rec.runtime_instance_id)
-            if (running or rec.state in ("executing", "waiting_interaction")) and not force_abort:
+            epoch, runtime_id = rec.epoch, rec.runtime_instance_id
+        running = await self._bridge.is_runtime_instance_running(runtime_id)
+        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
+            rec = self._require_reset_target(inst_id, epoch, runtime_id)
+            if (running or self._effective_state(rec) in ("executing", "waiting_interaction")) and not force_abort:
                 raise LaspRpcError("INSTANCE_BUSY", f"实例 `{inst_id}` 正在执行或等待交互，请先中断或传入 force_abort。")
 
         self._suppress_manual_complete_scenes.add(rec.scene_id)
@@ -860,6 +1516,11 @@ class LaspClient:
         finally:
             self._suppress_manual_complete_scenes.discard(rec.scene_id)
 
+        return await self._submit_persist("reset", (rec, frame, reset_res), wait=True)
+
+    async def _commit_reset(self, rec: ManagedClientSessionRecord, frame: dict[str, Any],
+                            reset_res: dict[str, Any]) -> dict[str, Any]:
+        inst_id, epoch, runtime_id = rec.lasp_instance_id, rec.epoch, rec.runtime_instance_id
         clear_nickname = bool(frame.get("clear_nickname", True))
         next_nickname = None if clear_nickname else rec.nickname
         new_epoch = rec.epoch + 1
@@ -880,11 +1541,12 @@ class LaspClient:
             created_at=rec.created_at,
             updated_at=_utc_now_iso(),
         )
-        async with self._state_lock:
+        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
+            self._require_reset_target(inst_id, epoch, runtime_id)
             self._runtime_to_lasp.pop(rec.runtime_instance_id, None)
             self._sessions[inst_id] = updated
             self._runtime_to_lasp[next_runtime_id] = inst_id
-            self._buffered_events.pop(inst_id, None)
+            self._drop_buffer_locked(inst_id)
             self._turn_suppressed[inst_id] = False
             self._pending_assistant_text[inst_id] = None
             self._pending_assistant_text_format[inst_id] = None
@@ -895,8 +1557,18 @@ class LaspClient:
                 self._seen_injections.pop(k, None)
             for k in [k for k in self._seen_interaction_responses if k[0] == inst_id and k[1] < new_epoch]:
                 self._seen_interaction_responses.pop(k, None)
-            await self._persist()
+            self._mark_sessions_dirty()
+        await self._write_dirty_sessions()
+        await self._write_wal([{"op": "del", "instance_id": inst_id, "epoch": epoch}])
         return {"new_epoch": new_epoch, "state": "idle_empty"}
+
+    def _require_reset_target(self, inst_id: str, epoch: int, runtime_id: str) -> ManagedClientSessionRecord:
+        current = self._sessions.get(inst_id)
+        if current is None or current.deleted:
+            raise LaspRpcError("INSTANCE_NOT_FOUND", f"受管实例不存在: {inst_id}")
+        if (current.epoch, current.runtime_instance_id) != (epoch, runtime_id):
+            raise LaspRpcError("EPOCH_MISMATCH", f"实例 `{inst_id}` 已换代或重新绑定。")
+        return current
 
     async def _cmd_delete_instance(self, frame: dict[str, Any]) -> dict[str, Any]:
         self._ensure_loaded_sync()
@@ -921,19 +1593,31 @@ class LaspClient:
             self._suppressed_release_ids.discard(rec.runtime_instance_id)
             raise
 
-        async with self._state_lock:
-            popped = self._sessions.pop(inst_id, None)
-            if popped is not None:
-                self._runtime_to_lasp.pop(popped.runtime_instance_id, None)
-                self._buffered_events.pop(inst_id, None)
-                self._turn_suppressed.pop(inst_id, None)
-                self._pending_assistant_text.pop(inst_id, None)
-                self._pending_assistant_text_format.pop(inst_id, None)
-                self._last_lifecycle_emitted.pop(inst_id, None)
-                self._pending_interaction_id.pop(inst_id, None)
-                self._pending_interaction_meta.pop(inst_id, None)
-                await self._persist()
+        await self._forget_session(inst_id)
         return {}
+
+    async def _forget_session(self, inst_id: str) -> None:
+        rec = self._sessions.get(inst_id)
+        if rec is not None:
+            await self._submit_persist("forget", (rec,), wait=True)
+
+    async def _commit_forget(self, rec: ManagedClientSessionRecord) -> None:
+        inst_id = rec.lasp_instance_id
+        self._require_reset_target(inst_id, rec.epoch, rec.runtime_instance_id)
+        await self._write_wal([{"op": "del", "instance_id": inst_id, "epoch": rec.epoch}])
+        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
+            self._require_reset_target(inst_id, rec.epoch, rec.runtime_instance_id)
+            self._sessions.pop(inst_id, None)
+            self._runtime_to_lasp.pop(rec.runtime_instance_id, None)
+            self._drop_buffer_locked(inst_id)
+            self._turn_suppressed.pop(inst_id, None)
+            self._pending_assistant_text.pop(inst_id, None)
+            self._pending_assistant_text_format.pop(inst_id, None)
+            self._last_lifecycle_emitted.pop(inst_id, None)
+            self._pending_interaction_id.pop(inst_id, None)
+            self._pending_interaction_meta.pop(inst_id, None)
+            self._mark_sessions_dirty()
+        await self._write_dirty_sessions()
 
     async def _cmd_interrupt_instance(self, frame: dict[str, Any]) -> dict[str, Any]:
         self._ensure_loaded_sync()
@@ -986,11 +1670,11 @@ class LaspClient:
         rec = self._sessions.get(inst_id)
         if rec is None or rec.deleted:
             raise LaspRpcError("INSTANCE_NOT_FOUND", f"受管实例不存在: {inst_id}")
-        if rec.state == "disconnected":
+        if self._effective_state(rec) == "disconnected":
             raise LaspRpcError("HOST_DISCONNECTED", f"受管实例 `{inst_id}` 已失效。")
         if epoch != rec.epoch:
             raise LaspRpcError("EPOCH_MISMATCH", f"epoch 不匹配: request={epoch}, current={rec.epoch}")
-        if rec.state == "waiting_interaction" or self._pending_interaction_id.get(inst_id):
+        if self._effective_state(rec) == "waiting_interaction" or self._pending_interaction_id.get(inst_id):
             raise LaspRpcError(
                 "INTERACTION_PENDING",
                 f"受管实例 `{inst_id}` 正在等待交互询问确认，请使用 interaction.respond 作答。",
@@ -1043,7 +1727,7 @@ class LaspClient:
         except Exception:
             self._untrack_dispatched_client_msg_id(client_msg_id)
             raise
-        async with self._state_lock:
+        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
             self._sync_session_runtime_instance(inst_id, send_res.get("agent_instance_id"))
         self._seen_injections[idem_key] = (fp, time.monotonic())
         return {"queued": bool(send_res.get("queued_for_later", True))}
@@ -1063,7 +1747,7 @@ class LaspClient:
         rec = self._sessions.get(inst_id)
         if rec is None or rec.deleted:
             raise LaspRpcError("INSTANCE_NOT_FOUND", f"受管实例不存在: {inst_id}")
-        if rec.state == "disconnected":
+        if self._effective_state(rec) == "disconnected":
             raise LaspRpcError("HOST_DISCONNECTED", f"受管实例 `{inst_id}` 已失效。")
         if epoch != rec.epoch:
             raise LaspRpcError("EPOCH_MISMATCH", f"epoch 不匹配: request={epoch}, current={rec.epoch}")
@@ -1157,7 +1841,7 @@ class LaspClient:
         except Exception:
             self._untrack_dispatched_client_msg_id(synthetic_msg_id)
             raise
-        async with self._state_lock:
+        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
             self._sync_session_runtime_instance(inst_id, respond_res.get("agent_instance_id"))
         self._pending_interaction_id[inst_id] = None
         self._pending_interaction_meta.pop(inst_id, None)
@@ -1173,56 +1857,58 @@ class LaspClient:
         lasp_instance_id: str,
         payload: dict[str, Any],
     ) -> None:
-        async with self._state_lock:
-            rec = self._sessions.get(lasp_instance_id)
-            if rec is None or rec.deleted:
-                return
-            next_seq = rec.seq + 1
-            updated = replace(rec, seq=next_seq, updated_at=_utc_now_iso())
-            self._sessions[lasp_instance_id] = updated
-            ev = {
-                "type": "conversation.event",
-                "instance_id": lasp_instance_id,
-                "epoch": rec.epoch,
-                "seq": next_seq,
-                "event_id": f"ev-{uuid.uuid4().hex[:10]}",
-                "timestamp": _utc_now_iso(),
-                "payload": payload,
-            }
-            self._buffered_events.setdefault(lasp_instance_id, []).append(ev)
-            await self._persist()
-        ws = self._ws
-        if ws is not None:
-            try:
-                await self._send_json(ws, ev)
-            except Exception:
-                pass
+        rec = self._sessions.get(lasp_instance_id)
+        if self._closed or rec is None or rec.deleted:
+            return
+        await self._submit_persist("event", {
+            "type": "conversation.event", "instance_id": lasp_instance_id, "epoch": rec.epoch,
+            "event_id": f"ev-{uuid.uuid4().hex[:10]}", "timestamp": _utc_now_iso(), "payload": payload,
+        })
+
+    async def _commit_event(self, ev: dict[str, Any]) -> None:
+        inst = ev["instance_id"]
+        rec = self._sessions[inst]
+        if rec.deleted or rec.epoch != ev["epoch"]:
+            raise RuntimeError("accepted LASP event lost its generation")
+        ev["seq"] = rec.seq + 1
+        size = await monitored_to_thread(self._event_bytes, ev, caller="lasp_client",
+                                         operation="size_event", pool=BlockingPool.FILE_RESOURCE)
+        await self._write_wal([{"op": "ev", "event": ev}])
+        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
+            current = self._sessions[inst]
+            if current.deleted or current.epoch != ev["epoch"] or current.seq + 1 != ev["seq"]:
+                raise RuntimeError("LASP session changed during durable commit")
+            self._sessions[inst] = replace(current, seq=ev["seq"], updated_at=ev["timestamp"])
+            if inst in self._spilled_instances or not self._try_buffer_event_locked(inst, ev, size):
+                self._spilled_instances.add(inst)
+                self._buffered_events_spilled_total += 1
+            self._mark_sessions_dirty()
+        await self._dispatch_uplink(ev)
 
     async def _emit_state_changed(self, lasp_instance_id: str, state: str) -> None:
-        async with self._state_lock:
-            rec = self._sessions.get(lasp_instance_id)
-            if rec is None or rec.deleted or rec.state == state:
-                return
-            self._sessions[lasp_instance_id] = replace(
-                rec, state=state, updated_at=_utc_now_iso(),
-            )
-            epoch = rec.epoch
-            await self._persist()
-        ws = self._ws
-        if ws is not None:
-            try:
-                await self._send_json(
-                    ws,
-                    {
-                        "type": "instance.state_changed",
-                        "instance_id": lasp_instance_id,
-                        "epoch": epoch,
-                        "timestamp": _utc_now_iso(),
-                        "state": state,
-                    },
-                )
-            except Exception:
-                pass
+        rec = self._sessions.get(lasp_instance_id)
+        if self._closed or rec is None or rec.deleted or self._effective_state(rec) == state:
+            return
+        await self._submit_persist("state", {
+            "type": "instance.state_changed", "instance_id": lasp_instance_id,
+            "epoch": rec.epoch, "timestamp": _utc_now_iso(), "state": state,
+        })
+
+    def _effective_state(self, rec: ManagedClientSessionRecord) -> str:
+        pending = self._admitted_states.get(rec.lasp_instance_id)
+        return pending["state"] if pending and pending["epoch"] == rec.epoch else rec.state
+
+    async def _commit_state(self, frame: dict[str, Any]) -> None:
+        inst = frame["instance_id"]
+        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
+            rec = self._sessions[inst]
+            if rec.deleted or rec.epoch != frame["epoch"]:
+                raise RuntimeError("accepted LASP state lost its generation")
+            self._sessions[inst] = replace(rec, state=frame["state"], updated_at=frame["timestamp"])
+            if self._admitted_states.get(inst) is frame:
+                self._admitted_states.pop(inst)
+            self._mark_sessions_dirty()
+        await self._dispatch_uplink(frame)
 
     async def handle_runtime_event(
         self,

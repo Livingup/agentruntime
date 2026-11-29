@@ -345,3 +345,136 @@ class EventHubPerfProbe:
             details={"congested_streams": congested},
             timestamp=time.time(),
         )
+
+
+class LaspClientPerfProbe:
+    """LASP 受管客户端旁路探针：只消费 ``LaspClient.perf_snapshot()`` 的低基数快照，不 import ``lasp_client``。
+
+    快照键全部为数值型聚合计数 / 水位（零 instance_id、client_id、workspace_path 与业务正文）；
+    ``*_delta`` 为相邻两次采样的增量；``details`` 只保留固定键。
+    """
+
+    _GAUGE_KEYS = (
+        "buffered_events_total",
+        "buffered_events_bytes",
+        "buffered_events_peak_per_instance",
+        "buffered_events_spilled_total",
+        "spilled_instance_count",
+        "wal_compactions_total",
+        "wal_pending_records",
+        "inbound_inflight_current",
+        "inbound_inflight_peak",
+        "inbound_inflight_max",
+        "uplink_queue_depth",
+        "uplink_queue_maxsize",
+        "uplink_dropped_total",
+        "uplink_send_failures_total",
+        "replay_events_total",
+        "reconnect_total",
+        "managed_session_count",
+        "connected",
+    )
+    # 累计计数器 → 对应的增量 gauge 名（相邻两次采样之差，单调计数回绕时按 0 处理）
+    _DELTA_KEYS = {
+        "buffered_events_spilled_total": "buffered_events_spilled_delta",
+        "wal_compactions_total": "wal_compactions_delta",
+        "uplink_dropped_total": "uplink_dropped_delta",
+        "uplink_send_failures_total": "uplink_send_failures_delta",
+        "replay_events_total": "replay_events_delta",
+    }
+    _DETAIL_KEYS = (
+        "buffered_events_total",
+        "buffered_events_bytes",
+        "buffered_events_peak_per_instance",
+        "spilled_instance_count",
+        "wal_pending_records",
+        "inbound_inflight_current",
+        "inbound_inflight_peak",
+        "inbound_inflight_max",
+        "uplink_queue_depth",
+        "uplink_queue_maxsize",
+        "managed_session_count",
+        "connected",
+    )
+    _DROPPED_OVERLOAD_THRESHOLD = 50
+    _QUEUE_DEGRADED_RATIO = 0.75
+    _INBOUND_DEGRADED_RATIO = 0.8
+
+    def __init__(
+        self,
+        snapshot_provider: Callable[[], Mapping[str, Any]],
+        *,
+        probe_name: str = "lasp_client",
+    ) -> None:
+        self._snapshot_provider = snapshot_provider
+        self._probe_name = probe_name
+        self._lock = threading.Lock()
+        self._prev: dict[str, int] = {}
+
+    @property
+    def probe_name(self) -> str:
+        return self._probe_name
+
+    def collect_snapshot(self) -> PerfProbeSnapshot:
+        raw = self._snapshot_provider() or {}
+        if not isinstance(raw, Mapping):
+            raw = {}
+        gauges = {key: max(0, _coerce_int(raw.get(key))) for key in self._GAUGE_KEYS}
+        with self._lock:
+            deltas = {}
+            for key, delta_name in self._DELTA_KEYS.items():
+                total = gauges[key]
+                deltas[delta_name] = max(0, total - self._prev.get(key, 0))
+                self._prev[key] = total
+
+        uplink_max = gauges["uplink_queue_maxsize"]
+        uplink_ratio = (gauges["uplink_queue_depth"] / uplink_max) if uplink_max > 0 else 0.0
+        inbound_max = gauges["inbound_inflight_max"]
+        inbound_ratio = (gauges["inbound_inflight_current"] / inbound_max) if inbound_max > 0 else 0.0
+        uplink_full = uplink_max > 0 and gauges["uplink_queue_depth"] >= uplink_max
+        inbound_full = inbound_max > 0 and gauges["inbound_inflight_current"] >= inbound_max
+        dropped_overload = gauges["uplink_dropped_total"] >= self._DROPPED_OVERLOAD_THRESHOLD
+
+        reasons: list[str] = []
+        state = PerfHealthState.HEALTHY
+        if dropped_overload or uplink_full or inbound_full:
+            state = PerfHealthState.OVERLOADED
+            if dropped_overload:
+                reasons.append(f"uplink_dropped_total={gauges['uplink_dropped_total']}")
+            if uplink_full:
+                reasons.append(f"uplink_queue_full({gauges['uplink_queue_depth']}/{uplink_max})")
+            if inbound_full:
+                reasons.append(f"inbound_inflight_full({gauges['inbound_inflight_current']}/{inbound_max})")
+        elif (
+            deltas["uplink_dropped_delta"] > 0
+            or deltas["uplink_send_failures_delta"] > 0
+            or deltas["buffered_events_spilled_delta"] > 0
+            or uplink_ratio >= self._QUEUE_DEGRADED_RATIO
+            or inbound_ratio >= self._INBOUND_DEGRADED_RATIO
+        ):
+            state = PerfHealthState.DEGRADED
+            if deltas["uplink_dropped_delta"] > 0:
+                reasons.append(f"uplink_dropped_delta={deltas['uplink_dropped_delta']}")
+            if deltas["uplink_send_failures_delta"] > 0:
+                reasons.append(f"uplink_send_failures_delta={deltas['uplink_send_failures_delta']}")
+            if deltas["buffered_events_spilled_delta"] > 0:
+                reasons.append(f"buffered_events_spilled_delta={deltas['buffered_events_spilled_delta']}")
+            if uplink_ratio >= self._QUEUE_DEGRADED_RATIO:
+                reasons.append(f"uplink_queue_fill_ratio={uplink_ratio:.2f}")
+            if inbound_ratio >= self._INBOUND_DEGRADED_RATIO:
+                reasons.append(f"inbound_inflight_fill_ratio={inbound_ratio:.2f}")
+
+        probe_gauges = dict(gauges)
+        probe_gauges.update(deltas)
+        details = {key: gauges[key] for key in self._DETAIL_KEYS}
+        details.update(deltas)
+        return PerfProbeSnapshot(
+            name=self._probe_name,
+            health_state=state,
+            health_reasons=tuple(reasons),
+            stage_latencies={},
+            gauges=probe_gauges,
+            stuck_operations=(),
+            details=details,
+            timestamp=time.time(),
+        )
