@@ -237,7 +237,8 @@ class LaspClient:
     def _ensure_loaded_sync(self) -> None:
         if self._loaded:
             return
-        records, buffered = self._session_store.load_all()
+        load = getattr(self._session_store, "load_for_client", self._session_store.load_all)
+        records, buffered = load()
         self._sessions = {
             r.lasp_instance_id: self._normalize_loaded_record(r)
             for r in records
@@ -348,7 +349,7 @@ class LaspClient:
         self._closed = False
         self._running = True
         self._loop = asyncio.get_running_loop()
-        aload = getattr(self._session_store, "aload_all", None)
+        aload = getattr(self._session_store, "aload_for_client", None) or getattr(self._session_store, "aload_all", None)
         if not self._loaded and callable(aload):
             records, buffered = await aload()
             self._sessions = {
@@ -655,6 +656,8 @@ class LaspClient:
         except asyncio.CancelledError:
             raise
         except Exception:
+            if getattr(self._session_store, "positions_unavailable", False):
+                raise  # replacement may already be visible; never use the old absolute offsets
             logger.exception("LASP 客户端事件 WAL 后台压缩失败。")
         finally:
             self._wal_compaction_scheduled = False
@@ -720,20 +723,28 @@ class LaspClient:
     async def _send_through(self, ws: Any, rec: ManagedClientSessionRecord) -> None:
         inst, ep = rec.lasp_instance_id, rec.epoch
         last = self._sent.get(inst, self._acked.get(inst, 0))
-        if last >= rec.seq:
-            return
-        if inst in self._spilled_instances:
-            events = await self._read_wal_for_replay(inst, epoch=ep, after_seq=last)
-        else:
-            events = list(self._buffered_events.get(inst, ()))
-        for ev in events:
+        while last < rec.seq and self._current_epoch(inst, ep):
+            # Never hold state/WAL locks across a socket await. Copy only the next page.
+            buf = self._buffered_events.get(inst, ())
+            i = last + 1 - buf[0]["seq"] if buf else -1
+            count = min(128, rec.seq - last)
+            if 0 <= i < len(buf):
+                page = buf[i:i + count]
+            elif inst in self._spilled_instances:
+                page = [ev for ev, _ in await self._read_page(
+                    inst, epoch=ep, after_seq=last, limit=count, max_bytes=256 * 1024, allow_large=True)]
+            else:
+                page = []
             if not self._current_epoch(inst, ep):
                 return
-            if ev["epoch"] == ep and last < ev["seq"] <= rec.seq:
+            if not page:
+                raise RuntimeError("LASP replay frontier missing from WAL; refusing to skip it")
+            for ev in page:
+                if not self._current_epoch(inst, ep):
+                    return
                 await self._wire_event(ws, ev)
                 self._replay_events_total += 1
-        if self._current_epoch(inst, ep) and self._sent.get(inst, last) < rec.seq:
-            raise RuntimeError("LASP replay frontier missing from WAL; refusing to skip it")
+            last = self._sent.get(inst, self._acked.get(inst, 0))
 
     async def _recover_uplink(self, ws: Any) -> None:
         # Producers continue writing while a socket is slow. Snapshot one frontier
@@ -1182,15 +1193,28 @@ class LaspClient:
             agents = await self._bridge.list_exposed_agents()
             await self._send_json(ws, {"type": "client.agents_updated", "agents": agents})
 
-    async def _read_wal_for_replay(self, inst_id: str, *, epoch: int, after_seq: int) -> list[dict[str, Any]]:
-        read = getattr(self._session_store, "aread_wal_events_for_instance", None)
+    async def _read_page(self, inst: str, *, epoch: int, after_seq: int, limit: int,
+                         max_bytes: int, allow_large: bool = False) -> list[tuple[dict, int]]:
+        read = getattr(self._session_store, "aread_wal_page", None)
         if callable(read):
-            return await read(inst_id, epoch=epoch, after_seq=after_seq)
-        return await monitored_to_thread(
-            lambda: [ev for ev in self._session_store.load_all()[1].get(inst_id, ())
-                     if ev["epoch"] == epoch and ev["seq"] > after_seq],
-            caller="lasp_client", operation="legacy_ledger_replay", pool=BlockingPool.FILE_RESOURCE,
-        )
+            return await read(inst, epoch=epoch, after_seq=after_seq, limit=limit,
+                              max_bytes=max_bytes, allow_large=allow_large)
+        # Old user-supplied snapshot-only repositories have no range interface.
+        def legacy():
+            page, used = [], 0
+            for ev in self._session_store.load_all()[1].get(inst, ()):
+                if ev["epoch"] != epoch or ev["seq"] <= after_seq:
+                    continue
+                size = self._event_bytes(ev)
+                if used + size > max_bytes and not (allow_large and not page):
+                    break
+                page.append((ev, size))
+                used += size
+                if len(page) >= limit:
+                    break
+            return page
+        return await monitored_to_thread(legacy, caller="lasp_client", operation="legacy_ledger_replay",
+                                         pool=BlockingPool.FILE_RESOURCE)
 
     async def _reconcile_cursors_and_replay(self, ws: Any, cursors: Sequence[dict[str, Any]]) -> None:
         acked_by_inst: dict[str, tuple[int, int]] = {}
@@ -1278,7 +1302,6 @@ class LaspClient:
     async def _commit_ack(self, inst_id: str, ep: int, seq: int) -> None:
         if not self._valid_ack(inst_id, ep, seq):
             return
-        await self._write_dirty_sessions()
         await self._write_wal([{"op": "ack", "instance_id": inst_id, "epoch": ep, "seq": seq}])
         async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
             self._acked[inst_id] = seq
@@ -1290,30 +1313,33 @@ class LaspClient:
 
     async def _reload_spilled_prefix(self, inst_id: str) -> None:
         """溢写实例：ACK 腾出配额后，从 WAL 按 seq 升序补回最早的待重放事件；WAL 已无更多则解除 spilled。"""
-        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
-            rec = self._sessions.get(inst_id)
-            if rec is None or rec.deleted or inst_id not in self._spilled_instances:
+        while inst_id in self._spilled_instances:
+            async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
+                rec = self._sessions.get(inst_id)
+                if rec is None or rec.deleted:
+                    return
+                current = self._buffered_events.get(inst_id) or []
+                last = current[-1]["seq"] if current else self._acked.get(inst_id, 0)
+                cfg = self._config_accessor()
+                free = max(1, int(cfg.max_memory_buffered_events_per_instance)) - len(current)
+                budget = max(1, int(cfg.max_memory_buffered_bytes)) - self._resident_bytes
+            if free <= 0 or budget <= 0:
                 return
-            epoch = rec.epoch
-            current = self._buffered_events.get(inst_id) or []
-            last_seq = int(current[-1]["seq"]) if current else self._acked.get(inst_id, 0)
-            free = max(1, int(self._config_accessor().max_memory_buffered_events_per_instance)) - len(current)
-            if free <= 0:
-                return
-        events = await self._read_wal_for_replay(inst_id, epoch=epoch, after_seq=last_seq)
-        sizes = await monitored_to_thread(
-            lambda: [self._event_bytes(ev) for ev in events[:free]], caller="lasp_client",
-            operation="size_wal_prefix", pool=BlockingPool.FILE_RESOURCE,
-        )
-        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
-            if not self._current_epoch(inst_id, epoch):
-                return
-            for ev, size in zip(events, sizes):
-                if not self._try_buffer_event_locked(inst_id, ev, size):
-                    break
-                last_seq = ev["seq"]
-            if last_seq == self._sessions[inst_id].seq:
-                self._spilled_instances.discard(inst_id)
+            page = await self._read_page(inst_id, epoch=rec.epoch, after_seq=last, limit=min(free, 128),
+                                         max_bytes=budget)
+            if not page:
+                return  # next complete event exceeds remaining bytes; it stays replayable on disk
+            async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
+                if not self._current_epoch(inst_id, rec.epoch):
+                    return
+                for ev, size in page:
+                    if ev["seq"] != last + 1:
+                        raise RuntimeError("missing consecutive LASP refill event")
+                    if not self._try_buffer_event_locked(inst_id, ev, size):
+                        return
+                    last = ev["seq"]
+                if last == self._sessions[inst_id].seq:
+                    self._spilled_instances.discard(inst_id)
 
     def _register_dispatched_client_msg_id(
         self,
@@ -1387,6 +1413,7 @@ class LaspClient:
             updated_at=_utc_now_iso(),
         )
         self._runtime_to_lasp[clean_rt] = lasp_instance_id
+        self._mark_sessions_dirty()  # the binding, unlike a new event cursor, requires a checkpoint
 
     async def _cmd_create_instance(self, frame: dict[str, Any]) -> dict[str, Any]:
         self._ensure_loaded_sync()
@@ -1882,7 +1909,9 @@ class LaspClient:
             if inst in self._spilled_instances or not self._try_buffer_event_locked(inst, ev, size):
                 self._spilled_instances.add(inst)
                 self._buffered_events_spilled_total += 1
-            self._mark_sessions_dirty()
+            # Native WAL owns seq and timestamp even after the last ACK and compaction.
+            if not callable(getattr(self._session_store, "aread_wal_page", None)):
+                self._mark_sessions_dirty()  # compatibility: snapshot-only repository
         await self._dispatch_uplink(ev)
 
     async def _emit_state_changed(self, lasp_instance_id: str, state: str) -> None:
