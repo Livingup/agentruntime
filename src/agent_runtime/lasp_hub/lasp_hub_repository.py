@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from agent_runtime.lasp_hub.models import (
@@ -14,6 +15,39 @@ from agent_runtime.lasp_hub.models import (
     ManagedLaspInstance,
     RegisteredLaspClient,
 )
+
+
+PENDING_STATES = (
+    "queued", "routing", "waiting_clarification", "routing_failed",
+    "queued_send", "sending", "send_failed",
+)
+DISPATCH_CAPACITY_CODE = "DISPATCH_QUEUE_FULL"
+
+
+class DispatchCapacityError(RuntimeError):
+    """拒绝净新增派单；不分配序号、不运行模型或投递。"""
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchBatchResult:
+    # Empty children means the parent now holds a durable capacity failure.
+    parent: HubPendingDispatch
+    children: tuple[HubPendingDispatch, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchQueueSnapshot:
+    # Only committed observations; never expose IDs or grow with the target count.
+    revision: int = -1
+    capacity: int | None = None
+    states: tuple[tuple[str, int, str | None], ...] = tuple((s, 0, None) for s in PENDING_STATES)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ready": self.revision >= 0, "capacity": self.capacity,
+            "depth": sum(n for _, n, _ in self.states),
+            "states": {s: {"depth": n, "head_created_at": head} for s, n, head in self.states},
+        }
 
 
 class LaspHubSettingsRepository(Protocol):
@@ -103,13 +137,20 @@ class LaspHubStoreRepository(Protocol):
     def delete_orphaned_attachments(self, attachment_ids: Sequence[str]) -> list[str]: ...
 
     def enqueue_dispatch(self, dispatch: HubPendingDispatch) -> HubPendingDispatch: ...
-    def save_dispatch(self, dispatch: HubPendingDispatch) -> None: ...
+    def save_dispatch(self, dispatch: HubPendingDispatch, *, expected_state: str | None = None) -> bool: ...
+    def claim_routing_dispatch(
+        self, *, updated_at: str, active_dispatch_id: str | None = None,
+    ) -> tuple[HubPendingDispatch | None, bool]: ...
+    def claim_delivery_dispatch(self, target_instance_id: str, *, updated_at: str) -> HubPendingDispatch | None: ...
+    def get_delivery_head(self, target_instance_id: str) -> HubPendingDispatch | None: ...
     def replace_dispatch_batch(
         self, primary: HubPendingDispatch, derived: Sequence[HubPendingDispatch],
-    ) -> None: ...
+    ) -> DispatchBatchResult | None: ...
+    def retry_prepared_dispatch(self, dispatch_id: str, *, updated_at: str) -> DispatchBatchResult | None: ...
+    def dispatch_queue_snapshot(self) -> DispatchQueueSnapshot: ...
     def list_pending_dispatches(self) -> list[HubPendingDispatch]: ...
     def get_dispatch(self, dispatch_id: str) -> HubPendingDispatch | None: ...
-    def delete_dispatch(self, dispatch_id: str) -> HubPendingDispatch | None: ...
+    def delete_dispatch(self, dispatch_id: str, *, expected_state: str | None = None) -> HubPendingDispatch | None: ...
     def recover_pending_dispatches_on_startup(self, updated_at: str) -> list[HubPendingDispatch]: ...
 
     def prune_if_needed(self) -> int: ...

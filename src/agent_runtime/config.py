@@ -864,6 +864,7 @@ def _build_lasp_hub_config(data: dict[str, Any]) -> LaspHubConfig:
             data.get("router_active_preview_message_max_chars", 400)
         ),
         router_active_preview_total_chars=int(data.get("router_active_preview_total_chars", 10_000)),
+        max_pending_dispatches=data.get("max_pending_dispatches", 1024),
     )
 
 

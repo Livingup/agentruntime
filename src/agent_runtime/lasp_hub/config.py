@@ -23,3 +23,8 @@ class LaspHubConfig:
     router_active_preview_messages_per_instance: int = 6
     router_active_preview_message_max_chars: int = 400
     router_active_preview_total_chars: int = 10_000
+    max_pending_dispatches: int = 1024
+
+    def __post_init__(self) -> None:
+        if type(self.max_pending_dispatches) is not int or self.max_pending_dispatches < 1:
+            raise ValueError("lasp_hub.max_pending_dispatches must be a positive integer")

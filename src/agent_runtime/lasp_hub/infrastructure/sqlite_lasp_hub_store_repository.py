@@ -24,6 +24,9 @@ from agent_runtime.infrastructure.sqlite_maintenance import (
 )
 from agent_runtime.infrastructure.sqlite_repository_binding import ColdDatabaseSyncBridge
 from agent_runtime.lasp_hub.config import LaspHubConfig
+from agent_runtime.lasp_hub.lasp_hub_repository import (
+    DISPATCH_CAPACITY_CODE, PENDING_STATES, DispatchBatchResult, DispatchCapacityError, DispatchQueueSnapshot,
+)
 from agent_runtime.lasp_hub.models import (
     HubAttachmentRecord,
     HubAttachmentRef,
@@ -180,6 +183,57 @@ def _init_state_schema(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE lasp_pending_dispatches ADD COLUMN {col_name} TEXT")
     if "router_instruction" not in dispatch_cols:
         conn.execute("ALTER TABLE lasp_pending_dispatches ADD COLUMN router_instruction TEXT NOT NULL DEFAULT ''")
+    if "route_claimed" not in dispatch_cols:
+        conn.execute("ALTER TABLE lasp_pending_dispatches ADD COLUMN route_claimed INTEGER NOT NULL DEFAULT 0")
+    if "split_plan_json" not in dispatch_cols:
+        conn.execute("ALTER TABLE lasp_pending_dispatches ADD COLUMN split_plan_json TEXT")
+    _init_dispatch_indexes_and_tallies(conn)
+
+
+_K = "seq_no, sub_index, dispatch_id"
+_SEND_STATES = "('queued_send','sending','send_failed')"
+_RESUMABLE = "state='routing' AND clarification_response_json IS NOT NULL AND route_claimed=0"
+_PENDING = "lasp_pending_dispatches"
+_ROUTE_BLOCKED = f"SELECT 1 FROM {_PENDING} WHERE state IN ('routing_failed','waiting_clarification') LIMIT 1"
+_ROUTE_ACTIVE = f"SELECT 1 FROM {_PENDING} WHERE route_claimed=1 LIMIT 1"
+# Without this constraint SQLite can prefer state_k and examine every unclarified routing row.
+_ROUTE_RESUME = (f"SELECT dispatch_id FROM {_PENDING} INDEXED BY idx_lasp_dispatch_resume_k WHERE {_RESUMABLE} "
+                 f"AND (? IS NULL OR dispatch_id<>?) ORDER BY {_K} LIMIT 1")
+_ROUTE_INFLIGHT = f"SELECT 1 FROM {_PENDING} WHERE state='routing' LIMIT 1"
+_ROUTE_QUEUED = f"SELECT dispatch_id FROM {_PENDING} WHERE state='queued' ORDER BY {_K} LIMIT 1"
+_TARGET_HEAD = (f"SELECT dispatch_id, state FROM {_PENDING} WHERE target_instance_id=? "
+                f"AND state IN {_SEND_STATES} ORDER BY {_K} LIMIT 1")
+_TALLY = "SELECT COALESCE(SUM(depth),0) FROM lasp_dispatch_tally"
+_DISPATCH_STATS = (
+    f"SELECT t.state,t.depth,t.revision,(SELECT p.created_at FROM {_PENDING} p WHERE p.state=t.state "
+    f"ORDER BY {_K} LIMIT 1) FROM lasp_dispatch_tally t"
+)
+
+
+def _init_dispatch_indexes_and_tallies(conn: sqlite3.Connection) -> None:
+    # Only cold schema migration examines the entire legacy queue. Each later write
+    # maintains seven counters, even when a process opens a second writer connection.
+    table = "lasp_pending_dispatches"
+    conn.execute(f"CREATE INDEX IF NOT EXISTS idx_lasp_dispatch_state_k ON {table}(state,{_K},created_at)")
+    conn.execute(f"CREATE INDEX IF NOT EXISTS idx_lasp_dispatch_resume_k ON {table}({_K}) WHERE {_RESUMABLE}")
+    conn.execute(f"CREATE INDEX IF NOT EXISTS idx_lasp_dispatch_target_k ON {table}(target_instance_id,{_K}) "
+                 f"WHERE state IN {_SEND_STATES}")
+    conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_lasp_dispatch_claim ON {table}(route_claimed) "
+                 "WHERE route_claimed=1")
+    conn.execute("CREATE TABLE IF NOT EXISTS lasp_dispatch_tally (state TEXT PRIMARY KEY, "
+                 "depth INTEGER NOT NULL CHECK(depth >= 0), revision INTEGER NOT NULL)")
+    if conn.execute("SELECT 1 FROM lasp_dispatch_tally LIMIT 1").fetchone() is None:
+        conn.executemany(f"INSERT INTO lasp_dispatch_tally SELECT ?, COUNT(*), 0 FROM {table} WHERE state=?",
+                         [(state, state) for state in PENDING_STATES])
+    for name, event, body in (
+        ("insert", "INSERT", "UPDATE lasp_dispatch_tally SET depth=depth+1, revision=revision+1 WHERE state=NEW.state;"),
+        ("delete", "DELETE", "UPDATE lasp_dispatch_tally SET depth=depth-1, revision=revision+1 WHERE state=OLD.state;"),
+        ("move", "UPDATE OF state,seq_no,sub_index,created_at",
+         "UPDATE lasp_dispatch_tally SET depth=depth-1, revision=revision+1 WHERE state=OLD.state; "
+         "UPDATE lasp_dispatch_tally SET depth=depth+1, revision=revision+1 WHERE state=NEW.state;"),
+    ):
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS lasp_dispatch_tally_{name} AFTER {event} ON {table} "
+                     f"BEGIN {body} END")
 
 
 def _init_message_schema(conn: sqlite3.Connection) -> None:
@@ -300,7 +354,10 @@ def _dispatch_from_row(row: tuple[Any, ...]) -> HubPendingDispatch:
     )
 
 
-def _upsert_dispatch_tx(conn: sqlite3.Connection, dispatch: HubPendingDispatch) -> None:
+def _upsert_dispatch_tx(conn: sqlite3.Connection, dispatch: HubPendingDispatch, *, insert_only: bool = False) -> None:
+    if insert_only and conn.execute("SELECT 1 FROM lasp_pending_dispatches WHERE dispatch_id=?",
+                                    (dispatch.dispatch_id,)).fetchone() is not None:
+        raise ValueError(f"duplicate dispatch_id: {dispatch.dispatch_id}")
     conn.execute(
         f"""
         INSERT INTO lasp_pending_dispatches ({_DISPATCH_COLUMNS})
@@ -331,7 +388,9 @@ def _upsert_dispatch_tx(conn: sqlite3.Connection, dispatch: HubPendingDispatch) 
             error_code = excluded.error_code,
             error_message = excluded.error_message,
             created_at = excluded.created_at,
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            route_claimed = 0,
+            split_plan_json = NULL
         """,
         (
             dispatch.dispatch_id,
@@ -399,6 +458,8 @@ class SqliteLaspHubStoreRepository:
             else None
         )
         self._state_conn: sqlite3.Connection | None = None
+        self._dispatch_snapshot = DispatchQueueSnapshot()
+        self._snapshot_lock = threading.Lock()
         self._active_handle: DatabaseHandle | None = None
         self._active_shard_path: Path | None = None
         self._active_conn: sqlite3.Connection | None = None
@@ -444,15 +505,29 @@ class SqliteLaspHubStoreRepository:
             result, _ = self._state_bridge.write_transaction(path, fn, operation=operation)
             return result
         with self._lock:
-            if self._state_conn is None:
-                conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
+            conn = self._state_connection_locked(path)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                res = fn(conn)
+                conn.commit()
+                return res
+            except BaseException:
+                conn.rollback()
+                raise
+
+    def _state_connection_locked(self, path: Path) -> sqlite3.Connection:
+        if self._state_conn is None:
+            conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
+            try:
                 configure_sqlite_connection(conn)
+                conn.execute("BEGIN IMMEDIATE")
                 _init_state_schema(conn)
                 conn.commit()
-                self._state_conn = conn
-            res = fn(self._state_conn)
-            self._state_conn.commit()
-            return res
+            except BaseException:
+                conn.close()
+                raise
+            self._state_conn = conn
+        return self._state_conn
 
     def _query_state_rows(
         self,
@@ -467,13 +542,7 @@ class SqliteLaspHubStoreRepository:
                 return []
             return list(self._state_bridge.query_all(path, sql, params, operation=operation).rows)
         with self._lock:
-            if self._state_conn is None:
-                conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
-                configure_sqlite_connection(conn)
-                _init_state_schema(conn)
-                conn.commit()
-                self._state_conn = conn
-            return self._state_conn.execute(sql, params).fetchall()
+            return self._state_connection_locked(path).execute(sql, params).fetchall()
 
     # ── Client / Instance / Attachment / Router Window (COLD) ──
 
@@ -798,8 +867,47 @@ class SqliteLaspHubStoreRepository:
 
         return self._write_state(_op, operation="lasp_hub.delete_orphaned_attachments")
 
+    @staticmethod
+    def _dispatch_tx(conn: sqlite3.Connection, dispatch_id: str) -> HubPendingDispatch | None:
+        row = conn.execute(f"SELECT {_DISPATCH_COLUMNS} FROM {_PENDING} WHERE dispatch_id=?",
+                           (dispatch_id,)).fetchone()
+        return _dispatch_from_row(row) if row else None
+
+    @staticmethod
+    def _has_space(conn: sqlite3.Connection, delta: int, capacity: int) -> bool:
+        # A lowered limit does not truncate existing work or block a zero-net transition.
+        return delta <= 0 or conn.execute(_TALLY).fetchone()[0] + delta <= capacity
+
+    def _write_dispatch(self, fn: Callable[[sqlite3.Connection, int], Any], operation: str) -> Any:
+        capacity = self._config_accessor().max_pending_dispatches
+
+        def _tx(conn: sqlite3.Connection) -> tuple[Any, DispatchQueueSnapshot]:
+            result = fn(conn, capacity)
+            rows = conn.execute(_DISPATCH_STATS).fetchall()  # seven short index probes, never a queue scan
+            by_state = {s: (n, ts) for s, n, _rev, ts in rows}
+            snapshot = DispatchQueueSnapshot(
+                revision=sum(rev for _s, _n, rev, _ts in rows), capacity=capacity,
+                states=tuple((s, *by_state[s]) for s in PENDING_STATES),
+            )
+            return result, snapshot
+
+        result, snapshot = self._write_state(_tx, operation=operation)
+        # A worker thread returning an earlier commit must not rewind a newer sample.
+        with self._snapshot_lock:
+            if snapshot.revision >= self._dispatch_snapshot.revision:
+                self._dispatch_snapshot = snapshot
+        return result
+
+    def dispatch_queue_snapshot(self) -> DispatchQueueSnapshot:
+        with self._snapshot_lock:
+            return self._dispatch_snapshot
+
     def enqueue_dispatch(self, dispatch: HubPendingDispatch) -> HubPendingDispatch:
-        def _op(conn: sqlite3.Connection) -> HubPendingDispatch:
+        def _op(conn: sqlite3.Connection, capacity: int) -> HubPendingDispatch:
+            if dispatch.state not in PENDING_STATES:
+                raise ValueError(f"Invalid pending dispatch state: {dispatch.state}")
+            if not self._has_space(conn, 1, capacity):
+                raise DispatchCapacityError(f"待派发队列已满（上限 {capacity}），请在已有事项处理后重试。")
             row = conn.execute(
                 "SELECT last_seq_no FROM lasp_dispatch_cursor WHERE id = 1"
             ).fetchone()
@@ -817,26 +925,115 @@ class SqliteLaspHubStoreRepository:
                 (next_seq,),
             )
             persisted = replace(dispatch, seq_no=next_seq)
-            _upsert_dispatch_tx(conn, persisted)
+            _upsert_dispatch_tx(conn, persisted, insert_only=True)
             return persisted
 
-        return self._write_state(_op, operation="lasp_hub.enqueue_dispatch")
+        return self._write_dispatch(_op, "lasp_hub.enqueue_dispatch")
 
-    def save_dispatch(self, dispatch: HubPendingDispatch) -> None:
-        def _op(conn: sqlite3.Connection) -> None:
+    def save_dispatch(self, dispatch: HubPendingDispatch, *, expected_state: str | None = None) -> bool:
+        def _op(conn: sqlite3.Connection, capacity: int) -> bool:
+            row = conn.execute(f"SELECT state FROM {_PENDING} WHERE dispatch_id=?", (dispatch.dispatch_id,)).fetchone()
+            if row is None or (expected_state is not None and row[0] != expected_state):
+                return False  # a late worker cannot recreate a cancelled dispatch
+            if dispatch.state not in PENDING_STATES:
+                raise ValueError(f"Invalid pending dispatch state: {dispatch.state}")
+            if not self._has_space(conn, int(row[0] not in PENDING_STATES), capacity):
+                raise DispatchCapacityError(f"待派发队列已满（上限 {capacity}）。")
             _upsert_dispatch_tx(conn, dispatch)
+            return True
 
-        self._write_state(_op, operation="lasp_hub.save_dispatch")
+        return self._write_dispatch(_op, "lasp_hub.save_dispatch")
+
+    def claim_routing_dispatch(
+        self, *, updated_at: str, active_dispatch_id: str | None = None,
+    ) -> tuple[HubPendingDispatch | None, bool]:
+        def _op(conn: sqlite3.Connection, _capacity: int) -> tuple[HubPendingDispatch | None, bool]:
+            if conn.execute(_ROUTE_BLOCKED).fetchone() or conn.execute(_ROUTE_ACTIVE).fetchone():
+                return None, False
+            resume = conn.execute(_ROUTE_RESUME, (active_dispatch_id, active_dispatch_id)).fetchone()
+            if resume:
+                conn.execute(f"UPDATE {_PENDING} SET route_claimed=1 WHERE dispatch_id=?", resume)
+                return self._dispatch_tx(conn, resume[0]), False  # already public as routing
+            if conn.execute(_ROUTE_INFLIGHT).fetchone():
+                return None, False
+            queued = conn.execute(_ROUTE_QUEUED).fetchone()
+            if not queued:
+                return None, False
+            conn.execute(f"UPDATE {_PENDING} SET state='routing', route_claimed=1, updated_at=?, "
+                         "error_code=NULL, error_message=NULL WHERE dispatch_id=?", (updated_at, queued[0]))
+            return self._dispatch_tx(conn, queued[0]), True
+
+        return self._write_dispatch(_op, "lasp_hub.claim_routing_dispatch")
+
+    def get_delivery_head(self, target_instance_id: str) -> HubPendingDispatch | None:
+        # One read statement: the target head cannot change between the key and row reads.
+        rows = self._query_state_rows(
+            f"SELECT {_DISPATCH_COLUMNS} FROM {_PENDING} WHERE target_instance_id=? "
+            f"AND state IN {_SEND_STATES} ORDER BY {_K} LIMIT 1", (target_instance_id,),
+            operation="lasp_hub.get_delivery_head",
+        )
+        return _dispatch_from_row(rows[0]) if rows else None
+
+    def claim_delivery_dispatch(self, target_instance_id: str, *, updated_at: str) -> HubPendingDispatch | None:
+        def _op(conn: sqlite3.Connection, _capacity: int) -> HubPendingDispatch | None:
+            head = conn.execute(_TARGET_HEAD, (target_instance_id,)).fetchone()
+            if not head or head[1] != 'queued_send':
+                return None
+            conn.execute(f"UPDATE {_PENDING} SET state='sending', updated_at=?, error_code=NULL, error_message=NULL "
+                         "WHERE dispatch_id=?", (updated_at, head[0]))
+            return self._dispatch_tx(conn, head[0])
+
+        return self._write_dispatch(_op, "lasp_hub.claim_delivery_dispatch")
+
+    @staticmethod
+    def _apply_batch(conn: sqlite3.Connection, parent: HubPendingDispatch,
+                     children: tuple[HubPendingDispatch, ...]) -> DispatchBatchResult:
+        if (not children or children[0].dispatch_id != parent.dispatch_id
+                or any(d.state != 'queued_send' or d.seq_no != parent.seq_no or d.sub_index != i
+                       for i, d in enumerate(children))):
+            raise ValueError('Inconsistent dispatch split plan')
+        for i, d in enumerate(children):
+            _upsert_dispatch_tx(conn, d, insert_only=i > 0)
+        return DispatchBatchResult(parent, children)
 
     def replace_dispatch_batch(
         self, primary: HubPendingDispatch, derived: Sequence[HubPendingDispatch],
-    ) -> None:
-        def _op(conn: sqlite3.Connection) -> None:
-            _upsert_dispatch_tx(conn, primary)
-            for item in derived:
-                _upsert_dispatch_tx(conn, item)
+    ) -> DispatchBatchResult | None:
+        children = (primary, *derived)
 
-        self._write_state(_op, operation="lasp_hub.replace_dispatch_batch")
+        def _op(conn: sqlite3.Connection, capacity: int) -> DispatchBatchResult | None:
+            parent = self._dispatch_tx(conn, primary.dispatch_id)
+            if parent is None or parent.state != 'routing' or parent.seq_no != primary.seq_no:
+                return None
+            if self._has_space(conn, len(children)-1, capacity):
+                return self._apply_batch(conn, parent, children)
+            failed = replace(parent, state='routing_failed', updated_at=primary.updated_at,
+                             error_code=DISPATCH_CAPACITY_CODE,
+                             error_message=f'路由已完成，但队列上限 {capacity} 暂不能容纳全部 {len(children)} 条投递。'
+                                           '请释放容量后重试；重试仅提交原有计划，不会重跑路由。')
+            _upsert_dispatch_tx(conn, failed)
+            conn.execute(f"UPDATE {_PENDING} SET split_plan_json=? WHERE dispatch_id=?",
+                         (json.dumps([c.to_dict() for c in children], ensure_ascii=False), parent.dispatch_id))
+            return DispatchBatchResult(failed, ())
+
+        return self._write_dispatch(_op, "lasp_hub.replace_dispatch_batch")
+
+    def retry_prepared_dispatch(self, dispatch_id: str, *, updated_at: str) -> DispatchBatchResult | None:
+        def _op(conn: sqlite3.Connection, capacity: int) -> DispatchBatchResult | None:
+            row = conn.execute(f"SELECT split_plan_json FROM {_PENDING} WHERE dispatch_id=? "
+                               "AND state='routing_failed' AND error_code=? AND split_plan_json IS NOT NULL",
+                               (dispatch_id, DISPATCH_CAPACITY_CODE)).fetchone()
+            if not row:
+                return None
+            plan = json.loads(row[0])
+            if not self._has_space(conn, len(plan)-1, capacity):
+                raise DispatchCapacityError(f'队列暂不能容纳全部 {len(plan)} 条投递（上限 {capacity}），原计划已保留。')
+            parent = self._dispatch_tx(conn, dispatch_id)
+            assert parent is not None
+            children = tuple(replace(HubPendingDispatch.from_dict(d), updated_at=updated_at) for d in plan)
+            return self._apply_batch(conn, parent, children)
+
+        return self._write_dispatch(_op, "lasp_hub.retry_prepared_dispatch")
 
     def list_pending_dispatches(self) -> list[HubPendingDispatch]:
         rows = self._query_state_rows(
@@ -854,13 +1051,13 @@ class SqliteLaspHubStoreRepository:
         )
         return _dispatch_from_row(rows[0]) if rows else None
 
-    def delete_dispatch(self, dispatch_id: str) -> HubPendingDispatch | None:
-        def _op(conn: sqlite3.Connection) -> HubPendingDispatch | None:
+    def delete_dispatch(self, dispatch_id: str, *, expected_state: str | None = None) -> HubPendingDispatch | None:
+        def _op(conn: sqlite3.Connection, _capacity: int) -> HubPendingDispatch | None:
             row = conn.execute(
                 f"SELECT {_DISPATCH_COLUMNS} FROM lasp_pending_dispatches WHERE dispatch_id = ?",
                 (dispatch_id,),
             ).fetchone()
-            if row is None:
+            if row is None or (expected_state is not None and row[4] != expected_state):
                 return None
             conn.execute(
                 "DELETE FROM lasp_pending_dispatches WHERE dispatch_id = ?",
@@ -868,14 +1065,15 @@ class SqliteLaspHubStoreRepository:
             )
             return _dispatch_from_row(row)
 
-        return self._write_state(_op, operation="lasp_hub.delete_dispatch")
+        return self._write_dispatch(_op, "lasp_hub.delete_dispatch")
 
     def recover_pending_dispatches_on_startup(self, updated_at: str) -> list[HubPendingDispatch]:
-        def _op(conn: sqlite3.Connection) -> list[HubPendingDispatch]:
+        def _op(conn: sqlite3.Connection, _capacity: int) -> list[HubPendingDispatch]:
+            conn.execute(f"UPDATE {_PENDING} SET route_claimed=0 WHERE route_claimed=1")
             conn.execute(
                 "UPDATE lasp_pending_dispatches "
                 "SET state = 'queued', error_code = NULL, error_message = NULL, updated_at = ? "
-                "WHERE state = 'routing'",
+                "WHERE state = 'routing' AND clarification_response_json IS NULL",
                 (updated_at,),
             )
             conn.execute(
@@ -894,7 +1092,7 @@ class SqliteLaspHubStoreRepository:
             ).fetchall()
             return [_dispatch_from_row(r) for r in rows]
 
-        return self._write_state(_op, operation="lasp_hub.recover_pending_dispatches")
+        return self._write_dispatch(_op, "lasp_hub.recover_pending_dispatches")
 
     # ── Rolling HOT Sharded Group Messages (Zero DELETE, R-17) ──
 

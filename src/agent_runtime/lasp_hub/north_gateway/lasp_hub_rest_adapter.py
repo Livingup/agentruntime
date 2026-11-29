@@ -8,6 +8,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
+from agent_runtime.lasp_hub.lasp_hub_repository import DISPATCH_CAPACITY_CODE
 from agent_runtime.lasp_hub.lasp_hub_service import LaspRpcError
 from agent_runtime.lasp_hub.north_gateway.lasp_hub_contracts import LaspHubGateway
 
@@ -81,6 +82,7 @@ def _rpc_http_exception(exc: LaspRpcError) -> HTTPException:
         "INTERACTION_PENDING": 409,
         "INTERACTION_NOT_FOUND": 404,
         "NATIVE_DRAFT_CONFLICT": 409,
+        DISPATCH_CAPACITY_CODE: 429,
         "HOST_DISCONNECTED": 503,
         "DELIVERY_UNCERTAIN": 504,
     }
@@ -183,6 +185,8 @@ def create_lasp_hub_router(gateway: LaspHubGateway) -> APIRouter:
     async def retry_dispatch(dispatch_id: str) -> dict[str, Any]:
         try:
             return await gateway.retry_dispatch(dispatch_id)
+        except LaspRpcError as exc:
+            raise _rpc_http_exception(exc) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
