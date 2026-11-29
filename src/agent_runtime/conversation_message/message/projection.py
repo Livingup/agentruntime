@@ -284,6 +284,19 @@ async def _tool(message: ToolMessage, target: str, resolver, options: dict, inde
     return items
 
 
+def _wrap_developer_tag_parts(parts: list[Any]) -> list[Any]:
+    wrapped = list(parts)
+    if wrapped and isinstance(wrapped[0], TextPart):
+        wrapped[0] = TextPart(f"<developer>\n{wrapped[0].text}")
+    else:
+        wrapped.insert(0, TextPart("<developer>"))
+    if wrapped and isinstance(wrapped[-1], TextPart):
+        wrapped[-1] = TextPart(f"{wrapped[-1].text}\n</developer>")
+    else:
+        wrapped.append(TextPart("</developer>"))
+    return wrapped
+
+
 async def project_messages(conversation, target: str, resolver, options: dict | None = None) -> list[dict]:
     options = options or {}
     bound = conversation.get_bound_provider()
@@ -296,6 +309,8 @@ async def project_messages(conversation, target: str, resolver, options: dict | 
             for part in message.content:
                 if isinstance(part, ToolUsePart):
                     mapper.get(message, part)
+    developer_system_ids = set(options.get("developer_system_message_ids") or ())
+    system_as_developer = bool(options.get("system_messages_as_developer"))
     items = []
     for message in conversation.messages:
         if isinstance(message, AssistantMessage):
@@ -312,6 +327,16 @@ async def project_messages(conversation, target: str, resolver, options: dict | 
             if target not in RESPONSES:
                 raise ValueError(f"Native compaction projection unsupported for {target}")
             items.append(thaw_json(message.raw))
+        elif isinstance(message, SystemMessage) and (
+            system_as_developer or message.message_id in developer_system_ids
+        ):
+            parts = list(message.content)
+            if supports_developer(target, options):
+                blocks = await render_media(parts, target, resolver, options)
+                items.append(_message(target, "developer", blocks))
+            else:
+                blocks = await render_media(_wrap_developer_tag_parts(parts), target, resolver, options)
+                items.append(_message(target, "user", blocks))
         else:
             if isinstance(message, CompactionMessage) and not message.content:
                 raise ValueError("Native-only compaction cannot be projected across protocols")

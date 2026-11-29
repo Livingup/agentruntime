@@ -103,6 +103,29 @@ class LaspHubGatewayImpl:
     async def retry_dispatch(self, dispatch_id: str) -> dict[str, Any]:
         return await self._service.retry_dispatch(dispatch_id)
 
+    async def submit_dispatch_clarification(
+        self,
+        dispatch_id: str,
+        *,
+        action: str,
+        clarification_id: str | None = None,
+        target_instance_id: str | None = None,
+        client_id: str | None = None,
+        agent_id: str | None = None,
+        workspace_path: str | None = None,
+        nickname: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._service.submit_dispatch_clarification(
+            dispatch_id,
+            action=action,
+            clarification_id=clarification_id,
+            target_instance_id=target_instance_id,
+            client_id=client_id,
+            agent_id=agent_id,
+            workspace_path=workspace_path,
+            nickname=nickname,
+        )
+
     async def cancel_dispatch(
         self, dispatch_id: str, *, keep_attachments: bool = False,
     ) -> dict[str, Any]:

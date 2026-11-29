@@ -1683,6 +1683,19 @@ class LaspHubService:
                     operation="routing_worker.persist_router",
                 )
 
+            if dispatch.router_session_state and dispatch.clarification_response:
+                return await self._router_runner.resume_clarification_turn(
+                    hub=self,
+                    policy_group_id=settings.router_llm_policy_group_id,
+                    user_content=dispatch.raw_content,
+                    attachments=dispatch.attachments,
+                    history_records=history,
+                    pending_dispatches=all_dispatches,
+                    paused_session_state=dispatch.router_session_state,
+                    clarification_response=dispatch.clarification_response,
+                    persist_message=_persist_router_msg,
+                )
+
             return await self._router_runner.run_turn(
                 hub=self,
                 policy_group_id=settings.router_llm_policy_group_id,
@@ -1741,7 +1754,10 @@ class LaspHubService:
             async with self._dispatch_lock:
                 def _pick_next_for_routing() -> HubPendingDispatch | None:
                     items = self._store_repository.list_pending_dispatches()
-                    if any(d.state in ("routing", "routing_failed") for d in items):
+                    if any(
+                        d.state in ("routing", "routing_failed", "waiting_clarification")
+                        for d in items
+                    ):
                         return None
                     queued_item = next((d for d in items if d.state == "queued"), None)
                     if queued_item is None:
@@ -1838,6 +1854,23 @@ class LaspHubService:
                     continue
 
                 assert turn_result is not None
+                if turn_result.status == "clarification_needed" and turn_result.clarification_request:
+                    waiting = replace(
+                        current,
+                        state="waiting_clarification",
+                        clarification_request=turn_result.clarification_request,
+                        clarification_response=None,
+                        router_session_state=turn_result.paused_session_state,
+                        error_code=None,
+                        error_message=None,
+                        updated_at=_utc_now_iso(),
+                    )
+                    await self._db_call(
+                        lambda w=waiting: self._store_repository.save_dispatch(w),
+                        operation="routing_worker.save_waiting_clarification",
+                    )
+                    await self._publish_sse("lasp.dispatch.updated", {"dispatch": waiting.to_dict()})
+                    continue
                 if turn_result.bound_targets:
                     instances = await self._db_call(
                         lambda: self._store_repository.list_instances(include_deleted=False),
@@ -2156,6 +2189,119 @@ class LaspHubService:
             self._routing_wakeup.set()
         return {"dispatch": updated.to_dict()}
 
+    async def submit_dispatch_clarification(
+        self,
+        dispatch_id: str,
+        *,
+        action: str,
+        clarification_id: str | None = None,
+        target_instance_id: str | None = None,
+        client_id: str | None = None,
+        agent_id: str | None = None,
+        workspace_path: str | None = None,
+        nickname: str | None = None,
+    ) -> dict[str, Any]:
+        clean_action = str(action or "").strip()
+        if clean_action not in ("select_instance", "create_instance"):
+            raise ValueError(f"不支持的澄清动作 `{action}`，仅限 select_instance 或 create_instance。")
+
+        async with self._dispatch_lock:
+            existing = await self._db_call(
+                lambda: self._store_repository.get_dispatch(dispatch_id),
+                operation="clarify_dispatch.get",
+            )
+            if existing is None:
+                raise ValueError(f"待发送队列项不存在: {dispatch_id}")
+            if existing.state != "waiting_clarification":
+                raise ValueError(f"当前状态（{existing.state}）不处于等待路由补齐澄清状态。")
+
+            req_cid = (
+                str(existing.clarification_request.get("clarification_id") or "").strip()
+                if isinstance(existing.clarification_request, dict)
+                else ""
+            )
+            in_cid = str(clarification_id or "").strip()
+            if req_cid and in_cid and in_cid != req_cid:
+                raise ValueError("澄清卡片已过期，请刷新后使用当前最新路由澄清表单。")
+            resolved_cid = in_cid or req_cid
+
+            def _load_refs():
+                return (
+                    self._store_repository.list_clients(),
+                    self._store_repository.list_instances(include_deleted=False),
+                )
+
+            clients, instances = await self._db_call(_load_refs, operation="clarify_dispatch.refs")
+            now = _utc_now_iso()
+            normalized_response: dict[str, Any]
+            if clean_action == "select_instance":
+                clean_iid = str(target_instance_id or "").strip()
+                if not clean_iid:
+                    raise ValueError("请选择目标受管会话实例。")
+                matched = next(
+                    (inst for inst in instances if not inst.deleted and inst.instance_id == clean_iid),
+                    None,
+                )
+                if matched is None:
+                    raise ValueError(f"目标受管会话不存在或已删除: {clean_iid}")
+                normalized_response = {
+                    "clarification_id": resolved_cid,
+                    "action": "select_instance",
+                    "target_instance_id": matched.instance_id,
+                    "client_id": matched.client_id,
+                    "agent_id": matched.agent_id,
+                    "workspace_path": matched.workspace_path,
+                    "nickname": matched.nickname,
+                    "submitted_at": now,
+                }
+            else:
+                clean_client = str(client_id or "").strip()
+                clean_agent = str(agent_id or "").strip()
+                clean_ws = str(workspace_path or "").strip()
+                if not clean_client:
+                    raise ValueError("新建会话必须选择客户端 client_id。")
+                if not clean_agent:
+                    raise ValueError("新建会话必须选择 Agent 定义 agent_id。")
+                if not clean_ws:
+                    raise ValueError("新建会话必须填写项目工作目录 workspace_path。")
+                cli = next((c for c in clients if c.client_id == clean_client), None)
+                if cli is None:
+                    raise ValueError(f"客户端 `{clean_client}` 未在注册中心登记。")
+                if not cli.capabilities.get("can_create", False):
+                    raise ValueError(f"客户端 `{clean_client}` 不支持新建受管会话。")
+                agent_desc = next((a for a in cli.agents if a.agent_id == clean_agent), None)
+                if agent_desc is None:
+                    raise ValueError(f"客户端 `{clean_client}` 未暴露 Agent `{clean_agent}`。")
+                clean_nick = nickname.strip() if isinstance(nickname, str) and nickname.strip() else None
+                normalized_response = {
+                    "clarification_id": resolved_cid,
+                    "action": "create_instance",
+                    "target_instance_id": None,
+                    "client_id": cli.client_id,
+                    "agent_id": agent_desc.agent_id,
+                    "workspace_path": clean_ws,
+                    "nickname": clean_nick,
+                    "submitted_at": now,
+                }
+
+            updated = replace(
+                existing,
+                state="queued",
+                clarification_response=normalized_response,
+                error_code=None,
+                error_message=None,
+                updated_at=now,
+            )
+            await self._db_call(
+                lambda: self._store_repository.save_dispatch(updated),
+                operation="clarify_dispatch.save",
+            )
+            await self._publish_sse("lasp.dispatch.updated", {"dispatch": updated.to_dict()})
+
+        self._ensure_routing_worker_started()
+        self._routing_wakeup.set()
+        return {"dispatch": updated.to_dict()}
+
     async def cancel_dispatch(
         self, dispatch_id: str, *, keep_attachments: bool = False,
     ) -> dict[str, Any]:
@@ -2170,7 +2316,7 @@ class LaspHubService:
                 raise ValueError(f"待发送队列项不存在: {dispatch_id}")
             if existing.state == "sending":
                 raise ValueError("消息正在网络投递中，请等待结果返回后再操作。")
-            if keep_attachments and existing.state != "queued":
+            if keep_attachments and existing.state not in ("queued", "waiting_clarification"):
                 raise ValueError("已进入处理的消息绝对不允许重新编辑，仅支持重试或取消。")
 
             if (
@@ -2198,7 +2344,7 @@ class LaspHubService:
             )
             await self._publish_sse("lasp.system_error.cleared", {"dispatch_id": dispatch_id})
 
-            if deleted.state in ("routing", "routing_failed"):
+            if deleted.state in ("routing", "routing_failed", "waiting_clarification"):
                 wake_router = True
             if deleted.target_instance_id and deleted.state in ("queued_send", "send_failed"):
                 target_to_wake = deleted.target_instance_id
@@ -2220,14 +2366,16 @@ class LaspHubService:
         return result
 
     async def wait_for_dispatches_settled(self, *, timeout: float = 5.0) -> list[HubPendingDispatch]:
-        """测试辅助：等待所有可推进的路由与发送任务到达稳定态（已入流、已阻塞失败或等待恢复）。"""
+        """测试辅助：等待所有可推进的路由与发送任务到达稳定态（已入流、已暂停澄清或阻塞失败）。"""
         deadline = asyncio.get_running_loop().time() + max(0.2, timeout)
         while asyncio.get_running_loop().time() < deadline:
             dispatches = await self._db_call(
                 self._store_repository.list_pending_dispatches,
                 operation="wait_settled.list",
             )
-            router_blocked = any(d.state == "routing_failed" for d in dispatches)
+            router_blocked = any(
+                d.state in ("routing_failed", "waiting_clarification") for d in dispatches
+            )
             has_queued_router = any(d.state == "queued" for d in dispatches)
             has_active_routing = (
                 (self._active_routing_turn_task is not None and not self._active_routing_turn_task.done())

@@ -346,3 +346,40 @@ async def test_multimodal_file_markers_wrap_native_media_across_all_providers(ta
     )
     downgraded_text = json.dumps(downgraded, ensure_ascii=False)
     assert "<multimodal_file" not in downgraded_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", PROVIDERS)
+async def test_developer_system_message_projection_across_all_providers(target):
+    env_msg = SystemMessage(content=(TextPart("## 环境快照\n- client: spread-ai"),))
+    user_msg = UserMessage(content=(TextPart("请帮我建新会话"),))
+    conv = Conversation(
+        id=f"dev-env-{target}",
+        general_system_prompt_template_id="general",
+        messages=[env_msg, user_msg],
+    )
+    projected = await project_messages(
+        conv,
+        target,
+        Resources(),
+        options={"developer_system_message_ids": (env_msg.message_id,)},
+    )
+    if target in ("openai_responses", "codex_responses", "openai_chat_completions"):
+        assert len(projected) == 2
+        assert projected[0]["role"] == "developer"
+        assert projected[1]["role"] == "user"
+        assert "## 环境快照" in json.dumps(projected[0], ensure_ascii=False)
+        assert "<developer>" not in json.dumps(projected[0], ensure_ascii=False)
+    elif target == "zhipu_chat_completions":
+        assert len(projected) == 2
+        assert projected[0]["role"] == "user"
+        assert "<developer>\n## 环境快照\n- client: spread-ai\n</developer>" == projected[0]["content"]
+        assert projected[1]["role"] == "user"
+    else:
+        key = "parts" if target == "gemini_generate_content" else "content"
+        assert len(projected) == 1
+        assert projected[0]["role"] == "user"
+        blocks = projected[0][key]
+        assert len(blocks) == 2
+        assert blocks[0]["text"] == "<developer>\n## 环境快照\n- client: spread-ai\n</developer>"
+        assert "请帮我建新会话" in blocks[1]["text"]

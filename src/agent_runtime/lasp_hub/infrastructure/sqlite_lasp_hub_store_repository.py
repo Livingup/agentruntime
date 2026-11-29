@@ -127,6 +127,9 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         pending_task_summary TEXT,
         pending_nickname TEXT,
         include_attachments INTEGER NOT NULL DEFAULT 1,
+        clarification_request_json TEXT,
+        clarification_response_json TEXT,
+        router_session_state_json TEXT,
         error_code TEXT,
         error_message TEXT,
         created_at TEXT NOT NULL,
@@ -164,6 +167,16 @@ def _init_state_schema(conn: sqlite3.Connection) -> None:
     }
     if "task_summary" not in existing_cols:
         conn.execute("ALTER TABLE lasp_instances ADD COLUMN task_summary TEXT")
+    dispatch_cols = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(lasp_pending_dispatches)").fetchall()
+    }
+    for col_name in (
+        "clarification_request_json",
+        "clarification_response_json",
+        "router_session_state_json",
+    ):
+        if col_name not in dispatch_cols:
+            conn.execute(f"ALTER TABLE lasp_pending_dispatches ADD COLUMN {col_name} TEXT")
 
 
 def _init_message_schema(conn: sqlite3.Connection) -> None:
@@ -224,9 +237,20 @@ _DISPATCH_COLUMNS = (
     "dispatch_id, seq_no, sub_index, mode, state, client_msg_id, raw_content, attachments_json, "
     "target_instance_id, target_client_id, target_client_type, target_workspace_path, "
     "target_agent_name, target_nickname, bind_type, resolved_content, "
-    "pending_task_summary, pending_nickname, include_attachments, error_code, error_message, "
-    "created_at, updated_at"
+    "pending_task_summary, pending_nickname, include_attachments, "
+    "clarification_request_json, clarification_response_json, router_session_state_json, "
+    "error_code, error_message, created_at, updated_at"
 )
+
+
+def _decode_json_object(raw: Any) -> dict[str, Any] | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except ValueError:
+        return None
 
 
 def _dispatch_from_row(row: tuple[Any, ...]) -> HubPendingDispatch:
@@ -261,10 +285,13 @@ def _dispatch_from_row(row: tuple[Any, ...]) -> HubPendingDispatch:
         pending_task_summary=str(row[16]) if row[16] is not None else None,
         pending_nickname=str(row[17]) if row[17] is not None else None,
         include_attachments=bool(row[18]),
-        error_code=str(row[19]) if row[19] else None,
-        error_message=str(row[20]) if row[20] else None,
-        created_at=str(row[21] or ""),
-        updated_at=str(row[22] or ""),
+        clarification_request=_decode_json_object(row[19]),
+        clarification_response=_decode_json_object(row[20]),
+        router_session_state=_decode_json_object(row[21]),
+        error_code=str(row[22]) if row[22] else None,
+        error_message=str(row[23]) if row[23] else None,
+        created_at=str(row[24] or ""),
+        updated_at=str(row[25] or ""),
     )
 
 
@@ -272,7 +299,7 @@ def _upsert_dispatch_tx(conn: sqlite3.Connection, dispatch: HubPendingDispatch) 
     conn.execute(
         f"""
         INSERT INTO lasp_pending_dispatches ({_DISPATCH_COLUMNS})
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(dispatch_id) DO UPDATE SET
             seq_no = excluded.seq_no,
             sub_index = excluded.sub_index,
@@ -292,6 +319,9 @@ def _upsert_dispatch_tx(conn: sqlite3.Connection, dispatch: HubPendingDispatch) 
             pending_task_summary = excluded.pending_task_summary,
             pending_nickname = excluded.pending_nickname,
             include_attachments = excluded.include_attachments,
+            clarification_request_json = excluded.clarification_request_json,
+            clarification_response_json = excluded.clarification_response_json,
+            router_session_state_json = excluded.router_session_state_json,
             error_code = excluded.error_code,
             error_message = excluded.error_message,
             created_at = excluded.created_at,
@@ -317,6 +347,15 @@ def _upsert_dispatch_tx(conn: sqlite3.Connection, dispatch: HubPendingDispatch) 
             dispatch.pending_task_summary,
             dispatch.pending_nickname,
             1 if dispatch.include_attachments else 0,
+            json.dumps(dispatch.clarification_request, ensure_ascii=False)
+            if dispatch.clarification_request is not None
+            else None,
+            json.dumps(dispatch.clarification_response, ensure_ascii=False)
+            if dispatch.clarification_response is not None
+            else None,
+            json.dumps(dispatch.router_session_state, ensure_ascii=False)
+            if dispatch.router_session_state is not None
+            else None,
             dispatch.error_code,
             dispatch.error_message,
             dispatch.created_at,

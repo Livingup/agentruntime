@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""全局消息路由管家（RouterAgentRunner）：LASP Hub 进程内轻量 LLM + 9 工具调度器。"""
+"""全局消息路由管家（RouterAgentRunner）：LASP Hub 进程内轻量 LLM + 10 工具调度器。"""
 from __future__ import annotations
 
 import hashlib
@@ -7,11 +7,14 @@ import inspect
 import json
 import logging
 import re
+import uuid
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, is_dataclass, replace
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Literal, Protocol
+from typing import Annotated, Any, Awaitable, Callable, Literal, Protocol
+
+from pydantic import Field
 
 from agent_runtime.llm_api_protocol import API_FORMAT_ANTHROPIC_MESSAGES
 
@@ -20,10 +23,13 @@ from agent_runtime.conversation_message.message.message_codec import (
     message_from_dict,
     message_to_dict,
     message_to_json_line,
+    part_from_dict,
+    part_to_dict,
 )
 from agent_runtime.conversation_message.message.models import (
     AssistantMessage,
     Conversation,
+    SystemMessage,
     TextPart,
     ToolMessage,
     ToolResultPart,
@@ -67,15 +73,14 @@ _ROUTER_PROMPT_TEMPLATE_ID = "general"
 
 _SYSTEM_PROMPT = """你是 Spread AI 的纯系统级「全局语义消息路由器」（Semantic Message Router）。
 **核心身份铁律（绝对不能违背）**：
-- 你**不是**业务执行 Agent，也**不是**聊天对话助手，更**不负责**实际网络发送与状态检查！
-- 你唯一的核心职责就是：**纯语义归属判定**——根据每个已有会话的**标题、任务内容、沟通消息数以及历史沟通消息内容**，判断用户当前这条消息在语义上应当发送给哪一个会话（或按需要新建会话 / 执行生命周期操作），并调用 `bind_message_target` 完成绑定。
+- 你**不是**业务执行 Agent，也**不是**自由聊天助手，更**不负责**实际网络发送与状态检查！
+- 你唯一的核心职责就是：**纯语义归属判定与参数补齐调度**——根据每个已有会话的**标题、任务内容、沟通消息数以及历史沟通消息内容**，判断用户当前这条消息在语义上应当发送给哪一个会话（或按需要新建会话 / 执行生命周期操作），并调用 `bind_message_target` 完成绑定；当且仅当确实缺少决定归属或新建实例所必需的路由坐标时，通过结构化工具 `request_routing_clarification` 请求用户补齐缺失坐标。
 - **不感知状态、不管发送成败**：你不需要、也不应关注任何会话或客户端当前是否在线、离线、执行中或等待输入；只要在语义上应当发往某个已有会话，就**直接调用 `bind_message_target` 绑定该会话**！下游底层程序会接管实际发送，若该目标恰好离线或暂不可达，下游会自动提示发送失败与重试，完全不需要你操心或拒绑。
-- **必然有绑定结果原则**：只要本轮不是用户明确要求的实例管理指令（如重置/中断/删除/仅更新摘要），正常情况下都**必须且应当通过已有会话绑定或按需新建后绑定，给用户消息确定一个归属目标**，绝不允许以“可能发不出去”或闲聊理由空手退回。
-- **零对话原则**：严禁亲自回答用户的业务问题、严禁在工具参数或回复中替目标 Agent 写第三人称解释/提示词模板、严禁向用户输出长篇建议。
+- **零业务对话原则**：严禁亲自回答用户的业务问题、严禁在工具参数或回复中替目标 Agent 写第三人称解释/提示词模板、严禁向用户输出长篇建议、更严禁把待转发消息当成对你的业务提问！
 
 ## 上下文结构与认知边界（务必牢记，切勿误判！）
-每次调用你时，系统会在下方实时注入最新环境快照，主要包含：
-1. **「客户端与能力目录」**：仅列出可用客户端与 Agent 定义目录（仅用于确需新建会话时选择参数），不含任何在线/离线状态。
+本系统提示词**纯静态不变**，不含实时客户端/会话数据。每次新开路由请求时，系统会在对话序列的**第一条环境消息**（`developer` 消息，或在不支持该角色的协议上为包裹在 `<developer>...</developer>` 标签内的首条环境文本块）中注入实时环境快照，紧随其后的 `user` 消息才是本轮待路由输入；环境快照包含：
+1. **「客户端目录」**：已注册客户端 ID、产品类型及各自暴露的可用 `agents` 目录（用于明确需要新建会话时匹配 `client_id` 与 `agent_id`），不含任何在线/离线状态。
 2. **「全量未结束受管会话列表」**：当前全部未删除会话的完整索引，每条仅展示**会话标题（`title`）、任务内容摘要（`task_summary`）与沟通消息数（`message_count`）**及所属客户端/项目目录，**故意不含消息正文与任何运行/在线状态**。
 3. **「最近活跃会话近期消息预览（非全量！）」**：此处**仅**按近期活跃排序挑选了少数热点会话的最近数条消息且已做头尾截断。
    - ⚠️ **严禁把该预览误以为是整个系统的全部会话消息！** 未在预览中的会话（可通过沟通消息数判断是否有历史）同样可能有大量历史；已出现的会话也可能有更早轮次或被截断原文。
@@ -83,7 +88,7 @@ _SYSTEM_PROMPT = """你是 Spread AI 的纯系统级「全局语义消息路由�
 4. **「近期路由记录（已完结历史）」**与**「当前已绑定队列参考（如有）」**：仅供理解“刚才那个会话”这类指代，**严禁把过往用户消息重新打包合并进本次绑定，也严禁将其当作正在进行的多轮聊天来续聊**。
 5. **快照权威性高于历史路由记录**：若历史记录与实时快照冲突，一律以**实时快照与最新分页查询**为准。
 
-## 工作规则与禁止红线（仅限当前 9 个调度工具；无文件读写/终端/MCP）
+## 工作规则与禁止红线（仅限当前 10 个调度工具；无文件读写/终端/MCP）
 1. **`bind_message_target` 绑定模式与保真铁律**：
    - `type = "verbatim"`（**原文绑定，默认首选**）：将用户本轮原始输入原封不动绑定给目标会话；此时**必须省略 `content` 参数**（无需重复输出，节省 Token、杜绝改写）。
    - `type = "adjusted"`（**调整后内容绑定**）：仅在用户消息夹带显式寻址外壳需要剥离（如「让后端助手检查……：请跑单测」→「请跑单测」）、需要将混合多意图的单条消息拆分成不同指令绑定给多个目标会话、或需略作指令清晰化整理时使用；此时**必须显式提供完整的 `content`**。
@@ -91,15 +96,24 @@ _SYSTEM_PROMPT = """你是 Spread AI 的纯系统级「全局语义消息路由�
    - 若用户一句话明确包含需交由不同会话分别处理的多个独立任务，可在同一轮依次调用多次 `bind_message_target` 绑定到各自目标，底层程序会按队列依次发送。
 2. **优先匹配已有会话 vs `create_instance` 新建会话**：
    - 只要已有会话的标题、任务内容或历史沟通内容与当前消息在语义上匹配（或用户明确指明了该会话名），必须直接绑定该已有会话——**严禁无故另建同名或同目录新会话割裂原有上下文**。
-   - 当现有会话均无法在语义上承接当前新任务，或用户明确指令新建/新开会话时，调用 `create_instance` 创建新会话后再 `bind_message_target` 完成绑定。
-3. **动态维护 `task_summary` 与 `nickname`**：
+   - 当现有会话均无法在语义上承接当前新任务，或用户明确指令新建/新开会话，且 `client_id`、`agent_id`、`workspace_path` 均可从输入或唯一候选中确定时，调用 `create_instance` 创建新会话后再 `bind_message_target` 完成绑定。
+3. **何时使用 `request_routing_clarification`（参数硬限定的有限澄清工具，连续对话中的一次函数调用）**：
+   - **触发条件**：在查完已有会话、客户端与历史预览后，仍存在无法消歧且**严禁随机猜测**的路由坐标缺口时调用：
+     a) **多目标会话歧义**：多个已有会话同样高度相关（或不确定要发给已有会话还是新建会话）；
+     b) **新建参数缺失**：确定需要新建会话，但面对多个客户端不知用哪个 `client_id`、面对目标客户端暴露的多个 `agents` 不知选哪个 `agent_id`、或无法从上下文确定 `workspace_path`。
+   - **参数硬约束与最小提问原则**：
+     - `missing_fields` 仅允许填入 `["target_instance", "client_id", "agent_id", "workspace_path"]`；所有候选 ID 必须真实存在于环境快照；`reason` 仅允许 1 句单行路由原因说明（<= 120 字，严禁提问业务需求或提供业务建议）；
+     - 若系统仅有 1 个支持创建的客户端则**禁止问 `client_id`**，应直接填入 `fixed_client_id`；若指定客户端仅有 1 个暴露 Agent 则**禁止问 `agent_id`**，应直接填入 `fixed_agent_id`；已能确定的坐标优先写入 `fixed_*`；
+     - 严禁在同一批次同时调用 `bind_message_target` 与 `request_routing_clarification`。
+   - **连续会话恢复机制**：你调用 `request_routing_clarification` 后系统会暂停等待用户在界面勾选/填写缺失坐标，并把用户的选择直接作为本次函数调用的返回结果回传给你——你随后在同一连续会话内继续完成 `create_instance`（如需）与 `bind_message_target`。
+4. **动态维护 `task_summary` 与 `nickname`**：
    - `nickname` 作为 `@` 与树节点展示的稳定短标题，新建或空缺时设置，保持简短稳定；
    - `task_summary` 用 1~2 句概括该会话当前正在推进的任务目的，可在 `create_instance` / `bind_message_target` 时顺带写入，或调用 `update_instance_summary` 修正。
-4. **结束/重置 vs 中断 vs 彻底删除（仅在用户明确要求时执行）**：
+5. **结束/重置 vs 中断 vs 彻底删除（仅在用户明确要求时执行）**：
    - `reset_instance`（结束并重置）：清空历史消息（`epoch+1`）、标题 `nickname` 与任务摘要 `task_summary`；
    - `interrupt_instance`：仅中断当前轮次，保留上下文与标题摘要；
    - `delete_instance`：彻底注销不可复用。
-5. **极简结束规则**：
+6. **极简结束规则**：
    - 完成 `bind_message_target` 或生命周期工具调用后，只需用极简 1 句话结束（如 `已完成绑定。`），**绝不输出长篇汇报或闲聊内容**。
 """
 
@@ -225,6 +239,12 @@ class BoundMessageTarget:
     nickname: str | None = None
 
 
+_MAX_CLARIFICATION_ROUNDS = 3
+_VALID_MISSING_FIELDS = frozenset(
+    {"target_instance", "client_id", "agent_id", "workspace_path"}
+)
+
+
 @dataclass(slots=True)
 class _RouterTurnContext:
     hub: RouterHubPort
@@ -235,6 +255,9 @@ class _RouterTurnContext:
     bound_targets: list[BoundMessageTarget] = field(default_factory=list)
     lifecycle_actions: list[str] = field(default_factory=list)
     created_instance_ids: list[str] = field(default_factory=list)
+    clarification_round_count: int = 0
+    current_batch_tool_names: frozenset[str] = frozenset()
+    pending_clarification: dict[str, Any] | None = None
 
 
 _current_turn: ContextVar[_RouterTurnContext | None] = ContextVar("lasp_router_turn", default=None)
@@ -585,12 +608,301 @@ async def read_instance_messages(
     }
 
 
+RoutingClarificationField = Literal[
+    "target_instance",
+    "client_id",
+    "agent_id",
+    "workspace_path",
+]
+
+
+def _normalize_str_list(values: Sequence[str] | None) -> list[str]:
+    if not values:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        clean = str(raw or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+async def request_routing_clarification(
+    missing_fields: Annotated[
+        list[RoutingClarificationField],
+        Field(min_length=1, max_length=4),
+    ],
+    reason: Annotated[str, Field(min_length=2, max_length=120)],
+    allow_new_instance: bool = False,
+    candidate_instance_ids: list[str] | None = None,
+    candidate_client_ids: list[str] | None = None,
+    candidate_agent_ids: list[str] | None = None,
+    workspace_suggestions: list[str] | None = None,
+    allow_custom_workspace: bool = False,
+    fixed_client_id: str | None = None,
+    fixed_agent_id: str | None = None,
+    fixed_workspace_path: str | None = None,
+    proposed_nickname: str | None = None,
+    proposed_task_summary: str | None = None,
+) -> dict[str, Any]:
+    """因缺少路由目标或新建实例所必需的坐标，向用户发起结构化路由信息补齐（严禁用于自由闲聊或业务提问）。
+
+    Args:
+        missing_fields: 真正无法消歧或缺失的路由坐标（仅限 target_instance、client_id、agent_id、workspace_path）。
+        reason: 1 句单行简短说明触发本次路由补齐的客观原因（最多 120 字，禁止换行、代码块或业务解答）。
+        allow_new_instance: 是否允许用户选择新建会话（当需要选择新建实例参数时自动为 True）。
+        candidate_instance_ids: 当询问 target_instance 时，来自实时快照的有效未删除会话 ID 列表。
+        candidate_client_ids: 当询问 client_id 时，来自实时快照且支持创建的已注册客户端 ID 列表（至少 2 个）。
+        candidate_agent_ids: 当询问 agent_id 时，来自对应客户端暴露目录的有效 agent_id 列表。
+        workspace_suggestions: 当询问 workspace_path 时，供用户快速点击选择的候选项目目录路径。
+        allow_custom_workspace: 当询问 workspace_path 时，是否允许用户输入自定义本地工作目录路径。
+        fixed_client_id: 已能唯一确定无需再问的客户端 ID（仅 1 个可用客户端或用户已指定时必填）。
+        fixed_agent_id: 已能唯一确定无需再问的 Agent ID。
+        fixed_workspace_path: 已能唯一确定无需再问的工作目录路径。
+        proposed_nickname: 若用户确认新建会话时建议顺带设置的简短稳定标题（可选）。
+        proposed_task_summary: 若用户确认新建会话或绑定时建议写入的任务目的摘要（可选）。
+    """
+    turn = _require_turn()
+    if turn.clarification_round_count >= _MAX_CLARIFICATION_ROUNDS:
+        raise ValueError(
+            "CLARIFICATION_LIMIT_REACHED: 当前消息澄清次数已达上限，请依据现有上下文完成绑定。"
+        )
+    if turn.bound_targets or "bind_message_target" in turn.current_batch_tool_names:
+        raise ValueError(
+            "CLARIFICATION_CONFLICT: 本轮已绑定或同批尝试绑定目标，不能同时请求路由澄清。"
+        )
+    if turn.pending_clarification is not None:
+        raise ValueError("DUPLICATE_CLARIFICATION: 同批仅允许发起一次路由澄清请求。")
+
+    if isinstance(reason, str) and ("\n" in reason or "\r" in reason or "```" in reason):
+        raise ValueError("INVALID_REASON: reason 仅允许单行纯文本，禁止换行或代码块。")
+    clean_reason = re.sub(r"\s+", " ", str(reason or "").strip())
+    if len(clean_reason) < 2:
+        raise ValueError("INVALID_REASON: reason 不能为空。")
+    if len(clean_reason) > 120:
+        raise ValueError("INVALID_REASON: reason 不能超过 120 字，仅简述路由缺失原因。")
+
+    raw_fields = [str(f).strip() for f in (missing_fields or []) if str(f).strip()]
+    dedup_fields: list[str] = []
+    for f in raw_fields:
+        if f not in _VALID_MISSING_FIELDS:
+            raise ValueError(f"INVALID_MISSING_FIELD: 不支持的澄清字段 `{f}`。")
+        if f not in dedup_fields:
+            dedup_fields.append(f)
+    if not dedup_fields:
+        raise ValueError("INVALID_MISSING_FIELD: missing_fields 至少需要 1 个路由坐标字段。")
+    missing_set = set(dedup_fields)
+
+    clients = await turn.hub.list_clients_snapshot()
+    instances = await turn.hub.list_instances_snapshot()
+    active_instances = {inst.instance_id: inst for inst in instances if not inst.deleted}
+    clients_by_id = {c.client_id: c for c in clients}
+
+    known_ws_by_client: dict[str, list[str]] = {}
+    for inst in active_instances.values():
+        ws = (inst.workspace_path or "").strip()
+        if not ws:
+            continue
+        bucket = known_ws_by_client.setdefault(inst.client_id, [])
+        if ws not in bucket:
+            bucket.append(ws)
+
+    clean_fixed_client = fixed_client_id.strip() if isinstance(fixed_client_id, str) and fixed_client_id.strip() else None
+    clean_fixed_agent = fixed_agent_id.strip() if isinstance(fixed_agent_id, str) and fixed_agent_id.strip() else None
+    clean_fixed_ws = fixed_workspace_path.strip() if isinstance(fixed_workspace_path, str) and fixed_workspace_path.strip() else None
+
+    if "client_id" in missing_set and clean_fixed_client is not None:
+        raise ValueError("CLARIFICATION_FIELD_CONFLICT: `client_id` 在 missing_fields 中时不得同时设 `fixed_client_id`。")
+    if "agent_id" in missing_set and clean_fixed_agent is not None:
+        raise ValueError("CLARIFICATION_FIELD_CONFLICT: `agent_id` 在 missing_fields 中时不得同时设 `fixed_agent_id`。")
+    if "workspace_path" in missing_set and clean_fixed_ws is not None:
+        raise ValueError("CLARIFICATION_FIELD_CONFLICT: `workspace_path` 在 missing_fields 中时不得同时设 `fixed_workspace_path`。")
+
+    if clean_fixed_client is not None and clean_fixed_client not in clients_by_id:
+        raise ValueError(f"INVALID_FIXED_CLIENT: 客户端 `{clean_fixed_client}` 不在实时目录中。")
+
+    inst_ids_in = _normalize_str_list(candidate_instance_ids)
+    for iid in inst_ids_in:
+        if iid not in active_instances:
+            raise ValueError(f"INVALID_INSTANCE_CANDIDATE: 会话 `{iid}` 不存在或已删除。")
+
+    needs_creation_fields = bool(missing_set & {"client_id", "agent_id", "workspace_path"})
+    eff_allow_new = bool(allow_new_instance or needs_creation_fields)
+
+    if "target_instance" in missing_set:
+        if not inst_ids_in:
+            raise ValueError(
+                "MISSING_INSTANCE_CANDIDATES: missing_fields 含 `target_instance` 时必须提供真实存在的 `candidate_instance_ids`。"
+            )
+        if not eff_allow_new and len(inst_ids_in) < 2:
+            raise ValueError(
+                "INSUFFICIENT_INSTANCE_CANDIDATES: 未允许新建会话时，candidate_instance_ids 至少需 2 个；若仅 1 个请直接绑定。"
+            )
+
+    creatable_clients = [c for c in clients if c.capabilities.get("can_create", False)]
+    selected_client_ids = _normalize_str_list(candidate_client_ids)
+    for cid in selected_client_ids:
+        cli = clients_by_id.get(cid)
+        if cli is None:
+            raise ValueError(f"INVALID_CLIENT_CANDIDATE: 客户端 `{cid}` 不存在。")
+        if eff_allow_new and not cli.capabilities.get("can_create", False):
+            raise ValueError(f"UNCREATABLE_CLIENT_CANDIDATE: 客户端 `{cid}` 未开启 can_create 能力。")
+
+    if eff_allow_new and not creatable_clients and not inst_ids_in:
+        raise ValueError("NO_CREATABLE_CLIENTS: 当前没有任何开启 `can_create` 能力的已注册客户端。")
+
+    if clean_fixed_client is not None and eff_allow_new:
+        if not clients_by_id[clean_fixed_client].capabilities.get("can_create", False):
+            raise ValueError(f"UNCREATABLE_CLIENT_CANDIDATE: 客户端 `{clean_fixed_client}` 不支持创建新会话。")
+
+    if "client_id" in missing_set:
+        pool_ids = selected_client_ids or [c.client_id for c in creatable_clients]
+        if len(pool_ids) < 2:
+            if len(creatable_clients) == 1:
+                only_id = creatable_clients[0].client_id
+                raise ValueError(
+                    f"ONLY_ONE_CLIENT: 当前仅 1 个支持创建的客户端 `{only_id}`，严禁反问 client_id，请直接填入 fixed_client_id='{only_id}'。"
+                )
+            raise ValueError("INSUFFICIENT_CLIENT_CANDIDATES: 询问 client_id 至少需要 2 个可用客户端。")
+        candidate_client_pool = [clients_by_id[cid] for cid in pool_ids]
+    elif clean_fixed_client is not None:
+        candidate_client_pool = [clients_by_id[clean_fixed_client]]
+    elif selected_client_ids:
+        candidate_client_pool = [clients_by_id[cid] for cid in selected_client_ids]
+    elif eff_allow_new:
+        if len(creatable_clients) == 1:
+            clean_fixed_client = creatable_clients[0].client_id
+            candidate_client_pool = list(creatable_clients)
+        else:
+            candidate_client_pool = list(creatable_clients)
+    else:
+        candidate_client_pool = []
+
+    if clean_fixed_agent is not None:
+        if not candidate_client_pool:
+            raise ValueError("INVALID_FIXED_AGENT: 缺少可选客户端，无法校验 fixed_agent_id。")
+        if not any(any(a.agent_id == clean_fixed_agent for a in cli.agents) for cli in candidate_client_pool):
+            raise ValueError(f"INVALID_FIXED_AGENT: 候选客户端未暴露 Agent `{clean_fixed_agent}`。")
+
+    agent_ids_in = _normalize_str_list(candidate_agent_ids)
+    if agent_ids_in:
+        available_agent_ids = {a.agent_id for cli in candidate_client_pool for a in cli.agents}
+        for aid in agent_ids_in:
+            if aid not in available_agent_ids:
+                raise ValueError(f"INVALID_AGENT_CANDIDATE: 候选客户端未暴露 Agent `{aid}`。")
+
+    if "agent_id" in missing_set:
+        if not candidate_client_pool:
+            raise ValueError("MISSING_CLIENT_FOR_AGENT: 询问 agent_id 时缺少有效客户端目录。")
+        if len(candidate_client_pool) == 1 and "client_id" not in missing_set:
+            only_cli = candidate_client_pool[0]
+            if not only_cli.agents:
+                raise ValueError(f"NO_EXPOSED_AGENTS: 客户端 `{only_cli.client_id}` 未暴露任何 Agent。")
+            if len(only_cli.agents) == 1:
+                only_agent = only_cli.agents[0].agent_id
+                raise ValueError(
+                    f"ONLY_ONE_AGENT: 客户端 `{only_cli.client_id}` 仅暴露了 1 个 Agent (`{only_agent}`)，严禁反问 agent_id，请直接填入 fixed_agent_id='{only_agent}'。"
+                )
+            if agent_ids_in and len(agent_ids_in) < 2:
+                raise ValueError("INSUFFICIENT_AGENT_CANDIDATES: 单客户端下询问 agent_id 至少需 2 个候选。")
+        else:
+            if not any(len(cli.agents) >= 2 for cli in candidate_client_pool):
+                unique_agents = {a.agent_id for cli in candidate_client_pool for a in cli.agents}
+                if len(unique_agents) < 2:
+                    raise ValueError(
+                        "INSUFFICIENT_AGENT_CANDIDATES: 候选客户端合计仅存在不超过 1 个 Agent，无需询问 agent_id。"
+                    )
+
+    llm_ws_suggestions = _normalize_str_list(workspace_suggestions)
+    merged_ws_suggestions: list[str] = list(llm_ws_suggestions)
+    for cli in candidate_client_pool:
+        for known_ws in known_ws_by_client.get(cli.client_id, ()):
+            if known_ws not in merged_ws_suggestions:
+                merged_ws_suggestions.append(known_ws)
+
+    eff_allow_custom_ws = bool(
+        allow_custom_workspace or ("workspace_path" in missing_set)
+    )
+
+    candidate_instances_payload = [
+        {
+            "instance_id": inst.instance_id,
+            "title": (inst.nickname or "").strip() or (inst.agent_name or "").strip() or inst.instance_id,
+            "client_id": inst.client_id,
+            "client_type": inst.client_type,
+            "agent_id": inst.agent_id,
+            "agent_name": inst.agent_name,
+            "workspace_path": inst.workspace_path,
+            "task_summary": inst.task_summary,
+        }
+        for inst in (active_instances[iid] for iid in inst_ids_in)
+    ]
+
+    candidate_clients_payload = [
+        {
+            "client_id": cli.client_id,
+            "client_type": cli.client_type,
+            "online": cli.online,
+            "agents": [
+                {
+                    "agent_id": a.agent_id,
+                    "name": a.name,
+                    "description": a.description,
+                }
+                for a in cli.agents
+                if (
+                    not agent_ids_in
+                    or len(candidate_client_pool) > 1
+                    or a.agent_id in agent_ids_in
+                )
+            ],
+            "known_workspaces": known_ws_by_client.get(cli.client_id, []),
+        }
+        for cli in candidate_client_pool
+    ]
+
+    clarification_id = f"clr-{uuid.uuid4().hex[:12]}"
+    payload: dict[str, Any] = {
+        "clarification_id": clarification_id,
+        "reason": clean_reason,
+        "missing_fields": dedup_fields,
+        "allow_new_instance": eff_allow_new,
+        "allow_custom_workspace": eff_allow_custom_ws,
+        "fixed_client_id": clean_fixed_client,
+        "fixed_agent_id": clean_fixed_agent,
+        "fixed_workspace_path": clean_fixed_ws,
+        "proposed_nickname": (
+            proposed_nickname.strip()
+            if isinstance(proposed_nickname, str) and proposed_nickname.strip()
+            else None
+        ),
+        "proposed_task_summary": (
+            proposed_task_summary.strip()
+            if isinstance(proposed_task_summary, str) and proposed_task_summary.strip()
+            else None
+        ),
+        "candidate_instances": candidate_instances_payload,
+        "candidate_clients": candidate_clients_payload,
+        "workspace_suggestions": merged_ws_suggestions,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    turn.pending_clarification = payload
+    return {
+        "paused_for_clarification": True,
+        "clarification_id": clarification_id,
+        "missing_fields": dedup_fields,
+    }
+
+
 def _build_router_tool_definitions() -> tuple[LocalToolDefinition, ...]:
     defs = (
         ("list_clients", "列出已注册 LASP 客户端与暴露的 Agent 目录（不含在线状态）。", list_clients),
         ("list_instances", "列出所有未删除受管会话的标题、任务内容与沟通消息数（不含会话状态）。", list_instances),
         ("create_instance", "在指定客户端上创建新的受管会话实例，可同时写入标题与任务内容摘要。", create_instance),
         ("bind_message_target", "将本轮用户消息纯语义绑定到指定受管会话（无论其当前是否在线皆可绑定，不做实际发送）。", bind_message_target),
+        ("request_routing_clarification", "当确实缺少决定归属或新建实例所必需的坐标（target_instance/client_id/agent_id/workspace_path）时，以结构化参数向用户发起有限补齐询问并在原会话暂停等待回复。", request_routing_clarification),
         ("update_instance_summary", "动态更新受管会话的任务内容摘要或补充标题（不发送新指令）。", update_instance_summary),
         ("interrupt_instance", "中断指定受管会话实例当前的执行（保留上下文与摘要）。", interrupt_instance),
         ("reset_instance", "结束当前会话并重置：清空历史消息（epoch+1）、会话标题与任务内容摘要。", reset_instance),
@@ -610,18 +922,16 @@ def _build_router_tool_definitions() -> tuple[LocalToolDefinition, ...]:
 
 
 class _RouterDefinitionResolver:
-    """按候选模型协议动态生成 9 个内置工具 Schema，绝不污染 LocalToolRegistry。"""
+    """按候选模型协议生成纯静态系统提示词与 10 个内置工具 Schema，绝不污染 LocalToolRegistry。"""
 
     def __init__(
         self,
         *,
         tools: tuple[LocalToolDefinition, ...],
         schema_cache: ToolSchemaCache,
-        catalog_snapshot_provider: Callable[[], str],
     ) -> None:
         self._tools = tools
         self._schema_cache = schema_cache
-        self._catalog_snapshot_provider = catalog_snapshot_provider
 
     async def resolve(
         self,
@@ -633,7 +943,7 @@ class _RouterDefinitionResolver:
         if platform not in self._schema_cache.registered_platforms:
             platform = resolved_model.api_format
         schemas = tuple(self._schema_cache.get_schema(tool, platform) for tool in self._tools)
-        instructions = f"{_SYSTEM_PROMPT}\n{self._catalog_snapshot_provider()}".strip()
+        instructions = _SYSTEM_PROMPT.strip()
         fp_src = json.dumps(
             {"instructions": instructions, "tools": schemas},
             ensure_ascii=False,
@@ -717,9 +1027,16 @@ def _format_catalog_snapshot(
         lines.append("- 客户端：当前暂无已注册客户端。")
     else:
         for c in clients:
-            agents_str = ", ".join(f"{a.agent_id}({a.name})" for a in c.agents) or "无已暴露Agent"
+            agent_items: list[str] = []
+            for a in c.agents:
+                if a.description:
+                    agent_items.append(f"{a.agent_id}({a.name}: {_truncate_preview_text(a.description, 60)})")
+                else:
+                    agent_items.append(f"{a.agent_id}({a.name})")
+            agents_str = ", ".join(agent_items) or "无已暴露Agent"
+            can_create = "支持新建会话" if c.capabilities.get("can_create", False) else "仅限已有会话"
             lines.append(
-                f"- 客户端 `{c.client_id}` [{c.client_type}] | 可用Agents=[{agents_str}]"
+                f"- 客户端 `{c.client_id}` [{c.client_type} | {can_create}] | 可用Agents=[{agents_str}]"
             )
 
     active = [inst for inst in instances if not inst.deleted]
@@ -941,10 +1258,58 @@ def _parse_tool_args(raw_input: Any) -> dict[str, Any]:
 @dataclass(frozen=True, slots=True)
 class RouterTurnResult:
     reply_text: str
+    status: Literal["completed", "clarification_needed"] = "completed"
     bound_targets: tuple[BoundMessageTarget, ...] = ()
     lifecycle_actions: tuple[str, ...] = ()
     created_instance_ids: tuple[str, ...] = ()
     routing_summary: str | None = None
+    clarification_request: dict[str, Any] | None = None
+    paused_session_state: dict[str, Any] | None = None
+
+
+def _build_env_render_options(developer_system_message_ids: Sequence[str]) -> dict[str, Any]:
+    ids = tuple(str(mid) for mid in developer_system_message_ids if mid)
+    return {
+        "developer_system_message_ids": ids,
+        "system_messages_as_developer": True,
+    }
+
+
+def _serialize_paused_session_state(
+    *,
+    conversation: Conversation,
+    developer_system_message_ids: Sequence[str],
+    pending_tool_use_id: str,
+    pending_call_order: Sequence[str],
+    pending_sibling_results: Sequence[ToolResultPart],
+    clarification_round_count: int,
+    rounds_executed: int,
+    turn_ctx: _RouterTurnContext,
+) -> dict[str, Any]:
+    return {
+        "version": 1,
+        "conversation": {
+            "id": conversation.id,
+            "general_system_prompt_template_id": conversation.general_system_prompt_template_id,
+            "messages": [message_to_dict(m) for m in conversation.messages],
+            "provider_state": thaw_json(conversation.provider_state),
+        },
+        "developer_system_message_ids": list(developer_system_message_ids),
+        "pending_tool_use_id": pending_tool_use_id,
+        "pending_call_order": list(pending_call_order),
+        "pending_sibling_results": [
+            {
+                "tool_use_id": r.tool_use_id,
+                "is_error": bool(r.is_error),
+                "output": [part_to_dict(p) for p in r.output],
+            }
+            for r in pending_sibling_results
+        ],
+        "clarification_round_count": clarification_round_count,
+        "rounds_executed": rounds_executed,
+        "created_instance_ids": list(turn_ctx.created_instance_ids),
+        "lifecycle_actions": list(turn_ctx.lifecycle_actions),
+    }
 
 
 class RouterAgentRunner:
@@ -962,11 +1327,9 @@ class RouterAgentRunner:
         self._tools = _build_router_tool_definitions()
         self._tool_map = {t.tool_name: t for t in self._tools}
         self._schema_cache = schema_cache or LocalToolFactory.create_schema_cache()
-        self._current_catalog_snapshot = ""
         self._definition_resolver = _RouterDefinitionResolver(
             tools=self._tools,
             schema_cache=self._schema_cache,
-            catalog_snapshot_provider=lambda: self._current_catalog_snapshot,
         )
         self._llm_request_service = llm_request_service
         self._max_tool_rounds = max(1, int(max_tool_rounds))
@@ -979,6 +1342,23 @@ class RouterAgentRunner:
         elif hasattr(self._llm_request_service, "set_definition_resolver"):
             self._llm_request_service.set_definition_resolver(self._definition_resolver)
         return self._llm_request_service
+
+    async def _resolve_policy_candidates(self, policy_group_id: str | None) -> tuple[Any, ...]:
+        if not policy_group_id or not policy_group_id.strip():
+            raise ValueError("尚未在「消息路由中心」输入栏左下角配置路由管家所使用的 LLM 策略组。")
+        if self._llm_model_registry_gateway is None:
+            raise RuntimeError("LLM 模型注册网关未初始化，无法执行全局消息路由。")
+        resolved_policy = await monitored_to_thread(
+            self._llm_model_registry_gateway.resolve_execution_policy,
+            policy_group_id.strip(),
+            caller="lasp_hub.router_agent",
+            operation="resolve_execution_policy",
+            pool=BlockingPool.DB_CORE,
+        )
+        candidates = resolved_policy.candidates
+        if not candidates:
+            raise ValueError(f"LLM 策略组 {policy_group_id} 没有可用模型候选项。")
+        return candidates
 
     async def _load_context_snapshot(
         self,
@@ -1007,8 +1387,10 @@ class RouterAgentRunner:
         conversation: Conversation,
         candidates: tuple[Any, ...],
         llm_service: LlmRequestService,
+        render_options: Mapping[str, Any] = (),
     ) -> Any:
         last_error: Exception | None = None
+        render_opts = dict(render_options) if render_options else {}
         for idx, candidate in enumerate(candidates):
             effective_model, relaxed = _relax_forced_tool_choice_for_router(candidate.resolved_model)
             if relaxed:
@@ -1029,7 +1411,7 @@ class RouterAgentRunner:
                     LlmPromptRequest(
                         conversation=conversation,
                         resolved_model=effective_model,
-                        render_options={},
+                        render_options=render_opts,
                         request_overrides={},
                         communication_context=None,
                         purpose="lasp_router",
@@ -1050,88 +1432,32 @@ class RouterAgentRunner:
             raise last_error
         raise RuntimeError("LLM 策略组没有可用的模型候选项。")
 
-    async def run_turn(
+    async def _execute_conversation_loop(
         self,
         *,
         hub: RouterHubPort,
-        policy_group_id: str | None,
-        user_content: str,
-        attachments: tuple[HubAttachmentRef, ...] = (),
-        history_records: list[dict[str, Any]] = (),
-        pending_dispatches: Sequence[HubPendingDispatch] = (),
+        conversation: Conversation,
+        developer_system_message_ids: Sequence[str],
+        candidates: tuple[Any, ...],
+        turn_ctx: _RouterTurnContext,
+        user_message: UserMessage,
+        prior_rounds: int = 0,
         persist_message: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> RouterTurnResult:
-        if not policy_group_id or not policy_group_id.strip():
-            raise ValueError("尚未在「消息路由中心」输入栏左下角配置路由管家所使用的 LLM 策略组。")
-        if self._llm_model_registry_gateway is None:
-            raise RuntimeError("LLM 模型注册网关未初始化，无法执行全局消息路由。")
-
-        resolved_policy = await monitored_to_thread(
-            self._llm_model_registry_gateway.resolve_execution_policy,
-            policy_group_id.strip(),
-            caller="lasp_hub.router_agent",
-            operation="resolve_execution_policy",
-            pool=BlockingPool.DB_CORE,
-        )
-        candidates = resolved_policy.candidates
-        if not candidates:
-            raise ValueError(f"LLM 策略组 {policy_group_id} 没有可用模型候选项。")
-
-        clients, instances, active_previews, preview_budgets, message_counts = await self._load_context_snapshot(hub)
-        self._current_catalog_snapshot = _format_catalog_snapshot(
-            clients,
-            instances,
-            attachments,
-            active_previews=active_previews,
-            budgets=preview_budgets,
-            message_counts=message_counts,
-            routing_history=history_records,
-            pending_dispatches=pending_dispatches,
-        )
-        active_instance_count = sum(1 for item in instances if not item.deleted)
-        logger.info(
-            "LASP 路由管家开始处理消息: policy_group_id=%s candidates=%s clients=%s active_instances=%s active_previews=%s history=%s attachments=%s",
-            policy_group_id.strip(),
-            len(candidates),
-            len(clients),
-            active_instance_count,
-            len(active_previews),
-            len(history_records),
-            len(attachments),
-        )
-
-        # 仅保留当前单轮待路由消息；历史路由记录已作为只读完结参考放入 instructions，避免多轮聊天/缝合
-        conversation = Conversation(
-            id=_ROUTER_CONVERSATION_ID,
-            general_system_prompt_template_id=_ROUTER_PROMPT_TEMPLATE_ID,
-            tool_ids=(),
-            messages=[],
-        )
-        prompt_text = user_content
-        if attachments:
-            att_note = ", ".join(f"{a.kind}:{a.name or a.attachment_id}" for a in attachments)
-            prompt_text = f"{user_content}\n\n[附带附件：{att_note}]" if user_content else f"[附带附件：{att_note}]"
-        user_message = UserMessage(content=(TextPart(text=prompt_text),))
-        conversation.append_message(user_message)
-
         llm_service = self._ensure_llm_request_service()
-        turn_ctx = _RouterTurnContext(
-            hub=hub,
-            raw_user_content=user_content.strip(),
-            user_attachments=attachments,
-        )
-        _sync_turn_instances(turn_ctx, instances, message_counts)
+        render_opts = _build_env_render_options(developer_system_message_ids)
         token = _current_turn.set(turn_ctx)
         final_text = ""
-        rounds_executed = 0
+        rounds_executed = prior_rounds
         last_assistant_provider = None
         try:
             for round_idx in range(self._max_tool_rounds):
-                rounds_executed = round_idx + 1
+                rounds_executed = prior_rounds + round_idx + 1
                 response = await self._send_prompt_with_candidates(
                     conversation=conversation,
                     candidates=candidates,
                     llm_service=llm_service,
+                    render_options=render_opts,
                 )
                 accept_prompt_response(conversation, response)
                 assistant = response.assistant_message
@@ -1142,13 +1468,14 @@ class RouterAgentRunner:
                     break
 
                 logger.info(
-                    "LASP 路由管家执行工具批次: round=%s/%s tools=%s",
+                    "LASP 路由管家执行工具批次: round=%s tools=%s",
                     rounds_executed,
-                    self._max_tool_rounds,
                     [call.name for call in calls],
                 )
+                turn_ctx.current_batch_tool_names = frozenset(call.name for call in calls)
                 results: list[ToolResultPart] = []
-                for call in calls:
+                paused_call_id: str | None = None
+                for call_idx, call in enumerate(calls):
                     tool_def = self._tool_map.get(call.name)
                     if tool_def is None:
                         logger.warning(
@@ -1175,7 +1502,7 @@ class RouterAgentRunner:
                             "LASP 路由管家工具执行成功: round=%s tool=%s target_client=%s target_instance=%s",
                             rounds_executed,
                             call.name,
-                            kwargs.get("client_id"),
+                            kwargs.get("client_id") or kwargs.get("fixed_client_id"),
                             kwargs.get("instance_id")
                             or (
                                 out.get("instance", {}).get("instance_id")
@@ -1183,6 +1510,25 @@ class RouterAgentRunner:
                                 else None
                             ),
                         )
+                        if (
+                            call.name == "request_routing_clarification"
+                            and turn_ctx.pending_clarification is not None
+                        ):
+                            paused_call_id = call.tool_use_id
+                            for rem_call in calls[call_idx + 1:]:
+                                results.append(
+                                    ToolResultPart(
+                                        tool_use_id=rem_call.tool_use_id,
+                                        is_error=True,
+                                        output=normalize_tool_result_output(
+                                            json.dumps(
+                                                {"error": "WAITING_CLARIFICATION: 同批存在待确认的路由澄清请求，后续工具暂未执行。"},
+                                                ensure_ascii=False,
+                                            )
+                                        ),
+                                    )
+                                )
+                            break
                         results.append(
                             ToolResultPart(
                                 tool_use_id=call.tool_use_id,
@@ -1209,20 +1555,37 @@ class RouterAgentRunner:
                                 ),
                             )
                         )
+
+                if paused_call_id is not None and turn_ctx.pending_clarification is not None:
+                    next_clarification_rounds = turn_ctx.clarification_round_count + 1
+                    paused_state = _serialize_paused_session_state(
+                        conversation=conversation,
+                        developer_system_message_ids=developer_system_message_ids,
+                        pending_tool_use_id=paused_call_id,
+                        pending_call_order=[c.tool_use_id for c in calls],
+                        pending_sibling_results=results,
+                        clarification_round_count=next_clarification_rounds,
+                        rounds_executed=rounds_executed,
+                        turn_ctx=turn_ctx,
+                    )
+                    logger.info(
+                        "LASP 路由管家发起结构化澄清并暂停会话: round=%s clarification_round=%s fields=%s",
+                        rounds_executed,
+                        next_clarification_rounds,
+                        turn_ctx.pending_clarification.get("missing_fields"),
+                    )
+                    return RouterTurnResult(
+                        reply_text="",
+                        status="clarification_needed",
+                        created_instance_ids=tuple(turn_ctx.created_instance_ids),
+                        lifecycle_actions=tuple(turn_ctx.lifecycle_actions),
+                        clarification_request=dict(turn_ctx.pending_clarification),
+                        paused_session_state=paused_state,
+                    )
+
                 conversation.append_message(ToolMessage(results=tuple(results)))
-                # 刷新最新目录快照与活跃对话预览以反映工具调用后的变化
-                clients, instances, active_previews, preview_budgets, message_counts = await self._load_context_snapshot(hub)
+                _, instances, _, _, message_counts = await self._load_context_snapshot(hub)
                 _sync_turn_instances(turn_ctx, instances, message_counts)
-                self._current_catalog_snapshot = _format_catalog_snapshot(
-                    clients,
-                    instances,
-                    attachments,
-                    active_previews=active_previews,
-                    budgets=preview_budgets,
-                    message_counts=message_counts,
-                    routing_history=history_records,
-                    pending_dispatches=pending_dispatches,
-                )
             else:
                 logger.warning(
                     "LASP 路由管家达到单轮工具调用上限: max_rounds=%s bound=%s",
@@ -1276,8 +1639,220 @@ class RouterAgentRunner:
         )
         return RouterTurnResult(
             reply_text=resolved_reply,
+            status="completed",
             bound_targets=tuple(turn_ctx.bound_targets),
             lifecycle_actions=tuple(turn_ctx.lifecycle_actions),
             created_instance_ids=tuple(turn_ctx.created_instance_ids),
             routing_summary=summary,
+        )
+
+    @staticmethod
+    def _build_user_prompt_text(
+        user_content: str,
+        attachments: tuple[HubAttachmentRef, ...],
+    ) -> str:
+        prompt_text = user_content
+        if attachments:
+            att_note = ", ".join(f"{a.kind}:{a.name or a.attachment_id}" for a in attachments)
+            prompt_text = (
+                f"{user_content}\n\n[附带附件：{att_note}]"
+                if user_content
+                else f"[附带附件：{att_note}]"
+            )
+        return prompt_text
+
+    async def run_turn(
+        self,
+        *,
+        hub: RouterHubPort,
+        policy_group_id: str | None,
+        user_content: str,
+        attachments: tuple[HubAttachmentRef, ...] = (),
+        history_records: list[dict[str, Any]] = (),
+        pending_dispatches: Sequence[HubPendingDispatch] = (),
+        persist_message: Callable[[str, str], Awaitable[None]] | None = None,
+    ) -> RouterTurnResult:
+        candidates = await self._resolve_policy_candidates(policy_group_id)
+        clients, instances, active_previews, preview_budgets, message_counts = await self._load_context_snapshot(hub)
+        env_snapshot_text = _format_catalog_snapshot(
+            clients,
+            instances,
+            attachments,
+            active_previews=active_previews,
+            budgets=preview_budgets,
+            message_counts=message_counts,
+            routing_history=history_records,
+            pending_dispatches=pending_dispatches,
+        )
+        active_instance_count = sum(1 for item in instances if not item.deleted)
+        logger.info(
+            "LASP 路由管家开始处理消息: policy_group_id=%s candidates=%s clients=%s active_instances=%s active_previews=%s history=%s attachments=%s",
+            (policy_group_id or "").strip(),
+            len(candidates),
+            len(clients),
+            active_instance_count,
+            len(active_previews),
+            len(history_records),
+            len(attachments),
+        )
+
+        # 首条 SystemMessage 携带实时环境快照（支持 developer 的协议渲染为 developer，否则包裹 <developer>...</developer>）；
+        # 第二条才是当前单轮待路由用户消息，历史记录已作为只读参考放在环境快照中。
+        conversation = Conversation(
+            id=_ROUTER_CONVERSATION_ID,
+            general_system_prompt_template_id=_ROUTER_PROMPT_TEMPLATE_ID,
+            tool_ids=(),
+            messages=[],
+        )
+        env_message = SystemMessage(content=(TextPart(text=env_snapshot_text),))
+        prompt_text = self._build_user_prompt_text(user_content, attachments)
+        user_message = UserMessage(content=(TextPart(text=prompt_text),))
+        conversation.append_message(env_message)
+        conversation.append_message(user_message)
+
+        turn_ctx = _RouterTurnContext(
+            hub=hub,
+            raw_user_content=user_content.strip(),
+            user_attachments=attachments,
+        )
+        _sync_turn_instances(turn_ctx, instances, message_counts)
+        return await self._execute_conversation_loop(
+            hub=hub,
+            conversation=conversation,
+            developer_system_message_ids=(env_message.message_id,),
+            candidates=candidates,
+            turn_ctx=turn_ctx,
+            user_message=user_message,
+            prior_rounds=0,
+            persist_message=persist_message,
+        )
+
+    async def resume_clarification_turn(
+        self,
+        *,
+        hub: RouterHubPort,
+        policy_group_id: str | None,
+        user_content: str,
+        attachments: tuple[HubAttachmentRef, ...] = (),
+        history_records: list[dict[str, Any]] = (),
+        pending_dispatches: Sequence[HubPendingDispatch] = (),
+        paused_session_state: Mapping[str, Any],
+        clarification_response: Mapping[str, Any],
+        persist_message: Callable[[str, str], Awaitable[None]] | None = None,
+    ) -> RouterTurnResult:
+        """在原暂停的路由管家连续会话中注入结构化工具结果并恢复执行。"""
+        candidates = await self._resolve_policy_candidates(policy_group_id)
+        conv_raw = paused_session_state.get("conversation")
+        if not isinstance(conv_raw, Mapping):
+            raise RouterRoutingError("INVALID_SESSION_STATE", "路由澄清暂停会话状态无效，无法续聊。")
+
+        messages = [message_from_dict(m) for m in (conv_raw.get("messages") or ())]
+        conversation = Conversation(
+            id=str(conv_raw.get("id") or _ROUTER_CONVERSATION_ID),
+            general_system_prompt_template_id=str(
+                conv_raw.get("general_system_prompt_template_id") or _ROUTER_PROMPT_TEMPLATE_ID
+            ),
+            tool_ids=(),
+            messages=messages,
+        )
+        raw_provider_state = conv_raw.get("provider_state")
+        if isinstance(raw_provider_state, Mapping):
+            conversation.provider_state.update(thaw_json(raw_provider_state))
+
+        clients, instances, active_previews, preview_budgets, message_counts = await self._load_context_snapshot(hub)
+        latest_snapshot = _format_catalog_snapshot(
+            clients,
+            instances,
+            attachments,
+            active_previews=active_previews,
+            budgets=preview_budgets,
+            message_counts=message_counts,
+            routing_history=history_records,
+            pending_dispatches=pending_dispatches,
+        )
+
+        pending_tool_use_id = str(paused_session_state.get("pending_tool_use_id") or "").strip()
+        if not pending_tool_use_id:
+            raise RouterRoutingError("INVALID_SESSION_STATE", "缺少挂起的澄清工具调用 ID。")
+
+        sibling_map: dict[str, ToolResultPart] = {}
+        for item in paused_session_state.get("pending_sibling_results") or ():
+            if not isinstance(item, Mapping):
+                continue
+            tid = str(item.get("tool_use_id") or "").strip()
+            if not tid:
+                continue
+            out_parts = tuple(part_from_dict(dict(p)) for p in (item.get("output") or ()) if isinstance(p, Mapping))
+            sibling_map[tid] = ToolResultPart(
+                tool_use_id=tid,
+                is_error=bool(item.get("is_error", False)),
+                output=out_parts,
+            )
+
+        clarification_tool_output = {
+            "clarified": True,
+            "user_selection": thaw_json(dict(clarification_response)),
+            "latest_environment_snapshot": latest_snapshot,
+        }
+        clarification_part = ToolResultPart(
+            tool_use_id=pending_tool_use_id,
+            is_error=False,
+            output=normalize_tool_result_output(
+                json.dumps(clarification_tool_output, ensure_ascii=False)
+            ),
+        )
+
+        ordered_results: list[ToolResultPart] = []
+        call_order = [str(cid) for cid in (paused_session_state.get("pending_call_order") or ())]
+        if not call_order:
+            call_order = [pending_tool_use_id]
+        for cid in call_order:
+            if cid == pending_tool_use_id:
+                ordered_results.append(clarification_part)
+            elif cid in sibling_map:
+                ordered_results.append(sibling_map[cid])
+        if all(r.tool_use_id != pending_tool_use_id for r in ordered_results):
+            ordered_results.append(clarification_part)
+        conversation.append_message(ToolMessage(results=tuple(ordered_results)))
+
+        developer_ids = [
+            str(mid)
+            for mid in (paused_session_state.get("developer_system_message_ids") or ())
+            if mid
+        ]
+        user_message = next(
+            (m for m in conversation.messages if type(m) is UserMessage),
+            None,
+        )
+        if user_message is None:
+            user_message = UserMessage(
+                content=(TextPart(text=self._build_user_prompt_text(user_content, attachments)),)
+            )
+
+        turn_ctx = _RouterTurnContext(
+            hub=hub,
+            raw_user_content=user_content.strip(),
+            user_attachments=attachments,
+            lifecycle_actions=[str(x) for x in (paused_session_state.get("lifecycle_actions") or ())],
+            created_instance_ids=[str(x) for x in (paused_session_state.get("created_instance_ids") or ())],
+            clarification_round_count=int(paused_session_state.get("clarification_round_count") or 1),
+        )
+        _sync_turn_instances(turn_ctx, instances, message_counts)
+        prior_rounds = int(paused_session_state.get("rounds_executed") or 0)
+        logger.info(
+            "LASP 路由管家恢复连续澄清会话: tool_use_id=%s prior_rounds=%s clarification_round=%s action=%s",
+            pending_tool_use_id,
+            prior_rounds,
+            turn_ctx.clarification_round_count,
+            clarification_response.get("action"),
+        )
+        return await self._execute_conversation_loop(
+            hub=hub,
+            conversation=conversation,
+            developer_system_message_ids=developer_ids,
+            candidates=candidates,
+            turn_ctx=turn_ctx,
+            user_message=user_message,
+            prior_rounds=prior_rounds,
+            persist_message=persist_message,
         )

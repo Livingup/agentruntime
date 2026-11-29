@@ -806,6 +806,7 @@ HubDispatchMode = Literal["router", "direct"]
 HubDispatchState = Literal[
     "queued",
     "routing",
+    "waiting_clarification",
     "queued_send",
     "sending",
     "send_failed",
@@ -837,6 +838,9 @@ class HubPendingDispatch:
     pending_task_summary: str | None = None
     pending_nickname: str | None = None
     include_attachments: bool = True
+    clarification_request: dict[str, Any] | None = None
+    clarification_response: dict[str, Any] | None = None
+    router_session_state: dict[str, Any] | None = None
     error_code: str | None = None
     error_message: str | None = None
     created_at: str = ""
@@ -863,6 +867,12 @@ class HubPendingDispatch:
             "pending_task_summary": self.pending_task_summary,
             "pending_nickname": self.pending_nickname,
             "include_attachments": self.include_attachments,
+            "clarification_request": dict(self.clarification_request)
+            if isinstance(self.clarification_request, dict)
+            else None,
+            "clarification_response": dict(self.clarification_response)
+            if isinstance(self.clarification_response, dict)
+            else None,
             "error_code": self.error_code,
             "error_message": self.error_message,
             "created_at": self.created_at,
@@ -875,6 +885,9 @@ class HubPendingDispatch:
         bind_type: HubDispatchBindType | None = (
             raw_bind if raw_bind in ("verbatim", "adjusted") else None  # type: ignore[assignment]
         )
+        raw_clr_req = data.get("clarification_request")
+        raw_clr_resp = data.get("clarification_response")
+        raw_session = data.get("router_session_state")
         return cls(
             dispatch_id=str(data["dispatch_id"]),
             seq_no=int(data["seq_no"]),
@@ -897,6 +910,9 @@ class HubPendingDispatch:
             pending_task_summary=data.get("pending_task_summary"),
             pending_nickname=data.get("pending_nickname"),
             include_attachments=bool(data.get("include_attachments", True)),
+            clarification_request=dict(raw_clr_req) if isinstance(raw_clr_req, dict) else None,
+            clarification_response=dict(raw_clr_resp) if isinstance(raw_clr_resp, dict) else None,
+            router_session_state=dict(raw_session) if isinstance(raw_session, dict) else None,
             error_code=data.get("error_code"),
             error_message=data.get("error_message"),
             created_at=str(data.get("created_at") or ""),

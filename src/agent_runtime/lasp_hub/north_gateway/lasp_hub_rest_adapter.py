@@ -49,6 +49,16 @@ class LaspInteractionRespondBody(BaseModel):
     request_id: str | None = None
 
 
+class LaspDispatchClarificationBody(BaseModel):
+    clarification_id: str | None = None
+    action: Literal["select_instance", "create_instance"]
+    target_instance_id: str | None = None
+    client_id: str | None = None
+    agent_id: str | None = None
+    workspace_path: str | None = None
+    nickname: str | None = None
+
+
 class LaspAttachmentUploadBody(BaseModel):
     kind: str
     name: str
@@ -170,6 +180,25 @@ def create_lasp_hub_router(gateway: LaspHubGateway) -> APIRouter:
     async def retry_dispatch(dispatch_id: str) -> dict[str, Any]:
         try:
             return await gateway.retry_dispatch(dispatch_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/dispatches/{dispatch_id}/clarify")
+    async def clarify_dispatch(
+        dispatch_id: str,
+        body: LaspDispatchClarificationBody,
+    ) -> dict[str, Any]:
+        try:
+            return await gateway.submit_dispatch_clarification(
+                dispatch_id,
+                action=body.action,
+                clarification_id=body.clarification_id,
+                target_instance_id=body.target_instance_id,
+                client_id=body.client_id,
+                agent_id=body.agent_id,
+                workspace_path=body.workspace_path,
+                nickname=body.nickname,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
