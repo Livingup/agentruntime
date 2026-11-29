@@ -7,6 +7,9 @@ import time
 from typing import Any
 
 from agent_runtime.infrastructure.asyncio_diagnostics import blocking_scheduler_health_snapshot
+from agent_runtime.infrastructure.runtime_resource_stages import (
+    LASP_ACK_SKIPS, LASP_CONNECTION_STATES, LASP_FRAME_BUCKETS, ResourceStage,
+)
 from agent_runtime.perf_monitor import (
     PerfHealthState,
     PerfLatencySummary,
@@ -79,12 +82,21 @@ class ResourceStagesPerfProbe:
         raw = self._source()
         available = raw.get('available') is True
         stages = raw.get('stages', {})
+        sizes = {}
+        for stage in (ResourceStage.LASP_WAL_ENCODE, ResourceStage.LASP_METADATA_ENCODE):
+            key = stage.value
+            if key in stages:
+                item = stages[key]
+                for field in ('encoded_bytes_total', 'encoded_outputs_total'):
+                    sizes[f'{key}.{field}'] = item.get(field, 0)
+                for field in ('count', 'p50_bytes', 'p95_bytes', 'p99_bytes', 'max_bytes'):
+                    sizes[f'{key}.size.{field}'] = item.get('encoded_size', {}).get(field, 0)
         return PerfProbeSnapshot(
             name=self.probe_name, timestamp=time.time(),
             health_state=PerfHealthState.HEALTHY if available else PerfHealthState.DEGRADED,
             health_reasons=() if available else ('resource_stage_sampling_unavailable',),
             stage_latencies={k: PerfLatencySummary(**v['latency_ms']) for k, v in stages.items()},
-            gauges={f'{k}.{field}': v[field] for k, v in stages.items()
+            gauges=sizes | {f'{k}.{field}': v[field] for k, v in stages.items()
                     for field in ('active', 'peak', 'finished', 'cancelled', 'timed_out', 'failed')},
             details={k: raw[k] for k in ('available', 'window_seconds', 'sample_limit', 'terminal_capacity') if k in raw},
         )
@@ -374,6 +386,19 @@ class LaspClientPerfProbe:
         "managed_session_count",
         "connected",
     )
+    _P16_KEYS = (
+        'unacked_events_count', 'unacked_events_bytes', 'unacked_known_bytes', 'unacked_streams',
+        'unacked_bytes_known_streams', 'unacked_age_known_streams', 'unacked_oldest_age_ms',
+        'unacked_oldest_known_age_ms', 'admission_accepted_total', 'admission_backpressured_total',
+        'admission_rejected_total', 'send_deferred_offline_total', 'send_deferred_catchup_total',
+        'head_refresh_errors_total', 'ws_send_failures_total',
+        *('frames_received.' + v for v in LASP_FRAME_BUCKETS),
+        *('connection_state.' + v for v in LASP_CONNECTION_STATES),
+        *(s + '_skipped.' + r for s in ('ack', 'cursor') for r in LASP_ACK_SKIPS),
+        *(s + '_' + m for s in ('ack', 'cursor') for m in (
+            'advances_total', 'events_covered_total', 'lag_valid_total', 'lag_unavailable.clock',
+            'lag_unavailable.head', 'lag_unavailable.timestamp')),
+    )
     # 累计计数器 → 对应的增量 gauge 名（相邻两次采样之差，单调计数回绕时按 0 处理）
     _DELTA_KEYS = {
         "buffered_events_spilled_total": "buffered_events_spilled_delta",
@@ -420,6 +445,11 @@ class LaspClientPerfProbe:
         if not isinstance(raw, Mapping):
             raw = {}
         gauges = {key: max(0, _coerce_int(raw.get(key))) for key in self._GAUGE_KEYS}
+        # Optional, unknown or partially covered gauges are absent, never fabricated zero.
+        if 'unacked_streams' in raw:
+            optional = ('unacked_oldest_age_ms', 'unacked_oldest_known_age_ms', 'unacked_events_bytes')
+            gauges.update({k: max(0, _coerce_int(raw.get(k))) for k in self._P16_KEYS
+                           if k not in optional or k in raw})
         with self._lock:
             deltas = {}
             for key, delta_name in self._DELTA_KEYS.items():

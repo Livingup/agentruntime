@@ -584,6 +584,7 @@ def create_app(
         lasp_client_snapshot=lambda: (
             lasp_client_holder[0].perf_snapshot() if lasp_client_holder[0] is not None else {}
         ),
+        lasp_head_source=lambda: lasp_client_holder[0],
     )
     runtime_loop: asyncio.AbstractEventLoop | None = None
     activation_check: asyncio.Task[bool] | None = None

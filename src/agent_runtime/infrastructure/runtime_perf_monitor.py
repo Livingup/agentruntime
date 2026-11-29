@@ -1,6 +1,7 @@
 """Application-owned optional performance instrumentation; never a startup dependency."""
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -16,6 +17,74 @@ class _Attachment(Protocol):
     def detach(self) -> None: ...
 
 
+class _HeadSource(Protocol):
+    def head_observation_status(self) -> tuple[object | None, bool]: ...
+    async def refresh_unacked_head(self, still_current: Callable[[], bool]) -> bool: ...
+
+
+class _HeadReads:
+    """Monitor-owned dynamic subscription. One in-flight slot, no task on a business call."""
+
+    def __init__(self, source: Callable[[], _HeadSource | None], registry: RuntimeTaskRegistry) -> None:
+        self.source, self.registry = source, registry
+        self.task: asyncio.Task | None = None
+
+    def _spawn(self, coro, task_class: str) -> asyncio.Task:
+        try:
+            return self.registry.create_task(coro, task_name=task_class, owner_type='runtime_perf',
+                                             owner_id='lasp', task_class=task_class)
+        except BaseException:
+            coro.close()
+            raise
+
+    def start(self) -> None:
+        if self.task is None:
+            self.task = self._spawn(self._run(), 'lasp_perf_head_subscription')
+
+    def _current(self) -> tuple[_HeadSource | None, object | None, bool]:
+        try:
+            source = self.source()
+            if source is not None:
+                lifetime, pending = source.head_observation_status()
+                return source, lifetime, pending
+        except Exception:
+            pass
+        return None, None, False
+
+    async def _batch(self, source: _HeadSource, lifetime: object) -> None:
+        def still_current() -> bool:
+            live, generation, _ = self._current()
+            return self.task is not None and live is source and generation is lifetime
+
+        for _ in range(16):  # at most 16 slots per tick, never concurrent
+            if not still_current() or not await source.refresh_unacked_head(still_current):
+                return
+
+    async def _run(self) -> None:
+        active = generation = reader = None
+        try:
+            while True:
+                source, lifetime, pending = self._current()
+                if reader is not None and (reader.done() or source is not active or lifetime is not generation):
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
+                    active = generation = reader = None
+                if reader is None and source is not None and lifetime is not None and pending:
+                    active, generation = source, lifetime
+                    reader = self._spawn(self._batch(source, lifetime), 'lasp_perf_head_reader')
+                await asyncio.sleep(.1)  # poll the holder even while the one slot read is stalled
+        finally:
+            if reader is not None:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+
+    async def stop(self) -> None:
+        task, self.task = self.task, None  # prevent publication even if cancellation is delayed
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 class RuntimePerfMonitor:
     """Owns only diagnostic attachments and their hub, not the services being observed."""
 
@@ -26,6 +95,7 @@ class RuntimePerfMonitor:
         self._resource_sub: ResourceStageSubscription | None = None
         self._capacity_source: Callable[[], Mapping[str, int]] | None = None
         self._resource_probe_mounted = False
+        self._head_reads: _HeadReads | None = None
 
     def health_snapshot(self) -> dict[str, Any]:
         """Report cached health; a failed reader cannot hide the other readers' data."""
@@ -98,7 +168,8 @@ class RuntimePerfMonitor:
     def mount(cls, *, file_io: Any, sqlite_engine: Any, event_hub_snapshot: Callable[[], Mapping[str, Any]],
               runtime_config: Callable[[], Any], task_registry: RuntimeTaskRegistry,
               terminal_capacity: Callable[[], Mapping[str, int]] | None = None,
-              lasp_client_snapshot: Callable[[], Mapping[str, Any]] | None = None) -> RuntimePerfMonitor:
+              lasp_client_snapshot: Callable[[], Mapping[str, Any]] | None = None,
+              lasp_head_source: Callable[[], _HeadSource | None] | None = None) -> RuntimePerfMonitor:
         binding = cls()
         binding._capacity_source = terminal_capacity
         try:
@@ -137,6 +208,8 @@ class RuntimePerfMonitor:
             if lasp_client_snapshot is not None:
                 try:
                     hub.register_probe(LaspClientPerfProbe(snapshot_provider=lasp_client_snapshot))
+                    if lasp_head_source is not None:
+                        binding._head_reads = _HeadReads(lasp_head_source, task_registry)
                 except Exception as exc:
                     binding.failures['lasp_client'] = type(exc).__name__
         try:
@@ -154,6 +227,11 @@ class RuntimePerfMonitor:
         return binding
 
     async def start(self) -> None:
+        if self._head_reads is not None:
+            try:
+                self._head_reads.start()
+            except Exception as exc:
+                self.failures['lasp_head_reader'] = type(exc).__name__
         if self._resource_probe_mounted and self._resource_sub is None:
             try:
                 from agent_runtime.infrastructure.runtime_resource_stages import ResourceStageSubscription
@@ -168,6 +246,9 @@ class RuntimePerfMonitor:
                 self.failures['start'] = type(exc).__name__
 
     async def aclose(self) -> None:
+        reads, self._head_reads = self._head_reads, None
+        if reads is not None:
+            await reads.stop()
         attachments, self._attachments = self._attachments, []
         self._resource_sub = self._capacity_source = None
         self._resource_probe_mounted = False

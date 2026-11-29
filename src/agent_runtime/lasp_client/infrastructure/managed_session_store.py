@@ -16,8 +16,11 @@ from pathlib import Path
 from struct import Struct
 from threading import RLock
 from typing import Any
+from zlib import crc32
 
-from agent_runtime.file_io import Durability, open_shared_reader, replace_file
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage, utc_millis
+
+from agent_runtime.file_io import CallContext, Durability, open_shared_reader, replace_file
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.lasp_client.models import ManagedClientSessionRecord
 
@@ -29,7 +32,9 @@ _WAL_OPS = ("ev", "ack", "del")
 _CALLER = "lasp_client"
 
 _Key = tuple[str, int]
-_SLOT = Struct('>QQQ')  # offset in WAL, bytes of one JSONL record, compact UTF-8 event bytes
+_BODY = Struct('>QQQqQ')  # WAL offset, row length, event bytes, UTC ms (-1 unknown), bytes before row
+_SLOT = Struct('>QQQqQI')  # 44 bytes: checksum binds optional diagnostics to this stream and seq
+_SEQ = Struct('>Q')
 PAGE_RECORDS = 128
 PAGE_BYTES = 256 * 1024
 
@@ -50,14 +55,46 @@ class _Span:
     last: int
     ack: int
     min_bytes: int = 0  # conservative lower bound: avoid reading a whole slot page for one freed frame
+    end_bytes: int = 0  # relative to this table, reset on compaction
+    head: tuple[int, int] | None = None  # UTC ms and bytes before ack+1; None = pending
+    salt: int = 0
+
+
+def _span(key: _Key, first: int, last: int, ack: int) -> _Span:
+    return _Span(first, last, ack, salt=crc32(f'{key[1]}:{key[0]}'.encode('utf-8')))
+
+
+def _slot_bytes(span: _Span, ev: dict, pos: int, length: int, size: int) -> bytes:
+    stamp = utc_millis(ev.get('timestamp'))
+    body = _BODY.pack(pos, length, size, stamp, span.end_bytes)
+    return body + crc32(body, crc32(_SEQ.pack(int(ev['seq'])), span.salt)).to_bytes(4, 'big')
+
+
+def _indexed(span: _Span, seq: int, slot: bytes, size: int) -> None:
+    if seq == span.ack + 1:
+        span.head = (_SLOT.unpack(slot)[3], span.end_bytes)
+    span.end_bytes += size
+    span.min_bytes = min(span.min_bytes or size, size)
+
+
+def _slot_head(span: _Span, seq: int, parts: tuple) -> tuple[int, int] | None:
+    pos, length, size, stamp, before, check = parts
+    if (not length or not size or stamp < -1 or before + size > span.end_bytes or
+            crc32(_BODY.pack(pos, length, size, stamp, before), crc32(_SEQ.pack(seq), span.salt)) != check):
+        return None
+    return stamp, before
 
 
 def _wal_encode(records: Sequence[dict[str, Any]]) -> bytes:
     """把 WAL 记录编码为 JSONL 字节（每行一条记录，行尾带换行）。"""
-    return b"".join(
-        (json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        for rec in records
-    )
+    with observe_stage(ResourceStage.LASP_WAL_ENCODE) as sample:
+        data = b"".join(
+            (json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            for rec in records
+        )
+        if sample is not None:
+            sample.encoded_bytes = len(data)
+        return data
 
 
 def _decode_line(raw: bytes) -> dict:
@@ -124,13 +161,14 @@ def _scan(data: bytes, legacy: dict[str, list[dict]]) -> tuple[dict[_Key, _Strea
 def _positions(streams: dict[_Key, _Stream]) -> tuple[dict[_Key, _Span], dict[_Key, bytes]]:
     spans, data = {}, {}
     for key, s in streams.items():
-        spans[key] = _Span(next(iter(s.events), s.seq + 1), s.seq, s.ack)
+        spans[key] = _span(key, next(iter(s.events), s.seq + 1), s.seq, s.ack)
         if s.events:
             table = bytearray()
             for ev, pos, length in s.events.values():
                 size = _event_size(ev)
-                table.extend(_SLOT.pack(pos, length, size))
-                spans[key].min_bytes = min(spans[key].min_bytes or size, size)
+                slot = _slot_bytes(spans[key], ev, pos, length, size)
+                table.extend(slot)
+                _indexed(spans[key], int(ev['seq']), slot, size)
             data[key] = bytes(table)
     return spans, data
 
@@ -147,14 +185,15 @@ def _compact_image(streams: dict[_Key, _Stream]):
             output.write(_wal_encode([fence]))
             count += 1
         key = (inst, ep)
-        spans[key] = _Span(next(iter(s.events), s.seq + 1), s.seq, s.ack)
+        spans[key] = _span(key, next(iter(s.events), s.seq + 1), s.seq, s.ack)
         if s.events:
             table = bytearray()
             for ev, _, _ in s.events.values():
                 row = _wal_encode([{'op': 'ev', 'event': ev}])
                 size = _event_size(ev)
-                table.extend(_SLOT.pack(output.tell(), len(row), size))
-                spans[key].min_bytes = min(spans[key].min_bytes or size, size)
+                slot = _slot_bytes(spans[key], ev, output.tell(), len(row), size)
+                table.extend(slot)
+                _indexed(spans[key], int(ev['seq']), slot, size)
                 output.write(row)
             tables[key] = bytes(table)
             count += len(s.events)
@@ -184,6 +223,8 @@ class ManagedLaspSessionStore:
         self._spans: dict[_Key, _Span] = {}
         self._wal_end = 0
         self._index_fault = False
+        # Most recent validated business page only, never a per-event mirror of the backlog.
+        self._perf_page: tuple[_Span, int, list] | None = None
 
     # ── 路径与状态 ──
     def _file_path(self) -> Path:
@@ -255,15 +296,13 @@ class ManagedLaspSessionStore:
     ) -> bytes:
         # version 2：会话文件只存元数据；未 ACK 事件由伴生 WAL 承载（参数保留以兼容既有签名）
         del buffered_events
-        text = json.dumps(
-            {
-                "version": SESSIONS_VERSION,
-                "sessions": [r.to_dict() for r in records if not r.deleted],
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        return text.encode("utf-8")
+        with observe_stage(ResourceStage.LASP_METADATA_ENCODE) as sample:
+            data = json.dumps({
+                "version": SESSIONS_VERSION, "sessions": [r.to_dict() for r in records if not r.deleted],
+            }, ensure_ascii=False, indent=2).encode("utf-8")
+            if sample is not None:
+                sample.encoded_bytes = len(data)
+            return data
 
     @staticmethod
     def _wal_records_from_buffered(buffered_events: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -308,6 +347,52 @@ class ManagedLaspSessionStore:
     def positions_unavailable(self) -> bool:
         return self._index_fault
 
+    def _perf_frontier(self, inst: str, epoch: int, ack: int) -> tuple[int, int] | None:
+        """Cached UTC ms and live compact bytes. No locks or I/O."""
+        span = self._spans.get((inst, epoch))
+        if span is not None and span.ack == ack and span.head is not None and span.last > ack:
+            stamp, before = span.head
+            return stamp, span.end_bytes - before
+        return None
+
+    def _perf_resident_head(self, inst: str, epoch: int, ack: int, stamp: int, remaining_bytes: int) -> None:
+        span = self._spans.get((inst, epoch))
+        if span is not None and span.ack == ack and 0 < remaining_bytes <= span.end_bytes and span.last > ack:
+            span.head = stamp, span.end_bytes - remaining_bytes
+
+    @property
+    def _perf_can_read_head(self) -> bool:
+        return callable(getattr(self._file_io_service, 'scan_file', None))
+
+    async def _perf_read_head(self, inst: str, epoch: int, ack: int, still_current: Callable[[], bool]) -> bool:
+        """Optional single-slot observation, outside all application locks; never sets _index_fault."""
+        key = (inst, epoch)
+        span = self._spans.get(key)
+        seq = ack + 1
+        if (span is None or span.ack != ack or span.head is not None or not span.first <= seq <= span.last
+                or self._index_fault or self._prepared_path is None or not still_current()):
+            return False
+        prepared = self._prepared_path
+        offset = (seq - span.first) * _SLOT.size
+
+        def one_slot(_path, stream):
+            stream.seek(offset)
+            return stream.read(_SLOT.size)
+
+        # A point.read() here could singleflight with a business one-slot refill, sharing
+        # its error/latency. The existing scan_file worker owns a separate policy-checked handle.
+        raw = await self._file_io_service.scan_file(self._position_path(key), one_slot,
+                                                    ctx=CallContext(caller_id='lasp_head_observer'))
+        if (not still_current() or self._spans.get(key) is not span or span.ack != ack or self._index_fault
+                or self._prepared_path != prepared or span.head is not None):
+            return False  # no old generation, ACK or table may publish its result
+        parts = _SLOT.unpack(raw)
+        hint = _slot_head(span, seq, parts)
+        if hint is None or parts[0] + parts[1] > self._wal_end:
+            raise ValueError('unavailable diagnostic position')
+        span.head = hint
+        return True
+
     def _check_index(self) -> None:
         if self._index_fault:
             raise OSError('LASP WAL positions unavailable: reopen from authoritative ledger')
@@ -347,6 +432,7 @@ class ManagedLaspSessionStore:
     def _installed(self, path, count, size, spans) -> None:
         self._wal_end = size
         self._spans = spans
+        self._perf_page = None
         self._wal_pending_records = count
         self._prepared_path = path
         self._index_fault = False
@@ -567,22 +653,29 @@ class ManagedLaspSessionStore:
         span = self._spans.get(key)
         if op == 'ack':
             if span is None:
-                self._spans[key] = _Span(seq + 1, seq, seq)
+                self._spans[key] = _span(key, seq + 1, seq, seq)
             elif seq > span.last:
                 raise ValueError('LASP ACK beyond durable event frontier')
-            else:
-                span.ack = max(span.ack, seq)
+            elif seq > span.ack:
+                span.ack = seq
+                span.head = None
+                page = self._perf_page
+                if page is not None and page[0] is span and 0 <= seq + 1 - page[1] < len(page[2]):
+                    span.head = page[2][seq + 1 - page[1]]
             return
         if span is not None and seq != span.last + 1:
             raise ValueError('LASP event did not advance consecutive WAL frontier')
-        slot = _SLOT.pack(pos, length, size)
-        if span is None or span.first > span.last:
+        fresh = span is None or span.first > span.last
+        if fresh:
+            span = _span(key, seq, seq, seq - 1)
+        slot = _slot_bytes(span, item, pos, length, size)
+        if fresh:
             await self._awrite(self._position_path(key), slot)
-            self._spans[key] = _Span(seq, seq, seq - 1, size)
+            self._spans[key] = span
         else:
             await self._aappend(self._position_path(key), slot, (seq - span.first + 1) * _SLOT.size)
             span.last = seq
-            span.min_bytes = min(span.min_bytes or size, size)
+        _indexed(span, seq, slot, size)
 
     async def _discard_table(self, key: _Key) -> None:
         path = self._position_path(key)
@@ -643,7 +736,9 @@ class ManagedLaspSessionStore:
                                                 count * _SLOT.size)
                 groups: list[tuple[int, int, list[tuple[int, int, int]]]] = []
                 used = wire = 0
-                for pos, length, size in _slots(table):
+                hints = []
+                for parts in _slots(table):
+                    pos, length, size = parts[:3]
                     if not size or not length or pos + length > self._wal_end:
                         raise OSError('invalid LASP WAL position')
                     if used + size > max_bytes and not (allow_large and not groups):
@@ -660,6 +755,7 @@ class ManagedLaspSessionStore:
                         entries = []
                         groups.append((pos, length, entries))
                     entries.append((gap if join else 0, length, size))
+                    hints.append(_slot_head(span, first + len(hints), parts))
                     used += size
                     wire += extra
                 page: list[tuple[dict, int]] = []
@@ -668,6 +764,10 @@ class ManagedLaspSessionStore:
                     decoded = await self._in_thread(
                         lambda: self._decode_page(block, entries, key, first + len(page)), 'decode_wal_page')
                     page.extend(decoded)
+                if page:
+                    self._perf_page = (span, first, hints)
+                    if first == span.ack + 1:
+                        span.head = hints[0]
                 return page
             except (OSError, KeyError, ValueError, TypeError) as exc:
                 self._index_fault = True

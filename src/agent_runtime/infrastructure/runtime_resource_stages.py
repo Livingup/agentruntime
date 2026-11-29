@@ -8,6 +8,7 @@ from collections import deque
 from concurrent.futures import CancelledError as FutureCancelled
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from time import perf_counter_ns as _now_ns  # QPC on Windows, including Python 3.11
 from typing import Iterator
@@ -31,6 +32,48 @@ class ResourceStage(Enum):
     LASP_SEND_LOCK_WAIT = 'lasp.send_lock_wait'
     LASP_PERSIST_WRITE = 'lasp.persist_write'
     LASP_UPLINK_FLUSH = 'lasp.uplink_flush'
+    LASP_METADATA_ENCODE = 'lasp.ledger.encode.metadata'
+    LASP_WAL_ENCODE = 'lasp.ledger.encode.wal'
+    LASP_ACK_LAG = 'lasp.event_ack.lag'
+    LASP_CURSOR_LAG = 'lasp.registration_cursor.lag'
+    LASP_CREATE = 'lasp.dispatch.instance_create'
+    LASP_RESET = 'lasp.dispatch.instance_reset'
+    LASP_DELETE = 'lasp.dispatch.instance_delete'
+    LASP_INTERRUPT = 'lasp.dispatch.instance_interrupt'
+    LASP_INJECT = 'lasp.dispatch.message_inject'
+    LASP_RESPOND = 'lasp.dispatch.interaction_respond'
+    LASP_EVENT_ACK = 'lasp.dispatch.event_ack'
+    LASP_REGISTER_ACK = 'lasp.registration.reconcile'
+    LASP_UNKNOWN = 'lasp.dispatch.unknown'
+
+
+# Constant vocabulary shared by the producer and its whitelisting projection. Never intern wire input.
+LASP_DISPATCH_STAGES = {
+    'instance.create': ResourceStage.LASP_CREATE, 'instance.reset': ResourceStage.LASP_RESET,
+    'instance.delete': ResourceStage.LASP_DELETE, 'instance.interrupt': ResourceStage.LASP_INTERRUPT,
+    'message.inject_user': ResourceStage.LASP_INJECT, 'interaction.respond': ResourceStage.LASP_RESPOND,
+    'conversation.event_ack': ResourceStage.LASP_EVENT_ACK,
+}
+LASP_FRAME_BUCKETS = (*LASP_DISPATCH_STAGES, 'client.register_ack', 'unknown')
+LASP_CONNECTION_STATES = ('stopped', 'disabled', 'connecting', 'registering', 'replaying', 'online', 'backoff')
+LASP_ACK_SKIPS = ('malformed', 'unknown_instance', 'epoch_mismatch', 'not_advanced', 'beyond_local', 'not_sent')
+
+
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def utc_millis(value: object) -> int:
+    """An explicit offset is required. Invalid legacy timestamps only lose a measurement."""
+    try:
+        if not isinstance(value, str):
+            return -1
+        dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            return -1
+        delta = dt - _UNIX_EPOCH
+        return max(-1, (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000)
+    except (ValueError, OverflowError, OSError):
+        return -1
 
 
 _CAPACITY = 256
@@ -48,11 +91,24 @@ class _Stage:
     timed_out: int = 0
     samples: deque[tuple[int, int]] = field(default_factory=lambda: deque(maxlen=_CAPACITY))
 
+    byte_samples: deque[tuple[int, int]] = field(default_factory=lambda: deque(maxlen=_CAPACITY))
+    encoded_bytes: int = 0
+    encoded_outputs: int = 0
+
     def snapshot(self, now: int) -> dict:
         with self.lock:
             result = dict(active=self.active, peak=self.peak, finished=self.finished, failed=self.failed,
                           cancelled=self.cancelled, timed_out=self.timed_out)
             samples = tuple(self.samples)
+            byte_samples = tuple(self.byte_samples)
+            if self.encoded_outputs:
+                result.update(encoded_bytes_total=self.encoded_bytes, encoded_outputs_total=self.encoded_outputs)
+        if byte_samples:
+            sizes = sorted(n for end, n in byte_samples if end >= now - _WINDOW_NS)
+            def size(q: float) -> int:
+                return sizes[math.ceil(q * len(sizes)) - 1] if sizes else 0
+            result['encoded_size'] = dict(count=len(sizes), p50_bytes=size(.50), p95_bytes=size(.95),
+                                          p99_bytes=size(.99), max_bytes=size(1.0))
         values = sorted(ns for end, ns in samples if end >= now - _WINDOW_NS)
         def ms(q: float) -> float:
             return round(values[math.ceil(q * len(values)) - 1] / 1_000_000, 3) if values else 0.0
@@ -61,10 +117,11 @@ class _Stage:
 
 
 class _Outcome:
-    __slots__ = ('timed_out',)
+    __slots__ = ('timed_out', 'encoded_bytes')
 
     def __init__(self) -> None:
         self.timed_out = False
+        self.encoded_bytes: int | None = None
 
 
 _binding_lock = threading.Lock()
@@ -143,5 +200,23 @@ def observe_stage(stage: ResourceStage, *, enabled: bool = True) -> Iterator[_Ou
                     bucket.failed += 1
                 end = _now_ns()
                 bucket.samples.append((end, max(0, end - start)))
+                if outcome.encoded_bytes is not None and result == 'ok':
+                    n = outcome.encoded_bytes
+                    bucket.encoded_bytes += n
+                    bucket.encoded_outputs += 1
+                    bucket.byte_samples.append((end, n))
         except Exception:
             pass  # dropping a measurement cannot alter business/cancellation semantics
+
+
+def record_elapsed_ms(stage: ResourceStage, elapsed_ms: int) -> None:
+    """One externally timed completion (e.g. across a restart); monotonic clock only ages the window."""
+    stages = _current
+    if stages is not None:
+        try:
+            bucket = stages[stage]
+            with bucket.lock:
+                bucket.samples.append((_now_ns(), max(0, elapsed_ms) * 1_000_000))
+                bucket.finished += 1
+        except Exception:
+            pass
