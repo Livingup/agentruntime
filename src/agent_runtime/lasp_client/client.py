@@ -178,11 +178,23 @@ class LaspClient:
     def desktop_bridge(self) -> LaspDesktopBridge:
         return self._desktop_bridge
 
+    @staticmethod
+    def _normalize_loaded_record(record: ManagedClientSessionRecord) -> ManagedClientSessionRecord:
+        # 进程冷重启后内存中已无执行中任务或 _pending_interaction_meta，
+        # 将滞留的 executing / waiting_interaction 归位为 waiting_input 防止重连死锁。
+        if not record.deleted and record.state in ("executing", "waiting_interaction"):
+            return replace(record, state="waiting_input", updated_at=_utc_now_iso())
+        return record
+
     def _ensure_loaded_sync(self) -> None:
         if self._loaded:
             return
         records, buffered = self._session_store.load_all()
-        self._sessions = {r.lasp_instance_id: r for r in records if not r.deleted}
+        self._sessions = {
+            r.lasp_instance_id: self._normalize_loaded_record(r)
+            for r in records
+            if not r.deleted
+        }
         self._runtime_to_lasp = {
             r.runtime_instance_id: r.lasp_instance_id for r in self._sessions.values()
         }
@@ -225,7 +237,11 @@ class LaspClient:
         aload = getattr(self._session_store, "aload_all", None)
         if not self._loaded and callable(aload):
             records, buffered = await aload()
-            self._sessions = {r.lasp_instance_id: r for r in records if not r.deleted}
+            self._sessions = {
+                r.lasp_instance_id: self._normalize_loaded_record(r)
+                for r in records
+                if not r.deleted
+            }
             self._runtime_to_lasp = {
                 r.runtime_instance_id: r.lasp_instance_id for r in self._sessions.values()
             }

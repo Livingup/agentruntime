@@ -136,7 +136,7 @@ lasp_hub:
   global_stream_id: "lasp-hub-global"
   heartbeat_interval_seconds: 20
   heartbeat_timeout_seconds: 60
-  request_timeout_seconds: 15
+  request_timeout_seconds: 30
 
 lasp_client:
   enabled: true

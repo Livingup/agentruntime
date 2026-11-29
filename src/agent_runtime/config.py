@@ -388,7 +388,7 @@ class ConfigRegistry:
         if self._config is not None:
             return self._config.llm_http_trace
         if self._raw_config_data is not None and "llm_http_trace" not in self._raw_config_data:
-            return LlmHttpTraceConfig()
+            return _build_llm_http_trace_config({})
         return self._get_section_config(
             "llm_http_trace", _build_llm_http_trace_config,
         )
@@ -397,7 +397,7 @@ class ConfigRegistry:
     def legacy_context_archive_dir(self) -> str:
         """Read only the legacy archive path; leave old YAML intact for git rollback."""
         section = (self._raw_config_data or {}).get("context_compression") or {}
-        raw = section.get("archive_data_dir", "~/.spread-ai/context-compression")
+        raw = section.get("archive_data_dir") or _default_data_path("context-compression")
         if isinstance(raw, str) and "${" in raw:
             raw = _resolve_env_vars(raw)
         return str(raw)
@@ -408,7 +408,7 @@ class ConfigRegistry:
         if self._config is not None:
             return self._config.communication
         if self._raw_config_data is not None and "communication" not in self._raw_config_data:
-            return CommunicationConfig()
+            return _build_communication_config({})
         return self._get_section_config(
             "communication", _build_communication_config,
         )
@@ -419,7 +419,7 @@ class ConfigRegistry:
         if self._config is not None:
             return self._config.scene
         if self._raw_config_data is not None and "scene" not in self._raw_config_data:
-            return SceneConfig()
+            return _build_scene_config({})
         return self._get_section_config(
             "scene", _build_scene_config,
         )
@@ -429,7 +429,7 @@ class ConfigRegistry:
         if self._config is not None:
             return self._config.lacp
         if self._raw_config_data is not None and "lacp" not in self._raw_config_data:
-            return LacpConfig()
+            return _build_lacp_config({})
         return self._get_section_config(
             "lacp", _build_lacp_config,
         )
@@ -439,7 +439,7 @@ class ConfigRegistry:
         if self._config is not None:
             return self._config.lasp_hub
         if self._raw_config_data is not None and "lasp_hub" not in self._raw_config_data:
-            return LaspHubConfig()
+            return _build_lasp_hub_config({})
         return self._get_section_config(
             "lasp_hub", _build_lasp_hub_config,
         )
@@ -449,7 +449,7 @@ class ConfigRegistry:
         if self._config is not None:
             return self._config.lasp_client
         if self._raw_config_data is not None and "lasp_client" not in self._raw_config_data:
-            return LaspClientConfig()
+            return _build_lasp_client_config({})
         return self._get_section_config(
             "lasp_client", _build_lasp_client_config,
         )
@@ -460,7 +460,7 @@ class ConfigRegistry:
         if self._config is not None:
             return self._config.terminal
         if self._raw_config_data is not None and "terminal" not in self._raw_config_data:
-            return TerminalConfig()
+            return _build_terminal_config({})
         return self._get_section_config(
             "terminal", _build_terminal_config,
         )
@@ -470,7 +470,7 @@ class ConfigRegistry:
         if self._config is not None:
             return self._config.codex_oauth
         if self._raw_config_data is not None and "codex_oauth" not in self._raw_config_data:
-            return CodexOAuthConfig()
+            return _build_codex_oauth_config({})
         return self._get_section_config(
             "codex_oauth", _build_codex_oauth_config,
         )
@@ -481,7 +481,7 @@ class ConfigRegistry:
         if self._config is not None:
             return self._config.cloud_user_config_database
         if self._raw_config_data is not None and "cloud_user_config_database" not in self._raw_config_data:
-            return CloudUserConfigDatabaseConfig()
+            return _build_cloud_user_config_database_config({})
         return self._get_section_config(
             "cloud_user_config_database", _build_cloud_user_config_database_config,
         )
@@ -685,12 +685,24 @@ def _build_agent_definition_config(data: dict[str, Any]) -> AgentDefinitionConfi
     )
 
 
+def _default_data_path(relative_path: str) -> str:
+    """按 SPREAD_AI_DATA_ROOT（未设置时保留 ~/.spread-ai/... 默认串）构造模块默认数据路径。"""
+    clean_rel = relative_path.lstrip("/\\")
+    env_root = os.environ.get("SPREAD_AI_DATA_ROOT")
+    if env_root is not None and env_root.strip():
+        base_root = env_root.strip().rstrip("/\\")
+        return _normalize_path_like_config_value(
+            os.path.expanduser(f"{base_root}/{clean_rel}")
+        )
+    return f"~/.spread-ai/{clean_rel}"
+
+
 def _build_agent_runtime_state_config(data: dict[str, Any]) -> AgentRuntimeStateConfig:
     """从 YAML 字典构建 Agent 运行态管理配置。"""
     return AgentRuntimeStateConfig(
         repository_type=str(data.get("repository_type", "sqlite")),
-        data_dir=str(data.get("data_dir", "~/.spread-ai/agent-runtime")),
-        trace_dir=str(data.get("trace_dir", "~/.spread-ai/agent-traces")),
+        data_dir=str(data.get("data_dir") or _default_data_path("agent-runtime")),
+        trace_dir=str(data.get("trace_dir") or _default_data_path("agent-traces")),
         orchestrator_log_dir=data.get("orchestrator_log_dir"),
     )
 
@@ -716,7 +728,7 @@ def _build_cloud_user_config_database_config(data: dict[str, Any]) -> CloudUserC
         password=str(data.get("password", "")),
         sslmode=str(data.get("sslmode", "require")),
         bootstrap_data_dir=str(
-            data.get("bootstrap_data_dir", "~/.spread-ai/cloud-user-config")
+            data.get("bootstrap_data_dir") or _default_data_path("cloud-user-config")
         ),
         pool=CloudUserConfigDatabasePoolConfig(
             min_size=int(pool_data.get("min_size", 1)),
@@ -785,7 +797,7 @@ def _build_llm_http_trace_config(data: dict[str, Any]) -> LlmHttpTraceConfig:
     defaults = LlmHttpTraceConfig()
     return LlmHttpTraceConfig(
         enabled=bool(data.get("enabled", defaults.enabled)),
-        data_dir=str(data.get("data_dir", defaults.data_dir)),
+        data_dir=str(data.get("data_dir") or _default_data_path("llm-http-traces")),
         shard_max_bytes=data.get("shard_max_bytes", defaults.shard_max_bytes),
         high_watermark_bytes=data.get("high_watermark_bytes", defaults.high_watermark_bytes),
         low_watermark_bytes=data.get("low_watermark_bytes", defaults.low_watermark_bytes),
@@ -802,7 +814,7 @@ def _build_communication_config(data: dict[str, Any]) -> CommunicationConfig:
         storage_mode = "memory"
     max_events = int(data.get("memory_ring_max_events", data.get("replay_buffer_size", 4000)))
     return CommunicationConfig(
-        data_dir=str(data.get("data_dir", "~/.spread-ai/communication")),
+        data_dir=str(data.get("data_dir") or _default_data_path("communication")),
         replay_buffer_size=int(data.get("replay_buffer_size", max_events)),
         subscriber_queue_size=int(data.get("subscriber_queue_size", 1000)),
         storage_mode=storage_mode,  # type: ignore[arg-type]
@@ -822,7 +834,7 @@ def _build_lacp_config(data: dict[str, Any]) -> LacpConfig:
         enabled=bool(data.get("enabled", False)),
         registry_url=str(data.get("registry_url", "")),
         api_key=(str(data["api_key"]) if data.get("api_key") is not None else None),
-        data_dir=str(data.get("data_dir", "~/.spread-ai/lacp")),
+        data_dir=str(data.get("data_dir") or _default_data_path("lacp")),
         connect_timeout_seconds=float(data.get("connect_timeout_seconds", 10.0)),
         request_timeout_seconds=float(data.get("request_timeout_seconds", 5.0)),
         reconnect_initial_delay_seconds=float(data.get("reconnect_initial_delay_seconds", 1.0)),
@@ -833,11 +845,11 @@ def _build_lacp_config(data: dict[str, Any]) -> LacpConfig:
 def _build_lasp_hub_config(data: dict[str, Any]) -> LaspHubConfig:
     return LaspHubConfig(
         enabled=bool(data.get("enabled", True)),
-        data_dir=str(data.get("data_dir", "~/.spread-ai/lasp-hub")),
+        data_dir=str(data.get("data_dir") or _default_data_path("lasp-hub")),
         global_stream_id=str(data.get("global_stream_id", "lasp-hub-global")),
         heartbeat_interval_seconds=float(data.get("heartbeat_interval_seconds", 20.0)),
         heartbeat_timeout_seconds=float(data.get("heartbeat_timeout_seconds", 60.0)),
-        request_timeout_seconds=float(data.get("request_timeout_seconds", 15.0)),
+        request_timeout_seconds=float(data.get("request_timeout_seconds", 30.0)),
         shard_max_bytes=int(data.get("shard_max_bytes", 32 * 1024 * 1024)),
         retention_max_shards=int(data.get("retention_max_shards", 8)),
         max_attachments_per_message=int(data.get("max_attachments_per_message", 4)),
@@ -860,7 +872,7 @@ def _build_lasp_client_config(data: dict[str, Any]) -> LaspClientConfig:
         enabled=bool(data.get("enabled", True)),
         registry_url=str(data.get("registry_url", "")),
         api_key=(str(data["api_key"]) if data.get("api_key") is not None else None),
-        data_dir=str(data.get("data_dir", "~/.spread-ai/lasp-client")),
+        data_dir=str(data.get("data_dir") or _default_data_path("lasp-client")),
         client_id=(str(data["client_id"]) if data.get("client_id") is not None else None),
         client_type=str(data.get("client_type", "spread-ai")),
         connect_timeout_seconds=float(data.get("connect_timeout_seconds", 10.0)),
@@ -874,7 +886,7 @@ def _build_lasp_client_config(data: dict[str, Any]) -> LaspClientConfig:
 def _build_terminal_config(data: dict[str, Any]) -> TerminalConfig:
     max_chars = data.get("output_coalesce_max_chars", data.get("output_coalesce_max_bytes", 16_384))
     return TerminalConfig(
-        data_dir=str(data.get("data_dir", "~/.spread-ai/terminal")),
+        data_dir=str(data.get("data_dir") or _default_data_path("terminal")),
         default_shell=(
             str(data["default_shell"])
             if data.get("default_shell") is not None
@@ -894,7 +906,7 @@ def _build_terminal_config(data: dict[str, Any]) -> TerminalConfig:
 
 def _build_codex_oauth_config(data: dict[str, Any]) -> CodexOAuthConfig:
     return CodexOAuthConfig(
-        data_dir=str(data.get("data_dir", "~/.spread-ai/louyi-codex")),
+        data_dir=str(data.get("data_dir") or _default_data_path("louyi-codex")),
     )
 
 
@@ -902,10 +914,10 @@ def _build_scene_config(data: dict[str, Any]) -> SceneConfig:
     """从 YAML 字典构建 Scene 模块配置。"""
     return SceneConfig(
         scenes_db_path=str(
-            data.get("scenes_db_path", "~/.spread-ai/scene/scene.db")
+            data.get("scenes_db_path") or _default_data_path("scene/scene.db")
         ),
         recent_workspaces_path=str(
-            data.get("recent_workspaces_path", "~/.spread-ai/recent-workspaces.json")
+            data.get("recent_workspaces_path") or _default_data_path("recent-workspaces.json")
         ),
     )
 
