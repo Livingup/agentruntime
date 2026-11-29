@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from uuid import uuid4
@@ -116,8 +117,31 @@ class RuntimeCommunicationContext:
         )
 
 
+class RuntimeEventNotAccepted(RuntimeError):
+    """A required destination did not take ownership. Never rebroadcast the event.
+
+    retry() attempts only its unaccepted work. False means no admission (e.g.
+    still full or terminal); after success repeated calls are harmless. No
+    background retry or unbounded pending list is created by the publisher.
+    """
+
+    def __init__(self, reason: str, *, retry: Callable[[], Awaitable[bool]] | None = None) -> None:
+        super().__init__(reason)
+        self._retry = retry
+        self._lock = asyncio.Lock()
+        self._accepted = False
+
+    async def retry(self) -> bool:
+        async with self._lock:
+            if not self._accepted and self._retry is not None:
+                self._accepted = await self._retry()
+                if self._accepted:
+                    self._retry = None
+            return self._accepted
+
+
 class RuntimeEventPublisher(Protocol):
-    """运行时事件发布器协议。"""
+    """Runtime fan-out; a required publisher signals non-admission with RuntimeEventNotAccepted."""
 
     async def publish(
         self,

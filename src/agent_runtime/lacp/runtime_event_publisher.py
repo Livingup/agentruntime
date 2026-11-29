@@ -36,8 +36,9 @@ LACP_OBSERVATION_EVENT_TYPES = frozenset({
 
 
 class CompositeRuntimeEventPublisher:
-    def __init__(self, *publishers: RuntimeEventPublisher) -> None:
+    def __init__(self, *publishers: RuntimeEventPublisher, required: RuntimeEventPublisher | None = None) -> None:
         self._publishers = tuple(publishers)
+        self._required = required
 
     async def publish(
         self,
@@ -73,6 +74,14 @@ class CompositeRuntimeEventPublisher:
                 )
             except Exception:
                 logger.exception("Runtime event publisher failed: event_type=%s publisher=%s", event_type, publisher.__class__.__name__)
+        if self._required is not None:
+            # The required publisher bounds admission itself. A timeout around
+            # the whole operation could cancel already-admitted work and cannot
+            # tell the caller what is safe to retry. Never repeat the observers.
+            await self._required.publish(
+                context, event_type, payload, source=source, correlation_id=correlation_id,
+                parent_message_id=parent_message_id, metadata=metadata,
+            )
 
 
 class LacpFilteringRuntimeEventPublisher:

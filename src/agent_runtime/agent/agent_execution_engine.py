@@ -60,6 +60,7 @@ from agent_runtime.communication.north_gateway.communication_contracts import (
 from agent_runtime.communication.runtime_event_publisher import (
     NoopRuntimeEventPublisher,
     RuntimeCommunicationContext,
+    RuntimeEventNotAccepted,
     RuntimeEventPublisher,
 )
 from agent_runtime.file_io import CallContext, FileIoClosedError, FileIoService
@@ -4986,40 +4987,36 @@ class AgentExecutionEngine:
         action = tool_result.metadata.get("lifecycle_action")
         if action == "request_response":
             message = tool_result.frontend_message
-            await self._event_publisher.publish(
-                communication_context,
-                "agent.interaction.requested",
-                {
-                    "interaction_id": tool_call_id,
-                    "tool_call_id": tool_call_id,
-                    "question": {
-                        "text": message.text,
-                        "text_format": message.text_format,
-                    },
-                    "options": message.metadata.get("options", []),
-                    "allow_free_text": True,
-                    "requires_user_response": True,
-                    "interaction_state": "pending",
-                    "loop_control": tool_result.loop_control.model_dump(mode="json"),
-                },
-                source="agent_execution_engine",
-                correlation_id=tool_call_id,
-            )
-            return
-        await self._event_publisher.publish(
-            communication_context,
-            "agent.lifecycle.message",
-            {
+            event_type = "agent.interaction.requested"
+            payload = {
+                "interaction_id": tool_call_id,
+                "tool_call_id": tool_call_id,
+                "question": {"text": message.text, "text_format": message.text_format},
+                "options": message.metadata.get("options", []),
+                "allow_free_text": True,
+                "requires_user_response": True,
+                "interaction_state": "pending",
+                "loop_control": tool_result.loop_control.model_dump(mode="json"),
+            }
+        else:
+            event_type = "agent.lifecycle.message"
+            payload = {
                 "tool_call_id": tool_call_id,
                 "lifecycle_action": action,
                 "frontend_message": tool_result.frontend_message.model_dump(mode="json"),
                 "requires_user_response": False,
                 "interaction_state": "none",
                 "loop_control": tool_result.loop_control.model_dump(mode="json"),
-            },
-            source="agent_execution_engine",
-            correlation_id=tool_call_id,
-        )
+            }
+        try:
+            await self._event_publisher.publish(
+                communication_context, event_type, payload, source="agent_execution_engine", correlation_id=tool_call_id,
+            )
+        except RuntimeEventNotAccepted as rejection:
+            # The desktop may already have this notification. Only retry the
+            # rejected destination, once; persistent refusal is an execution failure.
+            if not await rejection.retry():
+                raise
 
     def _strip_pause_task_round_messages(self, conversation, assistant_message_index) -> bool:
         """仅将无限等待的 pause_task 调用与结果从 Conversation.messages 移除。

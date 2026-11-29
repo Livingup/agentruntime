@@ -277,6 +277,76 @@ def test_server_lifespan_mounts_perf_hub_and_isolates_test_log(tmp_path: Path, m
         ConfigRegistry.reset()
 
 
+def test_factory_message_caller_handles_only_refused_branch(tmp_path: Path, monkeypatch) -> None:
+    """Use the real application wiring and local stream; control only LASP's admission result."""
+    import pytest
+    from agent_runtime.agent.agent_execution_factory import AgentExecutionFactory
+    from agent_runtime.communication.north_gateway.communication_contracts import CreateCommunicationStreamRequest
+    from agent_runtime.communication.runtime_event_publisher import RuntimeCommunicationContext, RuntimeEventNotAccepted
+    from agent_runtime.lasp_client.client import LaspClient
+    from agent_runtime.tool.tool_execution_models import BaseToolResult, FrontendMessage
+
+    data = tmp_path / 'data'
+    monkeypatch.setenv('SPREAD_AI_DATA_ROOT', str(data))
+    config_path = tmp_path / 'runtime.yaml'
+    _write_test_runtime_config(config_path, data)
+    engines = []
+    create = AgentExecutionFactory.create
+    def capture_engine(**kwargs):
+        engine = create(**kwargs)
+        engines.append(engine)
+        return engine
+    monkeypatch.setattr(AgentExecutionFactory, 'create', staticmethod(capture_engine))
+    attempts, recoveries = [], []
+    async def controlled_admission(self, *, runtime_instance_id, event_type, payload, correlation_id):
+        assert runtime_instance_id == 'managed-test'
+        attempts.append(correlation_id)
+        async def retry():
+            recoveries.append(correlation_id)
+            return correlation_id == 'transient'
+        raise RuntimeEventNotAccepted('controlled refusal', retry=retry)
+    monkeypatch.setattr(LaspClient, 'tracks_runtime_instance', lambda self, key: key == 'managed-test')
+    monkeypatch.setattr(LaspClient, 'handle_runtime_event', controlled_admission)
+
+    async def exercise():
+        engine, = engines
+        context = RuntimeCommunicationContext(
+            stream_id='partial-fanout', actor_type='agent_instance', actor_id='managed-test',
+            metadata={'agent_instance_id': 'managed-test'},
+        )
+        gateway = engine._communication_gateway
+        await gateway.aensure_stream(CreateCommunicationStreamRequest(topic='agent.task', stream_id=context.stream_id))
+        result = BaseToolResult(frontend_message=FrontendMessage(text='visible'), metadata={'lifecycle_action': 'notify'})
+        await engine._publish_tool_frontend_message(result, 'transient', context)
+        with pytest.raises(RuntimeEventNotAccepted, match='controlled refusal'):
+            await engine._publish_tool_frontend_message(result, 'persistent', context)
+        history = await gateway.alist_messages(context.stream_id)
+        assert [(m.type, m.correlation_id) for m in history] == [
+            ('agent.lifecycle.message', 'transient'), ('agent.lifecycle.message', 'persistent'),
+        ]
+        assert attempts == recoveries == ['transient', 'persistent']
+
+    try:
+        ConfigRegistry.load(str(config_path), watch=False)
+        with TestClient(create_app()) as web:
+            web.portal.call(exercise)
+    finally:
+        ConfigRegistry.reset()
+
+
+def test_agent_does_not_import_lasp_client() -> None:
+    root = Path(__file__).resolve().parents[1] / 'src' / 'agent_runtime' / 'agent'
+    for path in root.rglob('*.py'):
+        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8-sig'))):
+            if isinstance(node, ast.Import):
+                imported = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                imported = [f'{node.module or ""}.{alias.name}' for alias in node.names]
+            else:
+                continue
+            assert all('lasp_client' not in name.split('.') for name in imported), path
+
+
 def test_file_resource_metadata_batch_and_file_input_policy_offloading() -> None:
     repo = InMemoryFileResourceArchiveRepository()
     archive = FileResourceArchive.create_new(

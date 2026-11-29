@@ -15,7 +15,7 @@ from agent_runtime.agent.execution_loop_logger import (
 from agent_runtime.agent.tool_dispatch.tool_dispatcher import AgentToolDispatcher
 from agent_runtime.agent_definition.agent_definition_factory import AgentDefinitionFactory
 from agent_runtime.communication.communication_factory import CommunicationFactory
-from agent_runtime.communication.runtime_event_publisher import CommunicationRuntimeEventPublisher
+from agent_runtime.communication.runtime_event_publisher import CommunicationRuntimeEventPublisher, RuntimeEventPublisher
 from agent_runtime.context_compression.settings_repository import create_context_compression_settings_repository
 from agent_runtime.conversation_message.infrastructure import SqliteConversationRepository
 
@@ -117,7 +117,7 @@ class AgentExecutionFactory:
         conversation_repository: Any | None = None,
         communication_gateway: Any | None = None,
         file_resource_service_getter: Callable[[], Any] | None = None,
-        lasp_client_accessor: Callable[[], Any | None] | None = None,
+        required_event_publisher: RuntimeEventPublisher | None = None,
         install_templates: bool = True,
     ) -> AgentExecutionEngine:
         """创建 Agent 执行循环引擎。"""
@@ -147,20 +147,14 @@ class AgentExecutionFactory:
             sqlite_engine=sqlite_engine,
             file_io_service=file_io_service,
         )
-        publishers = [
+        event_publisher = CompositeRuntimeEventPublisher(
             communication_event_publisher,
             LacpFilteringRuntimeEventPublisher(
                 lacp_client=lacp_client,
                 registration_registry=LacpFactory.create_registry(file_io_service=file_io_service),
             ),
-        ]
-        if lasp_client_accessor is not None:
-            from agent_runtime.lasp_client.runtime_event_publisher import (
-                LaspFilteringRuntimeEventPublisher,
-            )
-
-            publishers.append(LaspFilteringRuntimeEventPublisher(lasp_client_accessor))
-        event_publisher = CompositeRuntimeEventPublisher(*publishers)
+            required=required_event_publisher,
+        )
         from agent_runtime.focus_context.focus_context_factory import create_focus_context_service
         from agent_runtime.task_orchestration.task_orchestration_factory import TaskOrchestrationFactory
         runtime_gateway = runtime_gateway or AgentRuntimeFactory.create(

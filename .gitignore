@@ -79,6 +79,7 @@ Desktop.ini
 
 # 测试代码（历史上默认忽略新测试文件；需要长期回归保障的测试需显式放行纳入版本管理）
 /tests/*
+!/tests/test_lasp_runtime_publication.py
 !/tests/test_openai_responses_compactor.py
 !/tests/test_openai_responses_compaction.py
 !/tests/test_t2_compaction_protocol.py

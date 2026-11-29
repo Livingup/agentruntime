@@ -271,6 +271,7 @@ def create_app(
     from agent_runtime.lacp.north_gateway.lacp_rest_adapter import create_lacp_router
     from agent_runtime.lasp_client.bridge import LaspAgentInstanceLifecycleObserver
     from agent_runtime.lasp_client.lasp_client_factory import LaspClientFactory
+    from agent_runtime.lasp_client.runtime_event_publisher import LaspFilteringRuntimeEventPublisher
     from agent_runtime.lasp_client.north_gateway.lasp_client_rest_adapter import (
         create_lasp_client_router,
     )
@@ -479,7 +480,7 @@ def create_app(
             conversation_repository=conversation_repository,
             communication_gateway=communication_gateway,
             file_resource_service_getter=current_resources,
-            lasp_client_accessor=lambda: lasp_client_holder[0],
+            required_event_publisher=LaspFilteringRuntimeEventPublisher(lambda: lasp_client_holder[0]),
             install_templates=install_templates,
         )
         owned_execution_engines.append(engine)

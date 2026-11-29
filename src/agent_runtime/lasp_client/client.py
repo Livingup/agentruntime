@@ -15,12 +15,13 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
 
 from agent_runtime.auth.runtime_access_policy import is_loopback_client_host
+from agent_runtime.communication.runtime_event_publisher import RuntimeEventNotAccepted
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 from agent_runtime.infrastructure.runtime_resource_stages import (
@@ -61,6 +62,20 @@ def _wall_ms() -> int:
 def _frame_bucket(frame: object) -> str:
     value = frame.get('type') if isinstance(frame, dict) else None
     return value if isinstance(value, str) and value in LASP_FRAME_BUCKETS else 'unknown'
+
+# Bounds waiting for a FIFO slot, not writing the admitted item or sending it.
+_RUNTIME_ADMISSION_TIMEOUT_SECONDS = 5.0
+
+
+@dataclass(slots=True)
+class _RuntimePublication:
+    instance_id: str
+    runtime_id: str
+    epoch: int
+    event: dict[str, Any] | None
+    state: dict[str, Any] | None
+    on_accept: Callable[[], None] | None
+
 
 _SEEN_INJECTION_TTL_SECONDS = 300.0
 _SEEN_INJECTION_MAX_ITEMS = 512
@@ -543,7 +558,8 @@ class LaspClient:
         # No disk or socket await while holding admission in worker mode. If full,
         # cancellation here is BEFORE acceptance: no sequence or state is reserved.
         done = None
-        if kind == 'event' and (self._persist_admission.locked() or self._persist_queue.full()):
+        is_event = kind == 'event' or (kind == 'publication' and payload.event is not None)
+        if is_event and (self._persist_admission.locked() or self._persist_queue.full()):
             self._diag['admission_backpressured_total'] += 1
         async with self._persist_admission:
             worker = self._persist_task
@@ -585,6 +601,26 @@ class LaspClient:
                 self._persist_waiters.discard(done)
 
     def _accept_persist(self, kind: str, payload: Any) -> None:
+        if kind == 'publication':
+            publication: _RuntimePublication = payload
+            key = publication.instance_id, publication.epoch
+            if (self._closed or self._persist_error is not None or key in self._retiring
+                    or not self._current_epoch(*key)
+                    or self._sessions[key[0]].runtime_instance_id != publication.runtime_id):
+                if publication.event is not None:
+                    self._diag['admission_rejected_total'] += 1
+                raise RuntimeEventNotAccepted('LASP ledger or original session binding is unavailable') from self._persist_error
+            if publication.state is not None:
+                if self._effective_state(self._sessions[key[0]]) == publication.state['state']:
+                    publication.state = None
+                else:
+                    self._admitted_states[key[0]] = publication.state
+            if publication.on_accept is not None:
+                publication.on_accept()
+                publication.on_accept = None
+            if publication.event is not None:
+                self._diag['admission_accepted_total'] += 1
+            return
         if kind == 'event' and (self._persist_error is not None or self._closed):
             self._diag['admission_rejected_total'] += 1
         self._check_persist_health()
@@ -623,6 +659,14 @@ class LaspClient:
             self._persist_room.notify_all()
 
     async def _run_persist_item(self, kind: str, payload: Any) -> Any:
+        if kind == "publication":
+            if payload.event is not None:
+                await self._commit_event(payload.event)
+            if payload.state is not None:
+                await self._commit_state(payload.state)
+            if payload.event is not None:
+                await self._compact_if_needed()
+            return
         if kind == "event":
             await self._commit_event(payload)
         elif kind == "state":
@@ -2252,6 +2296,51 @@ class LaspClient:
         )
         await self._emit_state_changed(lasp_id, "executing")
 
+    async def _publish_runtime_frames(
+        self, rec: ManagedClientSessionRecord, *, event: dict[str, Any] | None = None,
+        state: str | None = None, on_accept: Callable[[], None] | None = None,
+    ) -> None:
+        """Submit one immutable projection; a rejected caller may retry it without rerunning purification."""
+        key = rec.lasp_instance_id
+        if event is None and (state is None or self._effective_state(rec) == state):
+            if on_accept is not None:
+                on_accept()
+            return
+        base = {'instance_id': key, 'epoch': rec.epoch, 'timestamp': _utc_now_iso()}
+        item = _RuntimePublication(
+            key, rec.runtime_instance_id, rec.epoch,
+            {**base, 'type': 'conversation.event', 'event_id': f'ev-{uuid.uuid4().hex[:10]}',
+             'payload': deepcopy(event)} if event is not None else None,
+            {**base, 'type': 'instance.state_changed', 'state': state} if state is not None else None,
+            on_accept,
+        )
+
+        async def admit() -> bool:
+            worker = self._persist_task
+            if worker is None or worker.done():  # compatibility for explicitly unstarted standalone clients
+                await self._submit_persist('publication', item)
+                return True
+            budget = asyncio.timeout(_RUNTIME_ADMISSION_TIMEOUT_SECONDS)
+            try:
+                async with budget:
+                    # In worker mode this only waits for admission; no await after put_nowait.
+                    await self._submit_persist('publication', item)
+            except TimeoutError:
+                if not budget.expired():
+                    raise
+                if item.event is not None:
+                    self._diag['admission_rejected_total'] += 1
+                return False
+            return True
+
+        if not await admit():
+            async def retry() -> bool:
+                try:
+                    return await admit()
+                except RuntimeEventNotAccepted:  # never retarget a stale receipt to the new epoch
+                    return False
+            raise RuntimeEventNotAccepted('LASP publication not accepted: persistence FIFO full', retry=retry)
+
     async def handle_runtime_event(
         self,
         *,
@@ -2261,13 +2350,16 @@ class LaspClient:
         correlation_id: str | None = None,
     ) -> None:
         lasp_id = self._runtime_to_lasp.get(runtime_instance_id)
-        if not lasp_id or lasp_id not in self._sessions:
+        rec = self._sessions.get(lasp_id) if lasp_id else None
+        if rec is None or lasp_id is None:
             return
 
         if event_type in ("agent.task.started", "llm.request.started", "tool.call.started"):
-            if event_type == "agent.task.started":
-                self._last_lifecycle_emitted.pop(lasp_id, None)
-            await self._emit_state_changed(lasp_id, "executing")
+            await self._publish_runtime_frames(
+                rec, state="executing", on_accept=(
+                    lambda: self._last_lifecycle_emitted.pop(lasp_id, None)
+                ) if event_type == "agent.task.started" else None,
+            )
             return
 
         if event_type == "agent.lifecycle.message":
@@ -2279,12 +2371,12 @@ class LaspClient:
                     or payload.get("text_format")
                 )
                 norm_fmt = _normalize_lasp_text_format(raw_fmt, default="markdown")
-                self._pending_assistant_text[lasp_id] = None
-                self._pending_assistant_text_format[lasp_id] = None
-                self._last_lifecycle_emitted[lasp_id] = (text, norm_fmt)
-                await self._emit_conversation_event(
-                    lasp_id,
-                    {
+                def accepted_message() -> None:
+                    self._pending_assistant_text[lasp_id] = None
+                    self._pending_assistant_text_format[lasp_id] = None
+                    self._last_lifecycle_emitted[lasp_id] = (text, norm_fmt)
+                await self._publish_runtime_frames(
+                    rec, on_accept=accepted_message, event={
                         "kind": "assistant_message",
                         "source": "agent",
                         "content": text,
@@ -2340,17 +2432,15 @@ class LaspClient:
                 self._pending_assistant_text_format[lasp_id] = prompt_fmt if prompt else None
                 return
 
-            self._pending_assistant_text[lasp_id] = None
-            self._pending_assistant_text_format[lasp_id] = None
-            self._pending_interaction_id[lasp_id] = iid
-            self._pending_interaction_meta[lasp_id] = {
-                "interaction_id": iid,
-                "questions": questions,
-                "allow_skip": allow_skip,
-            }
-            await self._emit_conversation_event(
-                lasp_id,
-                {
+            def accepted_interaction() -> None:
+                self._pending_assistant_text[lasp_id] = None
+                self._pending_assistant_text_format[lasp_id] = None
+                self._pending_interaction_id[lasp_id] = iid
+                self._pending_interaction_meta[lasp_id] = {
+                    "interaction_id": iid, "questions": questions, "allow_skip": allow_skip,
+                }
+            await self._publish_runtime_frames(
+                rec, state="waiting_interaction", on_accept=accepted_interaction, event={
                     "kind": "interaction_request",
                     "interaction_id": iid,
                     "subtype": str(payload.get("subtype") or "question"),
@@ -2362,39 +2452,36 @@ class LaspClient:
                     "questions": [q.to_dict() for q in questions],
                 },
             )
-            await self._emit_state_changed(lasp_id, "waiting_interaction")
             return
 
         if event_type in ("agent.task.paused", "agent.task.completed", "agent.task.failed"):
-            last_lifecycle = self._last_lifecycle_emitted.pop(lasp_id, None)
+            last_lifecycle = self._last_lifecycle_emitted.get(lasp_id)
             if (
                 event_type == "agent.task.completed"
                 and str(payload.get("completion_source") or "").strip() == "user_action"
             ):
-                rec = self._sessions.get(lasp_id)
-                self._pending_assistant_text.pop(lasp_id, None)
-                self._pending_assistant_text_format.pop(lasp_id, None)
-                self._human_turn_pending_count[lasp_id] = 0
-                if rec is not None and rec.scene_id in self._suppress_manual_complete_scenes:
-                    return
-                pending_iid = self._pending_interaction_id.pop(lasp_id, None)
-                self._pending_interaction_meta.pop(lasp_id, None)
-                if pending_iid:
-                    await self._emit_conversation_event(
-                        lasp_id,
-                        {
-                            "kind": "interaction_resolved",
-                            "interaction_id": pending_iid,
-                            "resolution": "external",
-                            "resolved_summary": "用户已在桌面端手动结束当前任务。",
-                        },
-                    )
-                await self._emit_state_changed(lasp_id, "idle_empty")
+                suppressed = rec.scene_id in self._suppress_manual_complete_scenes
+                pending_iid = self._pending_interaction_id.get(lasp_id)
+                def accepted_completion() -> None:
+                    self._last_lifecycle_emitted.pop(lasp_id, None)
+                    self._pending_assistant_text.pop(lasp_id, None)
+                    self._pending_assistant_text_format.pop(lasp_id, None)
+                    self._human_turn_pending_count[lasp_id] = 0
+                    if not suppressed:
+                        self._pending_interaction_id.pop(lasp_id, None)
+                        self._pending_interaction_meta.pop(lasp_id, None)
+                await self._publish_runtime_frames(
+                    rec, state=None if suppressed else "idle_empty", on_accept=accepted_completion,
+                    event={
+                        "kind": "interaction_resolved", "interaction_id": pending_iid,
+                        "resolution": "external", "resolved_summary": "用户已在桌面端手动结束当前任务。",
+                    } if pending_iid and not suppressed else None,
+                )
                 return
 
             human_active = self._is_human_turn_active(lasp_id)
-            pending_text = self._pending_assistant_text.pop(lasp_id, None)
-            pending_fmt = self._pending_assistant_text_format.pop(lasp_id, None)
+            pending_text = self._pending_assistant_text.get(lasp_id)
+            pending_fmt = self._pending_assistant_text_format.get(lasp_id)
             # 仅人类回合内才允许从 frontend_messages 兜底提取助手回复，防止非人类回合泄漏内部文本
             if (
                 not pending_text
@@ -2414,42 +2501,36 @@ class LaspClient:
                         pending_text = cand_text
                         pending_fmt = cand_fmt
                         break
+            event = None
             if pending_text:
-                await self._emit_conversation_event(
-                    lasp_id,
-                    {
-                        "kind": "assistant_message",
-                        "source": "agent",
-                        "content": pending_text,
-                        "text_format": _normalize_lasp_text_format(pending_fmt, default="markdown"),
-                    },
-                )
+                event = {
+                    "kind": "assistant_message", "source": "agent", "content": pending_text,
+                    "text_format": _normalize_lasp_text_format(pending_fmt, default="markdown"),
+                }
             elif event_type == "agent.task.failed" and human_active and payload.get("failure_message"):
-                await self._emit_conversation_event(
-                    lasp_id,
-                    {
-                        "kind": "assistant_message",
-                        "source": "agent",
-                        "content": f"[执行异常] {payload['failure_message']}",
-                        "text_format": "plain_text",
-                    },
-                )
+                event = {
+                    "kind": "assistant_message", "source": "agent", "content": f"[执行异常] {payload['failure_message']}",
+                    "text_format": "plain_text",
+                }
 
-            # 停靠计数收敛：以引擎真实待处理人类消息队列为准。
-            # True=仍有排队人类消息，至少保留 1 轮避免后续人类回合被过早清零；
-            # False=队列已空直接归零；None=实例无队列字段（如测试 FakeGateway）则按本地计数递减。
-            pending_human = await self._bridge.has_pending_human_messages(runtime_instance_id)
-            current_count = self._human_turn_pending_count.get(lasp_id, 0)
-            if pending_human is True:
-                self._human_turn_pending_count[lasp_id] = max(1, current_count - 1)
-            elif pending_human is False:
-                self._human_turn_pending_count[lasp_id] = 0
-            else:
-                self._human_turn_pending_count[lasp_id] = max(0, current_count - 1)
-            if self._pending_interaction_id.get(lasp_id):
-                await self._emit_state_changed(lasp_id, "waiting_interaction")
-            else:
-                await self._emit_state_changed(lasp_id, "waiting_input")
+            # Probe outside ledger and state locks; use its established unknown fallback on timeout.
+            try:
+                async with asyncio.timeout(_RUNTIME_ADMISSION_TIMEOUT_SECONDS):
+                    pending_human = await self._bridge.has_pending_human_messages(runtime_instance_id)
+            except TimeoutError:
+                pending_human = None
+            def accepted_dock() -> None:
+                self._last_lifecycle_emitted.pop(lasp_id, None)
+                self._pending_assistant_text.pop(lasp_id, None)
+                self._pending_assistant_text_format.pop(lasp_id, None)
+                current_count = self._human_turn_pending_count.get(lasp_id, 0)
+                self._human_turn_pending_count[lasp_id] = (
+                    0 if pending_human is False else max(int(bool(pending_human)), current_count - 1)
+                )
+            await self._publish_runtime_frames(
+                rec, event=event, on_accept=accepted_dock,
+                state="waiting_interaction" if self._pending_interaction_id.get(lasp_id) else "waiting_input",
+            )
 
     # ── Status & Settings API Helpers ─────────────────────────────
 
