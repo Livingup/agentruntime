@@ -1656,6 +1656,38 @@ def create_app(
         prefix="/api/agents",
         tags=["Agent 定义"],
     )
+    async def _observe_rest_user_message(
+        *,
+        runtime_instance_id: str,
+        user_text: str,
+        client_message_id: str | None,
+        attachments: tuple[Any, ...],
+        message_metadata: dict[str, Any],
+        submission_result: Any,
+    ) -> None:
+        """REST /messages 入站观察：仅 LASP 显式托管实例才进入 LASP 出站流。
+
+        由组合根注入 agent 模块，确保 agent 层零 lasp_client 依赖；闭包实时读取 holder 以兼容热重建。
+        """
+        client = lasp_client_holder[0]
+        if client is None or not client.tracks_runtime_instance(runtime_instance_id):
+            return
+        try:
+            await client.on_rest_user_message_submitted(
+                runtime_instance_id=runtime_instance_id,
+                user_text=user_text,
+                client_message_id=client_message_id,
+                attachments=attachments,
+                message_metadata=message_metadata,
+                submission_result=submission_result,
+            )
+        except Exception:
+            logger.warning(
+                "LASP REST 入站观察者处理失败（不影响消息提交）: instance_id=%s",
+                runtime_instance_id,
+                exc_info=True,
+            )
+
     app.include_router(
         create_agent_runtime_router(
             agent_runtime_gateway,
@@ -1667,6 +1699,7 @@ def create_app(
             chat_bubble_service=chat_bubble_service,
             conversation_repository=conversation_repository,
             file_resource_service=file_resource_service,
+            user_message_observer=_observe_rest_user_message,
         ),
         prefix="/api/agent-runtime",
         tags=["Agent 运行态"],

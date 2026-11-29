@@ -182,7 +182,7 @@ class LaspClient:
         self._sessions: dict[str, ManagedClientSessionRecord] = {}
         self._runtime_to_lasp: dict[str, str] = {}
         self._buffered_events: dict[str, list[dict[str, Any]]] = {}
-        self._turn_suppressed: dict[str, bool] = {}
+        self._human_turn_pending_count: dict[str, int] = {}
         self._pending_assistant_text: dict[str, str | None] = {}
         self._pending_assistant_text_format: dict[str, str | None] = {}
         self._last_lifecycle_emitted: dict[str, tuple[str, str]] = {}
@@ -1709,7 +1709,7 @@ class LaspClient:
         async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
             self._sessions[lasp_id] = record
             self._runtime_to_lasp[runtime_instance_id] = lasp_id
-            self._turn_suppressed[lasp_id] = False
+            self._human_turn_pending_count[lasp_id] = 0
             self._pending_assistant_text[lasp_id] = None
             self._pending_assistant_text_format[lasp_id] = None
             self._last_lifecycle_emitted.pop(lasp_id, None)
@@ -1794,7 +1794,7 @@ class LaspClient:
             self._sessions[inst_id] = updated
             self._runtime_to_lasp[next_runtime_id] = inst_id
             self._drop_buffer_locked(inst_id)
-            self._turn_suppressed[inst_id] = False
+            self._human_turn_pending_count[inst_id] = 0
             self._pending_assistant_text[inst_id] = None
             self._pending_assistant_text_format[inst_id] = None
             self._last_lifecycle_emitted.pop(inst_id, None)
@@ -1857,7 +1857,7 @@ class LaspClient:
             self._sessions.pop(inst_id, None)
             self._runtime_to_lasp.pop(rec.runtime_instance_id, None)
             self._drop_buffer_locked(inst_id)
-            self._turn_suppressed.pop(inst_id, None)
+            self._human_turn_pending_count.pop(inst_id, None)
             self._pending_assistant_text.pop(inst_id, None)
             self._pending_assistant_text_format.pop(inst_id, None)
             self._last_lifecycle_emitted.pop(inst_id, None)
@@ -2160,6 +2160,98 @@ class LaspClient:
             self._mark_sessions_dirty()
         await self._dispatch_uplink(frame)
 
+    def _is_human_turn_active(self, lasp_id: str) -> bool:
+        return self._human_turn_pending_count.get(lasp_id, 0) > 0
+
+    async def on_rest_user_message_submitted(
+        self,
+        *,
+        runtime_instance_id: str,
+        user_text: str,
+        client_message_id: str | None,
+        attachments: Sequence[Any],
+        message_metadata: dict[str, Any] | None,
+        submission_result: Any = None,
+    ) -> None:
+        """REST /messages 入站观察：由组合根在 submit 成功后调用（取代引擎 user.message.accepted 监听）。
+
+        仅 LASP 显式托管实例生效：激活人类回合计数，并区分「经 LASP 调度的回声」与「原端原生输入」，
+        后者作为 user_message 上行 LASP Hub。LACP / 子 Agent 消息不经 REST 入口，天然被隔离。
+        """
+        self._ensure_loaded_sync()
+        lasp_id = self._runtime_to_lasp.get(runtime_instance_id)
+        rec = self._sessions.get(lasp_id) if lasp_id else None
+        if lasp_id is None or rec is None or rec.deleted:
+            return
+        meta = dict(message_metadata or {})
+        dispatched = self._consume_dispatched_client_msg_id(client_message_id, instance_id=lasp_id)
+        resolved_interaction_id = self._pending_interaction_id.pop(lasp_id, None)
+        self._pending_interaction_meta.pop(lasp_id, None)
+        if meta.get("lasp_resolved_interaction_id"):
+            resolved_interaction_id = str(meta["lasp_resolved_interaction_id"])
+        elif dispatched and dispatched.get("interaction_id"):
+            resolved_interaction_id = str(dispatched["interaction_id"])
+
+        # 新人类回合开始：清除上轮残留的待发助手文本，避免泄漏上一轮内容
+        self._pending_assistant_text[lasp_id] = None
+        self._pending_assistant_text_format[lasp_id] = None
+
+        queued_for_later = bool(getattr(submission_result, "queued_for_later", False))
+        if queued_for_later:
+            # 实例运行中排队：当前轮与排队轮各占一个计数，停靠时按真实队列收敛
+            current_count = self._human_turn_pending_count.get(lasp_id, 0)
+            self._human_turn_pending_count[lasp_id] = max(1, current_count) + 1
+        else:
+            self._human_turn_pending_count[lasp_id] = max(1, self._human_turn_pending_count.get(lasp_id, 0))
+
+        if dispatched is not None or meta.get("lasp_origin"):
+            # 经 LASP 调度（inject_user / respond_interaction）的消息已由 Hub 自行展示：屏蔽 user_message 回声
+            if resolved_interaction_id:
+                resolution = (
+                    str(dispatched.get("resolution") or "submitted")
+                    if dispatched
+                    else "submitted"
+                )
+                await self._emit_conversation_event(
+                    lasp_id,
+                    {
+                        "kind": "interaction_resolved",
+                        "interaction_id": resolved_interaction_id,
+                        "resolution": resolution,
+                    },
+                )
+            await self._emit_state_changed(lasp_id, "executing")
+            return
+
+        # 原生桌面端用户直接输入：作为 user_message 上行 LASP
+        self._last_lifecycle_emitted.pop(lasp_id, None)
+        if resolved_interaction_id:
+            native_summary = (
+                f"已在原端回复：{user_text.strip()[:120]}" if user_text.strip() else "已在原端窗口处理"
+            )
+            await self._emit_conversation_event(
+                lasp_id,
+                {
+                    "kind": "interaction_resolved",
+                    "interaction_id": resolved_interaction_id,
+                    "resolution": "external",
+                    "resolved_summary": native_summary,
+                },
+            )
+        safe_atts = await self._bridge.resolve_attachments_for_hub(attachments)
+        user_fmt = _normalize_lasp_text_format(meta.get("text_format"), default="plain_text")
+        await self._emit_conversation_event(
+            lasp_id,
+            {
+                "kind": "user_message",
+                "source": "native_app",
+                "content": user_text,
+                "text_format": user_fmt,
+                "attachments": safe_atts,
+            },
+        )
+        await self._emit_state_changed(lasp_id, "executing")
+
     async def handle_runtime_event(
         self,
         *,
@@ -2170,117 +2262,6 @@ class LaspClient:
     ) -> None:
         lasp_id = self._runtime_to_lasp.get(runtime_instance_id)
         if not lasp_id or lasp_id not in self._sessions:
-            return
-
-        if event_type == "user.message.accepted":
-            meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-            text = str(payload.get("text") or "")
-            accepted_client_msg_id = str(payload.get("client_message_id") or "").strip()
-            dispatched = self._consume_dispatched_client_msg_id(
-                accepted_client_msg_id,
-                instance_id=lasp_id,
-            )
-            resolved_interaction_id = self._pending_interaction_id.pop(lasp_id, None)
-            self._pending_interaction_meta.pop(lasp_id, None)
-            if meta.get("lasp_resolved_interaction_id"):
-                resolved_interaction_id = str(meta["lasp_resolved_interaction_id"])
-            elif dispatched and dispatched.get("interaction_id"):
-                resolved_interaction_id = str(dispatched["interaction_id"])
-
-            if dispatched is not None or meta.get("lasp_origin"):
-                # 经 LASP 调度前端发送的人类消息：屏蔽 user_message 回声，仅必要时补发 interaction_resolved
-                self._turn_suppressed[lasp_id] = False
-                self._pending_assistant_text[lasp_id] = None
-                self._pending_assistant_text_format[lasp_id] = None
-                if resolved_interaction_id:
-                    resolution = (
-                        str(dispatched.get("resolution") or "submitted")
-                        if dispatched
-                        else "submitted"
-                    )
-                    await self._emit_conversation_event(
-                        lasp_id,
-                        {
-                            "kind": "interaction_resolved",
-                            "interaction_id": resolved_interaction_id,
-                            "resolution": resolution,
-                        },
-                    )
-                    await self._emit_state_changed(lasp_id, "executing")
-                return
-
-            source_type = str(meta.get("source_type") or "").strip().lower()
-            is_lacp_peer = (
-                source_type == "remote_agent"
-                or bool(meta.get("lacp"))
-                or text.lstrip().startswith("【@")
-            )
-            if is_lacp_peer:
-                # LACP 外部同行协作轮次：严格隔离，绝不上报 LASP 人机流
-                self._turn_suppressed[lasp_id] = True
-                self._pending_assistant_text[lasp_id] = None
-                self._pending_assistant_text_format[lasp_id] = None
-                self._last_lifecycle_emitted.pop(lasp_id, None)
-                return
-
-            if source_type in ("local_agent", "system"):
-                # 场景内子 Agent（如 Scout/worker 向根 Agent 交卷）或内部系统唤醒：
-                # 不将该内部汇报作为人类用户气泡上报，但绝不能静默根 Agent 随后面向用户的正式回复！
-                self._turn_suppressed[lasp_id] = False
-                self._pending_assistant_text[lasp_id] = None
-                self._pending_assistant_text_format[lasp_id] = None
-                self._last_lifecycle_emitted.pop(lasp_id, None)
-                return
-
-            self._turn_suppressed[lasp_id] = False
-            self._pending_assistant_text[lasp_id] = None
-            self._pending_assistant_text_format[lasp_id] = None
-            self._last_lifecycle_emitted.pop(lasp_id, None)
-            if resolved_interaction_id:
-                native_summary = (
-                    f"已在原端回复：{text.strip()[:120]}" if text.strip() else "已在原端窗口处理"
-                )
-                await self._emit_conversation_event(
-                    lasp_id,
-                    {
-                        "kind": "interaction_resolved",
-                        "interaction_id": resolved_interaction_id,
-                        "resolution": "external",
-                        "resolved_summary": native_summary,
-                    },
-                )
-            atts_raw = payload.get("attachments") or ()
-            safe_atts = [
-                {
-                    "kind": str(a.get("kind")),
-                    "url": str(a.get("url") or a.get("object_storage_url") or ""),
-                    "name": a.get("name"),
-                    "mime_type": a.get("mime_type"),
-                }
-                for a in atts_raw
-                if isinstance(a, dict) and (a.get("url") or a.get("object_storage_url"))
-            ]
-            user_fmt = _normalize_lasp_text_format(
-                meta.get("text_format") or payload.get("text_format"),
-                default="plain_text",
-            )
-            await self._emit_conversation_event(
-                lasp_id,
-                {
-                    "kind": "user_message",
-                    "source": "native_app",
-                    "content": text,
-                    "text_format": user_fmt,
-                    "attachments": safe_atts,
-                },
-            )
-            return
-
-        if self._turn_suppressed.get(lasp_id):
-            if event_type in ("agent.task.paused", "agent.task.completed", "agent.task.failed"):
-                self._turn_suppressed[lasp_id] = False
-                self._pending_assistant_text[lasp_id] = None
-                self._pending_assistant_text_format[lasp_id] = None
             return
 
         if event_type in ("agent.task.started", "llm.request.started", "tool.call.started"):
@@ -2314,7 +2295,8 @@ class LaspClient:
 
         if event_type == "agent.assistant.message.received":
             tool_count = int(payload.get("tool_use_count") or 0)
-            if tool_count == 0:
+            # 仅人类回合内才暂存无工具步骤的纯文本；LACP / 子 Agent 等非人类回合绝不泄漏普通文本到 LASP
+            if tool_count == 0 and self._is_human_turn_active(lasp_id):
                 text = str(payload.get("text") or "").strip()
                 if text:
                     fmsg_obj = payload.get("frontend_message")
@@ -2392,7 +2374,7 @@ class LaspClient:
                 rec = self._sessions.get(lasp_id)
                 self._pending_assistant_text.pop(lasp_id, None)
                 self._pending_assistant_text_format.pop(lasp_id, None)
-                self._turn_suppressed[lasp_id] = False
+                self._human_turn_pending_count[lasp_id] = 0
                 if rec is not None and rec.scene_id in self._suppress_manual_complete_scenes:
                     return
                 pending_iid = self._pending_interaction_id.pop(lasp_id, None)
@@ -2410,10 +2392,13 @@ class LaspClient:
                 await self._emit_state_changed(lasp_id, "idle_empty")
                 return
 
+            human_active = self._is_human_turn_active(lasp_id)
             pending_text = self._pending_assistant_text.pop(lasp_id, None)
             pending_fmt = self._pending_assistant_text_format.pop(lasp_id, None)
+            # 仅人类回合内才允许从 frontend_messages 兜底提取助手回复，防止非人类回合泄漏内部文本
             if (
                 not pending_text
+                and human_active
                 and event_type in ("agent.task.paused", "agent.task.completed")
                 and not self._pending_interaction_id.get(lasp_id)
             ):
@@ -2439,7 +2424,7 @@ class LaspClient:
                         "text_format": _normalize_lasp_text_format(pending_fmt, default="markdown"),
                     },
                 )
-            elif event_type == "agent.task.failed" and payload.get("failure_message"):
+            elif event_type == "agent.task.failed" and human_active and payload.get("failure_message"):
                 await self._emit_conversation_event(
                     lasp_id,
                     {
@@ -2449,7 +2434,18 @@ class LaspClient:
                         "text_format": "plain_text",
                     },
                 )
-            self._turn_suppressed[lasp_id] = False
+
+            # 停靠计数收敛：以引擎真实待处理人类消息队列为准。
+            # True=仍有排队人类消息，至少保留 1 轮避免后续人类回合被过早清零；
+            # False=队列已空直接归零；None=实例无队列字段（如测试 FakeGateway）则按本地计数递减。
+            pending_human = await self._bridge.has_pending_human_messages(runtime_instance_id)
+            current_count = self._human_turn_pending_count.get(lasp_id, 0)
+            if pending_human is True:
+                self._human_turn_pending_count[lasp_id] = max(1, current_count - 1)
+            elif pending_human is False:
+                self._human_turn_pending_count[lasp_id] = 0
+            else:
+                self._human_turn_pending_count[lasp_id] = max(0, current_count - 1)
             if self._pending_interaction_id.get(lasp_id):
                 await self._emit_state_changed(lasp_id, "waiting_interaction")
             else:

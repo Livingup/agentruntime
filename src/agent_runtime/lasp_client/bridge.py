@@ -55,6 +55,12 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise ValueError("LASP 附件下载禁止 HTTP 重定向。")
 
 
+def _attachment_field(attachment: Any, name: str) -> Any:
+    if isinstance(attachment, dict):
+        return attachment.get(name)
+    return getattr(attachment, name, None)
+
+
 def _same_origin(target_url: str, base_url: str | None) -> bool:
     if not base_url:
         return False
@@ -387,6 +393,87 @@ class AgentRuntimeLaspBridge:
             return getattr(inst, "status", None) == AGENT_INSTANCE_STATUS_RUNNING
         except Exception:
             return False
+
+    async def resolve_attachments_for_hub(self, attachments: Sequence[Any]) -> list[dict[str, Any]]:
+        """将 REST 入站附件解析为 LASP Hub 可直接渲染的 object_storage_url 投影。
+
+        仅当传入非空附件且已注入 file_resource_service_getter 时才尝试查询；无 getter 或 service
+        未就绪时直接返回空列表（严禁回退到 standalone 服务，防止单测或离线环境误建库/OSS）。
+        单个附件缺少 URL 或批量查询异常均安全跳过，绝不抛错阻断 user_message 上行。
+        """
+        if not attachments or self._file_resource_service_getter is None:
+            return []
+        service = self._file_resource_service_getter()
+        if service is None:
+            return []
+        indexed: list[tuple[str, dict[str, Any]]] = []
+        for attachment in attachments:
+            resource_id = str(_attachment_field(attachment, "resource_id") or "").strip()
+            if not resource_id:
+                continue
+            indexed.append(
+                (
+                    resource_id,
+                    {
+                        "kind": str(_attachment_field(attachment, "kind") or ""),
+                        "name": _attachment_field(attachment, "name"),
+                        "mime_type": _attachment_field(attachment, "mime_type"),
+                    },
+                )
+            )
+        if not indexed:
+            return []
+        try:
+            resources = await call_file_resource_async(
+                service,
+                "get_resource_metadata_batch",
+                [resource_id for resource_id, _ in indexed],
+                caller="lasp_client",
+            )
+        except Exception:
+            logger.warning("LASP 附件元数据批量查询失败，已跳过附件上行。", exc_info=True)
+            return []
+        resolved: list[dict[str, Any]] = []
+        for (resource_id, base), resource in zip(indexed, resources or ()):
+            url = str(getattr(resource, "object_storage_url", None) or "").strip()
+            if resource is None or not url:
+                logger.warning("LASP 附件缺少 object_storage_url，已跳过: resource_id=%s", resource_id)
+                continue
+            resolved.append({**base, "url": url})
+        return resolved
+
+    async def has_pending_human_messages(self, runtime_instance_id: str) -> bool | None:
+        """探测实例等待队列中是否仍有尚未消费的人类消息。
+
+        返回 None 表示无法判定（网关未注入、实例查询失败或实例对象无 pending_user_messages 字段），
+        调用方应回退到本地计数收敛；返回 False 表示队列中已无人类消息，可放心归零人类回合计数。
+        """
+        if self._runtime_gateway is None:
+            return None
+        try:
+            instance = await call_runtime_gateway_async(
+                self._runtime_gateway,
+                "aget_agent_instance",
+                "get_agent_instance",
+                runtime_instance_id,
+            )
+        except Exception:
+            logger.debug("LASP 探测实例待处理人类消息失败，按未知处理: %s", runtime_instance_id, exc_info=True)
+            return None
+        pending = getattr(instance, "pending_user_messages", None)
+        if pending is None:
+            return None
+        for message in pending:
+            meta = getattr(message, "metadata", None)
+            if meta is None and isinstance(message, dict):
+                meta = message.get("metadata")
+            meta = meta or {}
+            if (
+                str(meta.get("source_type") or "").strip().lower() == "user"
+                or "lasp_origin" in meta
+            ):
+                return True
+        return False
 
     async def interrupt_instance(self, runtime_instance_id: str, *, reason: str = "lasp_interrupt") -> None:
         if self._execution_engine is None:

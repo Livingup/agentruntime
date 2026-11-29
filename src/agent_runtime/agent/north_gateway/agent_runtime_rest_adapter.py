@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -370,6 +371,7 @@ def create_agent_runtime_router(
     chat_bubble_service: ChatBubbleService | None = None,
     conversation_repository: ConversationRepository | None = None,
     file_resource_service: Any | None = None,
+    user_message_observer: Callable[..., Awaitable[None] | None] | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -608,6 +610,16 @@ def create_agent_runtime_router(
             raise HTTPException(status_code=404, detail=f"Agent 实例不存在: {instance_id}")
         except ValueError as e:
             raise HTTPException(status_code=409, detail=str(e))
+        if user_message_observer is not None:
+            await _observe_user_message(
+                user_message_observer,
+                runtime_instance_id=instance_id,
+                user_text=body.user_message.strip(),
+                client_message_id=body.client_message_id or getattr(result, "client_message_id", None),
+                attachments=tuple(_pending_attachment_from_model(item) for item in body.attachments),
+                message_metadata=dict(body.message_metadata),
+                submission_result=result,
+            )
         return await _submission_response(result, conversation_repository, llm_registry_gateway)
 
     @router.post(
@@ -1534,6 +1546,23 @@ def _interrupt_response(result: AgentInterruptResult) -> AgentInterruptResponse:
         interrupt_requested=result.interrupt_requested,
         reason=result.reason,
     )
+
+
+async def _observe_user_message(observer: Callable[..., Any], **kwargs: Any) -> None:
+    """尽力通知 REST 入站人类消息观察者（兼容同步/异步回调）。
+
+    观察者属于旁路观察语义：任何异常只记录告警，绝不阻塞或破坏消息提交的 HTTP 202 主链路。
+    """
+    try:
+        outcome = observer(**kwargs)
+        if inspect.isawaitable(outcome):
+            await outcome
+    except Exception:
+        logger.warning(
+            "user_message_observer 处理失败（已忽略，不影响消息提交）: instance_id=%s",
+            kwargs.get("runtime_instance_id"),
+            exc_info=True,
+        )
 
 
 async def _submission_response(
