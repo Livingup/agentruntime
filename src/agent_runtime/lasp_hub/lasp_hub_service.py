@@ -1754,16 +1754,30 @@ class LaspHubService:
             self._routing_wakeup.clear()
             picked: HubPendingDispatch | None = None
             async with self._dispatch_lock:
-                def _pick_next_for_routing() -> HubPendingDispatch | None:
+                def _pick_next_for_routing() -> tuple[HubPendingDispatch | None, bool]:
                     items = self._store_repository.list_pending_dispatches()
                     if any(
-                        d.state in ("routing", "routing_failed", "waiting_clarification")
+                        d.state in ("routing_failed", "waiting_clarification")
                         for d in items
                     ):
-                        return None
+                        return None, False
+                    resuming_item = next(
+                        (
+                            d
+                            for d in items
+                            if d.state == "routing"
+                            and d.clarification_response is not None
+                            and d.dispatch_id != self._active_routing_dispatch_id
+                        ),
+                        None,
+                    )
+                    if resuming_item is not None:
+                        return resuming_item, False
+                    if any(d.state == "routing" for d in items):
+                        return None, False
                     queued_item = next((d for d in items if d.state == "queued"), None)
                     if queued_item is None:
-                        return None
+                        return None, False
                     upd = replace(
                         queued_item,
                         state="routing",
@@ -1772,10 +1786,10 @@ class LaspHubService:
                         updated_at=_utc_now_iso(),
                     )
                     self._store_repository.save_dispatch(upd)
-                    return upd
+                    return upd, True
 
-                picked = await self._db_call(_pick_next_for_routing, operation="routing_worker.pick")
-                if picked is not None:
+                picked, should_publish_pick = await self._db_call(_pick_next_for_routing, operation="routing_worker.pick")
+                if picked is not None and should_publish_pick:
                     await self._publish_sse("lasp.dispatch.updated", {"dispatch": picked.to_dict()})
 
             if picked is None:
@@ -2301,7 +2315,7 @@ class LaspHubService:
                     }
                 updated = replace(
                     latest,
-                    state="queued",
+                    state="routing",
                     clarification_response=normalized_auth_resp,
                     error_code=None,
                     error_message=None,
@@ -2400,7 +2414,7 @@ class LaspHubService:
 
             updated = replace(
                 existing,
-                state="queued",
+                state="routing",
                 clarification_response=normalized_response,
                 error_code=None,
                 error_message=None,

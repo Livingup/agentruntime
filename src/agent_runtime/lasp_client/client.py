@@ -164,6 +164,7 @@ class LaspClient:
         self._turn_suppressed: dict[str, bool] = {}
         self._pending_assistant_text: dict[str, str | None] = {}
         self._pending_assistant_text_format: dict[str, str | None] = {}
+        self._last_lifecycle_emitted: dict[str, tuple[str, str]] = {}
         self._pending_interaction_id: dict[str, str | None] = {}
         self._pending_interaction_meta: dict[str, dict[str, Any]] = {}
         self._suppressed_release_ids: set[str] = set()
@@ -812,6 +813,7 @@ class LaspClient:
             self._turn_suppressed[lasp_id] = False
             self._pending_assistant_text[lasp_id] = None
             self._pending_assistant_text_format[lasp_id] = None
+            self._last_lifecycle_emitted.pop(lasp_id, None)
             self._pending_interaction_id[lasp_id] = None
             self._pending_interaction_meta.pop(lasp_id, None)
             await self._persist()
@@ -886,6 +888,7 @@ class LaspClient:
             self._turn_suppressed[inst_id] = False
             self._pending_assistant_text[inst_id] = None
             self._pending_assistant_text_format[inst_id] = None
+            self._last_lifecycle_emitted.pop(inst_id, None)
             self._pending_interaction_id[inst_id] = None
             self._pending_interaction_meta.pop(inst_id, None)
             for k in [k for k in self._seen_injections if k[0] == inst_id and k[1] < new_epoch]:
@@ -926,6 +929,7 @@ class LaspClient:
                 self._turn_suppressed.pop(inst_id, None)
                 self._pending_assistant_text.pop(inst_id, None)
                 self._pending_assistant_text_format.pop(inst_id, None)
+                self._last_lifecycle_emitted.pop(inst_id, None)
                 self._pending_interaction_id.pop(inst_id, None)
                 self._pending_interaction_meta.pop(inst_id, None)
                 await self._persist()
@@ -1270,21 +1274,32 @@ class LaspClient:
                 return
 
             source_type = str(meta.get("source_type") or "").strip().lower()
-            is_external_peer = (
-                source_type in ("remote_agent", "local_agent", "system")
+            is_lacp_peer = (
+                source_type == "remote_agent"
                 or bool(meta.get("lacp"))
                 or text.lstrip().startswith("【@")
             )
-            if is_external_peer:
-                # LACP 同行协作轮次：严格隔离，绝不上报 LASP 人机流
+            if is_lacp_peer:
+                # LACP 外部同行协作轮次：严格隔离，绝不上报 LASP 人机流
                 self._turn_suppressed[lasp_id] = True
                 self._pending_assistant_text[lasp_id] = None
                 self._pending_assistant_text_format[lasp_id] = None
+                self._last_lifecycle_emitted.pop(lasp_id, None)
+                return
+
+            if source_type in ("local_agent", "system"):
+                # 场景内子 Agent（如 Scout/worker 向根 Agent 交卷）或内部系统唤醒：
+                # 不将该内部汇报作为人类用户气泡上报，但绝不能静默根 Agent 随后面向用户的正式回复！
+                self._turn_suppressed[lasp_id] = False
+                self._pending_assistant_text[lasp_id] = None
+                self._pending_assistant_text_format[lasp_id] = None
+                self._last_lifecycle_emitted.pop(lasp_id, None)
                 return
 
             self._turn_suppressed[lasp_id] = False
             self._pending_assistant_text[lasp_id] = None
             self._pending_assistant_text_format[lasp_id] = None
+            self._last_lifecycle_emitted.pop(lasp_id, None)
             if resolved_interaction_id:
                 native_summary = (
                     f"已在原端回复：{text.strip()[:120]}" if text.strip() else "已在原端窗口处理"
@@ -1333,7 +1348,32 @@ class LaspClient:
             return
 
         if event_type in ("agent.task.started", "llm.request.started", "tool.call.started"):
+            if event_type == "agent.task.started":
+                self._last_lifecycle_emitted.pop(lasp_id, None)
             await self._emit_state_changed(lasp_id, "executing")
+            return
+
+        if event_type == "agent.lifecycle.message":
+            fmsg_obj = payload.get("frontend_message")
+            text = str((fmsg_obj.get("text") if isinstance(fmsg_obj, dict) else None) or "").strip()
+            if text:
+                raw_fmt = (
+                    (fmsg_obj.get("text_format") if isinstance(fmsg_obj, dict) else None)
+                    or payload.get("text_format")
+                )
+                norm_fmt = _normalize_lasp_text_format(raw_fmt, default="markdown")
+                self._pending_assistant_text[lasp_id] = None
+                self._pending_assistant_text_format[lasp_id] = None
+                self._last_lifecycle_emitted[lasp_id] = (text, norm_fmt)
+                await self._emit_conversation_event(
+                    lasp_id,
+                    {
+                        "kind": "assistant_message",
+                        "source": "agent",
+                        "content": text,
+                        "text_format": norm_fmt,
+                    },
+                )
             return
 
         if event_type == "agent.assistant.message.received":
@@ -1408,6 +1448,7 @@ class LaspClient:
             return
 
         if event_type in ("agent.task.paused", "agent.task.completed", "agent.task.failed"):
+            last_lifecycle = self._last_lifecycle_emitted.pop(lasp_id, None)
             if (
                 event_type == "agent.task.completed"
                 and str(payload.get("completion_source") or "").strip() == "user_action"
@@ -1442,11 +1483,15 @@ class LaspClient:
             ):
                 for fmsg in (payload.get("frontend_messages") or ()):
                     if isinstance(fmsg, dict) and str(fmsg.get("text") or "").strip():
-                        pending_text = str(fmsg["text"]).strip()
-                        pending_fmt = _normalize_lasp_text_format(
+                        cand_text = str(fmsg["text"]).strip()
+                        cand_fmt = _normalize_lasp_text_format(
                             fmsg.get("text_format"),
                             default="markdown",
                         )
+                        if last_lifecycle == (cand_text, cand_fmt):
+                            continue
+                        pending_text = cand_text
+                        pending_fmt = cand_fmt
                         break
             if pending_text:
                 await self._emit_conversation_event(

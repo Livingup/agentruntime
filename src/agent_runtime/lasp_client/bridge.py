@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import difflib
 import logging
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -193,7 +194,29 @@ class AgentRuntimeLaspBridge:
                 raise LaspRpcError("WORKSPACE_NOT_FOUND", "workspace_path 不能为空。")
             target = Path(text).expanduser().resolve()
             if not target.exists() or not target.is_dir():
-                raise LaspRpcError("WORKSPACE_NOT_FOUND", f"目标工作目录不存在或不是文件夹: {target}")
+                hints: list[str] = []
+                parent = target.parent
+                try:
+                    if parent.exists() and parent.is_dir():
+                        subdirs = [p for p in parent.iterdir() if p.is_dir() and not p.name.startswith(".")]
+                        needle = target.name.casefold()
+                        name_by_lower = {p.name.casefold(): str(p) for p in subdirs[:300]}
+                        close_lowers = difflib.get_close_matches(needle, list(name_by_lower.keys()), n=3, cutoff=0.5)
+                        prefix_hits = [
+                            path_str
+                            for lname, path_str in sorted(name_by_lower.items())
+                            if (needle and (lname.startswith(needle) or needle.startswith(lname) or needle in lname))
+                            and lname not in close_lowers
+                        ]
+                        hints = [name_by_lower[k] for k in close_lowers] + prefix_hits
+                except OSError:
+                    hints = []
+                hint_suffix = (
+                    f"；同级目录相近的真实文件夹: {', '.join(hints[:3])}"
+                    if hints
+                    else ""
+                )
+                raise LaspRpcError("WORKSPACE_NOT_FOUND", f"目标工作目录不存在或不是文件夹: {target}{hint_suffix}")
             return str(target)
 
         return await monitored_to_thread(
