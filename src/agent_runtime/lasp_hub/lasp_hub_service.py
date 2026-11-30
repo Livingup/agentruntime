@@ -9,11 +9,11 @@ import logging
 import re
 import secrets
 import uuid
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -171,6 +171,56 @@ class _ActiveWsSession:
     pending_rpcs: dict[str, tuple[str, asyncio.Future[dict[str, Any]]]]
 
 
+_T = TypeVar("_T")
+_MAX_DISPATCH_CHANGES = 32  # admitted commit + notification owners, not another pending-dispatch queue
+_DISPATCH_CLOSE_GRACE = 2.0
+
+
+@dataclass(slots=True)
+class _DispatchEffects:
+    """One successful transition, in commit order on every affected dispatch ID."""
+
+    keys: set[str] = field(default_factory=set)
+    events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    orphan_ids: list[str] = field(default_factory=list)
+    wake_targets: set[str] = field(default_factory=set)
+    wake_router: bool = False
+
+    def state(self, item: HubPendingDispatch, *, created: bool = False) -> None:
+        self.keys.add(item.dispatch_id)
+        event = "lasp.dispatch.created" if created else "lasp.dispatch.updated"
+        self.events.append((event, {"dispatch": item.to_dict()}))
+
+    def removed(self, dispatch_id: str, reason: str, *, clear_error: bool = False) -> None:
+        self.keys.add(dispatch_id)
+        self.events.append(("lasp.dispatch.removed", {"dispatch_id": dispatch_id, "reason": reason}))
+        if clear_error:
+            self.clear_error(dispatch_id)
+
+    def clear_error(self, dispatch_id: str) -> None:
+        self.keys.add(dispatch_id)
+        self.events.append(("lasp.system_error.cleared", {"dispatch_id": dispatch_id}))
+
+    def failed(self, item: HubPendingDispatch, *, stage: str, target_label: str | None = None) -> None:
+        self.state(item)
+        self.events.append(("lasp.system_error", {"error": {
+            "error_id": f"err-{uuid.uuid4().hex[:12]}", "dispatch_id": item.dispatch_id,
+            "stage": stage, "error_code": item.error_code, "message": item.error_message,
+            "target_instance_id": item.target_instance_id, "target_label": target_label,
+            "created_at": _utc_now_iso(),
+        }}))
+
+    def bound(self, batch: DispatchBatchResult) -> None:
+        self.keys.add(batch.parent.dispatch_id)
+        self.keys.update(d.dispatch_id for d in batch.children)
+        if not any(d.include_attachments for d in batch.children):
+            self.orphan_ids.extend(a.attachment_id for a in batch.parent.attachments)
+        self.events.append(("lasp.dispatch.batch_synced", {
+            "primary_id": batch.parent.dispatch_id, "dispatches": [d.to_dict() for d in batch.children],
+        }))
+        self.wake_targets.update(d.target_instance_id for d in batch.children if d.target_instance_id)
+
+
 class LaspHubService:
     """LASP 注册中心：服务端协议实现、受管状态投影与群聊路由协调。"""
 
@@ -200,11 +250,17 @@ class LaspHubService:
         self._sessions_lock = asyncio.Lock()
         self._router_lock = asyncio.Lock()
         self._dispatch_lock = asyncio.Lock()
+        self._change_slots = asyncio.Semaphore(_MAX_DISPATCH_CHANGES)
+        self._change_jobs: set[asyncio.Task[Any]] = set()
+        self._notice_tails: dict[str, asyncio.Event] = {}
+        self._notice_deadlines: set[asyncio.Timeout] = set()
+        self._drain_by: float | None = None
         self._routing_wakeup = asyncio.Event()
         self._routing_worker_task: asyncio.Task[None] | None = None
         self._active_routing_turn_task: asyncio.Task[Any] | None = None
         self._active_routing_dispatch_id: str | None = None
         self._target_delivery_tasks: dict[str, asyncio.Task[None]] = {}
+        self._target_recheck: set[str] = set()  # only targets with a live worker
         self._stream_ready = False
         self._started = False
         self._closed = False
@@ -218,6 +274,7 @@ class LaspHubService:
 
     async def start(self) -> None:
         self._closed = False
+        self._drain_by = None
         now = _utc_now_iso()
 
         def _startup_db() -> list[HubPendingDispatch]:
@@ -235,6 +292,10 @@ class LaspHubService:
 
     async def close(self) -> None:
         self._closed = True
+        self._drain_by = asyncio.get_running_loop().time() + _DISPATCH_CLOSE_GRACE
+        for deadline in tuple(self._notice_deadlines):
+            if not deadline.expired():
+                deadline.reschedule(self._drain_by)
         self._routing_wakeup.set()
         await asyncio.sleep(0)
         tasks_to_await: list[asyncio.Task[Any]] = []
@@ -254,6 +315,9 @@ class LaspHubService:
         self._active_routing_dispatch_id = None
         self._routing_worker_task = None
         self._target_delivery_tasks.clear()
+        self._target_recheck.clear()
+        if self._change_jobs:
+            await asyncio.gather(*tuple(self._change_jobs), return_exceptions=True)
 
         async with self._sessions_lock:
             sessions = list(self._sessions.values())
@@ -274,6 +338,63 @@ class LaspHubService:
             pool=BlockingPool.DB_CORE,
         )
 
+    async def _own_dispatch_change(self, run: Callable[[], Awaitable[_T]]) -> _T:
+        # Backpressure before creating an owner or performing a write. Waiters are existing callers.
+        await self._change_slots.acquire()
+        if self._closed:
+            self._change_slots.release()
+            raise LaspRpcError("HUB_CLOSED", "LASP Hub 正在关闭。")
+        try:
+            job = get_runtime_task_registry().create_task(
+                run(), task_name="lasp-hub-commit-and-notify", owner_type="lasp_hub",
+                owner_id="global", task_class="dispatch_change",
+            )
+        except BaseException:
+            self._change_slots.release()
+            raise
+        self._change_jobs.add(job)
+
+        def finished(done: asyncio.Task[Any]) -> None:
+            self._change_jobs.discard(done)
+            self._change_slots.release()
+
+        job.add_done_callback(finished)
+        return await asyncio.shield(job)
+
+    async def _dispatch_change(self, commit: Callable[[_DispatchEffects], Awaitable[_T]]) -> _T:
+        async def run() -> _T:
+            effects = _DispatchEffects()
+            done = asyncio.Event()
+            async with self._dispatch_lock:
+                result = await commit(effects)
+                previous = {self._notice_tails[k] for k in effects.keys if k in self._notice_tails}
+                for key in effects.keys:
+                    self._notice_tails[key] = done
+
+            try:
+                for pred in previous:
+                    await pred.wait()
+                if effects.orphan_ids:
+                    try:
+                        await self._cleanup_unreferenced_attachments(effects.orphan_ids)
+                    except Exception:
+                        logger.exception("LASP 派单已提交，但孤儿附件清理失败。")
+                for event, payload in effects.events:
+                    await self._publish_sse(event, payload, committed=True)
+                for target in effects.wake_targets:
+                    self._ensure_target_delivery_running(target)
+                if effects.wake_router and not self._closed:
+                    self._ensure_routing_worker_started()
+                    self._routing_wakeup.set()
+                return result
+            finally:
+                done.set()
+                for key in effects.keys:
+                    if self._notice_tails.get(key) is done:
+                        del self._notice_tails[key]
+
+        return await self._own_dispatch_change(run)
+
     async def _ensure_global_stream(self) -> str:
         stream_id = self._config_accessor().global_stream_id
         if self._communication_gateway is None or self._stream_ready:
@@ -292,21 +413,47 @@ class LaspHubService:
         self._stream_ready = True
         return stream_id
 
-    async def _publish_sse(self, message_type: str, payload: dict[str, Any]) -> None:
-        if self._communication_gateway is None or self._closed:
+    async def _publish_sse(
+        self, message_type: str, payload: dict[str, Any], *, committed: bool = False,
+    ) -> None:
+        if self._communication_gateway is None or (self._closed and not committed):
             return
-        stream_id = await self._ensure_global_stream()
-        try:
-            await self._communication_gateway.publish_message(
-                PublishCommunicationMessageRequest(
-                    stream_id=stream_id,
-                    message_type=message_type,
-                    payload=payload,
-                    source="lasp_hub",
-                )
+
+        attempted = False
+        key = (payload.get("dispatch_id") or payload.get("primary_id") or payload.get("dispatch", {}).get("dispatch_id")
+               or payload.get("error", {}).get("dispatch_id") or payload.get("message", {}).get("entry_id"))
+
+        async def publish() -> None:
+            nonlocal attempted
+            stream_id = await self._ensure_global_stream()
+            request = PublishCommunicationMessageRequest(
+                stream_id=stream_id, message_type=message_type, payload=payload, source="lasp_hub",
             )
-        except Exception:
-            logger.warning("发布 LASP 全局 SSE 事件失败: type=%s", message_type, exc_info=True)
+            attempted = True
+            await self._communication_gateway.publish_message(request)
+
+        try:
+            if not committed:
+                await publish()
+                return
+            now = asyncio.get_running_loop().time()
+            if self._drain_by is not None and now >= self._drain_by:
+                logger.warning("LASP SSE not_started: type=%s key=%s reason=shutdown_deadline", message_type, key)
+                return
+            # Never time out and detach an old update while a later remove is allowed to run.
+            # Only shutdown shortens this await; unstarted trailing events are then diagnosed.
+            deadline = asyncio.timeout_at(self._drain_by)
+            async with deadline:
+                self._notice_deadlines.add(deadline)
+                try:
+                    await publish()
+                finally:
+                    self._notice_deadlines.discard(deadline)
+        except (Exception, asyncio.CancelledError) as exc:
+            if isinstance(exc, asyncio.CancelledError) and (not committed or asyncio.current_task().cancelling()):
+                raise
+            logger.warning("LASP SSE %s: type=%s key=%s cause=%s; no replay",
+                           "unconfirmed" if attempted else "not_started", message_type, key, type(exc).__name__)
 
     # ── Discovery & Auth ──────────────────────────────────────────
 
@@ -1237,24 +1384,21 @@ class LaspHubService:
                 )
             return updated_inst
 
-        updated_inst = await self._db_call(_commit_after_ack, operation="inject_user.commit")
-        if metadata_changed:
-            await self._publish_sse("lasp.instance.updated", {"instance": updated_inst.to_dict()})
-        if record_hub_bubble:
-            await self._publish_sse("lasp.message.appended", {"message": entry.to_dict()})
-        if interaction_id:
-            await self._publish_sse(
-                "lasp.interaction.resolved",
-                {
-                    "instance_id": existing.instance_id,
-                    "epoch": existing.active_epoch,
-                    "interaction_id": interaction_id,
-                    "resolution": "submitted",
-                    "resolved_summary": content.strip() or None,
-                    "answers": [],
-                },
-            )
-        return entry
+        async def record_ack() -> HubGroupMessage:
+            updated_inst = await self._db_call(_commit_after_ack, operation="inject_user.commit")
+            if metadata_changed:
+                await self._publish_sse("lasp.instance.updated", {"instance": updated_inst.to_dict()}, committed=True)
+            if record_hub_bubble:
+                await self._publish_sse("lasp.message.appended", {"message": entry.to_dict()}, committed=True)
+            if interaction_id:
+                await self._publish_sse("lasp.interaction.resolved", {
+                    "instance_id": existing.instance_id, "epoch": existing.active_epoch,
+                    "interaction_id": interaction_id, "resolution": "submitted",
+                    "resolved_summary": content.strip() or None, "answers": [],
+                }, committed=True)
+            return entry
+
+        return await self._own_dispatch_change(record_ack)
 
     async def respond_interaction(
         self,
@@ -1564,6 +1708,7 @@ class LaspHubService:
             return
         existing = self._target_delivery_tasks.get(target_instance_id)
         if existing is not None and not existing.done():
+            self._target_recheck.add(target_instance_id)
             return
         self._target_delivery_tasks[target_instance_id] = get_runtime_task_registry().create_task(
             self._deliver_target_loop(target_instance_id),
@@ -1584,37 +1729,9 @@ class LaspHubService:
         for iid in await self._db_call(_ready_targets, operation="kick_deliveries.heads"):
             self._ensure_target_delivery_running(iid)
 
-    async def _publish_ephemeral_system_error(
-        self,
-        *,
-        dispatch_id: str,
-        stage: str,
-        error_code: str,
-        message: str,
-        target_instance_id: str | None = None,
-        target_label: str | None = None,
-    ) -> None:
-        await self._publish_sse(
-            "lasp.system_error",
-            {
-                "error": {
-                    "error_id": f"err-{uuid.uuid4().hex[:12]}",
-                    "dispatch_id": dispatch_id,
-                    "stage": stage,
-                    "error_code": error_code,
-                    "message": message,
-                    "target_instance_id": target_instance_id,
-                    "target_label": target_label,
-                    "created_at": _utc_now_iso(),
-                }
-            },
-        )
-
     async def _delete_bound_dispatches_for_instance(self, instance_id: str) -> None:
-        """删除目标会话时，清理所有已绑定到该会话的待发送及发送失败气泡（未绑定的全局队列项保留不动）。"""
-        removed_ids: list[str] = []
-        orphan_att_ids: list[str] = []
-        async with self._dispatch_lock:
+        """删除目标会话时，仅清理已绑定该会话的待发送及发送失败项。"""
+        async def purge(effects: _DispatchEffects) -> None:
             def _op() -> tuple[list[str], list[str]]:
                 deleted_ids: list[str] = []
                 att_ids: list[str] = []
@@ -1623,7 +1740,7 @@ class LaspHubService:
                         item.target_instance_id == instance_id
                         and item.state in ("queued_send", "send_failed")
                     ):
-                        deleted = self._store_repository.delete_dispatch(item.dispatch_id)
+                        deleted = self._store_repository.delete_dispatch(item.dispatch_id, expected_state=item.state)
                         if deleted is not None:
                             deleted_ids.append(deleted.dispatch_id)
                             for att in deleted.attachments:
@@ -1634,17 +1751,11 @@ class LaspHubService:
             removed_ids, orphan_att_ids = await self._db_call(
                 _op, operation="delete_instance.purge_bound_dispatches",
             )
-        if orphan_att_ids:
-            await self._cleanup_unreferenced_attachments(orphan_att_ids)
-        for dispatch_id in removed_ids:
-            await self._publish_sse(
-                "lasp.dispatch.removed",
-                {"dispatch_id": dispatch_id, "reason": "instance_deleted"},
-            )
-            await self._publish_sse(
-                "lasp.system_error.cleared",
-                {"dispatch_id": dispatch_id},
-            )
+            effects.orphan_ids.extend(orphan_att_ids)
+            for dispatch_id in removed_ids:
+                effects.removed(dispatch_id, "instance_deleted", clear_error=True)
+
+        await self._dispatch_change(purge)
 
     async def _cleanup_unreferenced_attachments(self, attachment_ids: Sequence[str]) -> None:
         if not attachment_ids:
@@ -1754,15 +1865,19 @@ class LaspHubService:
     async def _run_routing_loop(self) -> None:
         while not self._closed:
             self._routing_wakeup.clear()
-            async with self._dispatch_lock:
-                picked, should_publish_pick = await self._db_call(
+            async def claim(effects: _DispatchEffects) -> HubPendingDispatch | None:
+                picked, announce = await self._db_call(
                     lambda: self._store_repository.claim_routing_dispatch(
                         updated_at=_utc_now_iso(), active_dispatch_id=self._active_routing_dispatch_id,
                     ), operation="routing_worker.pick",
                 )
-                # The claim is already committed; an answered clarification was announced at submission.
-                if picked is not None and should_publish_pick:
-                    await self._publish_sse("lasp.dispatch.updated", {"dispatch": picked.to_dict()})
+                if picked is not None:
+                    effects.keys.add(picked.dispatch_id)  # even a silent resume follows its clarification update
+                    if announce:
+                        effects.state(picked)
+                return picked
+
+            picked = await self._dispatch_change(claim)
 
             if picked is None:
                 if self._closed:
@@ -1773,15 +1888,19 @@ class LaspHubService:
                     break
                 continue
 
-            turn_task = get_runtime_task_registry().create_task(
-                self._execute_routing_turn_for_dispatch(picked),
-                task_name=f"lasp-hub-routing-turn-{picked.dispatch_id}",
-                owner_type="lasp_hub",
-                owner_id=picked.dispatch_id,
-                task_class="routing_turn",
-            )
-            self._active_routing_turn_task = turn_task
-            self._active_routing_dispatch_id = picked.dispatch_id
+            async with self._dispatch_lock:
+                current = await self._db_call(
+                    lambda: self._store_repository.get_dispatch(picked.dispatch_id), operation="routing_worker.start_turn",
+                )
+                if self._closed or current is None or current.state != "routing":
+                    continue
+                turn_task = get_runtime_task_registry().create_task(
+                    self._execute_routing_turn_for_dispatch(picked),
+                    task_name=f"lasp-hub-routing-turn-{picked.dispatch_id}", owner_type="lasp_hub",
+                    owner_id=picked.dispatch_id, task_class="routing_turn",
+                )
+                self._active_routing_turn_task = turn_task
+                self._active_routing_dispatch_id = picked.dispatch_id
             turn_result: RouterTurnResult | None = None
             turn_error: BaseException | None = None
             cancelled_by_user = False
@@ -1800,14 +1919,13 @@ class LaspHubService:
             if cancelled_by_user or self._closed:
                 continue
 
-            targets_to_wake: list[str] = []
-            async with self._dispatch_lock:
+            async def finish_route(effects: _DispatchEffects) -> None:
                 current = await self._db_call(
                     lambda did=picked.dispatch_id: self._store_repository.get_dispatch(did),
                     operation="routing_worker.reload",
                 )
                 if current is None or current.state != "routing":
-                    continue
+                    return
 
                 if turn_error is not None:
                     logger.exception("LASP 路由管家执行失败: dispatch_id=%s err=%s", picked.dispatch_id, turn_error)
@@ -1832,15 +1950,9 @@ class LaspHubService:
                         lambda: self._store_repository.save_dispatch(failed, expected_state="routing"),
                         operation="routing_worker.save_failed",
                     ):
-                        continue
-                    await self._publish_sse("lasp.dispatch.updated", {"dispatch": failed.to_dict()})
-                    await self._publish_ephemeral_system_error(
-                        dispatch_id=failed.dispatch_id,
-                        stage="routing",
-                        error_code=err_code,
-                        message=err_msg,
-                    )
-                    continue
+                        return
+                    effects.failed(failed, stage="routing")
+                    return
 
                 assert turn_result is not None
                 if turn_result.status == "clarification_needed" and turn_result.clarification_request:
@@ -1858,9 +1970,9 @@ class LaspHubService:
                         lambda: self._store_repository.save_dispatch(waiting, expected_state="routing"),
                         operation="routing_worker.save_waiting_clarification",
                     ):
-                        continue
-                    await self._publish_sse("lasp.dispatch.updated", {"dispatch": waiting.to_dict()})
-                    continue
+                        return
+                    effects.state(waiting)
+                    return
                 if turn_result.bound_targets:
                     instances = await self._db_call(
                         lambda: self._store_repository.list_instances(include_deleted=False),
@@ -1874,58 +1986,42 @@ class LaspHubService:
                         operation="routing_worker.commit_bind",
                     )
                     if result is None:  # cancelled before the outcome was committed
-                        continue
+                        return
                     if not result.children:
-                        failed = result.parent
-                        await self._publish_sse("lasp.dispatch.updated", {"dispatch": failed.to_dict()})
-                        await self._publish_ephemeral_system_error(
-                            dispatch_id=failed.dispatch_id, stage="routing", error_code=DISPATCH_CAPACITY_CODE,
-                            message=failed.error_message or "路由已完成，队列容量暂不足。",
-                        )
-                        continue
-                    targets_to_wake = await self._publish_committed_batch(result)
+                        effects.failed(result.parent, stage="routing")
+                    else:
+                        effects.bound(result)
                 else:
                     att_ids = [a.attachment_id for a in current.attachments if a.attachment_id]
                     if not await self._db_call(
                         lambda: self._store_repository.delete_dispatch(current.dispatch_id, expected_state="routing"),
                         operation="routing_worker.delete_lifecycle",
                     ):
-                        continue
-                    await self._cleanup_unreferenced_attachments(att_ids)
-                    reason = (
-                        "lifecycle_rejected"
-                        if turn_result.status == "lifecycle_rejected"
-                        else "lifecycle"
-                    )
-                    await self._publish_sse(
-                        "lasp.dispatch.removed",
-                        {"dispatch_id": current.dispatch_id, "reason": reason},
-                    )
+                        return
+                    effects.orphan_ids.extend(att_ids)
+                    reason = "lifecycle_rejected" if turn_result.status == "lifecycle_rejected" else "lifecycle"
+                    effects.removed(current.dispatch_id, reason)
 
-            for tid in targets_to_wake:
-                self._ensure_target_delivery_running(tid)
-
-    async def _publish_committed_batch(self, batch: DispatchBatchResult) -> list[str]:
-        children = batch.children
-        if not any(d.include_attachments for d in children):
-            await self._cleanup_unreferenced_attachments([a.attachment_id for a in batch.parent.attachments])
-        await self._publish_sse(
-            "lasp.dispatch.batch_synced",
-            {"primary_id": batch.parent.dispatch_id, "dispatches": [d.to_dict() for d in children]},
-        )
-        return list(dict.fromkeys(d.target_instance_id for d in children if d.target_instance_id))
+            await self._dispatch_change(finish_route)
 
     async def _deliver_target_loop(self, target_instance_id: str) -> None:
         try:
             while not self._closed:
-                async with self._dispatch_lock:
+                async def claim(effects: _DispatchEffects) -> HubPendingDispatch | None:
                     item = await self._db_call(
                         lambda: self._store_repository.claim_delivery_dispatch(target_instance_id, updated_at=_utc_now_iso()),
                         operation="delivery_worker.pick",
                     )
-                if item is None:
+                    if item is not None:
+                        effects.state(item)
+                    return item
+
+                self._target_recheck.discard(target_instance_id)
+                item = await self._dispatch_change(claim)
+                if item is None and not self._closed and target_instance_id in self._target_recheck:
+                    continue
+                if item is None or self._closed:
                     break
-                await self._publish_sse("lasp.dispatch.updated", {"dispatch": item.to_dict()})
 
                 delivery_error: BaseException | None = None
                 try:
@@ -1946,29 +2042,22 @@ class LaspHubService:
                 if self._closed:
                     break
 
-                async with self._dispatch_lock:
+                async def finish_send(effects: _DispatchEffects) -> None:
                     current = await self._db_call(
                         lambda did=item.dispatch_id: self._store_repository.get_dispatch(did),
                         operation="delivery_worker.reload",
                     )
                     if current is None or current.state != "sending":
-                        continue
+                        return
 
                     if delivery_error is None:
                         if not await self._db_call(
                             lambda: self._store_repository.delete_dispatch(current.dispatch_id, expected_state="sending"),
                             operation="delivery_worker.remove_committed",
                         ):
-                            continue
-                        await self._publish_sse(
-                            "lasp.dispatch.removed",
-                            {"dispatch_id": current.dispatch_id, "reason": "committed"},
-                        )
-                        await self._publish_sse(
-                            "lasp.system_error.cleared",
-                            {"dispatch_id": current.dispatch_id},
-                        )
-                        continue
+                            return
+                        effects.removed(current.dispatch_id, "committed", clear_error=True)
+                        return
 
                     err_code = (
                         delivery_error.error_code
@@ -1985,18 +2074,10 @@ class LaspHubService:
                             lambda: self._store_repository.delete_dispatch(current.dispatch_id, expected_state="sending"),
                             operation="delivery_worker.remove_deleted_target",
                         ):
-                            continue
-                        if att_ids:
-                            await self._cleanup_unreferenced_attachments(att_ids)
-                        await self._publish_sse(
-                            "lasp.dispatch.removed",
-                            {"dispatch_id": current.dispatch_id, "reason": "instance_deleted"},
-                        )
-                        await self._publish_sse(
-                            "lasp.system_error.cleared",
-                            {"dispatch_id": current.dispatch_id},
-                        )
-                        continue
+                            return
+                        effects.orphan_ids.extend(att_ids)
+                        effects.removed(current.dispatch_id, "instance_deleted", clear_error=True)
+                        return
 
                     err_msg = str(delivery_error)
                     failed = replace(
@@ -2010,15 +2091,9 @@ class LaspHubService:
                         lambda: self._store_repository.save_dispatch(failed, expected_state="sending"),
                         operation="delivery_worker.save_failed",
                     ):
-                        continue
-                    await self._publish_sse("lasp.dispatch.updated", {"dispatch": failed.to_dict()})
-                    await self._publish_ephemeral_system_error(
-                        dispatch_id=failed.dispatch_id,
-                        stage="send",
-                        error_code=err_code,
-                        message=err_msg,
-                        target_instance_id=failed.target_instance_id,
-                        target_label=self._format_dispatch_target_label(
+                        return
+                    effects.failed(
+                        failed, stage="send", target_label=self._format_dispatch_target_label(
                             client_type=failed.target_client_type,
                             workspace_path=failed.target_workspace_path,
                             nickname=failed.target_nickname,
@@ -2026,22 +2101,30 @@ class LaspHubService:
                             instance_id=failed.target_instance_id,
                         ),
                     )
-                    break
+
+                await self._dispatch_change(finish_send)
         finally:
             current_task = asyncio.current_task()
             if self._target_delivery_tasks.get(target_instance_id) is current_task:
                 self._target_delivery_tasks.pop(target_instance_id, None)
+                self._target_recheck.discard(target_instance_id)
 
     async def _enqueue_composer_dispatch(self, draft: HubPendingDispatch) -> HubPendingDispatch:
-        async with self._dispatch_lock:
+        async def enqueue(effects: _DispatchEffects) -> HubPendingDispatch:
             try:
                 persisted = await self._db_call(
                     lambda: self._store_repository.enqueue_dispatch(draft), operation="submit_composer.enqueue",
                 )
             except DispatchCapacityError as exc:
                 raise LaspRpcError(DISPATCH_CAPACITY_CODE, str(exc)) from exc
-            await self._publish_sse("lasp.dispatch.created", {"dispatch": persisted.to_dict()})
+            effects.state(persisted, created=True)
+            if persisted.target_instance_id:
+                effects.wake_targets.add(persisted.target_instance_id)
+            else:
+                effects.wake_router = True
             return persisted
+
+        return await self._dispatch_change(enqueue)
 
     async def submit_composer_message(
         self,
@@ -2101,7 +2184,6 @@ class LaspHubService:
                 updated_at=now,
             )
             persisted = await self._enqueue_composer_dispatch(draft)
-            self._ensure_target_delivery_running(target_inst.instance_id)
             return {
                 "mode": "direct",
                 "target_instance_id": matched_id,
@@ -2125,17 +2207,13 @@ class LaspHubService:
             updated_at=now,
         )
         persisted = await self._enqueue_composer_dispatch(draft)
-        self._ensure_routing_worker_started()
-        self._routing_wakeup.set()
         return {
             "mode": "router",
             "dispatch": persisted.to_dict(),
         }
 
     async def retry_dispatch(self, dispatch_id: str) -> dict[str, Any]:
-        targets_to_wake: list[str] = []
-        wake_router = False
-        async with self._dispatch_lock:
+        async def retry(effects: _DispatchEffects) -> dict[str, Any]:
             existing = await self._db_call(
                 lambda: self._store_repository.get_dispatch(dispatch_id),
                 operation="retry_dispatch.get",
@@ -2159,9 +2237,9 @@ class LaspHubService:
                     operation="retry_dispatch.save_send",
                 ):
                     raise ValueError("派单已被处理，请刷新队列。")
-                await self._publish_sse("lasp.dispatch.updated", {"dispatch": updated.to_dict()})
-                await self._publish_sse("lasp.system_error.cleared", {"dispatch_id": dispatch_id})
-                targets_to_wake = [existing.target_instance_id]
+                effects.state(updated)
+                effects.clear_error(dispatch_id)
+                effects.wake_targets.add(existing.target_instance_id)
             elif existing.state == "routing_failed" and existing.error_code == DISPATCH_CAPACITY_CODE:
                 try:
                     result = await self._db_call(
@@ -2172,10 +2250,10 @@ class LaspHubService:
                     raise LaspRpcError(DISPATCH_CAPACITY_CODE, str(exc)) from exc
                 if result is None:
                     raise ValueError("拆单计划已被处理，请刷新队列。")
-                targets_to_wake = await self._publish_committed_batch(result)
-                await self._publish_sse("lasp.system_error.cleared", {"dispatch_id": dispatch_id})
+                effects.bound(result)
+                effects.clear_error(dispatch_id)
                 updated = result.children[0]
-                wake_router = True  # let the global worker move on to the next queued parent
+                effects.wake_router = True
             elif existing.state == "routing_failed":
                 updated = replace(
                     existing,
@@ -2189,18 +2267,14 @@ class LaspHubService:
                     operation="retry_dispatch.save_router",
                 ):
                     raise ValueError("派单已被处理，请刷新队列。")
-                await self._publish_sse("lasp.dispatch.updated", {"dispatch": updated.to_dict()})
-                await self._publish_sse("lasp.system_error.cleared", {"dispatch_id": dispatch_id})
-                wake_router = True
+                effects.state(updated)
+                effects.clear_error(dispatch_id)
+                effects.wake_router = True
             else:
                 raise ValueError(f"当前状态（{existing.state}）不可手动重试。")
+            return {"dispatch": updated.to_dict()}
 
-        for target in targets_to_wake:
-            self._ensure_target_delivery_running(target)
-        if wake_router:
-            self._ensure_routing_worker_started()
-            self._routing_wakeup.set()
-        return {"dispatch": updated.to_dict()}
+        return await self._dispatch_change(retry)
 
     async def submit_dispatch_clarification(
         self,
@@ -2260,7 +2334,8 @@ class LaspHubService:
                 else None
             )
             now = _utc_now_iso()
-            async with self._dispatch_lock:
+
+            async def record_authorization(effects: _DispatchEffects) -> dict[str, Any]:
                 latest = await self._db_call(
                     lambda: self._store_repository.get_dispatch(dispatch_id),
                     operation="auth_dispatch.reload",
@@ -2308,13 +2383,13 @@ class LaspHubService:
                     operation="auth_dispatch.save",
                 ):
                     raise ValueError("派单已被处理，无法提交授权。")
-                await self._publish_sse("lasp.dispatch.updated", {"dispatch": updated.to_dict()})
+                effects.state(updated)
+                effects.wake_router = True
+                return {"dispatch": updated.to_dict()}
 
-            self._ensure_routing_worker_started()
-            self._routing_wakeup.set()
-            return {"dispatch": updated.to_dict()}
+            return await self._dispatch_change(record_authorization)
 
-        async with self._dispatch_lock:
+        async def record_answer(effects: _DispatchEffects) -> dict[str, Any]:
             existing = await self._db_call(
                 lambda: self._store_repository.get_dispatch(dispatch_id),
                 operation="clarify_dispatch.get",
@@ -2408,18 +2483,16 @@ class LaspHubService:
                 operation="clarify_dispatch.save",
             ):
                 raise ValueError("派单已被处理，无法提交澄清。")
-            await self._publish_sse("lasp.dispatch.updated", {"dispatch": updated.to_dict()})
+            effects.state(updated)
+            effects.wake_router = True
+            return {"dispatch": updated.to_dict()}
 
-        self._ensure_routing_worker_started()
-        self._routing_wakeup.set()
-        return {"dispatch": updated.to_dict()}
+        return await self._dispatch_change(record_answer)
 
     async def cancel_dispatch(
         self, dispatch_id: str, *, keep_attachments: bool = False,
     ) -> dict[str, Any]:
-        target_to_wake: str | None = None
-        wake_router = False
-        async with self._dispatch_lock:
+        async def cancel(effects: _DispatchEffects) -> HubPendingDispatch:
             existing = await self._db_call(
                 lambda: self._store_repository.get_dispatch(dispatch_id),
                 operation="cancel_dispatch.get",
@@ -2447,25 +2520,14 @@ class LaspHubService:
                 raise ValueError(f"待发送队列项不存在: {dispatch_id}")
 
             if not keep_attachments:
-                att_ids = [a.attachment_id for a in deleted.attachments if a.attachment_id]
-                await self._cleanup_unreferenced_attachments(att_ids)
-
-            await self._publish_sse(
-                "lasp.dispatch.removed",
-                {"dispatch_id": dispatch_id, "reason": "reedit" if keep_attachments else "cancelled"},
-            )
-            await self._publish_sse("lasp.system_error.cleared", {"dispatch_id": dispatch_id})
-
-            if deleted.state in ("routing", "routing_failed", "waiting_clarification"):
-                wake_router = True
+                effects.orphan_ids.extend(a.attachment_id for a in deleted.attachments if a.attachment_id)
+            effects.removed(dispatch_id, "reedit" if keep_attachments else "cancelled", clear_error=True)
+            effects.wake_router = deleted.state in ("routing", "routing_failed", "waiting_clarification")
             if deleted.target_instance_id and deleted.state in ("queued_send", "send_failed"):
-                target_to_wake = deleted.target_instance_id
+                effects.wake_targets.add(deleted.target_instance_id)
+            return deleted
 
-        if wake_router:
-            self._ensure_routing_worker_started()
-            self._routing_wakeup.set()
-        if target_to_wake:
-            self._ensure_target_delivery_running(target_to_wake)
+        deleted = await self._dispatch_change(cancel)
 
         result: dict[str, Any] = {"deleted": True, "dispatch_id": dispatch_id}
         if keep_attachments:

@@ -458,6 +458,293 @@ async def test_service_cancel_during_router_work_never_resurrects_late_result(tm
         await service.close()
 
 
+@pytest.mark.asyncio
+async def test_slow_route_notice_does_not_hold_delivery_or_reorder_cancel(tmp_path):
+    from agent_runtime.lasp_hub.lasp_hub_factory import LaspHubFactory
+    from agent_runtime.sqlite_engine.sqlite_engine_factory import SqliteEngineFactory
+
+    entered, release, injected, deleted = (asyncio.Event() for _ in range(4))
+    completed = []
+    router_calls = []
+
+    class Gateway:
+        async def aensure_stream(self, _req): pass
+
+        async def publish_message(self, req):
+            did = req.payload.get('dispatch_id') or req.payload.get('dispatch', {}).get('dispatch_id')
+            state = req.payload.get('dispatch', {}).get('state')
+            if state == 'routing':
+                entered.set()
+                await release.wait()
+            completed.append((did, req.message_type, state))
+
+    class Runner:
+        async def run_turn(self, **_kwargs):
+            router_calls.append('late')
+            return RouterTurnResult(reply_text='done')
+
+    engine = SqliteEngineFactory.create()
+    cfg = LaspHubConfig(data_dir=str(tmp_path), max_pending_dispatches=4)
+    service = LaspHubFactory.create_service(sqlite_engine=engine, data_dir_accessor=lambda: str(tmp_path),
+                                            config_accessor=lambda: cfg, communication_gateway=Gateway())
+    service._router_runner = Runner()
+    store = service._store_repository
+    db_call = service._db_call
+
+    async def observed_db(fn, *, operation):
+        result = await db_call(fn, operation=operation)
+        if operation == 'cancel_dispatch.delete':
+            deleted.set()
+        return result
+
+    async def inject(**kwargs):
+        assert kwargs['instance_id'] == 'B'
+        injected.set()
+
+    service._db_call = observed_db
+    service.inject_user_message = inject
+    pending = []
+    try:
+        await service.start()
+        await asyncio.to_thread(store.enqueue_dispatch, draft('B.1', 'queued_send', target='B'))
+        submitted = await service.submit_composer_message(content='route A')
+        aid = submitted['dispatch']['dispatch_id']
+        await asyncio.wait_for(entered.wait(), 3)
+        assert store._state_bridge.is_available() and store._state_conn is None
+        assert (await asyncio.to_thread(store.get_dispatch, aid)).state == 'routing'
+        c = await asyncio.to_thread(store.enqueue_dispatch, draft('C.1', 'send_failed', target='C'))
+        assert c.seq_no == 3
+        b = asyncio.create_task(service._deliver_target_loop('B'))
+        pending.append(b)
+        await asyncio.wait_for(injected.wait(), 2)  # the release gate is still CLOSED
+        await asyncio.wait_for(b, 2)
+        assert await asyncio.to_thread(store.get_dispatch, 'B.1') is None
+        cancel = asyncio.create_task(service.cancel_dispatch(aid))
+        pending.append(cancel)
+        await asyncio.wait_for(deleted.wait(), 2)
+        assert not cancel.done() and not any(d == aid and t.endswith('removed') for d, t, _ in completed)
+        assert not release.is_set()
+        print('COLD gate closed: unrelated SQL seq=3; B injected/removed; A delete committed, removal ordered')
+        release.set()
+        await asyncio.wait_for(cancel, 2)
+        assert [(t, s) for d, t, s in completed if d == aid] == [
+            ('lasp.dispatch.created', 'queued'), ('lasp.dispatch.updated', 'routing'),
+            ('lasp.dispatch.removed', None), ('lasp.system_error.cleared', None),
+        ]
+        assert not router_calls and await asyncio.to_thread(store.get_dispatch, aid) is None
+    finally:
+        release.set()
+        if pending: await asyncio.gather(*pending, return_exceptions=True)
+        await service.close()
+        await engine.aclose()
+
+
+def _notice_test_hub(root, publish, capacity=8):
+    cfg = LaspHubConfig(data_dir=str(root), max_pending_dispatches=capacity)
+
+    class Gateway:
+        async def aensure_stream(self, _req): pass
+
+        async def publish_message(self, req):
+            await publish(req)
+
+    store = sql.SqliteLaspHubStoreRepository(lambda: str(root), config_accessor=lambda: cfg)
+    service = LaspHubService(settings_repository=SqliteLaspHubSettingsRepository(lambda: str(root)),
+                             store_repository=store, attachment_storage=LaspHubAttachmentStorage(lambda: str(root)),
+                             communication_gateway=Gateway(), config_accessor=lambda: cfg)
+    return service, store
+
+
+@pytest.mark.asyncio
+async def test_accepted_split_notice_failure_and_cancelled_retry_cannot_replay_or_overtake(tmp_path, caplog):
+    entered, release, deleted, cleared = (asyncio.Event() for _ in range(4))
+    accepted = []
+    wakes = []
+
+    async def publish(req):
+        did = req.payload.get('primary_id') or req.payload.get('dispatch_id')
+        accepted.append((req.message_type, did))  # accepted before acknowledgement failure
+        if req.message_type == 'lasp.dispatch.batch_synced':
+            assert [d['dispatch_id'] for d in req.payload['dispatches']] == ['p', 'child']
+            entered.set()
+            await release.wait()
+            raise OSError('do-not-log-private-payload')
+        if (req.message_type, did) == ('lasp.system_error.cleared', 'child'):
+            cleared.set()
+
+    service, store = _notice_test_hub(tmp_path, publish, capacity=2)
+    service._ensure_target_delivery_running = wakes.append
+    service._ensure_routing_worker_started = lambda: None
+    db = service._db_call
+
+    async def observed_db(fn, *, operation):
+        result = await db(fn, operation=operation)
+        if operation == 'cancel_dispatch.delete': deleted.set()
+        return result
+
+    service._db_call = observed_db
+    tasks = []
+    try:
+        store.enqueue_dispatch(draft('fill', 'queued_send', target='offline'))
+        parent = store.enqueue_dispatch(draft('p', 'routing'))
+        first = replace(parent, state='queued_send', target_instance_id='T1')
+        child = replace(first, dispatch_id='child', sub_index=1, target_instance_id='T2')
+        assert not store.replace_dispatch_batch(first, [child]).children
+        with pytest.raises(LaspRpcError) as full:
+            await service.retry_dispatch('p')
+        assert full.value.error_code == DISPATCH_CAPACITY_CODE and not accepted
+        store.delete_dispatch('fill')
+        retry = asyncio.create_task(service.retry_dispatch('p'))
+        tasks.append(retry)
+        await asyncio.wait_for(entered.wait(), 2)
+        with pytest.raises(ValueError):
+            await asyncio.wait_for(service.retry_dispatch('p'), 2)
+        retry.cancel()
+        with pytest.raises(asyncio.CancelledError): await retry
+        cancel = asyncio.create_task(service.cancel_dispatch('child'))
+        tasks.append(cancel)
+        await asyncio.wait_for(deleted.wait(), 2)
+        assert not cancel.done() and store.get_dispatch('child') is None
+        assert accepted == [('lasp.dispatch.batch_synced', 'p')]
+        release.set()
+        await asyncio.wait_for(cleared.wait(), 2)
+        await cancel
+        assert accepted == [('lasp.dispatch.batch_synced', 'p'), ('lasp.system_error.cleared', 'p'),
+                            ('lasp.dispatch.removed', 'child'), ('lasp.system_error.cleared', 'child')]
+        assert wakes.count('T1') == 1 and store.get_dispatch('p').state == 'queued_send'
+        assert 'unconfirmed: type=lasp.dispatch.batch_synced key=p' in caplog.text
+        assert 'do-not-log-private-payload' not in caplog.text
+        print('split: full retry=0 events; after-accept exception/HTTP cancel: batch attempts=1, parent clear=1, child remove/clear ordered')
+    finally:
+        release.set()
+        if tasks: await asyncio.gather(*tasks, return_exceptions=True)
+        await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('drain', [True, False], ids=['graceful', 'deadline'])
+async def test_close_drains_owned_notifications_or_reports_unconfirmed_and_unstarted(tmp_path, monkeypatch, caplog, drain):
+    from agent_runtime.lasp_hub import lasp_hub_service as module
+
+    entered, release, exited = (asyncio.Event() for _ in range(3))
+    accepted = []
+
+    async def publish(req):
+        accepted.append(req.message_type)
+        if req.message_type == 'lasp.dispatch.updated':
+            entered.set()
+            try:
+                await release.wait()
+            finally:
+                exited.set()
+
+    monkeypatch.setattr(module, '_DISPATCH_CLOSE_GRACE', 2.0 if drain else 0.05)
+    service, store = _notice_test_hub(tmp_path, publish)
+    store.enqueue_dispatch(draft('failed', 'send_failed', target='A'))
+    req = asyncio.create_task(service.retry_dispatch('failed'))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        req.cancel()
+        with pytest.raises(asyncio.CancelledError): await req
+        assert store.get_dispatch('failed').state == 'queued_send'
+        closer = asyncio.create_task(service.close())
+        await asyncio.sleep(0)  # close sets the deadline before its first suspension
+        assert service._closed and not closer.done()
+        if drain: release.set()
+        await asyncio.wait_for(closer, 2)
+        assert exited.is_set() and not service._change_jobs and not service._notice_tails and not service._notice_deadlines
+        assert accepted == (['lasp.dispatch.updated', 'lasp.system_error.cleared'] if drain else ['lasp.dispatch.updated'])
+        if not drain:
+            assert 'unconfirmed: type=lasp.dispatch.updated key=failed cause=TimeoutError' in caplog.text
+            assert 'not_started: type=lasp.system_error.cleared key=failed reason=shutdown_deadline' in caplog.text
+        reopened = sql.SqliteLaspHubStoreRepository(lambda: str(tmp_path))
+        try: assert reopened.get_dispatch('failed').state == 'queued_send'
+        finally: reopened.close()
+        print('close drain=', drain, 'attempts=', accepted, 'live_jobs=0, durable=queued_send')
+    finally:
+        release.set()
+        await asyncio.gather(req, return_exceptions=True)
+        if not service._closed: await service.close()
+
+
+@pytest.mark.asyncio
+async def test_saturated_notice_owners_backpressure_before_creation_no_lost_admitted_events(tmp_path, monkeypatch):
+    from agent_runtime.lasp_hub import lasp_hub_service as module
+
+    monkeypatch.setattr(module, '_MAX_DISPATCH_CHANGES', 3)
+    full, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def publish(req):
+        calls.append(req.payload['dispatch']['dispatch_id'])
+        if len(calls) == 3: full.set()
+        await release.wait()
+
+    service, store = _notice_test_hub(tmp_path, publish)
+    service._ensure_target_delivery_running = lambda _target: None
+    jobs = []
+    try:
+        def submit(i):
+            return asyncio.create_task(service._enqueue_composer_dispatch(draft(str(i), 'queued_send', target='A')))
+        jobs.extend(submit(i) for i in range(3))
+        await asyncio.wait_for(full.wait(), 2)
+        jobs.extend(submit(i) for i in range(3, 6))
+        await asyncio.sleep(0)
+        assert len(service._change_jobs) == len(service._notice_tails) == 3
+        assert store.dispatch_queue_snapshot().to_dict()['depth'] == 3
+        jobs[3].cancel()  # unadmitted: no DB write or socket event
+        jobs[0].cancel()  # admitted: takes ownership to completion
+        release.set()
+        result = await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True), 2)
+        assert sum(isinstance(r, asyncio.CancelledError) for r in result) == 2
+        assert sorted(calls) == ['0', '1', '2', '4', '5']
+        assert [d.dispatch_id for d in store.list_pending_dispatches()] == ['0', '1', '2', '4', '5']
+        assert not service._notice_tails and not service._change_jobs
+        print('saturation: owners=3; next callers wait before commit; pre-admission cancellation writes=0; committed attempts=5')
+    finally:
+        release.set()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_acked_message_notice_survives_cancel_without_duplicate_bubble_or_rpc(tmp_path):
+    entered, release, done = (asyncio.Event() for _ in range(3))
+    accepted, rpc = [], []
+
+    async def publish(req):
+        accepted.append(req.message_type)
+        if req.message_type == 'lasp.message.appended':
+            entered.set()
+            await release.wait()
+        if req.message_type == 'lasp.interaction.resolved': done.set()
+
+    service, store = _notice_test_hub(tmp_path, publish)
+    inst = ManagedLaspInstance('A', 'c', 'spread-ai', 'agent', 'agent', 'C:/workspace', state='waiting_input')
+    store.upsert_instance(inst)
+    from types import SimpleNamespace
+    service._sessions['c'] = SimpleNamespace(origin_base_url='http://test')
+
+    async def send(client_id, payload, **_kwargs): rpc.append((client_id, payload['client_msg_id']))
+    service._send_rpc = send
+    req = asyncio.create_task(service.inject_user_message(instance_id='A', content='example', client_msg_id='m',
+                                                          interaction_id='i', nickname='updated'))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        req.cancel()
+        with pytest.raises(asyncio.CancelledError): await req
+        release.set()
+        await asyncio.wait_for(done.wait(), 2)
+        assert accepted == ['lasp.instance.updated', 'lasp.message.appended', 'lasp.interaction.resolved']
+        assert rpc == [('c', 'm')]
+        assert [m.entry_id for m in store.list_active_group_messages()] == ['hub-user:m']
+        print('ACK: caller canceled during message SSE; RPC=1, stored bubble=1, message attempt=1, interaction=1')
+    finally:
+        release.set()
+        service._sessions.clear()
+        await service.close()
+
+
 def _vm_steps(conn, fn):
     count = 0
 
