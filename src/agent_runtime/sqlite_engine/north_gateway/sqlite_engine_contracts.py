@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
 from agent_runtime.sqlite_engine.sqlite_engine_config import DatabaseProfile
@@ -93,6 +94,26 @@ class DatabaseContract(Protocol):
 
 
 @runtime_checkable
+class SealedReaderContract(Protocol):
+    @property
+    def db_id(self) -> str: ...
+
+    async def query_all(
+        self, sql: str, params: tuple[Any, ...] | list[Any] | dict[str, Any] = (), *,
+        lane: ReadLane = ReadLane.FAST, deadline_ms: int | None = None, ctx: CallContext | None = None,
+    ) -> QueryResult: ...
+
+    async def query_one(
+        self, sql: str, params: tuple[Any, ...] | list[Any] | dict[str, Any] = (), *,
+        lane: ReadLane = ReadLane.FAST, deadline_ms: int | None = None, ctx: CallContext | None = None,
+    ) -> QueryResult: ...
+
+    async def aclose(self) -> bool: ...
+
+    def close_sync(self) -> bool: ...
+
+
+@runtime_checkable
 class SqliteTelemetryGatewayContract(Protocol):
     def snapshot(self) -> SqliteEngineMetricsSnapshot: ...
 
@@ -117,6 +138,10 @@ class SqliteEngineGateway(Protocol):
     def telemetry(self) -> SqliteTelemetryGatewayContract: ...
 
     def register_database(self, profile: DatabaseProfile) -> DatabaseContract: ...
+
+    async def register_sealed_reader(self, db_id: str, path: Path | str) -> SealedReaderContract: ...
+
+    def register_sealed_reader_sync(self, db_id: str, path: Path | str) -> SealedReaderContract: ...
 
     def get_database(self, db_id: str) -> DatabaseContract: ...
 

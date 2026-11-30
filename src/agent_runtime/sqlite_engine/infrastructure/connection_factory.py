@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import functools
+import os
 import re
 import sqlite3
+import stat
 from pathlib import Path
 from typing import Any
 
-from agent_runtime.sqlite_engine.sqlite_engine_config import DatabaseProfile
+from agent_runtime.sqlite_engine.sqlite_engine_config import DatabaseProfile, SealedReaderProfile
+from agent_runtime.sqlite_engine.sqlite_engine_errors import SqliteSealedFileError
 from agent_runtime.sqlite_engine.sqlite_engine_models import DatabaseTier
 
 _SQL_TOKEN_RE = re.compile(
@@ -61,6 +64,70 @@ def apply_reader_pragmas(conn: sqlite3.Connection, profile: DatabaseProfile) -> 
     conn.execute(f"PRAGMA foreign_keys={'ON' if profile.foreign_keys else 'OFF'}")
 
 
+def inspect_sealed_file(db_id: str, path: Path) -> tuple[int, int, int, int]:
+    """Stat a standalone local database without resolving away a link or accepting a live journal."""
+    if (not path.is_absolute() or path.anchor.startswith(('\\\\', '//')) or '..' in path.parts
+            or (os.name == 'nt' and any(':' in p or Path(p).is_reserved() or p.endswith(('.', ' '))
+                                         for p in path.parts[1:]))):
+        raise SqliteSealedFileError(db_id, 'unsafe_path', 'expected an absolute local file path')
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()  # FileNotFoundError remains distinguishable from an empty query result.
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0):
+            raise SqliteSealedFileError(db_id, 'unsafe_path', 'symlinks and reparse points are not sealed paths')
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise SqliteSealedFileError(db_id, 'unsafe_path', 'expected a regular file without hard links')
+    for suffix in ('-wal', '-shm', '-journal'):
+        try:
+            Path(str(path) + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        raise SqliteSealedFileError(db_id, 'sidecar_present', f'{suffix} exists; writer must checkpoint and close')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def require_same_sealed_file(profile: SealedReaderProfile) -> None:
+    try:
+        current = inspect_sealed_file(profile.db_id, profile.resolved_path)
+    except FileNotFoundError as exc:
+        raise SqliteSealedFileError(profile.db_id, 'file_changed', 'file disappeared after registration') from exc
+    if current != profile.file_identity:
+        raise SqliteSealedFileError(profile.db_id, 'file_changed', 'file changed since registration')
+
+
+def prepare_sealed_file(db_id: str, path: Path) -> SealedReaderProfile:
+    identity = inspect_sealed_file(db_id, path)
+    with path.open('rb') as source:
+        header = source.read(100)
+    if len(header) != 100 or not header.startswith(b'SQLite format 3\x00'):
+        raise SqliteSealedFileError(db_id, 'invalid_header', 'missing SQLite 3 database header')
+    return SealedReaderProfile(db_id, path, identity)
+
+
+def _sealed_authorizer(action: int, arg1: str | None, arg2: str | None, db: str | None,
+                       source: str | None) -> int:
+    # No DDL/DML, ATTACH, mutable PRAGMAs, or extension loading from a query handle.
+    if action == sqlite3.SQLITE_FUNCTION and (arg2 or '').lower() == 'load_extension':
+        return sqlite3.SQLITE_DENY
+    return (sqlite3.SQLITE_OK if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ,
+                                            sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE)
+            else sqlite3.SQLITE_DENY)
+
+
+def _open_sealed_reader(profile: SealedReaderProfile) -> sqlite3.Connection:
+    # Owned by the read-pool worker. immutable=1 is safe ONLY after the owner has sealed
+    # the file and the pool has checked its identity and absence of journals under the lease.
+    conn = sqlite3.connect(profile.resolved_path.as_uri() + '?mode=ro&immutable=1', uri=True,
+                           isolation_level=None, check_same_thread=False)
+    try:
+        conn.execute('PRAGMA query_only=ON')
+        conn.execute('PRAGMA temp_store=MEMORY')
+        conn.set_authorizer(_sealed_authorizer)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def open_writer_connection(profile: DatabaseProfile, *, check_same_thread: bool = True) -> sqlite3.Connection:
     """Open an explicit-transaction writer connection and apply baseline PRAGMAs."""
     path = profile.resolved_path
@@ -80,8 +147,10 @@ def open_writer_connection(profile: DatabaseProfile, *, check_same_thread: bool 
     return conn
 
 
-def open_reader_connection(profile: DatabaseProfile) -> sqlite3.Connection:
-    """Open a read-only connection safe for thread-local reads and deterministic teardown."""
+def open_reader_connection(profile: DatabaseProfile | SealedReaderProfile) -> sqlite3.Connection:
+    """Open a pool-owned reader without routing sealed paths through the writable connector."""
+    if isinstance(profile, SealedReaderProfile):
+        return _open_sealed_reader(profile)
     path = profile.resolved_path
     if profile.create_parents:
         path.parent.mkdir(parents=True, exist_ok=True)

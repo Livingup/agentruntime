@@ -91,6 +91,15 @@ class SqliteReadOnlyViolationError(SqliteEngineError):
         )
 
 
+class SqliteSealedFileError(SqliteEngineError):
+    """A path cannot be treated as a standalone, immutable SQLite file."""
+
+    def __init__(self, db_id: str, reason: str, detail: str) -> None:
+        self.db_id = db_id
+        self.reason = reason
+        super().__init__(f"Unsafe sealed database '{db_id}': {detail}", code="sqlite_sealed_file")
+
+
 class SqliteMaintenanceBlockedError(SqliteEngineError):
     """Raised when maintenance / checkpoint cannot proceed due to lock contention."""
 

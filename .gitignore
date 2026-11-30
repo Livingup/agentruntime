@@ -188,6 +188,8 @@ Desktop.ini
 !/tests/test_sqlite_engine_writer_and_group_commit.py
 !/tests/test_sqlite_engine_read_pool_and_isolation.py
 !/tests/test_sqlite_engine_wal_and_telemetry.py
+!/tests/test_sqlite_engine_sealed_reader.py
+!/tests/test_lasp_hub_dispatch_bounds.py
 !/tests/test_perf_monitor_sqlite_integration.py
 !/tests/test_server_perf_monitor_and_p0_fixes.py
 !/tests/test_file_io_runtime_adoption.py

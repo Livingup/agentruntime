@@ -1,6 +1,7 @@
 """Business-agnostic, high-concurrency LocalSqliteEngine SDK module."""
 from agent_runtime.sqlite_engine.north_gateway.sqlite_engine_contracts import (
     DatabaseContract,
+    SealedReaderContract,
     SqliteEngineGateway,
     SqliteTelemetryGatewayContract,
 )
@@ -24,6 +25,7 @@ from agent_runtime.sqlite_engine.sqlite_engine_errors import (
     SqliteQueryInterruptedError,
     SqliteReadOnlyViolationError,
     SqliteSchemaInitError,
+    SqliteSealedFileError,
 )
 from agent_runtime.sqlite_engine.sqlite_engine_factory import SqliteEngineFactory
 from agent_runtime.sqlite_engine.sqlite_engine_models import (
@@ -54,6 +56,7 @@ from agent_runtime.sqlite_engine.sqlite_engine_models import (
 )
 from agent_runtime.sqlite_engine.sqlite_engine_service import (
     DatabaseHandle,
+    SealedReaderHandle,
     SqliteEngineService,
     SqliteTelemetryFacade,
 )
@@ -77,6 +80,8 @@ __all__ = [
     "QueryResult",
     "ReadLane",
     "ReadPoolConfig",
+    "SealedReaderContract",
+    "SealedReaderHandle",
     "SlowSqlRecord",
     "SqlSpanRecord",
     "SqliteBackpressureRejectedError",
@@ -94,6 +99,7 @@ __all__ = [
     "SqliteQueryInterruptedError",
     "SqliteReadOnlyViolationError",
     "SqliteSchemaInitError",
+    "SqliteSealedFileError",
     "SqliteTelemetryConfig",
     "SqliteTelemetryFacade",
     "SqliteTelemetryGatewayContract",

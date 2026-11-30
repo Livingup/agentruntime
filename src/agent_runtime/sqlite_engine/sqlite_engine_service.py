@@ -6,21 +6,24 @@ import sqlite3
 import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from agent_runtime.sqlite_engine.infrastructure.cold_writer import ColdWritePool
+from agent_runtime.sqlite_engine.infrastructure.connection_factory import inspect_sealed_file, prepare_sealed_file
 from agent_runtime.sqlite_engine.infrastructure.hot_writer import HotDatabaseWriter
 from agent_runtime.sqlite_engine.infrastructure.read_pool import DualReadPool
 from agent_runtime.sqlite_engine.infrastructure.telemetry import SqliteTelemetryRegistry
 from agent_runtime.sqlite_engine.infrastructure.wal_maintainer import WalMaintenanceWorker
 from agent_runtime.sqlite_engine.sqlite_engine_config import (
     DatabaseProfile,
+    SealedReaderProfile,
     SqliteEngineConfig,
 )
 from agent_runtime.sqlite_engine.sqlite_engine_errors import (
     DatabaseAlreadyRegisteredError,
     DatabaseNotRegisteredError,
     SqliteEngineClosedError,
+    SqliteSealedFileError,
 )
 from agent_runtime.sqlite_engine.sqlite_engine_models import (
     CallContext,
@@ -223,6 +226,38 @@ class DatabaseHandle:
         return self._engine.database_metrics_snapshot(self._db_id)
 
 
+class SealedReaderHandle:
+    """Read and retire this exact sealed generation, never a successor using the same id."""
+
+    def __init__(self, engine: SqliteEngineService, profile: SealedReaderProfile) -> None:
+        self._engine = engine
+        self._profile = profile
+
+    @property
+    def db_id(self) -> str:
+        return self._profile.db_id
+
+    async def query_one(
+        self, sql: str, params: tuple[Any, ...] | list[Any] | dict[str, Any] = (), *,
+        lane: ReadLane = ReadLane.FAST, deadline_ms: int | None = None, ctx: CallContext | None = None,
+    ) -> QueryResult:
+        return await self._engine._query_sealed(self._profile, 'one', sql, params, lane, deadline_ms, ctx)
+
+    async def query_all(
+        self, sql: str, params: tuple[Any, ...] | list[Any] | dict[str, Any] = (), *,
+        lane: ReadLane = ReadLane.FAST, deadline_ms: int | None = None, ctx: CallContext | None = None,
+    ) -> QueryResult:
+        return await self._engine._query_sealed(self._profile, 'all', sql, params, lane, deadline_ms, ctx)
+
+    async def aclose(self) -> bool:
+        """True on actual physical release by this call, False if this generation is already gone."""
+        return await asyncio.to_thread(self.close_sync)
+
+    def close_sync(self) -> bool:
+        """Blocking physical-release fence; use only from a worker, outside maintenance leases."""
+        return self._engine._retire_sealed(self._profile)
+
+
 class SqliteEngineService:
     """Domain orchestrator coordinating HOT/COLD database writers, read pools, and WAL maintenance."""
 
@@ -247,7 +282,10 @@ class SqliteEngineService:
         self._registry = threading.Condition()
         self._retiring: set[str] = set()
         self._shutdown_complete = False
+        self._shutdown_task: asyncio.Task[None] | None = None
         self._profiles: dict[str, DatabaseProfile] = {}
+        self._sealed: dict[str, SealedReaderProfile] = {}
+        self._inspecting_sealed = 0
         self._hot_writers: dict[str, HotDatabaseWriter] = {}
         self._cold_barriers: dict[str, Any] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -322,8 +360,10 @@ class SqliteEngineService:
 
     def _register_database(self, profile: DatabaseProfile) -> DatabaseHandle:
         self._ensure_open()
-        if profile.db_id in self._profiles:
+        if profile.db_id in self._profiles or profile.db_id in self._sealed:
             raise DatabaseAlreadyRegisteredError(profile.db_id)
+        if any(sealed.resolved_path == profile.resolved_path for sealed in self._sealed.values()):
+            raise SqliteSealedFileError(profile.db_id, 'managed_path', 'this path is registered as sealed')
         if profile.tier == DatabaseTier.HOT:
             writer = HotDatabaseWriter(
                 profile=profile,
@@ -349,14 +389,110 @@ class SqliteEngineService:
         self._profiles[profile.db_id] = profile
         return DatabaseHandle(db_id=profile.db_id, engine=self)
 
+    async def register_sealed_reader(self, db_id: str, path: Path | str) -> SealedReaderHandle:
+        """Register a closed, checkpointed shard; cancellation cannot publish an orphan handle."""
+        self._capture_running_loop()
+        source = Path(path).expanduser()
+        profile = await asyncio.to_thread(self._prepare_sealed, db_id, source)
+        return self._publish_sealed(profile)
+
+    def register_sealed_reader_sync(self, db_id: str, path: Path | str) -> SealedReaderHandle:
+        """Worker-thread equivalent; validation includes filesystem I/O under the host lease."""
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None:
+            raise RuntimeError('register_sealed_reader_sync cannot block an event loop; use await register_sealed_reader().')
+        return self._publish_sealed(self._prepare_sealed(db_id, Path(path).expanduser()))
+
+    def _check_sealed_slot(self, db_id: str, path: Path) -> None:
+        self._ensure_open()
+        if not db_id or not db_id.strip():
+            raise ValueError('db_id must not be blank')
+        if db_id in self._profiles or db_id in self._sealed:
+            raise DatabaseAlreadyRegisteredError(db_id)
+        if any(sealed.resolved_path == path for sealed in self._sealed.values()):
+            raise SqliteSealedFileError(db_id, 'managed_path', 'another live registration owns this path')
+        if any(p.resolved_path == path for p in self._profiles.values()):
+            raise SqliteSealedFileError(db_id, 'managed_path', 'another live registration owns this path')
+
+    def _prepare_sealed(self, db_id: str, path: Path) -> SealedReaderProfile:
+        with self._registry:
+            self._check_sealed_slot(db_id, path)
+            self._inspecting_sealed += 1
+        try:
+            # Some host leases create an advisory lock file beside the database. Never invoke
+            # one for a missing or linked path. Repeat all checks once physically leased.
+            inspect_sealed_file(db_id, path)
+            with self._maintenance_lease.operation_lease(path):
+                return prepare_sealed_file(db_id, path)
+        finally:
+            with self._registry:
+                self._inspecting_sealed -= 1
+                self._registry.notify_all()
+
+    def _publish_sealed(self, profile: SealedReaderProfile) -> SealedReaderHandle:
+        with self._registry:
+            self._check_sealed_slot(profile.db_id, profile.resolved_path)
+            from agent_runtime.sqlite_engine.infrastructure.connection_factory import require_same_sealed_file
+            require_same_sealed_file(profile)
+            self._read_pool.register_database(profile)
+            self._telemetry.register_db_provider(profile.db_id, lambda: self._sealed_metrics(profile))
+            self._sealed[profile.db_id] = profile
+            return SealedReaderHandle(self, profile)
+
+    def _sealed_metrics(self, profile: SealedReaderProfile) -> DatabaseMetricsSnapshot:
+        reads, interrupted = self._read_pool.db_read_counts(profile.db_id)
+        return DatabaseMetricsSnapshot(
+            db_id=profile.db_id, tier='sealed', reads_total=reads, read_interrupted_total=interrupted,
+            write_queue_depth=0, max_pending_writes=0, write_queue_ratio=0, writes_total=0, commits_total=0,
+            avg_batch_tx_size=0, write_dropped_total=0, busy_error_total=0, wal_size_bytes=0,
+            wal_checkpoint_total=0, wal_checkpoint_blocked_total=0, current_write_epoch=0, closed=self._closed,
+        )
+
+    async def _query_sealed(
+        self, profile: SealedReaderProfile, fetch: Literal['all', 'one'], sql: str,
+        params: tuple[Any, ...] | list[Any] | dict[str, Any], lane: ReadLane, deadline_ms: int | None,
+        ctx: CallContext | None,
+    ) -> QueryResult:
+        with self._registry:
+            self._ensure_open()
+            if self._sealed.get(profile.db_id) is not profile or profile.db_id in self._retiring:
+                raise DatabaseNotRegisteredError(profile.db_id)
+        return await self._read_pool.query(profile, sql, params, lane=lane, fetch_mode=fetch,
+                                           visibility_barrier=None, deadline_ms=deadline_ms, ctx=ctx)
+
+    def _retire_sealed(self, profile: SealedReaderProfile) -> bool:
+        db_id = profile.db_id
+        with self._registry:
+            self._registry.wait_for(lambda: db_id not in self._retiring or self._sealed.get(db_id) is not profile)
+            if self._sealed.get(db_id) is not profile:
+                return False  # Generation is gone; never close a replacement or authorize its deletion.
+            if self._closed:
+                raise SqliteEngineClosedError('Engine shutdown in progress; wait for physical release.')
+            self._retiring.add(db_id)
+        try:
+            self._read_pool.close_database_readers(db_id)
+            self._telemetry.unregister_db_provider(db_id)
+            with self._registry:
+                del self._sealed[db_id]
+            return True
+        finally:
+            with self._registry:
+                self._retiring.discard(db_id)
+                self._registry.notify_all()
+
     async def unregister_database(self, db_id: str) -> bool:
-        """Retire one database, never the borrowed engine or its shared pools."""
+        """Retire a writable registration. A sealed reader can only be released through its handle."""
         return await asyncio.to_thread(self.unregister_database_sync, db_id)
 
     def unregister_database_sync(self, db_id: str) -> bool:
         """Blocking worker bridge. True is a file-handle release fence."""
         with self._registry:
             self._registry.wait_for(lambda: db_id not in self._retiring)
+            if db_id in self._sealed:
+                raise ValueError('Release a sealed registration using its generation-bound handle.')
             profile = self._profiles.get(db_id)
             if profile is None or (self._closed and not self._shutdown_complete):
                 return False
@@ -636,21 +772,33 @@ class SqliteEngineService:
         )
 
     def database_metrics_snapshot(self, db_id: str) -> DatabaseMetricsSnapshot:
+        with self._registry:
+            sealed = self._sealed.get(db_id)
+            if sealed is not None and db_id not in self._retiring:
+                return self._sealed_metrics(sealed)
         profile = self.get_profile(db_id)
         if profile.tier == DatabaseTier.HOT:
             return self._hot_writers[db_id].metrics_snapshot()
         return self._cold_pool.db_snapshot(db_id)
 
     async def aclose(self) -> None:
-        if self._closed:
-            return
         with self._registry:
-            self._closed = True
-            retiring = bool(self._retiring)
-        if retiring:
+            if self._shutdown_complete:
+                return
+            if self._shutdown_task is None:
+                self._closed = True
+                self._shutdown_task = asyncio.create_task(self._close_resources())
+            task = self._shutdown_task
+        # Multiple waiters observe the same outcome, including if another waiter is cancelled.
+        await asyncio.shield(task)
+
+    async def _close_resources(self) -> None:
+        with self._registry:
+            draining = bool(self._retiring or self._inspecting_sealed)
+        if draining:
             def wait_for_retirement() -> None:
                 with self._registry:
-                    self._registry.wait_for(lambda: not self._retiring)
+                    self._registry.wait_for(lambda: not self._retiring and not self._inspecting_sealed)
             await asyncio.to_thread(wait_for_retirement)
         await self._telemetry.stop_push_loop()
         loop = asyncio.get_running_loop()
@@ -661,7 +809,12 @@ class SqliteEngineService:
         await self._read_pool.aclose()
         self._loop = None
         with self._registry:
+            for db_id in self._sealed:
+                self._read_pool.close_database_readers(db_id)
+                self._telemetry.unregister_db_provider(db_id)
+            self._sealed.clear()
             self._shutdown_complete = True
+            self._registry.notify_all()
 
     async def __aenter__(self) -> SqliteEngineService:
         self.start()

@@ -55,6 +55,15 @@ class DatabaseProfile:
         return self._resolved_path_cache
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class SealedReaderProfile:
+    """One registration generation; deliberately not a writable DatabaseProfile."""
+
+    db_id: str
+    resolved_path: Path
+    file_identity: tuple[int, int, int, int]  # device, inode, size, mtime_ns
+
+
 @dataclass(frozen=True, slots=True)
 class WriterConfig:
     """Write path batching, group commit, and bounded queue configuration."""

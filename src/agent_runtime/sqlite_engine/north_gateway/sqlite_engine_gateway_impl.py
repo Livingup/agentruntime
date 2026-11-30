@@ -1,10 +1,12 @@
 """Thin northbound gateway delegating strictly to SqliteEngineService."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from agent_runtime.sqlite_engine.north_gateway.sqlite_engine_contracts import (
     DatabaseContract,
+    SealedReaderContract,
     SqliteTelemetryGatewayContract,
 )
 from agent_runtime.sqlite_engine.sqlite_engine_config import DatabaseProfile
@@ -24,6 +26,12 @@ class SqliteEngineGatewayImpl:
 
     def register_database(self, profile: DatabaseProfile) -> DatabaseContract:
         return self._service.register_database(profile)
+
+    async def register_sealed_reader(self, db_id: str, path: Path | str) -> SealedReaderContract:
+        return await self._service.register_sealed_reader(db_id, path)
+
+    def register_sealed_reader_sync(self, db_id: str, path: Path | str) -> SealedReaderContract:
+        return self._service.register_sealed_reader_sync(db_id, path)
 
     def get_database(self, db_id: str) -> DatabaseContract:
         return self._service.get_database(db_id)

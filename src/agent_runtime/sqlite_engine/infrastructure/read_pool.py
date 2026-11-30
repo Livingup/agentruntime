@@ -7,7 +7,8 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ from agent_runtime.sqlite_engine.infrastructure.connection_factory import (
     is_sqlite_interrupted_error,
     is_sqlite_readonly_error,
     open_reader_connection,
+    require_same_sealed_file,
     sanitize_sql_fingerprint,
 )
 from agent_runtime.sqlite_engine.infrastructure.fair_scheduler import (
@@ -27,8 +29,9 @@ from agent_runtime.sqlite_engine.infrastructure.fair_scheduler import (
     VisibilityBarrier,
 )
 from agent_runtime.sqlite_engine.infrastructure.telemetry import SqliteTelemetryRegistry
-from agent_runtime.sqlite_engine.sqlite_engine_config import DatabaseProfile, ReadPoolConfig
+from agent_runtime.sqlite_engine.sqlite_engine_config import DatabaseProfile, ReadPoolConfig, SealedReaderProfile
 from agent_runtime.sqlite_engine.sqlite_engine_errors import (
+    DatabaseNotRegisteredError,
     SqliteBusyTimeoutError,
     SqliteEngineClosedError,
     SqliteQueryInterruptedError,
@@ -116,7 +119,7 @@ class DualReadPool:
 
         self._tls = threading.local()
         self._holders_lock = threading.Condition()
-        self._profiles: dict[str, DatabaseProfile] = {}
+        self._profiles: dict[str, DatabaseProfile | SealedReaderProfile] = {}
         self._reading: dict[str, int] = {}
         self._all_holders: list[_ReaderConnHolder] = []
 
@@ -167,7 +170,7 @@ class DualReadPool:
             bucket.queued_in_executor += 1
             return bucket.executor, bucket
 
-    def register_database(self, profile: DatabaseProfile) -> None:
+    def register_database(self, profile: DatabaseProfile | SealedReaderProfile) -> None:
         with self._holders_lock:
             self._profiles[profile.db_id] = profile
         with self._read_stats_lock:
@@ -189,7 +192,22 @@ class DualReadPool:
             for key in [key for key in self._last_explain_mono if key[0] == db_id]:
                 del self._last_explain_mono[key]
 
-    def _get_or_open_holder(self, profile: DatabaseProfile) -> _ReaderConnHolder:
+    @contextmanager
+    def _leased_holder(self, profile: DatabaseProfile | SealedReaderProfile) -> Iterator[tuple[_ReaderConnHolder, float]]:
+        if isinstance(profile, SealedReaderProfile):
+            require_same_sealed_file(profile)
+            started = time.perf_counter()
+            with self._maintenance_lease.operation_lease(profile.resolved_path):
+                wait_ms = (time.perf_counter() - started) * 1000
+                require_same_sealed_file(profile)
+                yield self._get_or_open_holder(profile), wait_ms
+        else:
+            holder = self._get_or_open_holder(profile)
+            started = time.perf_counter()
+            with self._maintenance_lease.operation_lease(profile.resolved_path):
+                yield holder, (time.perf_counter() - started) * 1000
+
+    def _get_or_open_holder(self, profile: DatabaseProfile | SealedReaderProfile) -> _ReaderConnHolder:
         cache = getattr(self._tls, "conns", None)
         if cache is None:
             cache = weakref.WeakValueDictionary()
@@ -210,14 +228,14 @@ class DualReadPool:
 
     async def query(
         self,
-        profile: DatabaseProfile,
+        profile: DatabaseProfile | SealedReaderProfile,
         sql: str,
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
         *,
         lane: ReadLane = ReadLane.FAST,
         fetch_mode: Literal["all", "one"] = "all",
         min_write_epoch: int | None = None,
-        visibility_barrier: VisibilityBarrier,
+        visibility_barrier: VisibilityBarrier | None,
         singleflight_key: str | None = None,
         deadline_ms: int | None = None,
         ctx: CallContext | None = None,
@@ -229,6 +247,8 @@ class DualReadPool:
         eff_deadline = deadline_ms if deadline_ms is not None else (ctx.deadline_ms if ctx else None)
 
         if min_write_epoch is not None and min_write_epoch > 0:
+            if visibility_barrier is None:
+                raise ValueError('A sealed reader has no write epoch.')
             await visibility_barrier.wait_visible(min_write_epoch, timeout_ms=eff_deadline)
 
         async def _execute_once() -> QueryResult:
@@ -266,12 +286,12 @@ class DualReadPool:
     async def _run_single_query(
         self,
         *,
-        profile: DatabaseProfile,
+        profile: DatabaseProfile | SealedReaderProfile,
         sql: str,
         params: tuple[Any, ...] | list[Any] | dict[str, Any],
         lane: ReadLane,
         fetch_mode: Literal["all", "one"],
-        visibility_barrier: VisibilityBarrier,
+        visibility_barrier: VisibilityBarrier | None,
         caller_id: str,
         operation: str,
         deadline_ms: int | None,
@@ -318,31 +338,26 @@ class DualReadPool:
                     try:
                         with self._holders_lock:
                             if self._profiles.get(profile.db_id) is not profile:
+                                if isinstance(profile, SealedReaderProfile):
+                                    raise DatabaseNotRegisteredError(profile.db_id)
                                 raise SqliteEngineClosedError(f"Reader for '{profile.db_id}' was retired.")
                             self._reading[profile.db_id] = self._reading.get(profile.db_id, 0) + 1
                             pinned = True
                         q_ms = max(0.0, (started_mono - submitted_mono) * 1000.0)
-                        holder = self._get_or_open_holder(profile)
-
-                        with active_ref.lock:
-                            if active_ref.interrupted:
-                                raise SqliteQueryInterruptedError(profile.db_id, "cancelled before execution")
-                            with holder.state_lock:
-                                if holder.closed:
-                                    raise SqliteEngineClosedError("Reader connection is closed.")
-                                holder.generation += 1
-                                active_ref.holder = holder
-                                active_ref.generation = holder.generation
-
-                        self._telemetry.inflight.update_phase(
-                            op_id,
-                            phase="executing",
-                            worker_thread=thread_name,
-                            mark_read_tx_open=True,
-                        )
-                        lease_start = time.perf_counter()
-                        with self._maintenance_lease.operation_lease(profile.resolved_path):
-                            l_ms = max(0.0, (time.perf_counter() - lease_start) * 1000.0)
+                        self._telemetry.inflight.update_phase(op_id, phase="lease_wait", worker_thread=thread_name)
+                        with self._leased_holder(profile) as (holder, l_ms):
+                            with active_ref.lock:
+                                if active_ref.interrupted:
+                                    raise SqliteQueryInterruptedError(profile.db_id, "cancelled before execution")
+                                with holder.state_lock:
+                                    if holder.closed:
+                                        raise SqliteEngineClosedError("Reader connection is closed.")
+                                    holder.generation += 1
+                                    active_ref.holder = holder
+                                    active_ref.generation = holder.generation
+                            self._telemetry.inflight.update_phase(
+                                op_id, phase="executing", worker_thread=thread_name, mark_read_tx_open=True,
+                            )
                             t0 = time.perf_counter()
                             cur: sqlite3.Cursor | None = None
                             try:
@@ -357,15 +372,18 @@ class DualReadPool:
                                 else:
                                     rows_tuple = tuple(cur.fetchall())
                                 e_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
-                                observed_epoch = visibility_barrier.current_epoch
+                                observed_epoch = visibility_barrier.current_epoch if visibility_barrier is not None else 0
                                 scan_flag: bool | None = None
                                 if e_ms >= self._telemetry.config.slow_sqlite_exec_ms:
                                     scan_flag = self._maybe_explain_scan(holder.conn, profile.db_id, sql_fp, sql, params)
+                                if isinstance(profile, SealedReaderProfile):
+                                    require_same_sealed_file(profile)
                                 return q_ms, l_ms, e_ms, rows_tuple, cols, observed_epoch, scan_flag
                             except BaseException as exc:
                                 if is_sqlite_interrupted_error(exc):
                                     raise SqliteQueryInterruptedError(profile.db_id, str(exc)) from exc
-                                if is_sqlite_readonly_error(exc):
+                                if is_sqlite_readonly_error(exc) or (isinstance(profile, SealedReaderProfile)
+                                        and getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_AUTH):
                                     raise SqliteReadOnlyViolationError(profile.db_id, str(exc)) from exc
                                 if is_sqlite_busy_or_locked(exc):
                                     raise SqliteBusyTimeoutError(profile.db_id, str(exc)) from exc
