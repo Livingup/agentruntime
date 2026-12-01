@@ -8,7 +8,9 @@ from typing import Any
 
 from agent_runtime.infrastructure.asyncio_diagnostics import blocking_scheduler_health_snapshot
 from agent_runtime.infrastructure.runtime_resource_stages import (
-    LASP_ACK_SKIPS, LASP_CONNECTION_STATES, LASP_FRAME_BUCKETS, ResourceStage,
+    LASP_ACK_SKIPS, LASP_CONNECTION_STATES, LASP_DESKTOP_ACTIONS, LASP_DESKTOP_OUTCOMES,
+    LASP_FRAME_BUCKETS, LASP_HUB_DISPATCH_STATES, LASP_HUB_FRAME_BUCKETS, LASP_HUB_RPC_OUTCOMES,
+    ResourceStage,
 )
 from agent_runtime.perf_monitor import (
     PerfHealthState,
@@ -385,6 +387,9 @@ class LaspClientPerfProbe:
         "reconnect_total",
         "managed_session_count",
         "connected",
+        "desktop_command_inflight",
+        *("desktop_commands_total." + a for a in LASP_DESKTOP_ACTIONS),
+        *("desktop_command_outcomes." + o for o in LASP_DESKTOP_OUTCOMES),
     )
     _P16_KEYS = (
         'unacked_events_count', 'unacked_events_bytes', 'unacked_known_bytes', 'unacked_streams',
@@ -406,6 +411,9 @@ class LaspClientPerfProbe:
         "uplink_dropped_total": "uplink_dropped_delta",
         "uplink_send_failures_total": "uplink_send_failures_delta",
         "replay_events_total": "replay_events_delta",
+        "desktop_command_outcomes.timeout": "desktop_command_timeout_delta",
+        "desktop_command_outcomes.expired": "desktop_command_expired_delta",
+        "desktop_command_outcomes.busy": "desktop_command_busy_delta",
     }
     _DETAIL_KEYS = (
         "buffered_events_total",
@@ -420,6 +428,9 @@ class LaspClientPerfProbe:
         "uplink_queue_maxsize",
         "managed_session_count",
         "connected",
+        "desktop_command_inflight",
+        *("desktop_commands_total." + a for a in LASP_DESKTOP_ACTIONS),
+        *("desktop_command_outcomes." + o for o in LASP_DESKTOP_OUTCOMES),
     )
     _DROPPED_OVERLOAD_THRESHOLD = 50
     _QUEUE_DEGRADED_RATIO = 0.75
@@ -479,6 +490,9 @@ class LaspClientPerfProbe:
             deltas["uplink_dropped_delta"] > 0
             or deltas["uplink_send_failures_delta"] > 0
             or deltas["buffered_events_spilled_delta"] > 0
+            or deltas["desktop_command_timeout_delta"] > 0
+            or deltas["desktop_command_expired_delta"] > 0
+            or deltas["desktop_command_busy_delta"] > 0
             or uplink_ratio >= self._QUEUE_DEGRADED_RATIO
             or inbound_ratio >= self._INBOUND_DEGRADED_RATIO
         ):
@@ -489,10 +503,154 @@ class LaspClientPerfProbe:
                 reasons.append(f"uplink_send_failures_delta={deltas['uplink_send_failures_delta']}")
             if deltas["buffered_events_spilled_delta"] > 0:
                 reasons.append(f"buffered_events_spilled_delta={deltas['buffered_events_spilled_delta']}")
+            if deltas["desktop_command_timeout_delta"] > 0:
+                reasons.append(f"desktop_command_timeout_delta={deltas['desktop_command_timeout_delta']}")
+            if deltas["desktop_command_expired_delta"] > 0:
+                reasons.append(f"desktop_command_expired_delta={deltas['desktop_command_expired_delta']}")
+            if deltas["desktop_command_busy_delta"] > 0:
+                reasons.append(f"desktop_command_busy_delta={deltas['desktop_command_busy_delta']}")
             if uplink_ratio >= self._QUEUE_DEGRADED_RATIO:
                 reasons.append(f"uplink_queue_fill_ratio={uplink_ratio:.2f}")
             if inbound_ratio >= self._INBOUND_DEGRADED_RATIO:
                 reasons.append(f"inbound_inflight_fill_ratio={inbound_ratio:.2f}")
+
+        probe_gauges = dict(gauges)
+        probe_gauges.update(deltas)
+        details = {key: gauges[key] for key in self._DETAIL_KEYS}
+        details.update(deltas)
+        return PerfProbeSnapshot(
+            name=self._probe_name,
+            health_state=state,
+            health_reasons=tuple(reasons),
+            stage_latencies={},
+            gauges=probe_gauges,
+            stuck_operations=(),
+            details=details,
+            timestamp=time.time(),
+        )
+
+
+class LaspHubPerfProbe:
+    """LASP Hub 旁路探针：只消费 ``LaspHubService.perf_snapshot()`` 的低基数快照，不 import ``lasp_hub``。"""
+
+    _GAUGE_KEYS = (
+        "dispatch_depth",
+        "dispatch_capacity",
+        "dispatch.oldest_age_ms_max",
+        "shard_count",
+        "sealed_readers_active",
+        "shard_rolls_total",
+        "shard_pruned_total",
+        "shard_prune_skipped_lease_total",
+        "shard_prune_skipped_release_total",
+        "shard_dedupe_hits_total",
+        "shard_dedupe_misses_total",
+        "ws_connected_clients",
+        "ws_inbound_inflight_current",
+        "ws_inbound_inflight_peak",
+        "active_delivery_workers",
+        "change_jobs_inflight",
+        "change_slots_max",
+        "routing_active",
+        "event_skipped.malformed",
+        "event_skipped.unknown_instance",
+        "event_skipped.epoch_mismatch",
+        "sse_unconfirmed_total",
+        "sse_not_started_total",
+        *("dispatch.queue_depth." + s for s in LASP_HUB_DISPATCH_STATES),
+        *("rpc_outcome." + o for o in LASP_HUB_RPC_OUTCOMES),
+        *("frames_received." + b for b in LASP_HUB_FRAME_BUCKETS),
+    )
+    _OPTIONAL_AGE_KEYS = tuple("dispatch.oldest_age_ms." + s for s in LASP_HUB_DISPATCH_STATES)
+    _DELTA_KEYS = {
+        "rpc_outcome.timeout": "rpc_outcome_timeout_delta",
+        "sse_unconfirmed_total": "sse_unconfirmed_delta",
+        "shard_rolls_total": "shard_rolls_delta",
+        "shard_pruned_total": "shard_pruned_delta",
+        "shard_prune_skipped_lease_total": "shard_prune_skipped_lease_delta",
+    }
+    _DETAIL_KEYS = (
+        "dispatch_depth",
+        "dispatch_capacity",
+        "dispatch.oldest_age_ms_max",
+        "shard_count",
+        "sealed_readers_active",
+        "ws_connected_clients",
+        "ws_inbound_inflight_current",
+        "active_delivery_workers",
+        "change_jobs_inflight",
+        "change_slots_max",
+        "routing_active",
+    )
+    _QUEUE_DEGRADED_RATIO = 0.75
+    _OLDEST_AGE_DEGRADED_MS = 30_000
+    _TIMEOUT_DELTA_OVERLOAD = 5
+
+    def __init__(
+        self,
+        snapshot_provider: Callable[[], Mapping[str, Any]],
+        *,
+        probe_name: str = "lasp_hub",
+    ) -> None:
+        self._snapshot_provider = snapshot_provider
+        self._probe_name = probe_name
+        self._lock = threading.Lock()
+        self._prev: dict[str, int] = {}
+
+    @property
+    def probe_name(self) -> str:
+        return self._probe_name
+
+    def collect_snapshot(self) -> PerfProbeSnapshot:
+        raw = self._snapshot_provider() or {}
+        if not isinstance(raw, Mapping):
+            raw = {}
+        gauges = {key: max(0, _coerce_int(raw.get(key))) for key in self._GAUGE_KEYS}
+        for key in self._OPTIONAL_AGE_KEYS:
+            if key in raw and raw[key] is not None:
+                gauges[key] = max(0, _coerce_int(raw[key]))
+        with self._lock:
+            deltas: dict[str, int] = {}
+            for key, delta_name in self._DELTA_KEYS.items():
+                total = gauges[key]
+                deltas[delta_name] = max(0, total - self._prev.get(key, 0))
+                self._prev[key] = total
+
+        cap = gauges["dispatch_capacity"]
+        depth = gauges["dispatch_depth"]
+        queue_ratio = (depth / cap) if cap > 0 else 0.0
+        queue_full = cap > 0 and depth >= cap
+        change_full = gauges["change_slots_max"] > 0 and gauges["change_jobs_inflight"] >= gauges["change_slots_max"]
+        timeout_burst = deltas["rpc_outcome_timeout_delta"] >= self._TIMEOUT_DELTA_OVERLOAD
+
+        reasons: list[str] = []
+        state = PerfHealthState.HEALTHY
+        if queue_full or change_full or timeout_burst:
+            state = PerfHealthState.OVERLOADED
+            if queue_full:
+                reasons.append(f"dispatch_queue_full({depth}/{cap})")
+            if change_full:
+                reasons.append(f"change_slots_full({gauges['change_jobs_inflight']}/{gauges['change_slots_max']})")
+            if timeout_burst:
+                reasons.append(f"rpc_timeout_delta={deltas['rpc_outcome_timeout_delta']}")
+        elif (
+            queue_ratio >= self._QUEUE_DEGRADED_RATIO
+            or deltas["rpc_outcome_timeout_delta"] > 0
+            or deltas["sse_unconfirmed_delta"] > 0
+            or deltas["shard_prune_skipped_lease_delta"] > 0
+            or gauges["dispatch.oldest_age_ms_max"] >= self._OLDEST_AGE_DEGRADED_MS
+        ):
+            state = PerfHealthState.DEGRADED
+            if queue_ratio >= self._QUEUE_DEGRADED_RATIO:
+                reasons.append(f"dispatch_fill_ratio={queue_ratio:.2f}")
+            if deltas["rpc_outcome_timeout_delta"] > 0:
+                reasons.append(f"rpc_timeout_delta={deltas['rpc_outcome_timeout_delta']}")
+            if deltas["sse_unconfirmed_delta"] > 0:
+                reasons.append(f"sse_unconfirmed_delta={deltas['sse_unconfirmed_delta']}")
+            if deltas["shard_prune_skipped_lease_delta"] > 0:
+                reasons.append(f"shard_prune_skipped_lease_delta={deltas['shard_prune_skipped_lease_delta']}")
+            if gauges["dispatch.oldest_age_ms_max"] >= self._OLDEST_AGE_DEGRADED_MS:
+                reasons.append(f"dispatch_oldest_age_ms={gauges['dispatch.oldest_age_ms_max']}")
 
         probe_gauges = dict(gauges)
         probe_gauges.update(deltas)

@@ -5,10 +5,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from agent_runtime.infrastructure.runtime_resource_stages import (
+    LASP_DESKTOP_ACTIONS,
+    LASP_DESKTOP_OUTCOMES,
+    ResourceStage,
+    observe_stage,
+)
 from agent_runtime.lasp_hub.lasp_hub_service import LaspRpcError
 
 logger = logging.getLogger(__name__)
@@ -43,6 +50,24 @@ class LaspDesktopBridge:
         self._latest_session_id: str | None = None
         self._pending: dict[str, _PendingDesktopCommand] = {}
         self._test_executor: DesktopCommandExecutor | None = None
+        self._diag: Counter[str] = Counter()
+
+    def perf_snapshot(self) -> dict[str, int]:
+        """O(1) pure-memory snapshot for LaspClientPerfProbe (zero paths/IDs/payloads)."""
+        snap: dict[str, int] = {
+            "desktop_command_inflight": len(self._pending),
+        }
+        for action in LASP_DESKTOP_ACTIONS:
+            snap[f"desktop_commands_total.{action}"] = int(self._diag.get(f"desktop_commands_total.{action}", 0))
+        for outcome in LASP_DESKTOP_OUTCOMES:
+            snap[f"desktop_command_outcomes.{outcome}"] = int(self._diag.get(f"desktop_command_outcomes.{outcome}", 0))
+        return snap
+
+    def _record_command_metric(self, action: str, outcome: str) -> None:
+        safe_action = action if action in LASP_DESKTOP_ACTIONS else "other"
+        safe_outcome = outcome if outcome in LASP_DESKTOP_OUTCOMES else "error"
+        self._diag[f"desktop_commands_total.{safe_action}"] += 1
+        self._diag[f"desktop_command_outcomes.{safe_outcome}"] += 1
 
     @property
     def is_connected(self) -> bool:
@@ -55,19 +80,32 @@ class LaspDesktopBridge:
         self._test_executor = executor
 
     @staticmethod
-    def _enqueue_on_session(entry: _DesktopSessionEntry, frame: dict[str, Any] | None) -> None:
+    def _enqueue_on_session(
+        entry: _DesktopSessionEntry,
+        frame: dict[str, Any] | None,
+        *,
+        fail_future_on_full: asyncio.Future[dict[str, Any]] | None = None,
+    ) -> None:
         def _put() -> None:
             try:
                 entry.queue.put_nowait(frame)
             except asyncio.QueueFull:
-                pass
+                if frame is not None and fail_future_on_full is not None and not fail_future_on_full.done():
+                    fail_future_on_full.set_exception(
+                        LaspRpcError("FRONTEND_BUSY", "Spread AI 桌面端控制队列已满，请稍后重试。")
+                    )
 
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
             running = None
         if running is entry.loop:
-            _put()
+            try:
+                entry.queue.put_nowait(frame)
+            except asyncio.QueueFull:
+                if frame is None:
+                    return
+                raise LaspRpcError("FRONTEND_BUSY", "Spread AI 桌面端控制队列已满，请稍后重试。") from None
         elif not entry.loop.is_closed():
             entry.loop.call_soon_threadsafe(_put)
 
@@ -130,59 +168,94 @@ class LaspDesktopBridge:
         *,
         timeout_seconds: float = DEFAULT_DESKTOP_COMMAND_TIMEOUT_SECONDS,
     ) -> dict[str, Any]:
-        if self._test_executor is not None:
-            return await self._test_executor(action, dict(payload))
-
-        session_id = self._latest_session_id
-        session_entry = self._sessions.get(session_id) if session_id else None
-        if session_id is None or session_entry is None:
-            raise LaspRpcError(
-                "FRONTEND_NOT_AVAILABLE",
-                "Spread AI Electron 桌面端未运行或尚未完成登录，无法通过前端窗口创建或控制会话。",
-            )
-
-        command_id = f"lasp-cmd-{uuid.uuid4().hex[:12]}"
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._pending[command_id] = _PendingDesktopCommand(
-            command_id=command_id,
-            action=action,
-            session_id=session_id,
-            loop=loop,
-            future=future,
-        )
-        try:
-            frame = {
-                "event": "desktop.command",
-                "data": {
-                    "command_id": command_id,
-                    "action": action,
-                    "payload": payload,
-                },
-            }
-            if session_entry.queue.full():
-                raise LaspRpcError(
-                    "FRONTEND_BUSY",
-                    "Spread AI 桌面端控制队列已满，请稍后重试。",
-                )
-            self._enqueue_on_session(session_entry, frame)
-
-            ack = await asyncio.wait_for(future, timeout=max(2.0, float(timeout_seconds)))
-        except asyncio.TimeoutError as exc:
+        budget = float(timeout_seconds)
+        if budget <= 0.0:
+            self._record_command_metric(action, "expired")
             raise LaspRpcError(
                 "FRONTEND_TIMEOUT",
-                f"等待 Spread AI 前端执行 `{action}` 超时。",
-            ) from exc
-        finally:
-            self._pending.pop(command_id, None)
-
-        if not bool(ack.get("success", False)):
-            raise LaspRpcError(
-                str(ack.get("error_code") or "FRONTEND_COMMAND_FAILED"),
-                str(ack.get("message") or f"前端执行 `{action}` 失败。"),
+                f"桌面端指令 `{action}` 在下发前已超出共享截止时间。",
             )
-        result = ack.get("result")
-        return dict(result) if isinstance(result, dict) else {}
+
+        with observe_stage(ResourceStage.LASP_DESKTOP_COMMAND_WAIT):
+            if self._test_executor is not None:
+                try:
+                    res = await asyncio.wait_for(self._test_executor(action, dict(payload)), timeout=budget)
+                    self._record_command_metric(action, "ok")
+                    return res
+                except asyncio.TimeoutError as exc:
+                    self._record_command_metric(action, "timeout")
+                    raise LaspRpcError(
+                        "FRONTEND_TIMEOUT",
+                        f"等待 Spread AI 前端执行 `{action}` 超时。",
+                    ) from exc
+                except LaspRpcError as exc:
+                    self._record_command_metric(action, "timeout" if exc.error_code == "FRONTEND_TIMEOUT" else "error")
+                    raise
+                except Exception:
+                    self._record_command_metric(action, "error")
+                    raise
+
+            session_id = self._latest_session_id
+            session_entry = self._sessions.get(session_id) if session_id else None
+            if session_id is None or session_entry is None:
+                self._record_command_metric(action, "offline")
+                raise LaspRpcError(
+                    "FRONTEND_NOT_AVAILABLE",
+                    "Spread AI Electron 桌面端未运行或尚未完成登录，无法通过前端窗口创建或控制会话。",
+                )
+
+            command_id = f"lasp-cmd-{uuid.uuid4().hex[:12]}"
+            loop = asyncio.get_running_loop()
+            future: asyncio.Future[dict[str, Any]] = loop.create_future()
+            self._pending[command_id] = _PendingDesktopCommand(
+                command_id=command_id,
+                action=action,
+                session_id=session_id,
+                loop=loop,
+                future=future,
+            )
+            try:
+                frame = {
+                    "event": "desktop.command",
+                    "data": {
+                        "command_id": command_id,
+                        "action": action,
+                        "payload": payload,
+                        "timeout_ms": max(1, int(budget * 1000)),
+                    },
+                }
+                self._enqueue_on_session(session_entry, frame, fail_future_on_full=future)
+                ack = await asyncio.wait_for(future, timeout=budget)
+            except asyncio.TimeoutError as exc:
+                self._record_command_metric(action, "timeout")
+                raise LaspRpcError(
+                    "FRONTEND_TIMEOUT",
+                    f"等待 Spread AI 前端执行 `{action}` 超时。",
+                ) from exc
+            except LaspRpcError as exc:
+                self._record_command_metric(
+                    action,
+                    "busy" if exc.error_code == "FRONTEND_BUSY" else (
+                        "offline" if exc.error_code == "FRONTEND_NOT_AVAILABLE" else "error"
+                    ),
+                )
+                raise
+            finally:
+                self._pending.pop(command_id, None)
+
+            if not bool(ack.get("success", False)):
+                err_code = str(ack.get("error_code") or "FRONTEND_COMMAND_FAILED")
+                self._record_command_metric(
+                    action,
+                    "timeout" if err_code == "FRONTEND_TIMEOUT" else "error",
+                )
+                raise LaspRpcError(
+                    err_code,
+                    str(ack.get("message") or f"前端执行 `{action}` 失败。"),
+                )
+            self._record_command_metric(action, "ok")
+            result = ack.get("result")
+            return dict(result) if isinstance(result, dict) else {}
 
     def acknowledge_command(
         self,

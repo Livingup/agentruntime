@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 import json
 import logging
 import re
 import secrets
+import time
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +30,15 @@ from agent_runtime.communication.north_gateway.communication_contracts import (
     PublishCommunicationMessageRequest,
 )
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+from agent_runtime.infrastructure.runtime_resource_stages import (
+    LASP_HUB_DISPATCH_STATES,
+    LASP_HUB_FRAME_BUCKETS,
+    LASP_HUB_RPC_OUTCOMES,
+    ResourceStage,
+    observe_stage,
+    record_elapsed_ms,
+    utc_millis,
+)
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 from agent_runtime.lasp_hub.config import LaspHubConfig
 from agent_runtime.lasp_hub.infrastructure.attachment_storage import (
@@ -161,6 +173,23 @@ class LaspRpcError(RuntimeError):
         self.message = message
 
 
+_T = TypeVar("_T")
+_MAX_DISPATCH_CHANGES = 32  # admitted commit + notification owners, not another pending-dispatch queue
+_MAX_WS_INBOUND_INFLIGHT = 64
+_DISPATCH_CLOSE_GRACE = 2.0
+
+
+def _hub_frame_bucket(msg: Mapping[str, Any]) -> str:
+    raw = str(msg.get("type") or "").strip()
+    if raw in ("conversation.event", "instance.state_changed", "client.agents_updated"):
+        return raw
+    if raw in ("ping", "client.ping"):
+        return "ping"
+    if raw.endswith("_ack"):
+        return "rpc_ack"
+    return "unknown"
+
+
 @dataclass(slots=True)
 class _ActiveWsSession:
     conn_id: str
@@ -169,11 +198,10 @@ class _ActiveWsSession:
     origin_base_url: str
     send_lock: asyncio.Lock
     pending_rpcs: dict[str, tuple[str, asyncio.Future[dict[str, Any]]]]
-
-
-_T = TypeVar("_T")
-_MAX_DISPATCH_CHANGES = 32  # admitted commit + notification owners, not another pending-dispatch queue
-_DISPATCH_CLOSE_GRACE = 2.0
+    inbound_semaphore: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(_MAX_WS_INBOUND_INFLIGHT))
+    inbound_key_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    inbound_key_refs: dict[str, int] = field(default_factory=dict)
+    inbound_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -255,6 +283,7 @@ class LaspHubService:
         self._notice_tails: dict[str, asyncio.Event] = {}
         self._notice_deadlines: set[asyncio.Timeout] = set()
         self._drain_by: float | None = None
+        self._drain_expired = False
         self._routing_wakeup = asyncio.Event()
         self._routing_worker_task: asyncio.Task[None] | None = None
         self._active_routing_turn_task: asyncio.Task[Any] | None = None
@@ -264,10 +293,79 @@ class LaspHubService:
         self._stream_ready = False
         self._started = False
         self._closed = False
+        self._diag: Counter[str] = Counter()
+        self._ws_inbound_inflight_peak = 0
+        self._seen_reset_requests: dict[tuple[str, str], float] = {}
 
     def dispatch_queue_snapshot(self) -> dict[str, Any]:
         """In-memory committed Hub counters/heads for the runtime sampler (no SQL, I/O or target labels)."""
         return self._store_repository.dispatch_queue_snapshot().to_dict()
+
+    def perf_snapshot(self) -> dict[str, Any]:
+        """O(1) pure-memory Hub monitoring snapshot (no SQL/filesystem I/O, zero IDs/paths/payloads)."""
+        q_snap = self.dispatch_queue_snapshot()
+        now_ms = int(time.time() * 1000)
+        states_raw = q_snap.get("states") or {}
+        oldest_max = 0
+        gauges: dict[str, Any] = {
+            "dispatch_depth": int(q_snap.get("depth") or 0),
+            "dispatch_capacity": int(q_snap.get("capacity") or 0),
+        }
+        for state in LASP_HUB_DISPATCH_STATES:
+            info = states_raw.get(state) or {}
+            gauges[f"dispatch.queue_depth.{state}"] = int(info.get("depth") or 0)
+            head_ts = utc_millis(info.get("head_created_at"))
+            if head_ts >= 0:
+                age_ms = max(0, now_ms - head_ts)
+                gauges[f"dispatch.oldest_age_ms.{state}"] = age_ms
+                oldest_max = max(oldest_max, age_ms)
+        gauges["dispatch.oldest_age_ms_max"] = oldest_max
+
+        shard_snap_fn = getattr(self._store_repository, "shard_perf_snapshot", None)
+        if callable(shard_snap_fn):
+            shard_snap = shard_snap_fn()
+            if isinstance(shard_snap, Mapping):
+                for key, val in shard_snap.items():
+                    gauges[str(key)] = int(val or 0)
+
+        sessions_snap = tuple(self._sessions.values())
+        ws_inbound_current = sum(len(s.inbound_tasks) for s in sessions_snap)
+        active_deliveries = sum(
+            1 for t in tuple(self._target_delivery_tasks.values()) if t is not None and not t.done()
+        )
+        routing_active = int(
+            self._active_routing_turn_task is not None and not self._active_routing_turn_task.done()
+        )
+        gauges.update(
+            {
+                "ws_connected_clients": len(sessions_snap),
+                "ws_inbound_inflight_current": ws_inbound_current,
+                "ws_inbound_inflight_peak": max(self._ws_inbound_inflight_peak, ws_inbound_current),
+                "active_delivery_workers": active_deliveries,
+                "change_jobs_inflight": len(self._change_jobs),
+                "change_slots_max": _MAX_DISPATCH_CHANGES,
+                "routing_active": routing_active,
+                "event_skipped.malformed": int(self._diag.get("event_skipped.malformed", 0)),
+                "event_skipped.unknown_instance": int(self._diag.get("event_skipped.unknown_instance", 0)),
+                "event_skipped.epoch_mismatch": int(self._diag.get("event_skipped.epoch_mismatch", 0)),
+                "sse_unconfirmed_total": int(self._diag.get("sse_unconfirmed_total", 0)),
+                "sse_not_started_total": int(self._diag.get("sse_not_started_total", 0)),
+            }
+        )
+        for outcome in LASP_HUB_RPC_OUTCOMES:
+            gauges[f"rpc_outcome.{outcome}"] = int(self._diag.get(f"rpc_outcome.{outcome}", 0))
+        for bucket in LASP_HUB_FRAME_BUCKETS:
+            gauges[f"frames_received.{bucket}"] = int(self._diag.get(f"frames_received.{bucket}", 0))
+        return gauges
+
+    @asynccontextmanager
+    async def _timed_lock(self, lock: asyncio.Lock, stage: ResourceStage) -> AsyncIterator[None]:
+        with observe_stage(stage):
+            await lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
 
     def is_runtime_ready(self) -> bool:
         return bool(self._runtime_ready_checker())
@@ -275,6 +373,7 @@ class LaspHubService:
     async def start(self) -> None:
         self._closed = False
         self._drain_by = None
+        self._drain_expired = False
         now = _utc_now_iso()
 
         def _startup_db() -> list[HubPendingDispatch]:
@@ -292,6 +391,7 @@ class LaspHubService:
 
     async def close(self) -> None:
         self._closed = True
+        self._drain_expired = False
         self._drain_by = asyncio.get_running_loop().time() + _DISPATCH_CLOSE_GRACE
         for deadline in tuple(self._notice_deadlines):
             if not deadline.expired():
@@ -338,7 +438,13 @@ class LaspHubService:
             pool=BlockingPool.DB_CORE,
         )
 
-    async def _own_dispatch_change(self, run: Callable[[], Awaitable[_T]]) -> _T:
+    async def _own_dispatch_change(
+        self,
+        run: Callable[[], Awaitable[_T]],
+        *,
+        detach_waiter: asyncio.Event | None = None,
+        detached_result: Callable[[], _T] | None = None,
+    ) -> _T:
         # Backpressure before creating an owner or performing a write. Waiters are existing callers.
         await self._change_slots.acquire()
         if self._closed:
@@ -359,17 +465,34 @@ class LaspHubService:
             self._change_slots.release()
 
         job.add_done_callback(finished)
-        return await asyncio.shield(job)
+        if detach_waiter is None:
+            return await asyncio.shield(job)
+        job.add_done_callback(lambda _done: detach_waiter.set())
+        await detach_waiter.wait()
+        if job.done():
+            return job.result()
+        return detached_result() if detached_result is not None else None  # type: ignore[return-value]
 
-    async def _dispatch_change(self, commit: Callable[[_DispatchEffects], Awaitable[_T]]) -> _T:
+    async def _dispatch_change(
+        self,
+        commit: Callable[[_DispatchEffects], Awaitable[_T]],
+        *,
+        detach_notify: bool = False,
+    ) -> _T:
+        committed = asyncio.Event() if detach_notify else None
+        committed_value: list[_T] = []
+
         async def run() -> _T:
             effects = _DispatchEffects()
             done = asyncio.Event()
-            async with self._dispatch_lock:
+            async with self._timed_lock(self._dispatch_lock, ResourceStage.LASP_HUB_DISPATCH_LOCK_WAIT):
                 result = await commit(effects)
                 previous = {self._notice_tails[k] for k in effects.keys if k in self._notice_tails}
                 for key in effects.keys:
                     self._notice_tails[key] = done
+                if committed is not None:
+                    committed_value.append(result)
+                    committed.set()
 
             try:
                 for pred in previous:
@@ -393,7 +516,11 @@ class LaspHubService:
                     if self._notice_tails.get(key) is done:
                         del self._notice_tails[key]
 
-        return await self._own_dispatch_change(run)
+        return await self._own_dispatch_change(
+            run,
+            detach_waiter=committed,
+            detached_result=(lambda: committed_value[0]) if detach_notify else None,
+        )
 
     async def _ensure_global_stream(self) -> str:
         stream_id = self._config_accessor().global_stream_id
@@ -437,21 +564,28 @@ class LaspHubService:
                 await publish()
                 return
             now = asyncio.get_running_loop().time()
-            if self._drain_by is not None and now >= self._drain_by:
+            if self._drain_expired or (self._drain_by is not None and now >= self._drain_by):
+                self._diag["sse_not_started_total"] += 1
                 logger.warning("LASP SSE not_started: type=%s key=%s reason=shutdown_deadline", message_type, key)
                 return
             # Never time out and detach an old update while a later remove is allowed to run.
             # Only shutdown shortens this await; unstarted trailing events are then diagnosed.
             deadline = asyncio.timeout_at(self._drain_by)
-            async with deadline:
-                self._notice_deadlines.add(deadline)
-                try:
-                    await publish()
-                finally:
-                    self._notice_deadlines.discard(deadline)
+            try:
+                async with deadline:
+                    self._notice_deadlines.add(deadline)
+                    try:
+                        await publish()
+                    finally:
+                        self._notice_deadlines.discard(deadline)
+            except TimeoutError:
+                if deadline.expired():
+                    self._drain_expired = True
+                raise
         except (Exception, asyncio.CancelledError) as exc:
             if isinstance(exc, asyncio.CancelledError) and (not committed or asyncio.current_task().cancelling()):
                 raise
+            self._diag["sse_unconfirmed_total" if attempted else "sse_not_started_total"] += 1
             logger.warning("LASP SSE %s: type=%s key=%s cause=%s; no replay",
                            "unconfirmed" if attempted else "not_started", message_type, key, type(exc).__name__)
 
@@ -690,12 +824,6 @@ class LaspHubService:
                     "instance_cursors": cursors,
                 }
             )
-            await self._publish_sse("lasp.client.updated", {"client": client_record.to_dict()})
-            for inst in updated_instances:
-                await self._publish_sse("lasp.instance.updated", {"instance": inst.to_dict()})
-            await self._kick_pending_deliveries_for_instances(
-                [inst.instance_id for inst in updated_instances if inst.state != "disconnected"]
-            )
 
             async def _read_frames_loop() -> None:
                 while not self._closed:
@@ -703,7 +831,24 @@ class LaspHubService:
                     msg = json.loads(raw)
                     if not isinstance(msg, dict):
                         continue
-                    await self._handle_client_frame(session, msg, _send_frame)
+                    self._diag["frames_received." + _hub_frame_bucket(msg)] += 1
+                    msg_type = str(msg.get("type") or "").strip()
+                    req_id = msg.get("request_id")
+                    if isinstance(req_id, str) and req_id in session.pending_rpcs:
+                        expected_type, fut = session.pending_rpcs.pop(req_id)
+                        if msg_type == expected_type or msg_type.endswith("_ack"):
+                            if not fut.done():
+                                fut.set_result(msg)
+                            continue
+                    if msg_type in ("ping", "client.ping"):
+                        await _send_frame({"type": "pong", "request_id": req_id})
+                        continue
+                    key = self._ws_inbound_key(session, msg)
+                    await self._submit_ws_inbound_work(
+                        session,
+                        key=key,
+                        coro_factory=lambda m=msg: self._handle_client_frame(session, m, _send_frame),
+                    )
 
             reader_task = get_runtime_task_registry().create_task(
                 _read_frames_loop(),
@@ -713,6 +858,24 @@ class LaspHubService:
                 task_class="lasp_ws_reader",
             )
             try:
+                await self._kick_pending_deliveries_for_instances(
+                    [inst.instance_id for inst in updated_instances if inst.state != "disconnected"]
+                )
+                await self._submit_ws_inbound_work(
+                    session,
+                    key=f"client:{client_id}",
+                    coro_factory=lambda rec=client_record: self._publish_sse(
+                        "lasp.client.updated", {"client": rec.to_dict()}, committed=True,
+                    ),
+                )
+                for inst in updated_instances:
+                    await self._submit_ws_inbound_work(
+                        session,
+                        key=f"inst:{inst.instance_id}",
+                        coro_factory=lambda item=inst: self._publish_sse(
+                            "lasp.instance.updated", {"instance": item.to_dict()}, committed=True,
+                        ),
+                    )
                 await reader_task
             finally:
                 if not reader_task.done():
@@ -725,6 +888,81 @@ class LaspHubService:
             if session is not None:
                 await self._cleanup_ws_session(session)
 
+    @staticmethod
+    def _ws_inbound_key(session: _ActiveWsSession, msg: dict[str, Any]) -> str:
+        inst_id = str(msg.get("instance_id") or "").strip()
+        if inst_id:
+            return f"inst:{inst_id}"
+        msg_type = str(msg.get("type") or "").strip()
+        if msg_type == "client.agents_updated":
+            return f"client:{session.client_id}"
+        return f"frame:{msg_type or 'unknown'}"
+
+    @staticmethod
+    def _acquire_ws_key_lock(session: _ActiveWsSession, key: str) -> asyncio.Lock:
+        lock = session.inbound_key_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            session.inbound_key_locks[key] = lock
+        session.inbound_key_refs[key] = session.inbound_key_refs.get(key, 0) + 1
+        return lock
+
+    @staticmethod
+    def _release_ws_key_lock(session: _ActiveWsSession, key: str) -> None:
+        refs = session.inbound_key_refs.get(key, 0) - 1
+        if refs <= 0:
+            session.inbound_key_refs.pop(key, None)
+            session.inbound_key_locks.pop(key, None)
+        else:
+            session.inbound_key_refs[key] = refs
+
+    async def _submit_ws_inbound_work(
+        self,
+        session: _ActiveWsSession,
+        *,
+        key: str,
+        coro_factory: Callable[[], Awaitable[Any]],
+    ) -> None:
+        await session.inbound_semaphore.acquire()
+        if self._closed:
+            session.inbound_semaphore.release()
+            return
+        lock = self._acquire_ws_key_lock(session, key)
+
+        async def _runner() -> None:
+            try:
+                async with lock:
+                    await coro_factory()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("LASP WS 入站任务执行失败: client=%s key=%s", session.client_id, key)
+            finally:
+                self._release_ws_key_lock(session, key)
+
+        try:
+            task = get_runtime_task_registry().create_task(
+                _runner(),
+                task_name=f"lasp-ws-inbound-{session.client_id[:20]}",
+                owner_type="lasp_hub",
+                owner_id=session.client_id,
+                task_class="lasp_ws_inbound",
+            )
+        except BaseException:
+            self._release_ws_key_lock(session, key)
+            session.inbound_semaphore.release()
+            raise
+        session.inbound_tasks.add(task)
+        inflight = sum(len(s.inbound_tasks) for s in self._sessions.values())
+        if inflight > self._ws_inbound_inflight_peak:
+            self._ws_inbound_inflight_peak = inflight
+
+        def _done(done_task: asyncio.Task[Any]) -> None:
+            session.inbound_tasks.discard(done_task)
+            session.inbound_semaphore.release()
+
+        task.add_done_callback(_done)
+
     def _fail_pending_rpcs(self, session: _ActiveWsSession, message: str) -> None:
         for _req_id, (_expected_type, fut) in list(session.pending_rpcs.items()):
             if not fut.done():
@@ -733,6 +971,23 @@ class LaspHubService:
 
     async def _cleanup_ws_session(self, session: _ActiveWsSession) -> None:
         self._fail_pending_rpcs(session, "客户端已断开连接。")
+        pending_inbound = [t for t in tuple(session.inbound_tasks) if not t.done()]
+        if pending_inbound:
+            if self._closed:
+                for t in pending_inbound:
+                    t.cancel()
+                await asyncio.gather(*pending_inbound, return_exceptions=True)
+            else:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*pending_inbound, return_exceptions=True),
+                        timeout=0.5,
+                    )
+                except asyncio.TimeoutError:
+                    for t in pending_inbound:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*pending_inbound, return_exceptions=True)
         async with self._sessions_lock:
             current = self._sessions.get(session.client_id)
             # 只有当前登记仍属于本连接 conn_id 时才标记离线，避免新重连会话被旧退出覆盖
@@ -806,6 +1061,10 @@ class LaspHubService:
             await self._handle_conversation_event(session, msg, send_frame)
             return
 
+        if msg_type == "instance.reset_ack":
+            await self._handle_late_reset_ack(session, msg)
+            return
+
         if msg_type in ("ping", "client.ping"):
             await send_frame({"type": "pong", "request_id": req_id})
 
@@ -837,11 +1096,13 @@ class LaspHubService:
         msg: dict[str, Any],
         send_frame: Callable[[dict[str, Any]], Any],
     ) -> None:
+        recv_mono = time.perf_counter()
         inst_id = str(msg.get("instance_id") or "").strip()
         epoch = int(msg.get("epoch") or 0)
         seq = int(msg.get("seq") or 0)
         payload = msg.get("payload")
         if not inst_id or epoch <= 0 or seq <= 0 or not isinstance(payload, dict):
+            self._diag["event_skipped.malformed"] += 1
             return
         kind = str(payload.get("kind") or "").strip()
         ts = str(msg.get("timestamp") or _utc_now_iso())
@@ -851,12 +1112,13 @@ class LaspHubService:
             HubGroupMessage | None,
             bool,
             tuple[str, dict[str, Any] | None] | None,
+            str | None,
         ]:
             inst = self._store_repository.get_instance(inst_id)
             if inst is None or inst.deleted or inst.client_id != session.client_id:
-                return None, None, False, None
+                return None, None, False, None, "unknown_instance"
             if epoch != inst.active_epoch:
-                return inst, None, False, None
+                return inst, None, False, None, "epoch_mismatch"
 
             resolved_interaction: tuple[str, dict[str, Any] | None] | None = None
             group_msg: HubGroupMessage | None = None
@@ -885,7 +1147,7 @@ class LaspHubService:
                     )
                     resolved_interaction = (iid, resolved_meta)
                 self._store_repository.upsert_instance(updated_inst)
-                return updated_inst, None, False, resolved_interaction
+                return updated_inst, None, False, resolved_interaction, None
 
             entry_id = f"uplink:{inst_id}:{epoch}:{seq}"
             if kind == "user_message":
@@ -974,26 +1236,41 @@ class LaspHubService:
 
             inserted = False
             if group_msg is not None:
-                inserted = self._store_repository.append_group_message(group_msg)
+                append_with_order = getattr(
+                    self._store_repository, "append_group_message_with_order", None,
+                )
+                if callable(append_with_order):
+                    inserted, assigned_order_ns = append_with_order(group_msg)
+                    if assigned_order_ns is not None:
+                        group_msg = replace(group_msg, order_ns=assigned_order_ns)
+                else:
+                    inserted = self._store_repository.append_group_message(group_msg)
             self._store_repository.upsert_instance(updated_inst)
-            return updated_inst, group_msg, inserted, resolved_interaction
+            return updated_inst, group_msg, inserted, resolved_interaction, None
 
-        updated_inst, group_msg, inserted, resolved_info = await self._db_call(
-            _ingest, operation="ws.conversation_event",
-        )
-        if updated_inst is None:
-            return
-        if epoch == updated_inst.active_epoch:
-            await send_frame(
-                {
-                    "type": "conversation.event_ack",
-                    "instance_id": inst_id,
-                    "epoch": epoch,
-                    "seq": seq,
-                }
+        with observe_stage(ResourceStage.LASP_HUB_MESSAGE_INGEST):
+            updated_inst, group_msg, inserted, resolved_info, skip_reason = await self._db_call(
+                _ingest, operation="ws.conversation_event",
             )
+            if skip_reason:
+                self._diag[f"event_skipped.{skip_reason}"] += 1
+            if updated_inst is None:
+                return
+            if epoch == updated_inst.active_epoch:
+                await send_frame(
+                    {
+                        "type": "conversation.event_ack",
+                        "instance_id": inst_id,
+                        "epoch": epoch,
+                        "seq": seq,
+                    }
+                )
+                record_elapsed_ms(
+                    ResourceStage.LASP_HUB_EVENT_ACK_LAG,
+                    int((time.perf_counter() - recv_mono) * 1000.0),
+                )
         if inserted and group_msg is not None:
-            await self._publish_sse("lasp.message.appended", {"message": group_msg.to_dict()})
+            await self._publish_sse("lasp.message.appended", {"message": group_msg.to_dict()}, committed=True)
         if resolved_info is not None:
             resolved_iid, resolved_meta = resolved_info
             await self._publish_sse(
@@ -1006,6 +1283,7 @@ class LaspHubService:
                     "resolved_summary": resolved_meta.get("resolved_summary") if resolved_meta else None,
                     "answers": resolved_meta.get("answers", []) if resolved_meta else [],
                 },
+                committed=True,
             )
         # 绝不反向唤醒 RouterAgentRunner（单向唤醒铁律）
 
@@ -1018,6 +1296,7 @@ class LaspHubService:
         *,
         expected_ack_type: str,
         request_id: str | None = None,
+        timeout_seconds: float | None = None,
     ) -> tuple[dict[str, Any], _ActiveWsSession]:
         async with self._sessions_lock:
             session = self._sessions.get(client_id)
@@ -1028,31 +1307,138 @@ class LaspHubService:
         req_id = clean_req or f"req-{uuid.uuid4().hex[:12]}"
         if req_id in session.pending_rpcs:
             raise LaspRpcError("INVALID_PAYLOAD", f"请求 `{req_id}` 仍在处理中，请勿重复并发提交。")
+        total_timeout = (
+            max(0.05, float(timeout_seconds))
+            if timeout_seconds is not None
+            else max(2.0, float(self._config_accessor().request_timeout_seconds))
+        )
         loop = asyncio.get_running_loop()
+        deadline = loop.time() + total_timeout
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         session.pending_rpcs[req_id] = (expected_ack_type, fut)
-        frame = {**payload, "request_id": req_id}
+
+        def _rem_s() -> float:
+            return deadline - loop.time()
+
         try:
-            async with session.send_lock:
-                await session.websocket.send_text(json.dumps(frame, ensure_ascii=False))
-            timeout = max(2.0, float(self._config_accessor().request_timeout_seconds))
-            ack = await asyncio.wait_for(fut, timeout=timeout)
+            acquired_send = False
+            try:
+                with observe_stage(ResourceStage.LASP_HUB_RPC_SEND_LOCK_WAIT):
+                    rem_lock = _rem_s()
+                    if rem_lock <= 0:
+                        raise asyncio.TimeoutError()
+                    await asyncio.wait_for(session.send_lock.acquire(), timeout=rem_lock)
+                    acquired_send = True
+                rem_ms = int(_rem_s() * 1000)
+                if rem_ms <= 0:
+                    raise asyncio.TimeoutError()
+                frame = {**payload, "request_id": req_id, "timeout_ms": rem_ms}
+                await asyncio.wait_for(
+                    session.websocket.send_text(json.dumps(frame, ensure_ascii=False)),
+                    timeout=max(0.05, _rem_s()),
+                )
+            finally:
+                if acquired_send:
+                    session.send_lock.release()
+
+            rem_wait = _rem_s()
+            if rem_wait <= 0:
+                raise asyncio.TimeoutError()
+            with observe_stage(ResourceStage.LASP_HUB_RPC_ACK_WAIT):
+                ack = await asyncio.wait_for(fut, timeout=rem_wait)
         except asyncio.TimeoutError:
             session.pending_rpcs.pop(req_id, None)
+            self._diag["rpc_outcome.timeout"] += 1
             raise LaspRpcError("DELIVERY_UNCERTAIN", f"等待客户端 `{client_id}` 响应超时。") from None
         except LaspRpcError:
             session.pending_rpcs.pop(req_id, None)
+            self._diag["rpc_outcome.rpc_error"] += 1
             raise
         except Exception as exc:
             session.pending_rpcs.pop(req_id, None)
+            self._diag["rpc_outcome.disconnected"] += 1
             raise LaspRpcError("HOST_DISCONNECTED", f"向客户端 `{client_id}` 发送指令失败: {exc}") from exc
 
         if not bool(ack.get("success", False)):
+            self._diag["rpc_outcome.rpc_error"] += 1
             raise LaspRpcError(
                 str(ack.get("error_code") or "INVALID_PAYLOAD"),
                 str(ack.get("message") or "客户端拒绝了该操作。"),
             )
+        self._diag["rpc_outcome.ok"] += 1
         return ack, session
+
+    async def _handle_late_reset_ack(self, session: _ActiveWsSession, ack: dict[str, Any]) -> None:
+        """超时后收到客户端迟到的成功 reset_ack 时自愈对齐 Hub active_epoch，防止滞留旧代引发重复重置。"""
+        if not bool(ack.get("success", False)):
+            return
+        inst_id = str(ack.get("instance_id") or "").strip()
+        raw_new = ack.get("new_epoch")
+        raw_prev = ack.get("previous_epoch")
+        if not inst_id or raw_new is None:
+            return
+        try:
+            new_epoch = int(raw_new)
+            prev_epoch = int(raw_prev) if raw_prev is not None else None
+        except (TypeError, ValueError):
+            return
+        new_state = str(ack.get("state") or "idle_empty")
+        if new_state not in VALID_LASP_INSTANCE_STATES:
+            new_state = "idle_empty"
+
+        def _reconcile() -> tuple[ManagedLaspInstance | None, int | None, list[str]]:
+            existing = self._store_repository.get_instance(inst_id)
+            if existing is None or existing.deleted or existing.client_id != session.client_id:
+                return None, None, []
+            if new_epoch <= existing.active_epoch:
+                return None, None, []
+            if prev_epoch is not None and prev_epoch != existing.active_epoch:
+                return None, None, []
+            old_ep = existing.active_epoch
+            updated = replace(
+                existing,
+                nickname=None,
+                task_summary=None,
+                active_epoch=new_epoch,
+                acked_seq=0,
+                state=new_state,  # type: ignore[arg-type]
+                updated_at=_utc_now_iso(),
+            )
+            self._store_repository.upsert_instance(updated)
+            records = self._store_repository.list_attachments_for_instance_epoch(existing.instance_id, old_ep)
+            self._store_repository.prune_if_needed()
+            return updated, old_ep, [r.rel_path for r in records]
+
+        updated, old_epoch, stale_paths = await self._db_call(_reconcile, operation="ws.late_reset_ack")
+        if updated is None or old_epoch is None:
+            return
+        req_id = str(ack.get("request_id") or "").strip()[:64]
+        if req_id:
+            self._record_seen_reset_request(updated.instance_id, req_id)
+        for rel in stale_paths:
+            await self._attachment_storage.delete_attachment(rel)
+        await self._publish_sse(
+            "lasp.instance.reset",
+            {"instance": updated.to_dict(), "previous_epoch": old_epoch},
+            committed=True,
+        )
+
+    def _prune_seen_reset_requests(self) -> None:
+        now = time.monotonic()
+        expired = [k for k, ts in self._seen_reset_requests.items() if now - ts > 600.0]
+        for k in expired:
+            self._seen_reset_requests.pop(k, None)
+        while len(self._seen_reset_requests) > 256:
+            oldest = next(iter(self._seen_reset_requests))
+            self._seen_reset_requests.pop(oldest, None)
+
+    def _has_seen_reset_request(self, instance_id: str, request_id: str) -> bool:
+        self._prune_seen_reset_requests()
+        return (instance_id, request_id) in self._seen_reset_requests
+
+    def _record_seen_reset_request(self, instance_id: str, request_id: str) -> None:
+        self._prune_seen_reset_requests()
+        self._seen_reset_requests[(instance_id, request_id)] = time.monotonic()
 
     async def create_instance(
         self,
@@ -1117,7 +1503,11 @@ class LaspHubService:
         return instance
 
     async def reset_instance(
-        self, instance_id: str, *, force_abort: bool = False,
+        self,
+        instance_id: str,
+        *,
+        force_abort: bool = False,
+        request_id: str | None = None,
     ) -> ManagedLaspInstance:
         existing = await self._db_call(
             lambda: self._store_repository.get_instance(instance_id),
@@ -1125,6 +1515,10 @@ class LaspHubService:
         )
         if existing is None or existing.deleted:
             raise LaspRpcError("INSTANCE_NOT_FOUND", f"受管实例不存在: {instance_id}")
+        clean_req = request_id.strip()[:64] if isinstance(request_id, str) and request_id.strip() else ""
+        if clean_req and self._has_seen_reset_request(existing.instance_id, clean_req):
+            return existing
+        rpc_kwargs: dict[str, Any] = {"request_id": request_id} if clean_req else {}
         ack, _ = await self._send_rpc(
             existing.client_id,
             {
@@ -1135,7 +1529,10 @@ class LaspHubService:
                 "clear_nickname": True,
             },
             expected_ack_type="instance.reset_ack",
+            **rpc_kwargs,
         )
+        if clean_req:
+            self._record_seen_reset_request(existing.instance_id, clean_req)
         new_epoch = int(ack.get("new_epoch") or (existing.active_epoch + 1))
         new_state = str(ack.get("state") or "idle_empty")
         updated = replace(
@@ -1358,7 +1755,7 @@ class LaspHubService:
             text_format="plain_text",
         )
 
-        def _commit_after_ack() -> ManagedLaspInstance:
+        def _commit_after_ack() -> tuple[ManagedLaspInstance, HubGroupMessage]:
             latest = self._store_repository.get_instance(existing.instance_id) or existing
             updated_inst = replace(
                 latest,
@@ -1367,8 +1764,17 @@ class LaspHubService:
                 updated_at=now,
             )
             self._store_repository.upsert_instance(updated_inst)
+            committed_entry = entry
             if record_hub_bubble:
-                self._store_repository.append_group_message(entry)
+                append_with_order = getattr(
+                    self._store_repository, "append_group_message_with_order", None,
+                )
+                if callable(append_with_order):
+                    _inserted, assigned_order_ns = append_with_order(entry)
+                    if assigned_order_ns is not None:
+                        committed_entry = replace(entry, order_ns=assigned_order_ns)
+                else:
+                    self._store_repository.append_group_message(entry)
             bound_att_ids = [att.attachment_id for att in resolved_atts if att.attachment_id]
             if bound_att_ids:
                 self._store_repository.bind_attachments_to_instance_epoch(
@@ -1382,21 +1788,21 @@ class LaspHubService:
                     resolution="submitted",
                     resolved_summary=content.strip() or None,
                 )
-            return updated_inst
+            return updated_inst, committed_entry
 
         async def record_ack() -> HubGroupMessage:
-            updated_inst = await self._db_call(_commit_after_ack, operation="inject_user.commit")
+            updated_inst, committed_entry = await self._db_call(_commit_after_ack, operation="inject_user.commit")
             if metadata_changed:
                 await self._publish_sse("lasp.instance.updated", {"instance": updated_inst.to_dict()}, committed=True)
             if record_hub_bubble:
-                await self._publish_sse("lasp.message.appended", {"message": entry.to_dict()}, committed=True)
+                await self._publish_sse("lasp.message.appended", {"message": committed_entry.to_dict()}, committed=True)
             if interaction_id:
                 await self._publish_sse("lasp.interaction.resolved", {
                     "instance_id": existing.instance_id, "epoch": existing.active_epoch,
                     "interaction_id": interaction_id, "resolution": "submitted",
                     "resolved_summary": content.strip() or None, "answers": [],
                 }, committed=True)
-            return entry
+            return committed_entry
 
         return await self._own_dispatch_change(record_ack)
 
@@ -1733,19 +2139,28 @@ class LaspHubService:
         """删除目标会话时，仅清理已绑定该会话的待发送及发送失败项。"""
         async def purge(effects: _DispatchEffects) -> None:
             def _op() -> tuple[list[str], list[str]]:
-                deleted_ids: list[str] = []
-                att_ids: list[str] = []
-                for item in self._store_repository.list_pending_dispatches():
-                    if (
-                        item.target_instance_id == instance_id
-                        and item.state in ("queued_send", "send_failed")
-                    ):
-                        deleted = self._store_repository.delete_dispatch(item.dispatch_id, expected_state=item.state)
-                        if deleted is not None:
-                            deleted_ids.append(deleted.dispatch_id)
-                            for att in deleted.attachments:
-                                if att.attachment_id:
-                                    att_ids.append(att.attachment_id)
+                delete_fn = getattr(self._store_repository, "delete_bound_dispatches_for_instance", None)
+                if callable(delete_fn):
+                    deleted_items = delete_fn(instance_id)
+                else:
+                    deleted_items = []
+                    for item in self._store_repository.list_pending_dispatches():
+                        if (
+                            item.target_instance_id == instance_id
+                            and item.state in ("queued_send", "send_failed")
+                        ):
+                            deleted = self._store_repository.delete_dispatch(
+                                item.dispatch_id, expected_state=item.state,
+                            )
+                            if deleted is not None:
+                                deleted_items.append(deleted)
+                deleted_ids = [item.dispatch_id for item in deleted_items]
+                att_ids = [
+                    att.attachment_id
+                    for item in deleted_items
+                    for att in item.attachments
+                    if att.attachment_id
+                ]
                 return deleted_ids, att_ids
 
             removed_ids, orphan_att_ids = await self._db_call(
@@ -1866,11 +2281,12 @@ class LaspHubService:
         while not self._closed:
             self._routing_wakeup.clear()
             async def claim(effects: _DispatchEffects) -> HubPendingDispatch | None:
-                picked, announce = await self._db_call(
-                    lambda: self._store_repository.claim_routing_dispatch(
-                        updated_at=_utc_now_iso(), active_dispatch_id=self._active_routing_dispatch_id,
-                    ), operation="routing_worker.pick",
-                )
+                with observe_stage(ResourceStage.LASP_HUB_DISPATCH_PICK_ROUTING):
+                    picked, announce = await self._db_call(
+                        lambda: self._store_repository.claim_routing_dispatch(
+                            updated_at=_utc_now_iso(), active_dispatch_id=self._active_routing_dispatch_id,
+                        ), operation="routing_worker.pick",
+                    )
                 if picked is not None:
                     effects.keys.add(picked.dispatch_id)  # even a silent resume follows its clarification update
                     if announce:
@@ -1888,7 +2304,7 @@ class LaspHubService:
                     break
                 continue
 
-            async with self._dispatch_lock:
+            async with self._timed_lock(self._dispatch_lock, ResourceStage.LASP_HUB_DISPATCH_LOCK_WAIT):
                 current = await self._db_call(
                     lambda: self._store_repository.get_dispatch(picked.dispatch_id), operation="routing_worker.start_turn",
                 )
@@ -2002,16 +2418,17 @@ class LaspHubService:
                     reason = "lifecycle_rejected" if turn_result.status == "lifecycle_rejected" else "lifecycle"
                     effects.removed(current.dispatch_id, reason)
 
-            await self._dispatch_change(finish_route)
+            await self._dispatch_change(finish_route, detach_notify=True)
 
     async def _deliver_target_loop(self, target_instance_id: str) -> None:
         try:
             while not self._closed:
                 async def claim(effects: _DispatchEffects) -> HubPendingDispatch | None:
-                    item = await self._db_call(
-                        lambda: self._store_repository.claim_delivery_dispatch(target_instance_id, updated_at=_utc_now_iso()),
-                        operation="delivery_worker.pick",
-                    )
+                    with observe_stage(ResourceStage.LASP_HUB_DISPATCH_PICK_TARGET):
+                        item = await self._db_call(
+                            lambda: self._store_repository.claim_delivery_dispatch(target_instance_id, updated_at=_utc_now_iso()),
+                            operation="delivery_worker.pick",
+                        )
                     if item is not None:
                         effects.state(item)
                     return item
@@ -2102,7 +2519,7 @@ class LaspHubService:
                         ),
                     )
 
-                await self._dispatch_change(finish_send)
+                await self._dispatch_change(finish_send, detach_notify=True)
         finally:
             current_task = asyncio.current_task()
             if self._target_delivery_tasks.get(target_instance_id) is current_task:
@@ -2296,7 +2713,7 @@ class LaspHubService:
             )
 
         if clean_action in ("approve_tool", "reject_tool"):
-            async with self._dispatch_lock:
+            async with self._timed_lock(self._dispatch_lock, ResourceStage.LASP_HUB_DISPATCH_LOCK_WAIT):
                 existing = await self._db_call(
                     lambda: self._store_repository.get_dispatch(dispatch_id),
                     operation="auth_dispatch.get",
@@ -2569,7 +2986,7 @@ class LaspHubService:
             has_unblocked_queued_send = any(
                 head.state == "queued_send" for head in first_by_target.values()
             )
-            if not has_active_routing and not has_active_delivery and not has_unblocked_queued_send:
+            if not has_active_routing and not has_active_delivery and not has_unblocked_queued_send and not self._change_jobs:
                 return dispatches
             await asyncio.sleep(0.02)
         return await self._db_call(

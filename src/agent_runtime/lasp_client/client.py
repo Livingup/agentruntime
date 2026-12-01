@@ -50,6 +50,7 @@ from agent_runtime.lasp_hub.models import (
 
 logger = logging.getLogger(__name__)
 _RECEIVED_MS: ContextVar[int | None] = ContextVar('lasp_received_ms', default=None)
+_COMMAND_DEADLINE: ContextVar[float | None] = ContextVar('lasp_command_deadline', default=None)
 
 
 def _wall_ms() -> int:
@@ -209,6 +210,7 @@ class LaspClient:
         self._dispatched_client_msg_ids: dict[str, dict[str, Any]] = {}
         self._seen_injections: dict[tuple[str, int, str], tuple[str, float]] = {}
         self._seen_interaction_responses: dict[tuple[str, int, str, str], tuple[dict[str, Any], float]] = {}
+        self._seen_resets: dict[tuple[str, str], tuple[dict[str, Any], float]] = {}
         self._loaded = False
 
         # F1：有界内存缓冲（实例条数 + 全局字节双预算）、字节账本与 WAL 溢写（spilled）标记
@@ -1005,6 +1007,7 @@ class LaspClient:
             "reconnect_total": int(self._reconnect_total),
             "managed_session_count": len(self._sessions),
             "connected": self._ws is not None,
+            **self._desktop_bridge.perf_snapshot(),
         }
 
     def notify_settings_changed(self) -> None:
@@ -1316,9 +1319,10 @@ class LaspClient:
 
     async def _submit_inbound_frame(self, ws: Any, frame: dict[str, Any], *, received_ms: int | None = None) -> None:
         """下行帧有界、按序派发：在途受 max_inbound_inflight 约束（读循环侧背压），任务经 RuntimeTaskRegistry 登记。"""
+        deadline_mono = self._parse_frame_deadline(frame)
         key = self._inbound_key(frame)
         await self._inbound_semaphore.acquire()
-        coro = self._run_inbound_frame(ws, frame, key, received_ms)
+        coro = self._run_inbound_frame(ws, frame, key, received_ms, deadline_mono)
         try:
             task = get_runtime_task_registry().create_task(
                 coro, task_name="lasp-client-inbound", owner_type="lasp_client",
@@ -1337,6 +1341,48 @@ class LaspClient:
         self._inbound_tasks.discard(task)
         self._inbound_semaphore.release()
 
+    @staticmethod
+    def _parse_frame_deadline(frame: dict[str, Any]) -> float | None:
+        raw_ms = frame.get("timeout_ms")
+        if raw_ms is None or isinstance(raw_ms, bool):
+            return None
+        try:
+            ms_val = float(raw_ms)
+        except (TypeError, ValueError):
+            return None
+        if ms_val != ms_val:  # NaN
+            return None
+        return asyncio.get_running_loop().time() + max(0.0, ms_val) / 1000.0
+
+    def _remaining_command_timeout(self, default_seconds: float = 22.0) -> float:
+        deadline = _COMMAND_DEADLINE.get()
+        if deadline is None:
+            return default_seconds
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0.0:
+            self._diag["command_expired_total"] += 1
+            raise LaspRpcError(
+                "FRONTEND_TIMEOUT",
+                "下行指令在排队或前置步骤中已超出共享截止时间，已拒绝执行。",
+            )
+        return remaining
+
+    async def _await_with_command_budget(
+        self,
+        awaitable: Awaitable[Any],
+        *,
+        default_seconds: float = 22.0,
+    ) -> Any:
+        rem = self._remaining_command_timeout(default_seconds=default_seconds)
+        try:
+            return await asyncio.wait_for(awaitable, timeout=rem)
+        except asyncio.TimeoutError as exc:
+            self._diag["command_expired_total"] += 1
+            raise LaspRpcError(
+                "FRONTEND_TIMEOUT",
+                "下行指令前置准备已超出共享截止时间，已中止。",
+            ) from exc
+
     def _acquire_inbound_key(self, key: str) -> asyncio.Lock:
         lock = self._inbound_key_locks.get(key)
         if lock is None:
@@ -1353,16 +1399,25 @@ class LaspClient:
         else:
             self._inbound_key_refs[key] = refs
 
-    async def _run_inbound_frame(self, ws: Any, frame: dict[str, Any], key: str, received_ms: int | None) -> None:
+    async def _run_inbound_frame(
+        self,
+        ws: Any,
+        frame: dict[str, Any],
+        key: str,
+        received_ms: int | None,
+        deadline_mono: float | None = None,
+    ) -> None:
         # 同一键（同一受管实例 / 同一帧类型）严格 FIFO；跨键并发。_dispatch_inbound_frame 保持原签名与直接 await 语义。
         lock = self._acquire_inbound_key(key)
         token = _RECEIVED_MS.set(received_ms)
+        dl_token = _COMMAND_DEADLINE.set(deadline_mono)
         try:
             async with lock:
                 stage = LASP_DISPATCH_STAGES.get(_frame_bucket(frame), ResourceStage.LASP_UNKNOWN)
                 with observe_stage(stage):
                     await self._dispatch_inbound_frame(ws, frame)
         finally:
+            _COMMAND_DEADLINE.reset(dl_token)
             _RECEIVED_MS.reset(token)
             self._release_inbound_key(key)
 
@@ -1462,6 +1517,11 @@ class LaspClient:
         if ack_type is None:
             return
 
+        dl_token = (
+            _COMMAND_DEADLINE.set(self._parse_frame_deadline(frame))
+            if _COMMAND_DEADLINE.get() is None and "timeout_ms" in frame
+            else None
+        )
         try:
             if msg_type == "instance.create":
                 res = await self._cmd_create_instance(frame)
@@ -1487,6 +1547,9 @@ class LaspClient:
                 ws, ack_type, req_id,
                 {"success": False, "error_code": "INVALID_PAYLOAD", "message": str(exc)},
             )
+        finally:
+            if dl_token is not None:
+                _COMMAND_DEADLINE.reset(dl_token)
 
     async def _handle_event_ack(self, frame: dict[str, Any], *, source: str = 'ack',
                                 received_ms: int | None = None) -> None:
@@ -1688,9 +1751,12 @@ class LaspClient:
         if not agent_id or not workspace_path:
             raise LaspRpcError("INVALID_PAYLOAD", "agent_id / workspace_path 均为必填项。")
 
-        prep = await self._bridge.prepare_create_context(
-            agent_id=agent_id,
-            workspace_path=workspace_path,
+        self._remaining_command_timeout()
+        prep = await self._await_with_command_budget(
+            self._bridge.prepare_create_context(
+                agent_id=agent_id,
+                workspace_path=workspace_path,
+            )
         )
         norm_ws = str(prep["workspace_path"])
         if req_inst_id:
@@ -1719,7 +1785,7 @@ class LaspClient:
                 "llm_policy_group_id": prep["llm_policy_group_id"],
                 "nickname": nickname,
             },
-            timeout_seconds=22.0,
+            timeout_seconds=self._remaining_command_timeout(),
         )
         scene_id = str(created.get("scene_id") or "").strip()
         runtime_instance_id = str(created.get("root_agent_instance_id") or "").strip()
@@ -1775,8 +1841,23 @@ class LaspClient:
         inst_id = str(frame.get("instance_id") or "").strip()
         expected_epoch = frame.get("expected_epoch")
         force_abort = bool(frame.get("force_abort", False))
+        req_id = str(frame.get("request_id") or "").strip()
         if not inst_id:
             raise LaspRpcError("INVALID_PAYLOAD", "instance_id 不能为空。")
+
+        self._prune_seen_injections()
+        if req_id:
+            try:
+                exp_epoch_int = int(expected_epoch) if expected_epoch is not None else None
+            except (TypeError, ValueError):
+                exp_epoch_int = None
+            seen_reset = self._seen_resets.get((inst_id, req_id))
+            if seen_reset is not None:
+                cached = seen_reset[0]
+                if exp_epoch_int is None or exp_epoch_int in (cached.get("previous_epoch"), cached.get("new_epoch")):
+                    return {**cached, "idempotent_reused": True}
+
+        self._remaining_command_timeout()
 
         async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
             rec = self._sessions.get(inst_id)
@@ -1788,12 +1869,13 @@ class LaspClient:
                     f"实例 `{inst_id}` epoch 不匹配: expected={expected_epoch}, current={rec.epoch}",
                 )
             epoch, runtime_id = rec.epoch, rec.runtime_instance_id
-        running = await self._bridge.is_runtime_instance_running(runtime_id)
+        running = await self._await_with_command_budget(self._bridge.is_runtime_instance_running(runtime_id))
         async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
             rec = self._require_reset_target(inst_id, epoch, runtime_id)
             if (running or self._effective_state(rec) in ("executing", "waiting_interaction")) and not force_abort:
                 raise LaspRpcError("INSTANCE_BUSY", f"实例 `{inst_id}` 正在执行或等待交互，请先中断或传入 force_abort。")
 
+        bridge_timeout = self._remaining_command_timeout()
         self._suppress_manual_complete_scenes.add(rec.scene_id)
         try:
             reset_res = await self._desktop_bridge.send_command(
@@ -1803,6 +1885,7 @@ class LaspClient:
                     "scene_id": rec.scene_id,
                     "force_abort": force_abort,
                 },
+                timeout_seconds=bridge_timeout,
             )
         finally:
             self._suppress_manual_complete_scenes.discard(rec.scene_id)
@@ -1851,7 +1934,16 @@ class LaspClient:
             self._mark_sessions_dirty()
         await self._write_dirty_sessions()
         await self._write_wal([{"op": "del", "instance_id": inst_id, "epoch": epoch}])
-        return {"new_epoch": new_epoch, "state": "idle_empty"}
+        req_id = str(frame.get("request_id") or "").strip()
+        result = {
+            "instance_id": inst_id,
+            "previous_epoch": epoch,
+            "new_epoch": new_epoch,
+            "state": "idle_empty",
+        }
+        if req_id:
+            self._seen_resets[(inst_id, req_id)] = (result, time.monotonic())
+        return result
 
     def _require_reset_target(self, inst_id: str, epoch: int, runtime_id: str) -> ManagedClientSessionRecord:
         current = self._sessions.get(inst_id)
@@ -1869,6 +1961,7 @@ class LaspClient:
         rec = self._sessions.get(inst_id)
         if rec is None:
             return {}
+        bridge_timeout = self._remaining_command_timeout()
         self._suppress_manual_archive_scenes.add(rec.scene_id)
         self._suppressed_release_ids.add(rec.runtime_instance_id)
         try:
@@ -1878,6 +1971,7 @@ class LaspClient:
                     "workspace_path": rec.workspace_path,
                     "scene_id": rec.scene_id,
                 },
+                timeout_seconds=bridge_timeout,
             )
         except Exception:
             self._suppress_manual_archive_scenes.discard(rec.scene_id)
@@ -1926,6 +2020,7 @@ class LaspClient:
                 "scene_id": rec.scene_id,
                 "runtime_instance_id": rec.runtime_instance_id,
             },
+            timeout_seconds=self._remaining_command_timeout(),
         )
         return {}
 
@@ -1947,6 +2042,16 @@ class LaspClient:
         while len(self._seen_interaction_responses) > _SEEN_INJECTION_MAX_ITEMS:
             oldest_resp = next(iter(self._seen_interaction_responses))
             self._seen_interaction_responses.pop(oldest_resp, None)
+
+        expired_resets = [
+            k for k, (_, ts) in self._seen_resets.items()
+            if now - ts > _SEEN_INJECTION_TTL_SECONDS
+        ]
+        for k in expired_resets:
+            self._seen_resets.pop(k, None)
+        while len(self._seen_resets) > _SEEN_INJECTION_MAX_ITEMS:
+            oldest_reset = next(iter(self._seen_resets))
+            self._seen_resets.pop(oldest_reset, None)
 
     async def _cmd_inject_user(self, frame: dict[str, Any]) -> dict[str, Any]:
         self._ensure_loaded_sync()
@@ -1980,13 +2085,20 @@ class LaspClient:
                 raise LaspRpcError("INVALID_PAYLOAD", f"幂等键 {client_msg_id} 存在不同正文内容。")
             return {"idempotent_reused": True}
 
+        self._remaining_command_timeout()
+
         # 前端封装发送并透传已登记 client_message_id，确保不重复上报为原生 user_message
-        frontend_attachments = await self._bridge.ingest_attachments_for_frontend(
-            attachments,
-            allowed_origin=self._active_origin,
-            api_key=self._active_api_key,
+        frontend_attachments = await self._await_with_command_budget(
+            self._bridge.ingest_attachments_for_frontend(
+                attachments,
+                allowed_origin=self._active_origin,
+                api_key=self._active_api_key,
+            )
         )
-        llm_policy_group_id = await self._bridge.resolve_agent_fallback_policy_group_id(rec.agent_id)
+        llm_policy_group_id = await self._await_with_command_budget(
+            self._bridge.resolve_agent_fallback_policy_group_id(rec.agent_id)
+        )
+        bridge_timeout = self._remaining_command_timeout()
         self._register_dispatched_client_msg_id(
             client_msg_id,
             instance_id=inst_id,
@@ -2014,6 +2126,7 @@ class LaspClient:
                         },
                     },
                 },
+                timeout_seconds=bridge_timeout,
             )
         except Exception:
             self._untrack_dispatched_client_msg_id(client_msg_id)
@@ -2092,7 +2205,11 @@ class LaspClient:
             if len(selected_ids) == 1 and not normalized_answers[0].get("write_in_text"):
                 selected_option_id = str(selected_ids[0])
 
-        llm_policy_group_id = await self._bridge.resolve_agent_fallback_policy_group_id(rec.agent_id)
+        self._remaining_command_timeout()
+        llm_policy_group_id = await self._await_with_command_budget(
+            self._bridge.resolve_agent_fallback_policy_group_id(rec.agent_id)
+        )
+        bridge_timeout = self._remaining_command_timeout()
         synthetic_msg_id = f"ir-{interaction_id}-{request_id or uuid.uuid4().hex[:8]}"
         resolution = "skipped" if action == "skip" else "submitted"
         self._register_dispatched_client_msg_id(
@@ -2128,6 +2245,7 @@ class LaspClient:
                         },
                     },
                 },
+                timeout_seconds=bridge_timeout,
             )
         except Exception:
             self._untrack_dispatched_client_msg_id(synthetic_msg_id)

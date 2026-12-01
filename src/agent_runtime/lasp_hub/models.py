@@ -678,9 +678,10 @@ class HubGroupMessage:
     routed_by_steward: bool = False
     routing_summary: str | None = None
     text_format: HubTextFormat = "markdown"
+    order_ns: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "entry_id": self.entry_id,
             "role": self.role,
             "kind": self.kind,
@@ -712,6 +713,9 @@ class HubGroupMessage:
             "routing_summary": self.routing_summary,
             "text_format": self.text_format,
         }
+        if self.order_ns is not None:
+            payload["order_ns"] = self.order_ns
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> HubGroupMessage:
@@ -785,6 +789,7 @@ class HubGroupMessage:
             routed_by_steward=bool(data.get("routed_by_steward", False)),
             routing_summary=data.get("routing_summary"),
             text_format=normalize_hub_text_format(data.get("text_format"), default=default_fmt),
+            order_ns=int(data["order_ns"]) if data.get("order_ns") is not None else None,
         )
 
 

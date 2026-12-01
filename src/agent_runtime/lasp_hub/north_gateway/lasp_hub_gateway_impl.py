@@ -78,8 +78,16 @@ class LaspHubGatewayImpl:
             task_summary=task_summary,
         )
 
-    async def reset_instance(self, instance_id: str, *, force_abort: bool = False) -> ManagedLaspInstance:
-        return await self._service.reset_instance(instance_id, force_abort=force_abort)
+    async def reset_instance(
+        self,
+        instance_id: str,
+        *,
+        force_abort: bool = False,
+        request_id: str | None = None,
+    ) -> ManagedLaspInstance:
+        return await self._service.reset_instance(
+            instance_id, force_abort=force_abort, request_id=request_id,
+        )
 
     async def delete_instance(self, instance_id: str) -> ManagedLaspInstance | None:
         return await self._service.delete_instance(instance_id)

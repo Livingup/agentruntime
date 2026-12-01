@@ -28,6 +28,7 @@ class LaspCreateInstanceBody(BaseModel):
 
 class LaspResetInstanceBody(BaseModel):
     force_abort: bool = False
+    request_id: str | None = None
 
 
 class LaspComposerMessageBody(BaseModel):
@@ -84,7 +85,9 @@ def _rpc_http_exception(exc: LaspRpcError) -> HTTPException:
         "NATIVE_DRAFT_CONFLICT": 409,
         DISPATCH_CAPACITY_CODE: 429,
         "HOST_DISCONNECTED": 503,
+        "FRONTEND_BUSY": 503,
         "DELIVERY_UNCERTAIN": 504,
+        "FRONTEND_TIMEOUT": 504,
     }
     return HTTPException(
         status_code=status_map.get(exc.error_code, 400),
@@ -242,6 +245,7 @@ def create_lasp_hub_router(gateway: LaspHubGateway) -> APIRouter:
             inst = await gateway.reset_instance(
                 instance_id,
                 force_abort=bool(body.force_abort) if body is not None else False,
+                request_id=body.request_id if body is not None else None,
             )
         except LaspRpcError as exc:
             raise _rpc_http_exception(exc) from exc

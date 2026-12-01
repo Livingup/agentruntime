@@ -16,6 +16,10 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from agent_runtime.infrastructure.runtime_resource_stages import (
+    ResourceStage,
+    observe_stage,
+)
 from agent_runtime.infrastructure.sqlite_maintenance import (
     configure_sqlite_connection,
     get_sqlite_maintenance_coordinator,
@@ -41,9 +45,13 @@ from agent_runtime.lasp_hub.models import (
 from agent_runtime.sqlite_engine import (
     CallContext,
     DatabaseHandle,
+    DatabaseNotRegisteredError,
     DatabaseProfile,
     DatabaseTier,
+    ReadLane,
+    SealedReaderHandle,
     SqliteEngineService,
+    SqliteSealedFileError,
 )
 
 logger = logging.getLogger(__name__)
@@ -141,6 +149,32 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_lasp_dispatch_order ON lasp_pending_dispatches(seq_no, sub_index, dispatch_id)",
+    """
+    CREATE TABLE IF NOT EXISTS lasp_message_entry_index (
+        entry_id TEXT PRIMARY KEY,
+        shard_name TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_lasp_msg_entry_shard ON lasp_message_entry_index(shard_name)",
+    """
+    CREATE TABLE IF NOT EXISTS lasp_shard_message_counts (
+        shard_name TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        msg_count INTEGER NOT NULL CHECK(msg_count >= 0),
+        PRIMARY KEY (shard_name, instance_id, epoch)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_lasp_shard_counts_inst_ep ON lasp_shard_message_counts(instance_id, epoch)",
+    """
+    CREATE TABLE IF NOT EXISTS lasp_shard_index_meta (
+        shard_name TEXT PRIMARY KEY,
+        sealed INTEGER NOT NULL DEFAULT 0,
+        last_order_ns INTEGER NOT NULL DEFAULT 0,
+        row_count INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+    )
+    """,
 )
 
 _MESSAGE_SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -460,9 +494,21 @@ class SqliteLaspHubStoreRepository:
         self._state_conn: sqlite3.Connection | None = None
         self._dispatch_snapshot = DispatchQueueSnapshot()
         self._snapshot_lock = threading.Lock()
+        self._reconcile_lock = threading.Lock()
         self._active_handle: DatabaseHandle | None = None
         self._active_shard_path: Path | None = None
         self._active_conn: sqlite3.Connection | None = None
+        self._active_write_epoch = 0
+        self._cached_shards: list[Path] | None = None
+        self._sealed_readers: dict[Path, SealedReaderHandle] = {}
+        self._retiring_shards: set[Path] = set()
+        self._shard_index_reconciled = False
+        self._shard_rolls_total = 0
+        self._shard_pruned_total = 0
+        self._shard_prune_skipped_lease_total = 0
+        self._shard_prune_skipped_release_total = 0
+        self._shard_dedupe_hits_total = 0
+        self._shard_dedupe_misses_total = 0
         self._last_order_ns = 0
         self._closed = False
 
@@ -479,12 +525,34 @@ class SqliteLaspHubStoreRepository:
         shards_dir.mkdir(parents=True, exist_ok=True)
         return shards_dir
 
-    def _list_shards(self) -> list[Path]:
+    def _scan_shards_disk(self) -> list[Path]:
         return sorted(
-            p
+            p.resolve()
             for p in self._shards_dir().glob("lasp_hub_messages-*.db")
             if _SHARD_NAME.fullmatch(p.name) and not p.is_symlink() and p.is_file()
         )
+
+    def _get_shards_cached_locked(self) -> list[Path]:
+        if self._cached_shards is None:
+            self._cached_shards = self._scan_shards_disk()
+        return list(self._cached_shards)
+
+    def _list_shards(self) -> list[Path]:
+        with self._lock:
+            return self._get_shards_cached_locked()
+
+    def _register_shard_in_cache_locked(self, path: Path) -> None:
+        resolved = path.resolve()
+        if self._cached_shards is None:
+            self._cached_shards = self._scan_shards_disk()
+        if resolved not in self._cached_shards:
+            self._cached_shards.append(resolved)
+            self._cached_shards.sort()
+
+    def _remove_shard_from_cache_locked(self, path: Path) -> None:
+        resolved = path.resolve()
+        if self._cached_shards is not None:
+            self._cached_shards = [p for p in self._cached_shards if p.resolve() != resolved]
 
     def _successor_shard(self, previous: Path | None) -> Path:
         stamp = time.time_ns()
@@ -1067,6 +1135,34 @@ class SqliteLaspHubStoreRepository:
 
         return self._write_dispatch(_op, "lasp_hub.delete_dispatch")
 
+    def delete_bound_dispatches_for_instance(self, instance_id: str) -> list[HubPendingDispatch]:
+        """Delete queued_send/send_failed dispatches bound to instance_id via partial target index."""
+        clean_id = (instance_id or "").strip()
+        if not clean_id:
+            return []
+
+        def _op(conn: sqlite3.Connection, _capacity: int) -> list[HubPendingDispatch]:
+            rows = conn.execute(
+                f"SELECT {_DISPATCH_COLUMNS} FROM {_PENDING} "
+                f"WHERE target_instance_id = ? AND state IN {_SEND_STATES} "
+                f"ORDER BY {_K}",
+                (clean_id,),
+            ).fetchall()
+            deleted: list[HubPendingDispatch] = []
+            for row in rows:
+                state = str(row[4] or "")
+                if state not in ("queued_send", "send_failed"):
+                    continue
+                cur = conn.execute(
+                    f"DELETE FROM {_PENDING} WHERE dispatch_id = ? AND state = ?",
+                    (str(row[0]), state),
+                )
+                if cur.rowcount > 0:
+                    deleted.append(_dispatch_from_row(row))
+            return deleted
+
+        return self._write_dispatch(_op, "lasp_hub.delete_bound_dispatches")
+
     def recover_pending_dispatches_on_startup(self, updated_at: str) -> list[HubPendingDispatch]:
         def _op(conn: sqlite3.Connection, _capacity: int) -> list[HubPendingDispatch]:
             conn.execute(f"UPDATE {_PENDING} SET route_claimed=0 WHERE route_claimed=1")
@@ -1096,6 +1192,285 @@ class SqliteLaspHubStoreRepository:
 
     # ── Rolling HOT Sharded Group Messages (Zero DELETE, R-17) ──
 
+    def _inc_shard_metric(self, attr: str, delta: int = 1) -> None:
+        with self._snapshot_lock:
+            setattr(self, attr, getattr(self, attr) + delta)
+
+    def shard_perf_snapshot(self) -> dict[str, int]:
+        """O(1) pure-memory snapshot for Hub PerfProbe (never calls glob/stat/SQL)."""
+        with self._lock:
+            shard_count = len(self._cached_shards) if self._cached_shards is not None else 0
+            sealed_active = len(self._sealed_readers)
+        with self._snapshot_lock:
+            return {
+                "shard_count": shard_count,
+                "sealed_readers_active": sealed_active,
+                "shard_rolls_total": self._shard_rolls_total,
+                "shard_pruned_total": self._shard_pruned_total,
+                "shard_prune_skipped_lease_total": self._shard_prune_skipped_lease_total,
+                "shard_prune_skipped_release_total": self._shard_prune_skipped_release_total,
+                "shard_dedupe_hits_total": self._shard_dedupe_hits_total,
+                "shard_dedupe_misses_total": self._shard_dedupe_misses_total,
+            }
+
+    def _can_use_engine_reads(self) -> bool:
+        return (
+            self._sqlite_engine is not None
+            and not self._sqlite_engine.is_closed
+            and self._sqlite_engine.has_running_loop
+        )
+
+    def _ensure_active_handle_locked(self, path: Path) -> DatabaseHandle:
+        assert self._sqlite_engine is not None
+        resolved = path.resolve()
+        if self._active_handle is not None and self._active_handle.profile.resolved_path == resolved:
+            return self._active_handle
+        stale_sealed = self._sealed_readers.pop(resolved, None)
+        if stale_sealed is not None:
+            stale_sealed.close_sync()
+        self._active_handle = self._sqlite_engine.register_database(
+            DatabaseProfile(
+                db_id=f"{self._db_id}:{resolved.stem}:{uuid.uuid4().hex[:8]}",
+                path=resolved,
+                tier=DatabaseTier.HOT,
+                foreign_keys=False,
+                schema_initializer=_init_message_schema,
+            )
+        )
+        return self._active_handle
+
+    def _seal_shard_file_if_needed(self, path: Path) -> None:
+        """Truncate/delete any leftover WAL/SHM/journal sidecars on a retired shard before SealedReader registration."""
+        resolved = path.resolve()
+        sidecars = [Path(f"{resolved}{suffix}") for suffix in ("-wal", "-shm", "-journal")]
+        if not any(sc.exists() for sc in sidecars) or not resolved.is_file():
+            return
+        with get_sqlite_maintenance_coordinator().maintenance_lease(resolved, timeout_seconds=5.0) as acquired:
+            if not acquired or not resolved.is_file():
+                return
+            try:
+                conn = sqlite3.connect(str(resolved), timeout=5.0, isolation_level=None)
+                try:
+                    conn.execute("PRAGMA busy_timeout=2000")
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    conn.execute("PRAGMA journal_mode=DELETE")
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                logger.warning("Failed to seal LASP message shard cleanly: %s", resolved, exc_info=True)
+
+    def _get_or_register_sealed_reader(self, path: Path) -> SealedReaderHandle | None:
+        if self._sqlite_engine is None:
+            return None
+        resolved = path.resolve()
+        with self._lock:
+            if self._closed or resolved in self._retiring_shards:
+                return None
+            existing = self._sealed_readers.get(resolved)
+            if existing is not None:
+                return existing
+
+        self._seal_shard_file_if_needed(resolved)
+        db_id = f"{self._db_id}:sealed:{resolved.stem}:{uuid.uuid4().hex[:8]}"
+        try:
+            handle = self._sqlite_engine.register_sealed_reader_sync(db_id, resolved)
+        except (FileNotFoundError, SqliteSealedFileError):
+            logger.debug("Skipped registering sealed reader for LASP shard %s", resolved, exc_info=True)
+            return None
+
+        with self._lock:
+            if self._closed or resolved in self._retiring_shards:
+                pass
+            elif resolved in self._sealed_readers:
+                existing = self._sealed_readers[resolved]
+                handle_to_close = handle
+                handle = existing
+                # Release duplicate outside lock below
+                dup = handle_to_close
+                return_existing = True
+            else:
+                self._sealed_readers[resolved] = handle
+                return handle
+            dup = handle
+            return_existing = False
+
+        try:
+            dup.close_sync()
+        except Exception:
+            logger.debug("Failed closing superseded sealed reader handle", exc_info=True)
+        return existing if return_existing else None
+
+    def _query_shard_rows(
+        self,
+        path: Path,
+        sql: str,
+        params: tuple[Any, ...] = (),
+        *,
+        operation: str,
+        lane: ReadLane = ReadLane.FAST,
+    ) -> list[tuple[Any, ...]] | None:
+        with observe_stage(ResourceStage.LASP_HUB_SHARD_READ):
+            resolved = path.resolve()
+            if not resolved.is_file() or resolved.is_symlink():
+                return None
+            if self._can_use_engine_reads():
+                assert self._sqlite_engine is not None
+                with self._lock:
+                    if self._closed or resolved in self._retiring_shards:
+                        return None
+                    if self._active_shard_path is not None:
+                        is_active = resolved == self._active_shard_path.resolve()
+                    else:
+                        shards = self._get_shards_cached_locked()
+                        is_active = bool(shards and resolved == shards[-1].resolve())
+                    active_handle: DatabaseHandle | None = None
+                    min_epoch: int | None = None
+                    if is_active:
+                        if self._active_shard_path is None:
+                            self._active_shard_path = resolved
+                        active_handle = self._ensure_active_handle_locked(resolved)
+                        min_epoch = self._active_write_epoch or None
+
+                ctx = CallContext(caller_id="lasp_hub", operation_name=operation)
+                if active_handle is not None:
+                    try:
+                        res = self._sqlite_engine.run_on_loop_sync(
+                            lambda: active_handle.query_all(
+                                sql, params, lane=lane, min_write_epoch=min_epoch, ctx=ctx,
+                            )
+                        )
+                        return list(res.rows)
+                    except sqlite3.OperationalError as exc:
+                        if "no such table" in str(exc).lower():
+                            return None
+                        raise
+                    except DatabaseNotRegisteredError:
+                        return None
+
+                sealed_handle = self._get_or_register_sealed_reader(resolved)
+                if sealed_handle is None:
+                    return None
+                try:
+                    res = self._sqlite_engine.run_on_loop_sync(
+                        lambda: sealed_handle.query_all(sql, params, lane=lane, ctx=ctx)
+                    )
+                    return list(res.rows)
+                except (DatabaseNotRegisteredError, SqliteSealedFileError, FileNotFoundError):
+                    with self._lock:
+                        if self._sealed_readers.get(resolved) is sealed_handle:
+                            self._sealed_readers.pop(resolved, None)
+                    return None
+                except sqlite3.OperationalError as exc:
+                    if "no such table" in str(exc).lower():
+                        return None
+                    raise
+
+            return self._read_shard(resolved, lambda conn: conn.execute(sql, params).fetchall())
+
+    def _ensure_shard_index_reconciled(self) -> None:
+        if self._shard_index_reconciled:
+            return
+        with self._reconcile_lock:
+            if self._shard_index_reconciled:
+                return
+            shards = self._list_shards()
+            disk_names = {p.name for p in shards}
+            try:
+                meta_rows = self._query_state_rows(
+                    "SELECT shard_name, sealed, last_order_ns FROM lasp_shard_index_meta",
+                    operation="lasp_hub.load_shard_index_meta",
+                )
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    meta_rows = []
+                else:
+                    raise
+            meta_by_name = {
+                str(r[0]): (int(r[1]), int(r[2]))
+                for r in meta_rows
+            }
+            stale_names = [name for name in meta_by_name if name not in disk_names]
+            to_reconcile: list[tuple[Path, int]] = []
+            for idx, shard in enumerate(shards):
+                expected_sealed = 1 if idx < len(shards) - 1 else 0
+                existing_meta = meta_by_name.get(shard.name)
+                if existing_meta is None or existing_meta[0] == 0 or (expected_sealed == 1 and existing_meta[0] != 1):
+                    to_reconcile.append((shard, expected_sealed))
+
+            reconciled_data: list[
+                tuple[str, int, int, int, list[tuple[str, str]], list[tuple[str, str, int, int]]]
+            ] = []
+            max_order_ns = max((v[1] for v in meta_by_name.values()), default=0)
+            for shard, sealed_flag in to_reconcile:
+                rows = (
+                    self._query_shard_rows(
+                        shard,
+                        "SELECT entry_id, instance_id, epoch, order_ns FROM lasp_group_messages",
+                        operation="lasp_hub.reconcile_shard",
+                        lane=ReadLane.HEAVY,
+                    )
+                    or []
+                )
+                entries: list[tuple[str, str]] = []
+                counts: dict[tuple[str, int], int] = {}
+                shard_max_order = 0
+                for entry_id, inst_id, ep, order_ns in rows:
+                    entries.append((str(entry_id), shard.name))
+                    if order_ns is not None:
+                        shard_max_order = max(shard_max_order, int(order_ns))
+                    if inst_id is not None and ep is not None:
+                        key = (str(inst_id), int(ep))
+                        counts[key] = counts.get(key, 0) + 1
+                max_order_ns = max(max_order_ns, shard_max_order)
+                count_rows = [
+                    (shard.name, inst_id, ep, cnt)
+                    for (inst_id, ep), cnt in counts.items()
+                ]
+                reconciled_data.append(
+                    (shard.name, sealed_flag, shard_max_order, len(rows), entries, count_rows)
+                )
+
+            if stale_names or reconciled_data:
+                now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+                def _apply(conn: sqlite3.Connection) -> None:
+                    for stale in stale_names:
+                        conn.execute("DELETE FROM lasp_message_entry_index WHERE shard_name = ?", (stale,))
+                        conn.execute("DELETE FROM lasp_shard_message_counts WHERE shard_name = ?", (stale,))
+                        conn.execute("DELETE FROM lasp_shard_index_meta WHERE shard_name = ?", (stale,))
+                    for sname, sflag, s_order, s_rows, entries, count_rows in reconciled_data:
+                        conn.execute("DELETE FROM lasp_message_entry_index WHERE shard_name = ?", (sname,))
+                        conn.execute("DELETE FROM lasp_shard_message_counts WHERE shard_name = ?", (sname,))
+                        if entries:
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO lasp_message_entry_index (entry_id, shard_name) VALUES (?, ?)",
+                                entries,
+                            )
+                        if count_rows:
+                            conn.executemany(
+                                "INSERT INTO lasp_shard_message_counts (shard_name, instance_id, epoch, msg_count) "
+                                "VALUES (?, ?, ?, ?)",
+                                count_rows,
+                            )
+                        conn.execute(
+                            """
+                            INSERT INTO lasp_shard_index_meta (shard_name, sealed, last_order_ns, row_count, updated_at)
+                            VALUES (?, ?, ?, ?, ?)
+                            ON CONFLICT(shard_name) DO UPDATE SET
+                                sealed = excluded.sealed,
+                                last_order_ns = excluded.last_order_ns,
+                                row_count = excluded.row_count,
+                                updated_at = excluded.updated_at
+                            """,
+                            (sname, sflag, s_order, s_rows, now),
+                        )
+
+                self._write_state(_apply, operation="lasp_hub.reconcile_shard_index")
+
+            with self._lock:
+                self._last_order_ns = max(self._last_order_ns, max_order_ns)
+                self._shard_index_reconciled = True
+
     def _retire_active_shard_locked(self) -> None:
         if self._active_handle is not None and self._sqlite_engine is not None:
             if not self._sqlite_engine.unregister_database_sync(self._active_handle.db_id):
@@ -1105,48 +1480,56 @@ class SqliteLaspHubStoreRepository:
             self._active_conn.close()
             self._active_conn = None
         self._active_shard_path = None
+        self._active_write_epoch = 0
 
-    def _write_target_locked(self) -> Path:
+    def _write_target_locked(self) -> tuple[Path, Path | None]:
         config = self._config_accessor()
         path = self._active_shard_path
         if path is None:
-            existing = self._list_shards()
+            existing = self._get_shards_cached_locked()
             path = existing[-1] if existing else self._successor_shard(None)
+        retired: Path | None = None
         if path.exists():
             size = measure_sqlite_store(path).total_size_bytes
             if size >= config.shard_max_bytes:
+                retired = path
                 self._retire_active_shard_locked()
                 path = self._successor_shard(path)
+                self._inc_shard_metric("_shard_rolls_total", 1)
         self._active_shard_path = path
-        return path
+        self._register_shard_in_cache_locked(path)
+        return path, retired
 
     def _next_order_ns_locked(self) -> int:
         now_ns = time.time_ns()
         self._last_order_ns = max(now_ns, self._last_order_ns + 1)
         return self._last_order_ns
 
-    def _entry_exists_across_shards(self, entry_id: str) -> bool:
-        for shard in reversed(self._list_shards()):
-            def _fetch(conn: sqlite3.Connection) -> bool:
-                row = conn.execute(
-                    "SELECT 1 FROM lasp_group_messages WHERE entry_id = ? LIMIT 1",
-                    (entry_id,),
-                ).fetchone()
-                return row is not None
+    def append_group_message_with_order(self, entry: HubGroupMessage) -> tuple[bool, int | None]:
+        self._ensure_shard_index_reconciled()
+        with observe_stage(ResourceStage.LASP_HUB_SHARD_DEDUPE):
+            dup_rows = self._query_state_rows(
+                "SELECT 1 FROM lasp_message_entry_index WHERE entry_id = ? LIMIT 1",
+                (entry.entry_id,),
+                operation="lasp_hub.shard_dedupe",
+            )
+        if dup_rows:
+            self._inc_shard_metric("_shard_dedupe_hits_total", 1)
+            return False, None
+        self._inc_shard_metric("_shard_dedupe_misses_total", 1)
 
-            if self._read_shard(shard, _fetch):
-                return True
-        return False
+        inserted = False
+        order_ns: int | None = None
+        path: Path
+        retired: Path | None = None
 
-    def append_group_message(self, entry: HubGroupMessage) -> bool:
         with self._lock:
             if self._closed:
                 raise RuntimeError("LASP Hub store repository is closed.")
-            if self._entry_exists_across_shards(entry.entry_id):
-                return False
-            path = self._write_target_locked()
+            path, retired = self._write_target_locked()
             order_ns = self._next_order_ns_locked()
-            payload_json = json.dumps(entry.to_dict(), ensure_ascii=False)
+            stored_entry = replace(entry, order_ns=order_ns)
+            payload_json = json.dumps(stored_entry.to_dict(), ensure_ascii=False)
             params = (
                 entry.entry_id,
                 entry.instance_id,
@@ -1158,7 +1541,6 @@ class SqliteLaspHubStoreRepository:
                 1 if entry.interaction_resolved else 0,
                 payload_json,
             )
-            inserted = False
 
             def _write(conn: sqlite3.Connection) -> bool:
                 cur = conn.execute(
@@ -1172,49 +1554,92 @@ class SqliteLaspHubStoreRepository:
                 )
                 return cur.rowcount > 0
 
-            if self._sqlite_engine is not None:
-                if self._active_handle is None or self._active_handle.profile.resolved_path != path.resolve():
-                    self._active_handle = self._sqlite_engine.register_database(
-                        DatabaseProfile(
-                            db_id=f"{self._db_id}:{path.stem}:{uuid.uuid4().hex[:8]}",
-                            path=path,
-                            tier=DatabaseTier.HOT,
-                            foreign_keys=False,
-                            schema_initializer=_init_message_schema,
-                        )
+            with observe_stage(ResourceStage.LASP_HUB_SHARD_WRITE):
+                if self._sqlite_engine is not None:
+                    handle = self._ensure_active_handle_locked(path)
+                    inserted, receipt = handle.write_transaction_sync(
+                        _write,
+                        ctx=CallContext(
+                            caller_id="lasp_hub",
+                            operation_name="lasp_hub.append_group_message",
+                        ),
                     )
-                inserted, _receipt = self._active_handle.write_transaction_sync(
-                    _write,
-                    ctx=CallContext(
-                        caller_id="lasp_hub",
-                        operation_name="lasp_hub.append_group_message",
-                    ),
-                )
-            else:
-                with sqlite_operation_lease(path):
-                    if self._active_conn is None:
-                        conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
-                        configure_sqlite_connection(conn)
-                        _init_message_schema(conn)
-                        conn.commit()
-                        self._active_conn = conn
-                    inserted = _write(self._active_conn)
-                    self._active_conn.commit()
-            return bool(inserted)
+                    self._active_write_epoch = receipt.write_epoch
+                else:
+                    with sqlite_operation_lease(path):
+                        if self._active_conn is None:
+                            conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
+                            configure_sqlite_connection(conn)
+                            _init_message_schema(conn)
+                            conn.commit()
+                            self._active_conn = conn
+                        inserted = _write(self._active_conn)
+                        self._active_conn.commit()
+
+        if inserted or retired is not None:
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+            def _update_index(conn: sqlite3.Connection) -> None:
+                if retired is not None:
+                    conn.execute(
+                        "UPDATE lasp_shard_index_meta SET sealed = 1, updated_at = ? WHERE shard_name = ?",
+                        (now, retired.name),
+                    )
+                if inserted:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO lasp_message_entry_index (entry_id, shard_name) VALUES (?, ?)",
+                        (entry.entry_id, path.name),
+                    )
+                    if entry.instance_id is not None and entry.epoch is not None:
+                        conn.execute(
+                            """
+                            INSERT INTO lasp_shard_message_counts (shard_name, instance_id, epoch, msg_count)
+                            VALUES (?, ?, ?, 1)
+                            ON CONFLICT(shard_name, instance_id, epoch) DO UPDATE SET
+                                msg_count = lasp_shard_message_counts.msg_count + 1
+                            """,
+                            (path.name, entry.instance_id, int(entry.epoch)),
+                        )
+                    conn.execute(
+                        """
+                        INSERT INTO lasp_shard_index_meta (shard_name, sealed, last_order_ns, row_count, updated_at)
+                        VALUES (?, 0, ?, 1, ?)
+                        ON CONFLICT(shard_name) DO UPDATE SET
+                            sealed = 0,
+                            last_order_ns = MAX(lasp_shard_index_meta.last_order_ns, excluded.last_order_ns),
+                            row_count = lasp_shard_index_meta.row_count + 1,
+                            updated_at = excluded.updated_at
+                        """,
+                        (path.name, order_ns or 0, now),
+                    )
+
+            self._write_state(_update_index, operation="lasp_hub.update_shard_index")
+
+        if retired is not None:
+            if self._sqlite_engine is not None:
+                self._seal_shard_file_if_needed(retired)
+            self.prune_if_needed()
+
+        return bool(inserted), (order_ns if inserted else None)
+
+    def append_group_message(self, entry: HubGroupMessage) -> bool:
+        inserted, _ = self.append_group_message_with_order(entry)
+        return inserted
 
     def _read_shard(self, path: Path, fn: Callable[[sqlite3.Connection], Any]) -> Any:
         if not path.is_file() or path.is_symlink():
             return None
-        is_active = self._active_shard_path is not None and path.resolve() == self._active_shard_path.resolve()
+        resolved = path.resolve()
+        is_active = self._active_shard_path is not None and resolved == self._active_shard_path.resolve()
         if is_active and self._active_handle is not None and not self._sqlite_engine.is_closed:
             try:
                 self._active_handle.flush_sync()
             except Exception:
                 logger.debug("Flush active LASP shard skipped before read: %s", path, exc_info=True)
-        uri = path.as_uri() + "?mode=ro"
-        if not is_active and not Path(str(path) + "-wal").exists():
+        uri = resolved.as_uri() + "?mode=ro"
+        if not is_active and not Path(str(resolved) + "-wal").exists():
             uri += "&immutable=1"
-        with sqlite_operation_lease(self._shard_gate(path)):
+        with sqlite_operation_lease(resolved):
             try:
                 with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
                     try:
@@ -1225,9 +1650,6 @@ class SqliteLaspHubStoreRepository:
                         raise
             except sqlite3.Error:
                 return None
-
-    def _shard_gate(self, path: Path) -> Path:
-        return self._shards_dir() / (".lasp-msg-read-" + path.stem[-1])
 
     def _merge_interaction_resolved(
         self,
@@ -1258,19 +1680,19 @@ class SqliteLaspHubStoreRepository:
             return None
         _, resolved_map = self._active_instance_state_map()
         for shard in reversed(self._list_shards()):
-            def _fetch(conn: sqlite3.Connection) -> str | None:
-                row = conn.execute(
-                    "SELECT payload_json FROM lasp_group_messages "
-                    "WHERE instance_id = ? AND epoch = ? AND interaction_id = ? "
-                    "ORDER BY order_ns DESC, entry_id DESC LIMIT 1",
-                    (instance_id, epoch, interaction_id),
-                ).fetchone()
-                return str(row[0]) if row and row[0] else None
-
-            payload_json = self._read_shard(shard, _fetch)
-            if payload_json:
+            rows = self._query_shard_rows(
+                shard,
+                "SELECT order_ns, payload_json FROM lasp_group_messages "
+                "WHERE instance_id = ? AND epoch = ? AND interaction_id = ? "
+                "ORDER BY order_ns DESC, entry_id DESC LIMIT 1",
+                (instance_id, epoch, interaction_id),
+                operation="lasp_hub.find_interaction_message",
+            )
+            if rows and rows[0][1]:
                 try:
-                    entry = HubGroupMessage.from_dict(json.loads(payload_json))
+                    entry = HubGroupMessage.from_dict(json.loads(str(rows[0][1])))
+                    if entry.order_ns is None and rows[0][0] is not None:
+                        entry = replace(entry, order_ns=int(rows[0][0]))
                 except (ValueError, KeyError, TypeError):
                     continue
                 return self._merge_interaction_resolved(entry, resolved_map)
@@ -1331,28 +1753,29 @@ class SqliteLaspHubStoreRepository:
                     cursor_order_ns,
                     cursor_entry_id,
                 )
-
-                def _fetch(conn: sqlite3.Connection) -> list[tuple[int, str, str, int, str]]:
-                    if instance_id is not None:
-                        target_ep = active_epochs[instance_id]
-                        return conn.execute(
-                            "SELECT order_ns, entry_id, instance_id, epoch, payload_json "
-                            "FROM lasp_group_messages "
-                            "WHERE instance_id = ? AND epoch = ? "
-                            f"{cursor_sql}"
-                            "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
-                            (instance_id, target_ep, *cursor_params, batch_size),
-                        ).fetchall()
-                    return conn.execute(
+                if instance_id is not None:
+                    target_ep = active_epochs[instance_id]
+                    sql = (
+                        "SELECT order_ns, entry_id, instance_id, epoch, payload_json "
+                        "FROM lasp_group_messages "
+                        "WHERE instance_id = ? AND epoch = ? "
+                        f"{cursor_sql}"
+                        "ORDER BY order_ns DESC, entry_id DESC LIMIT ?"
+                    )
+                    params: tuple[Any, ...] = (instance_id, target_ep, *cursor_params, batch_size)
+                else:
+                    sql = (
                         "SELECT order_ns, entry_id, instance_id, epoch, payload_json "
                         "FROM lasp_group_messages "
                         "WHERE instance_id IS NOT NULL AND epoch IS NOT NULL "
                         f"{cursor_sql}"
-                        "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
-                        (*cursor_params, batch_size),
-                    ).fetchall()
+                        "ORDER BY order_ns DESC, entry_id DESC LIMIT ?"
+                    )
+                    params = (*cursor_params, batch_size)
 
-                rows = self._read_shard(shard, _fetch) or []
+                rows = self._query_shard_rows(
+                    shard, sql, params, operation="lasp_hub.list_active_group_messages_page",
+                ) or []
                 if not rows:
                     break
                 cursor_order_ns = int(rows[-1][0])
@@ -1363,7 +1786,7 @@ class SqliteLaspHubStoreRepository:
                     if active_ep is None or row_epoch is None or int(row_epoch) != active_ep:
                         continue
                     try:
-                        entry = HubGroupMessage.from_dict(json.loads(payload_json))
+                        entry = HubGroupMessage.from_dict(json.loads(str(payload_json)))
                     except (ValueError, KeyError, TypeError):
                         continue
                     if entry.role in ("router", "system") or entry.instance_id is None:
@@ -1371,8 +1794,11 @@ class SqliteLaspHubStoreRepository:
                     entry_active_ep = active_epochs.get(entry.instance_id)
                     if entry_active_ep is None or entry.epoch != entry_active_ep:
                         continue
+                    order_val = int(row_order_ns)
+                    if entry.order_ns is None:
+                        entry = replace(entry, order_ns=order_val)
                     collected.append(
-                        (int(row_order_ns), self._merge_interaction_resolved(entry, resolved_map))
+                        (order_val, self._merge_interaction_resolved(entry, resolved_map))
                     )
                     if len(collected) >= fetch_cap:
                         break
@@ -1406,28 +1832,33 @@ class SqliteLaspHubStoreRepository:
         shards = self._list_shards()
         collected: list[tuple[int, HubGroupMessage]] = []
         for shard in reversed(shards):
-            def _fetch(conn: sqlite3.Connection) -> list[tuple[int, str]]:
-                if before_seq is not None:
-                    return conn.execute(
-                        "SELECT order_ns, payload_json FROM lasp_group_messages "
-                        "WHERE instance_id = ? AND epoch = ? AND (seq IS NULL OR seq < ?) "
-                        "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
-                        (instance_id, epoch, before_seq, limit),
-                    ).fetchall()
-                return conn.execute(
+            if before_seq is not None:
+                sql = (
+                    "SELECT order_ns, payload_json FROM lasp_group_messages "
+                    "WHERE instance_id = ? AND epoch = ? AND (seq IS NULL OR seq < ?) "
+                    "ORDER BY order_ns DESC, entry_id DESC LIMIT ?"
+                )
+                params: tuple[Any, ...] = (instance_id, epoch, before_seq, limit)
+            else:
+                sql = (
                     "SELECT order_ns, payload_json FROM lasp_group_messages "
                     "WHERE instance_id = ? AND epoch = ? "
-                    "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
-                    (instance_id, epoch, limit),
-                ).fetchall()
+                    "ORDER BY order_ns DESC, entry_id DESC LIMIT ?"
+                )
+                params = (instance_id, epoch, limit)
 
-            rows = self._read_shard(shard, _fetch) or []
+            rows = self._query_shard_rows(
+                shard, sql, params, operation="lasp_hub.list_instance_epoch_messages",
+            ) or []
             for order_ns, payload_json in rows:
                 try:
-                    entry = HubGroupMessage.from_dict(json.loads(payload_json))
+                    entry = HubGroupMessage.from_dict(json.loads(str(payload_json)))
                 except (ValueError, KeyError, TypeError):
                     continue
-                collected.append((int(order_ns), self._merge_interaction_resolved(entry, resolved_map)))
+                order_val = int(order_ns)
+                if entry.order_ns is None:
+                    entry = replace(entry, order_ns=order_val)
+                collected.append((order_val, self._merge_interaction_resolved(entry, resolved_map)))
             if len(collected) >= limit:
                 break
         collected.sort(key=lambda item: (item[0], item[1].entry_id))
@@ -1455,23 +1886,25 @@ class SqliteLaspHubStoreRepository:
                 before_order_ns,
                 before_entry_id,
             )
-
-            def _fetch(conn: sqlite3.Connection) -> list[tuple[int, str]]:
-                return conn.execute(
-                    "SELECT order_ns, payload_json FROM lasp_group_messages "
-                    "WHERE instance_id = ? AND epoch = ? "
-                    f"{cursor_sql}"
-                    "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
-                    (instance_id, epoch, *cursor_params, fetch_cap),
-                ).fetchall()
-
-            rows = self._read_shard(shard, _fetch) or []
+            sql = (
+                "SELECT order_ns, payload_json FROM lasp_group_messages "
+                "WHERE instance_id = ? AND epoch = ? "
+                f"{cursor_sql}"
+                "ORDER BY order_ns DESC, entry_id DESC LIMIT ?"
+            )
+            params: tuple[Any, ...] = (instance_id, epoch, *cursor_params, fetch_cap)
+            rows = self._query_shard_rows(
+                shard, sql, params, operation="lasp_hub.list_instance_epoch_messages_page",
+            ) or []
             for order_ns, payload_json in rows:
                 try:
-                    entry = HubGroupMessage.from_dict(json.loads(payload_json))
+                    entry = HubGroupMessage.from_dict(json.loads(str(payload_json)))
                 except (ValueError, KeyError, TypeError):
                     continue
-                collected.append((int(order_ns), self._merge_interaction_resolved(entry, resolved_map)))
+                order_val = int(order_ns)
+                if entry.order_ns is None:
+                    entry = replace(entry, order_ns=order_val)
+                collected.append((order_val, self._merge_interaction_resolved(entry, resolved_map)))
             if len(collected) >= fetch_cap:
                 break
 
@@ -1509,41 +1942,53 @@ class SqliteLaspHubStoreRepository:
         )
         candidate_cap = min(len(active), max(top_k * 2, top_k + 4))
         candidates = active[:candidate_cap]
+        counts = self.count_active_instance_messages(candidates)
+        target_limits = {
+            item.instance_id: min(msg_k, counts.get(item.instance_id, 0))
+            for item in candidates
+        }
+        non_empty_candidates = [item for item in candidates if target_limits.get(item.instance_id, 0) > 0]
+        if not non_empty_candidates:
+            return []
         _, resolved_map = self._active_instance_state_map()
-        buckets: dict[str, list[tuple[int, HubGroupMessage]]] = {item.instance_id: [] for item in candidates}
+        buckets: dict[str, list[tuple[int, HubGroupMessage]]] = {
+            item.instance_id: [] for item in non_empty_candidates
+        }
 
         shards = self._list_shards()
         for shard in reversed(shards):
-            pending = [item for item in candidates if len(buckets[item.instance_id]) < msg_k]
+            pending = [
+                item for item in non_empty_candidates
+                if len(buckets[item.instance_id]) < target_limits[item.instance_id]
+            ]
             if not pending:
                 break
 
-            def _fetch_batch(conn: sqlite3.Connection) -> dict[str, list[tuple[int, str]]]:
-                out: dict[str, list[tuple[int, str]]] = {}
-                for inst in pending:
-                    need = msg_k - len(buckets[inst.instance_id])
-                    if need <= 0:
-                        continue
-                    out[inst.instance_id] = conn.execute(
-                        "SELECT order_ns, payload_json FROM lasp_group_messages "
-                        "WHERE instance_id = ? AND epoch = ? "
-                        "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
-                        (inst.instance_id, inst.active_epoch, need),
-                    ).fetchall()
-                return out
-
-            batch_rows = self._read_shard(shard, _fetch_batch) or {}
-            for inst_id, rows in batch_rows.items():
-                bucket = buckets[inst_id]
+            for inst in pending:
+                need = target_limits[inst.instance_id] - len(buckets[inst.instance_id])
+                if need <= 0:
+                    continue
+                rows = self._query_shard_rows(
+                    shard,
+                    "SELECT order_ns, payload_json FROM lasp_group_messages "
+                    "WHERE instance_id = ? AND epoch = ? "
+                    "ORDER BY order_ns DESC, entry_id DESC LIMIT ?",
+                    (inst.instance_id, inst.active_epoch, need),
+                    operation="lasp_hub.list_recent_active_instance_messages",
+                ) or []
+                bucket = buckets[inst.instance_id]
                 for order_ns, payload_json in rows:
                     try:
-                        entry = HubGroupMessage.from_dict(json.loads(payload_json))
+                        entry = HubGroupMessage.from_dict(json.loads(str(payload_json)))
                     except (ValueError, KeyError, TypeError):
                         continue
-                    bucket.append((int(order_ns), self._merge_interaction_resolved(entry, resolved_map)))
+                    order_val = int(order_ns)
+                    if entry.order_ns is None:
+                        entry = replace(entry, order_ns=order_val)
+                    bucket.append((order_val, self._merge_interaction_resolved(entry, resolved_map)))
 
         result: list[tuple[ManagedLaspInstance, list[HubGroupMessage]]] = []
-        for inst in candidates:
+        for inst in non_empty_candidates:
             items = buckets.get(inst.instance_id) or []
             if not items:
                 continue
@@ -1559,32 +2004,28 @@ class SqliteLaspHubStoreRepository:
         self,
         instances: Sequence[ManagedLaspInstance],
     ) -> dict[str, int]:
-        """统计各未删除受管会话在当前活跃 epoch 下的沟通消息总数（供纯语义路由参考）。"""
-        active_epochs = {
-            inst.instance_id: int(inst.active_epoch)
-            for inst in instances
-            if not inst.deleted
-        }
-        counts: dict[str, int] = {iid: 0 for iid in active_epochs}
-        if not active_epochs:
-            return counts
-        for shard in self._list_shards():
-            def _count_shard(conn: sqlite3.Connection) -> list[tuple[str, int, int]]:
-                return [
-                    (str(r[0]), int(r[1]), int(r[2]))
-                    for r in conn.execute(
-                        "SELECT instance_id, epoch, COUNT(*) FROM lasp_group_messages "
-                        "WHERE instance_id IS NOT NULL AND epoch IS NOT NULL "
-                        "GROUP BY instance_id, epoch"
-                    ).fetchall()
-                ]
-
-            rows = self._read_shard(shard, _count_shard) or ()
+        """统计各未删除受管会话在当前活跃 epoch 下的沟通消息总数（直接读取 state 索引聚合，零分片全扫）。"""
+        with observe_stage(ResourceStage.LASP_HUB_SHARD_CONTEXT_AGGREGATE):
+            active_epochs = {
+                inst.instance_id: int(inst.active_epoch)
+                for inst in instances
+                if not inst.deleted
+            }
+            counts: dict[str, int] = {iid: 0 for iid in active_epochs}
+            if not active_epochs:
+                return counts
+            self._ensure_shard_index_reconciled()
+            rows = self._query_state_rows(
+                "SELECT instance_id, epoch, COALESCE(SUM(msg_count), 0) "
+                "FROM lasp_shard_message_counts "
+                "GROUP BY instance_id, epoch",
+                operation="lasp_hub.count_active_instance_messages",
+            )
             for inst_id, ep, cnt in rows:
-                target_ep = active_epochs.get(inst_id)
-                if target_ep is not None and ep == target_ep:
-                    counts[inst_id] = counts.get(inst_id, 0) + cnt
-        return counts
+                target_ep = active_epochs.get(str(inst_id))
+                if target_ep is not None and int(ep) == target_ep:
+                    counts[str(inst_id)] = int(cnt)
+            return counts
 
     def mark_interaction_resolved(
         self,
@@ -1668,62 +2109,114 @@ class SqliteLaspHubStoreRepository:
 
     @staticmethod
     def _remove_shard_sidecars(path: Path) -> None:
-        for suffix in ("-wal", "-shm", ".spread-ai-maintenance.lock"):
+        for suffix in ("-wal", "-shm", "-journal", ".spread-ai-maintenance.lock"):
             try:
                 Path(str(path) + suffix).unlink(missing_ok=True)
             except OSError:
                 logger.warning("Failed to remove LASP Hub shard sidecar: %s%s", path, suffix, exc_info=True)
 
-    def _shard_contains_any_active(self, path: Path, active_epochs: dict[str, int]) -> bool:
-        def _check(conn: sqlite3.Connection) -> bool:
-            for inst_id, ep in conn.execute(
-                "SELECT DISTINCT instance_id, epoch FROM lasp_group_messages"
-            ):
-                if inst_id is None or ep is None:
-                    continue
-                active_ep = active_epochs.get(str(inst_id))
-                if active_ep is not None and ep == active_ep:
-                    return True
-            return False
-
-        result = self._read_shard(path, _check)
-        return True if result is None else bool(result)
-
     def prune_if_needed(self) -> int:
-        config = self._config_accessor()
-        active_epochs, _ = self._active_instance_state_map()
-        shards = self._list_shards()
-        if len(shards) <= 1:
-            return 0
-        deleted_count = 0
-        excess = max(0, len(shards) - max(1, config.retention_max_shards))
-        for idx, shard in enumerate(shards[:-1]):
-            should_delete = idx < excess or not self._shard_contains_any_active(shard, active_epochs)
-            if not should_delete:
-                continue
-            with get_sqlite_maintenance_coordinator().maintenance_lease(
-                self._shard_gate(shard),
-                timeout_seconds=0.25,
-            ) as acquired:
-                if not acquired or shard.is_symlink() or not shard.is_file():
+        with observe_stage(ResourceStage.LASP_HUB_SHARD_PRUNE):
+            self._ensure_shard_index_reconciled()
+            config = self._config_accessor()
+            active_epochs, _ = self._active_instance_state_map()
+            shards = self._list_shards()
+            if len(shards) <= 1:
+                return 0
+            count_rows = self._query_state_rows(
+                "SELECT shard_name, instance_id, epoch FROM lasp_shard_message_counts WHERE msg_count > 0",
+                operation="lasp_hub.prune_active_shard_map",
+            )
+            active_shard_names: set[str] = set()
+            for sname, inst_id, ep in count_rows:
+                target_ep = active_epochs.get(str(inst_id))
+                if target_ep is not None and int(ep) == target_ep:
+                    active_shard_names.add(str(sname))
+
+            deleted_count = 0
+            deleted_shard_names: list[str] = []
+            excess = max(0, len(shards) - max(1, config.retention_max_shards))
+            for idx, shard in enumerate(shards[:-1]):
+                should_delete = idx < excess or (shard.name not in active_shard_names)
+                if not should_delete:
                     continue
-                if (
-                    self._active_shard_path is not None
-                    and shard.resolve() == self._active_shard_path.resolve()
-                ):
-                    continue
+                resolved = shard.resolve()
+                sealed_handle: SealedReaderHandle | None = None
+                with self._lock:
+                    if self._closed or resolved in self._retiring_shards:
+                        continue
+                    if (
+                        self._active_shard_path is not None
+                        and resolved == self._active_shard_path.resolve()
+                    ):
+                        continue
+                    self._retiring_shards.add(resolved)
+                    sealed_handle = self._sealed_readers.pop(resolved, None)
+
                 try:
-                    shard.unlink()
-                except OSError:
-                    logger.warning("Could not unlink retired LASP shard: %s", shard, exc_info=True)
-                    continue
-                self._remove_shard_sidecars(shard)
-                deleted_count += 1
-        return deleted_count
+                    if sealed_handle is not None:
+                        try:
+                            if not sealed_handle.close_sync():
+                                self._inc_shard_metric("_shard_prune_skipped_release_total", 1)
+                                logger.warning(
+                                    "LASP Hub shard prune skipped (sealed reader release returned False): %s",
+                                    resolved.name,
+                                )
+                                continue
+                        except Exception:
+                            self._inc_shard_metric("_shard_prune_skipped_release_total", 1)
+                            logger.warning(
+                                "LASP Hub shard prune skipped (failed to release sealed reader): %s",
+                                resolved.name,
+                                exc_info=True,
+                            )
+                            continue
+
+                    with get_sqlite_maintenance_coordinator().maintenance_lease(
+                        resolved,
+                        timeout_seconds=0.25,
+                    ) as acquired:
+                        if not acquired:
+                            self._inc_shard_metric("_shard_prune_skipped_lease_total", 1)
+                            logger.warning(
+                                "LASP Hub shard prune skipped (maintenance lease busy): %s",
+                                resolved.name,
+                            )
+                            continue
+                        if resolved.is_symlink() or not resolved.is_file():
+                            continue
+                        try:
+                            resolved.unlink()
+                        except OSError:
+                            logger.warning("Could not unlink retired LASP shard: %s", resolved, exc_info=True)
+                            continue
+                        self._remove_shard_sidecars(resolved)
+
+                    with self._lock:
+                        self._remove_shard_from_cache_locked(resolved)
+                    deleted_shard_names.append(resolved.name)
+                    self._inc_shard_metric("_shard_pruned_total", 1)
+                    deleted_count += 1
+                finally:
+                    with self._lock:
+                        self._retiring_shards.discard(resolved)
+
+            if deleted_shard_names:
+                def _cleanup_index(conn: sqlite3.Connection) -> None:
+                    for sname in deleted_shard_names:
+                        conn.execute("DELETE FROM lasp_message_entry_index WHERE shard_name = ?", (sname,))
+                        conn.execute("DELETE FROM lasp_shard_message_counts WHERE shard_name = ?", (sname,))
+                        conn.execute("DELETE FROM lasp_shard_index_meta WHERE shard_name = ?", (sname,))
+
+                self._write_state(_cleanup_index, operation="lasp_hub.prune_cleanup_index")
+            return deleted_count
 
     def close(self) -> None:
+        sealed_to_close: list[SealedReaderHandle] = []
         with self._lock:
             self._closed = True
+            sealed_to_close = list(self._sealed_readers.values())
+            self._sealed_readers.clear()
             if self._active_handle is not None and self._sqlite_engine is not None:
                 try:
                     if not self._sqlite_engine.is_closed:
@@ -1739,3 +2232,8 @@ class SqliteLaspHubStoreRepository:
                 self._state_conn.close()
                 self._state_conn = None
             self._active_shard_path = None
+        for handle in sealed_to_close:
+            try:
+                handle.close_sync()
+            except Exception:
+                logger.warning("Failed to close sealed LASP message shard reader", exc_info=True)

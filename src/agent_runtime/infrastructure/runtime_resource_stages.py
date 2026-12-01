@@ -45,6 +45,20 @@ class ResourceStage(Enum):
     LASP_EVENT_ACK = 'lasp.dispatch.event_ack'
     LASP_REGISTER_ACK = 'lasp.registration.reconcile'
     LASP_UNKNOWN = 'lasp.dispatch.unknown'
+    LASP_DESKTOP_COMMAND_WAIT = 'lasp.desktop_command_wait'
+    # LASP Hub（F3/F4/F5）：仅低基数阶段计时与锁等待，零 ID/路径/正文
+    LASP_HUB_DISPATCH_LOCK_WAIT = 'lasp_hub.dispatch_lock_wait'
+    LASP_HUB_DISPATCH_PICK_ROUTING = 'lasp_hub.dispatch_pick_routing'
+    LASP_HUB_DISPATCH_PICK_TARGET = 'lasp_hub.dispatch_pick_target'
+    LASP_HUB_RPC_SEND_LOCK_WAIT = 'lasp_hub.rpc_send_lock_wait'
+    LASP_HUB_RPC_ACK_WAIT = 'lasp_hub.rpc_ack_wait'
+    LASP_HUB_MESSAGE_INGEST = 'lasp_hub.message_ingest'
+    LASP_HUB_SHARD_DEDUPE = 'lasp_hub.shard_dedupe'
+    LASP_HUB_SHARD_READ = 'lasp_hub.shard_read'
+    LASP_HUB_SHARD_WRITE = 'lasp_hub.shard_write'
+    LASP_HUB_SHARD_PRUNE = 'lasp_hub.shard_prune'
+    LASP_HUB_SHARD_CONTEXT_AGGREGATE = 'lasp_hub.shard_context_aggregate'
+    LASP_HUB_EVENT_ACK_LAG = 'lasp_hub.event_ack_lag'
 
 
 # Constant vocabulary shared by the producer and its whitelisting projection. Never intern wire input.
@@ -57,6 +71,20 @@ LASP_DISPATCH_STAGES = {
 LASP_FRAME_BUCKETS = (*LASP_DISPATCH_STAGES, 'client.register_ack', 'unknown')
 LASP_CONNECTION_STATES = ('stopped', 'disabled', 'connecting', 'registering', 'replaying', 'online', 'backoff')
 LASP_ACK_SKIPS = ('malformed', 'unknown_instance', 'epoch_mismatch', 'not_advanced', 'beyond_local', 'not_sent')
+LASP_HUB_DISPATCH_STATES = (
+    'queued', 'routing', 'waiting_clarification', 'routing_failed',
+    'queued_send', 'sending', 'send_failed',
+)
+LASP_HUB_RPC_OUTCOMES = ('ok', 'timeout', 'rpc_error', 'disconnected')
+LASP_HUB_FRAME_BUCKETS = (
+    'conversation.event', 'instance.state_changed', 'client.agents_updated',
+    'rpc_ack', 'ping', 'unknown',
+)
+LASP_DESKTOP_ACTIONS = (
+    'session.create', 'session.send_message', 'session.respond_interaction',
+    'session.interrupt', 'session.reset', 'session.delete', 'ensure_workspace', 'other',
+)
+LASP_DESKTOP_OUTCOMES = ('ok', 'timeout', 'expired', 'busy', 'offline', 'error')
 
 
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)

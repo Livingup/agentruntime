@@ -169,7 +169,8 @@ class RuntimePerfMonitor:
               runtime_config: Callable[[], Any], task_registry: RuntimeTaskRegistry,
               terminal_capacity: Callable[[], Mapping[str, int]] | None = None,
               lasp_client_snapshot: Callable[[], Mapping[str, Any]] | None = None,
-              lasp_head_source: Callable[[], _HeadSource | None] | None = None) -> RuntimePerfMonitor:
+              lasp_head_source: Callable[[], _HeadSource | None] | None = None,
+              lasp_hub_snapshot: Callable[[], Mapping[str, Any]] | None = None) -> RuntimePerfMonitor:
         binding = cls()
         binding._capacity_source = terminal_capacity
         try:
@@ -195,7 +196,9 @@ class RuntimePerfMonitor:
         binding.hub = hub
 
         try:
-            from agent_runtime.infrastructure.runtime_perf_probes import BlockingPoolPerfProbe, EventHubPerfProbe, LaspClientPerfProbe
+            from agent_runtime.infrastructure.runtime_perf_probes import (
+                BlockingPoolPerfProbe, EventHubPerfProbe, LaspClientPerfProbe, LaspHubPerfProbe,
+            )
         except Exception as exc:
             binding.failures['runtime_probes'] = type(exc).__name__
         else:
@@ -212,6 +215,11 @@ class RuntimePerfMonitor:
                         binding._head_reads = _HeadReads(lasp_head_source, task_registry)
                 except Exception as exc:
                     binding.failures['lasp_client'] = type(exc).__name__
+            if lasp_hub_snapshot is not None:
+                try:
+                    hub.register_probe(LaspHubPerfProbe(snapshot_provider=lasp_hub_snapshot))
+                except Exception as exc:
+                    binding.failures['lasp_hub'] = type(exc).__name__
         try:
             from agent_runtime.infrastructure.runtime_perf_probes import ResourceStagesPerfProbe
             hub.register_probe(ResourceStagesPerfProbe(binding.resource_snapshot))

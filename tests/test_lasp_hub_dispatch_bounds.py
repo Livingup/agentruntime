@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -828,3 +829,201 @@ def test_index_plans_and_vm_steps_bound_the_examined_work(tmp_path, monkeypatch)
             assert values[2] > values[0]*20, (name, values)
         else:
             assert max(values) <= min(values) + 64, (name, values)
+
+
+@pytest.mark.asyncio
+async def test_slow_session_realtime_sse_does_not_block_other_session_ws_ack_or_delivery(tmp_path):
+    sse_a_entered, sse_a_release, deliver_b_done = (asyncio.Event() for _ in range(3))
+
+    class Gateway:
+        async def aensure_stream(self, _req):
+            pass
+
+        async def publish_message(self, req):
+            msg_obj = req.payload.get("message") or {}
+            inst_obj = req.payload.get("instance") or {}
+            if req.message_type == "lasp.message.appended" and msg_obj.get("instance_id") == "A":
+                sse_a_entered.set()
+                await sse_a_release.wait()
+            elif req.message_type == "lasp.instance.updated" and inst_obj.get("instance_id") == "A":
+                sse_a_entered.set()
+                await sse_a_release.wait()
+
+    store = sql.SqliteLaspHubStoreRepository(lambda: str(tmp_path))
+    service = LaspHubService(
+        settings_repository=SqliteLaspHubSettingsRepository(lambda: str(tmp_path)),
+        store_repository=store,
+        attachment_storage=LaspHubAttachmentStorage(lambda: str(tmp_path)),
+        communication_gateway=Gateway(),
+    )
+    inst_a = ManagedLaspInstance("A", "cli-1", "spread-ai", "coder", "Coder", "C:/ws-a", state="waiting_input")
+    inst_b = ManagedLaspInstance("B", "cli-1", "spread-ai", "coder", "Coder", "C:/ws-b", state="waiting_input")
+    store.upsert_instance(inst_a)
+    store.upsert_instance(inst_b)
+    store.enqueue_dispatch(draft("disp-b", "queued_send", target="B"))
+
+    class FakeWebSocket:
+        def __init__(self):
+            self.headers = {}
+            self.client = type("Client", (), {"host": "127.0.0.1"})()
+            self.url = type("Url", (), {"scheme": "ws"})()
+            self.inbound: asyncio.Queue[str] = asyncio.Queue()
+            self.sent: list[dict] = []
+
+        async def accept(self):
+            pass
+
+        async def close(self, code=1000, reason=""):
+            from fastapi import WebSocketDisconnect
+            await self.inbound.put("")
+            raise WebSocketDisconnect(code=code)
+
+        async def receive_text(self):
+            text = await self.inbound.get()
+            if text == "":
+                from fastapi import WebSocketDisconnect
+                raise WebSocketDisconnect(code=1000)
+            return text
+
+        async def send_text(self, text: str):
+            frame = json.loads(text)
+            self.sent.append(frame)
+            if frame.get("type") == "message.inject_user":
+                # Client immediately ACKs Session B over the same WebSocket!
+                await self.inbound.put(json.dumps({
+                    "type": "message.inject_ack",
+                    "request_id": frame["request_id"],
+                    "success": True,
+                }))
+                deliver_b_done.set()
+
+    ws = FakeWebSocket()
+    await service.start()
+    try:
+        # Enqueue client.register with both instances A and B; register will emit lasp.instance.updated for A (stalled)
+        await ws.inbound.put(json.dumps({
+            "type": "client.register",
+            "request_id": "reg-1",
+            "protocol_version": "0.1",
+            "client_id": "cli-1",
+            "client_type": "spread-ai",
+            "capabilities": {},
+            "agents": [],
+            "instances": [
+                {"instance_id": "A", "epoch": 1, "state": "waiting_input"},
+                {"instance_id": "B", "epoch": 1, "state": "waiting_input"},
+            ],
+        }))
+        ws_task = asyncio.create_task(service.handle_ws_connection(ws))
+        await asyncio.wait_for(sse_a_entered.wait(), 2)
+        # Session B must complete its delivery while Session A's register SSE is still blocked!
+        await asyncio.wait_for(deliver_b_done.wait(), 2)
+        for _ in range(100):
+            if store.get_dispatch("disp-b") is None:
+                break
+            await asyncio.sleep(0.01)
+        assert store.get_dispatch("disp-b") is None
+
+        # Now release register SSE and test stalled conversation.event SSE on Session A vs second Session B dispatch
+        sse_a_release.set()
+        await asyncio.sleep(0.05)
+        sse_a_entered.clear()
+        sse_a_release.clear()
+        deliver_b_done.clear()
+
+        store.enqueue_dispatch(draft("disp-b2", "queued_send", target="B"))
+        await ws.inbound.put(json.dumps({
+            "type": "conversation.event",
+            "instance_id": "A",
+            "epoch": 1,
+            "seq": 1,
+            "payload": {"kind": "assistant_message", "content": "slow sse from A"},
+        }))
+        await asyncio.wait_for(sse_a_entered.wait(), 2)
+        service._ensure_target_delivery_running("B")
+        await asyncio.wait_for(deliver_b_done.wait(), 2)
+        for _ in range(100):
+            if store.get_dispatch("disp-b2") is None:
+                break
+            await asyncio.sleep(0.01)
+        assert store.get_dispatch("disp-b2") is None
+
+        sse_a_release.set()
+        await ws.inbound.put("")
+        await asyncio.wait_for(ws_task, 2)
+    finally:
+        sse_a_release.set()
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_slow_finish_route_sse_does_not_block_next_session_routing_and_indexed_delete(tmp_path):
+    finish_a_entered, finish_a_release, b_routed = (asyncio.Event() for _ in range(3))
+
+    class Gateway:
+        async def aensure_stream(self, _req):
+            pass
+
+        async def publish_message(self, req):
+            if req.message_type == "lasp.dispatch.batch_synced":
+                if any(d.get("target_instance_id") == "A" for d in req.payload.get("dispatches", [])):
+                    finish_a_entered.set()
+                    await finish_a_release.wait()
+
+    class Runner:
+        async def run_turn(self, *, user_content, **_kwargs):
+            if "B" in user_content:
+                b_routed.set()
+                return RouterTurnResult(
+                    reply_text="ok",
+                    bound_targets=(BoundMessageTarget(instance_id="B", bind_type="verbatim", resolved_content=user_content),),
+                )
+            return RouterTurnResult(
+                reply_text="ok",
+                bound_targets=(BoundMessageTarget(instance_id="A", bind_type="verbatim", resolved_content=user_content),),
+            )
+
+    store = sql.SqliteLaspHubStoreRepository(lambda: str(tmp_path))
+    service = LaspHubService(
+        settings_repository=SqliteLaspHubSettingsRepository(lambda: str(tmp_path)),
+        store_repository=store,
+        attachment_storage=LaspHubAttachmentStorage(lambda: str(tmp_path)),
+        communication_gateway=Gateway(),
+        router_runner=Runner(),
+    )
+    store.upsert_instance(ManagedLaspInstance("A", "cli-1", "spread-ai", "coder", "Coder", "C:/a", state="waiting_input"))
+    store.upsert_instance(ManagedLaspInstance("B", "cli-1", "spread-ai", "coder", "Coder", "C:/b", state="waiting_input"))
+    # Also ensure delivery workers don't fail without live client
+    service._ensure_target_delivery_running = lambda _target: None
+
+    await service.start()
+    try:
+        store.enqueue_dispatch(draft("route-a", "queued", raw_content="for A"))
+        store.enqueue_dispatch(draft("route-b", "queued", raw_content="for B"))
+        service._routing_wakeup.set()
+        await asyncio.wait_for(finish_a_entered.wait(), 2)
+        await asyncio.wait_for(b_routed.wait(), 2)
+        for _ in range(100):
+            rb = store.get_dispatch("route-b")
+            if rb is not None and rb.state == "queued_send":
+                break
+            await asyncio.sleep(0.01)
+        assert store.get_dispatch("route-b").state == "queued_send"
+
+        # Indexed purge deletes only matching target_instance_id dispatches without touching other targets
+        deleted = store.delete_bound_dispatches_for_instance("A")
+        assert [d.dispatch_id for d in deleted] == ["route-a"]
+        eqp = [
+            row[3]
+            for row in store._state_conn.execute(
+                f"EXPLAIN QUERY PLAN SELECT {sql._DISPATCH_COLUMNS} FROM {sql._PENDING} "
+                f"WHERE target_instance_id = ? AND state IN {sql._SEND_STATES} ORDER BY {sql._K}",
+                ("B",),
+            ).fetchall()
+        ]
+        assert any("idx_lasp_dispatch_target_k" in line for line in eqp), eqp
+        assert not any("SCAN" in line for line in eqp), eqp
+        assert store.get_dispatch("route-b") is not None
+    finally:
+        finish_a_release.set()
+        await service.close()
