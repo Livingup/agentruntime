@@ -2622,10 +2622,22 @@ class LaspClient:
             return
 
         if event_type in ("agent.task.paused", "agent.task.completed", "agent.task.failed"):
+            payload_agent_id = str(payload.get("agent_instance_id") or "").strip()
+            parent_agent_id = str(payload.get("parent_agent_instance_id") or "").strip()
+            # 仅允许当前受 LASP 监管 Scene 的根 Agent 自身事件推进会话生命周期；子 Agent 事件（即使携带相同 stream/metadata）不得误触根会话。
+            if (
+                (payload_agent_id and payload_agent_id != rec.runtime_instance_id)
+                or parent_agent_id
+                or payload.get("is_root_agent") is False
+            ):
+                return
             last_lifecycle = self._last_lifecycle_emitted.get(lasp_id)
+            completion_source = str(payload.get("completion_source") or "").strip()
+            # 桌面手动「结束当前任务」(user_action) 与根 Agent 主动调 end_task (agent_lifecycle_tool)
+            # 都会在 Runtime 结束 Scene 任务并重置根实例，因此必须统一推进 epoch/清空标题历史并上报 Hub。
             if (
                 event_type == "agent.task.completed"
-                and str(payload.get("completion_source") or "").strip() == "user_action"
+                and completion_source in ("user_action", "agent_lifecycle_tool")
             ):
                 self._last_lifecycle_emitted.pop(lasp_id, None)
                 self._pending_assistant_text.pop(lasp_id, None)
@@ -2650,7 +2662,7 @@ class LaspClient:
                         "new_epoch": int(reset_result["new_epoch"]),
                         "state": "idle_empty",
                         "clear_nickname": True,
-                        "reason": "user_action",
+                        "reason": completion_source,
                         "timestamp": _utc_now_iso(),
                     }
                 )

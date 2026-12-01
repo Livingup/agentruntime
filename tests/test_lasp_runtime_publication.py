@@ -116,3 +116,150 @@ async def test_full_runtime_fifo_partial_fanout_and_compound_replay(tmp_path, mo
         assert replay.frames == wal  # same event IDs, original payloads and contiguous sequence
     finally:
         await io.aclose()
+
+
+@pytest.mark.asyncio
+async def test_root_end_task_and_manual_complete_report_reset_online_and_offline(tmp_path):
+    """Root end_task (agent_lifecycle_tool) and user_action both reset session epoch/nickname and report to Hub."""
+    io = FileIoFactory.create()
+
+    def open_client():
+        store = ManagedLaspSessionStore(lambda: str(tmp_path / "reset-sync"), file_io_service=io)
+        client = LaspClient(
+            settings_repository=SqliteLaspClientSettingsRepository(lambda: str(tmp_path / "reset-sync")),
+            session_store=store,
+            bridge=AgentRuntimeLaspBridge(),
+        )
+        return store, client
+
+    store, client = open_client()
+    try:
+        await store.asave_all(
+            [
+                ManagedClientSessionRecord(
+                    lasp_instance_id="scene-rst",
+                    scene_id="scene-rst",
+                    runtime_instance_id="rt-rst",
+                    project_id="proj",
+                    workspace_path=str(tmp_path),
+                    agent_id="assistant",
+                    agent_name="Assistant",
+                    nickname="待结束会话",
+                    epoch=1,
+                    seq=0,
+                    state="executing",
+                )
+            ],
+            {},
+        )
+        client._ensure_loaded_sync()
+        client._ensure_background_workers()
+        wire = client._ws = Wire()
+        pub = LaspFilteringRuntimeEventPublisher(lambda: client)
+
+        # 1) 非受 LASP 监管场景的根 Agent end_task：必须被过滤，不上报 Hub
+        await pub.publish(
+            RuntimeCommunicationContext(stream_id="stream-unmanaged", actor_type="agent_instance", actor_id="rt-unmanaged"),
+            "agent.task.completed",
+            {"agent_instance_id": "rt-unmanaged", "completion_source": "agent_lifecycle_tool"},
+        )
+        assert await client.flush_uplink(3)
+        assert wire.frames == []
+
+        # 2) 受监管场景的子 Agent 调用 end_task（agent.subagent.completed 或非根载荷）：绝不重置根会话也不上报
+        await pub.publish(
+            RuntimeCommunicationContext(stream_id="stream-scene-rst", actor_type="agent_instance", actor_id="child-sub-1"),
+            "agent.subagent.completed",
+            {"agent_instance_id": "child-sub-1", "loop_decision": "complete"},
+        )
+        await client.handle_runtime_event(
+            runtime_instance_id="rt-rst",
+            event_type="agent.task.completed",
+            payload={
+                "agent_instance_id": "child-sub-1",
+                "completion_source": "agent_lifecycle_tool",
+            },
+        )
+        await client.handle_runtime_event(
+            runtime_instance_id="rt-rst",
+            event_type="agent.task.completed",
+            payload={
+                "agent_instance_id": "rt-rst",
+                "parent_agent_instance_id": "rt-rst",
+                "completion_source": "agent_lifecycle_tool",
+            },
+        )
+        await client.handle_runtime_event(
+            runtime_instance_id="rt-rst",
+            event_type="agent.task.completed",
+            payload={
+                "agent_instance_id": "rt-rst",
+                "is_root_agent": False,
+                "completion_source": "agent_lifecycle_tool",
+            },
+        )
+        assert await client.flush_uplink(3)
+        assert wire.frames == []
+        assert client._sessions["scene-rst"].epoch == 1
+        assert client._sessions["scene-rst"].nickname == "待结束会话"
+
+        # 3) 仅当受 LASP 监管场景的「根 Agent」自身调用 end_task：重置 epoch/标题并上报 Hub
+        await pub.publish(
+            RuntimeCommunicationContext(stream_id="stream-scene-rst", actor_type="agent_instance", actor_id="rt-rst"),
+            "agent.task.completed",
+            {
+                "agent_instance_id": "rt-rst",
+                "completion_source": "agent_lifecycle_tool",
+                "completion_summary": "done",
+            },
+        )
+        assert await client.flush_uplink(3)
+        reset_frames = [f for f in wire.frames if f.get("type") == "instance.reset_completed"]
+        assert len(reset_frames) == 1
+        assert reset_frames[0]["previous_epoch"] == 1
+        assert reset_frames[0]["new_epoch"] == 2
+        assert reset_frames[0]["state"] == "idle_empty"
+        assert reset_frames[0]["clear_nickname"] is True
+        assert reset_frames[0]["reason"] == "agent_lifecycle_tool"
+        assert client._sessions["scene-rst"].epoch == 2
+        assert client._sessions["scene-rst"].seq == 0
+        assert client._sessions["scene-rst"].nickname is None
+
+        # Offline root end_task still advances and persists new epoch/empty title across cold reload.
+        client._ws = None
+        await client.on_rest_user_message_submitted(
+            runtime_instance_id="rt-rst",
+            user_text="离线第二轮",
+            client_message_id=None,
+            attachments=(),
+            message_metadata={},
+            submission_result=type("Submission", (), {"queued_for_later": False})(),
+        )
+        await pub.publish(
+            RuntimeCommunicationContext(stream_id="stream-scene-rst", actor_type="agent_instance", actor_id="rt-rst"),
+            "agent.task.completed",
+            {
+                "agent_instance_id": "rt-rst",
+                "completion_source": "agent_lifecycle_tool",
+                "completion_summary": "offline done",
+            },
+        )
+        assert client._sessions["scene-rst"].epoch == 3
+        assert client._sessions["scene-rst"].seq == 0
+        assert "scene-rst" not in client._buffered_events
+    finally:
+        await client.aclose()
+        await io.aclose()
+
+    io2 = FileIoFactory.create()
+    _, reopened = open_client()
+    try:
+        reopened._ensure_loaded_sync()
+        assert reopened._sessions["scene-rst"].epoch == 3
+        assert reopened._sessions["scene-rst"].state == "idle_empty"
+        assert reopened._sessions["scene-rst"].nickname is None
+        replay = Wire()
+        await reopened._reconcile_cursors_and_replay(replay, [])
+        assert replay.frames == []
+    finally:
+        await io2.aclose()
