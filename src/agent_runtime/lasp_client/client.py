@@ -211,6 +211,7 @@ class LaspClient:
         self._seen_injections: dict[tuple[str, int, str], tuple[str, float]] = {}
         self._seen_interaction_responses: dict[tuple[str, int, str, str], tuple[dict[str, Any], float]] = {}
         self._seen_resets: dict[tuple[str, str], tuple[dict[str, Any], float]] = {}
+        self._pending_deleted_instance_ids: set[str] = set()
         self._loaded = False
 
         # F1：有界内存缓冲（实例条数 + 全局字节双预算）、字节账本与 WAL 溢写（spilled）标记
@@ -287,6 +288,9 @@ class LaspClient:
         self._runtime_to_lasp = {
             r.runtime_instance_id: r.lasp_instance_id for r in self._sessions.values()
         }
+        get_deleted = getattr(self._session_store, "get_pending_deleted_instance_ids", None)
+        if callable(get_deleted):
+            self._pending_deleted_instance_ids = set(get_deleted())
         self._install_loaded_buffers(buffered)
         self._loaded = True
 
@@ -403,6 +407,9 @@ class LaspClient:
             self._runtime_to_lasp = {
                 r.runtime_instance_id: r.lasp_instance_id for r in self._sessions.values()
             }
+            get_deleted = getattr(self._session_store, "get_pending_deleted_instance_ids", None)
+            if callable(get_deleted):
+                self._pending_deleted_instance_ids = set(get_deleted())
             await monitored_to_thread(
                 self._install_loaded_buffers, buffered, caller="lasp_client",
                 operation="size_loaded_prefix", pool=BlockingPool.FILE_RESOURCE,
@@ -516,7 +523,10 @@ class LaspClient:
         asave = getattr(self._session_store, "asave_sessions", None)
         if callable(asave):
             with observe_stage(ResourceStage.LASP_PERSIST_WRITE):
-                await asave(records)
+                if callable(getattr(self._session_store, "get_pending_deleted_instance_ids", None)):
+                    await asave(records, deleted_instance_ids=sorted(self._pending_deleted_instance_ids))
+                else:
+                    await asave(records)
             return
         await monitored_to_thread(
             self._legacy_write, records, [],
@@ -1093,24 +1103,37 @@ class LaspClient:
                 )
 
     async def _handle_scene_archived_async(self, lasp_instance_id: str) -> None:
-        pending_iid = self._pending_interaction_id.pop(lasp_instance_id, None)
+        rec = self._sessions.get(lasp_instance_id)
+        if rec is None or rec.deleted:
+            return
+        old_epoch = rec.epoch
+        self._pending_interaction_id.pop(lasp_instance_id, None)
         self._pending_interaction_meta.pop(lasp_instance_id, None)
-        if pending_iid:
-            await self._emit_conversation_event(
-                lasp_instance_id,
-                {
-                    "kind": "interaction_resolved",
-                    "interaction_id": pending_iid,
-                    "resolution": "external",
-                    "resolved_summary": "该对话场景已在 Spread AI 桌面端归档。",
-                },
-            )
-        await self._emit_state_changed(lasp_instance_id, "disconnected")
+        try:
+            await self._forget_session(lasp_instance_id, record_pending_delete=True)
+        except LaspRpcError:
+            return
         ws = self._ws
-        if ws is not None and not await self.flush_uplink():
-            logger.warning("LASP archive: resynchronizing terminal state via registration")
-            await ws.close()
-        await self._forget_session(lasp_instance_id)
+        if ws is not None:
+            try:
+                await self._send_json(
+                    ws,
+                    {
+                        "type": "instance.deleted",
+                        "instance_id": lasp_instance_id,
+                        "epoch": old_epoch,
+                        "reason": "archived_in_client",
+                        "timestamp": _utc_now_iso(),
+                    },
+                )
+            except Exception:
+                logger.warning("LASP archive: failed to send instance.deleted; closing WS for register reconciliation")
+                if self._ws is ws:
+                    self._ws = None
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
 
     def _resolve_target_connection(self, settings: LaspClientSettings) -> tuple[str, str | None]:
         if settings.use_local_hub or not settings.registry_url.strip():
@@ -1240,36 +1263,45 @@ class LaspClient:
             for r in self._sessions.values()
             if not r.deleted
         ]
-        await self._send_json(
-            ws,
-            {
-                "type": "client.register",
-                "request_id": reg_req_id,
-                "protocol_version": "0.1",
-                "client_id": settings.client_id,
-                "client_type": self._config_accessor().client_type,
-                "capabilities": {
-                    "can_create": True,
-                    "can_reset": True,
-                    "can_delete": True,
-                    "can_interrupt": True,
-                    "can_respond_interaction": True,
-                    "attachments": {
-                        "kinds": ["image", "pdf"],
-                        "max_count": 4,
-                        "max_total_bytes": 2 * 1024 * 1024,
-                    },
+        pending_deleted = sorted(self._pending_deleted_instance_ids)
+        register_payload: dict[str, Any] = {
+            "type": "client.register",
+            "request_id": reg_req_id,
+            "protocol_version": "0.1",
+            "client_id": settings.client_id,
+            "client_type": self._config_accessor().client_type,
+            "capabilities": {
+                "can_create": True,
+                "can_reset": True,
+                "can_delete": True,
+                "can_interrupt": True,
+                "can_respond_interaction": True,
+                "attachments": {
+                    "kinds": ["image", "pdf"],
+                    "max_count": 4,
+                    "max_total_bytes": 2 * 1024 * 1024,
                 },
-                "agents": agents,
-                "instances": instances_payload,
             },
-        )
+            "agents": agents,
+            "instances": instances_payload,
+        }
+        if pending_deleted:
+            register_payload["deleted_instance_ids"] = pending_deleted
+        await self._send_json(ws, register_payload)
         raw_ack = await asyncio.wait_for(ws.recv(), timeout=10.0)
         received_ms = _wall_ms()
         ack = self._received_frame(raw_ack)
         with observe_stage(ResourceStage.LASP_REGISTER_ACK):
             if not isinstance(ack, dict) or ack.get("type") != "client.register_ack" or not ack.get("success"):
                 raise RuntimeError(f"LASP client.register 被拒绝: {ack}")
+            if pending_deleted:
+                async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
+                    removed = any(pid in self._pending_deleted_instance_ids for pid in pending_deleted)
+                    self._pending_deleted_instance_ids.difference_update(pending_deleted)
+                    if removed:
+                        self._mark_sessions_dirty()
+                if removed:
+                    await self._schedule_persist_sessions()
             self._connection_state = 'replaying'
             await self._reconcile_cursors_and_replay(ws, ack.get("instance_cursors") or (), received_ms=received_ms)
         self._uplink_generation += 1
@@ -1503,6 +1535,18 @@ class LaspClient:
 
         if msg_type == "conversation.event_ack":
             await self._handle_event_ack(frame)
+            return
+
+        if msg_type == "instance.deleted_ack":
+            inst_id = str(frame.get("instance_id") or "").strip()
+            if inst_id and inst_id in self._pending_deleted_instance_ids:
+                async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
+                    changed = inst_id in self._pending_deleted_instance_ids
+                    self._pending_deleted_instance_ids.discard(inst_id)
+                    if changed:
+                        self._mark_sessions_dirty()
+                if changed:
+                    await self._schedule_persist_sessions()
             return
 
         ack_type_map = {
@@ -1817,6 +1861,7 @@ class LaspClient:
             updated_at=now,
         )
         async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
+            self._pending_deleted_instance_ids.discard(lasp_id)
             self._sessions[lasp_id] = record
             self._runtime_to_lasp[runtime_instance_id] = lasp_id
             self._human_turn_pending_count[lasp_id] = 0
@@ -1981,12 +2026,12 @@ class LaspClient:
         await self._forget_session(inst_id)
         return {}
 
-    async def _forget_session(self, inst_id: str) -> None:
+    async def _forget_session(self, inst_id: str, *, record_pending_delete: bool = False) -> None:
         rec = self._sessions.get(inst_id)
         if rec is not None:
-            await self._submit_persist("forget", (rec,), wait=True)
+            await self._submit_persist("forget", (rec, record_pending_delete), wait=True)
 
-    async def _commit_forget(self, rec: ManagedClientSessionRecord) -> None:
+    async def _commit_forget(self, rec: ManagedClientSessionRecord, record_pending_delete: bool = False) -> None:
         inst_id = rec.lasp_instance_id
         self._require_reset_target(inst_id, rec.epoch, rec.runtime_instance_id)
         await self._write_wal([{"op": "del", "instance_id": inst_id, "epoch": rec.epoch}])
@@ -1994,6 +2039,10 @@ class LaspClient:
             self._require_reset_target(inst_id, rec.epoch, rec.runtime_instance_id)
             self._sessions.pop(inst_id, None)
             self._runtime_to_lasp.pop(rec.runtime_instance_id, None)
+            if record_pending_delete:
+                self._pending_deleted_instance_ids.add(inst_id)
+            else:
+                self._pending_deleted_instance_ids.discard(inst_id)
             self._drop_buffer_locked(inst_id)
             self._human_turn_pending_count.pop(inst_id, None)
             self._pending_assistant_text.pop(inst_id, None)
@@ -2578,22 +2627,32 @@ class LaspClient:
                 event_type == "agent.task.completed"
                 and str(payload.get("completion_source") or "").strip() == "user_action"
             ):
-                suppressed = rec.scene_id in self._suppress_manual_complete_scenes
-                pending_iid = self._pending_interaction_id.get(lasp_id)
-                def accepted_completion() -> None:
-                    self._last_lifecycle_emitted.pop(lasp_id, None)
-                    self._pending_assistant_text.pop(lasp_id, None)
-                    self._pending_assistant_text_format.pop(lasp_id, None)
-                    self._human_turn_pending_count[lasp_id] = 0
-                    if not suppressed:
-                        self._pending_interaction_id.pop(lasp_id, None)
-                        self._pending_interaction_meta.pop(lasp_id, None)
-                await self._publish_runtime_frames(
-                    rec, state=None if suppressed else "idle_empty", on_accept=accepted_completion,
-                    event={
-                        "kind": "interaction_resolved", "interaction_id": pending_iid,
-                        "resolution": "external", "resolved_summary": "用户已在桌面端手动结束当前任务。",
-                    } if pending_iid and not suppressed else None,
+                self._last_lifecycle_emitted.pop(lasp_id, None)
+                self._pending_assistant_text.pop(lasp_id, None)
+                self._pending_assistant_text_format.pop(lasp_id, None)
+                self._human_turn_pending_count[lasp_id] = 0
+                if rec.scene_id in self._suppress_manual_complete_scenes:
+                    return
+                try:
+                    reset_result = await self._submit_persist(
+                        "reset",
+                        (rec, {"clear_nickname": True}, {"root_agent_instance_id": rec.runtime_instance_id}),
+                        wait=True,
+                    )
+                except LaspRpcError:
+                    return
+                await self._dispatch_uplink(
+                    {
+                        "type": "instance.reset_completed",
+                        "instance_id": lasp_id,
+                        "epoch": int(reset_result["new_epoch"]),
+                        "previous_epoch": int(reset_result["previous_epoch"]),
+                        "new_epoch": int(reset_result["new_epoch"]),
+                        "state": "idle_empty",
+                        "clear_nickname": True,
+                        "reason": "user_action",
+                        "timestamp": _utc_now_iso(),
+                    }
                 )
                 return
 

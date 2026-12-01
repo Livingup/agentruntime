@@ -223,8 +223,19 @@ class ManagedLaspSessionStore:
         self._spans: dict[_Key, _Span] = {}
         self._wal_end = 0
         self._index_fault = False
+        self._pending_deleted_instance_ids: list[str] = []
         # Most recent validated business page only, never a per-event mirror of the backlog.
         self._perf_page: tuple[_Span, int, list] | None = None
+
+    def get_pending_deleted_instance_ids(self) -> list[str]:
+        with self._lock:
+            return list(self._pending_deleted_instance_ids)
+
+    @staticmethod
+    def _normalize_deleted_ids(deleted_instance_ids: Sequence[str] | None) -> list[str]:
+        if not deleted_instance_ids:
+            return []
+        return sorted({str(item).strip() for item in deleted_instance_ids if isinstance(item, str) and item.strip()})
 
     # ── 路径与状态 ──
     def _file_path(self) -> Path:
@@ -290,16 +301,31 @@ class ManagedLaspSessionStore:
         return records, buffered
 
     @staticmethod
+    def _decode_deleted_ids(raw_text: str) -> list[str]:
+        payload = json.loads(raw_text)
+        raw_ids = payload.get("deleted_instance_ids") if isinstance(payload, dict) else None
+        if not isinstance(raw_ids, list):
+            return []
+        return sorted({str(item).strip() for item in raw_ids if isinstance(item, str) and item.strip()})
+
+    @staticmethod
     def _encode_payload(
         records: list[ManagedClientSessionRecord],
         buffered_events: dict[str, list[dict[str, Any]]],
+        *,
+        deleted_instance_ids: Sequence[str] | None = None,
     ) -> bytes:
         # version 2：会话文件只存元数据；未 ACK 事件由伴生 WAL 承载（参数保留以兼容既有签名）
         del buffered_events
+        clean_deleted = ManagedLaspSessionStore._normalize_deleted_ids(deleted_instance_ids)
         with observe_stage(ResourceStage.LASP_METADATA_ENCODE) as sample:
-            data = json.dumps({
-                "version": SESSIONS_VERSION, "sessions": [r.to_dict() for r in records if not r.deleted],
-            }, ensure_ascii=False, indent=2).encode("utf-8")
+            body: dict[str, Any] = {
+                "version": SESSIONS_VERSION,
+                "sessions": [r.to_dict() for r in records if not r.deleted],
+            }
+            if clean_deleted:
+                body["deleted_instance_ids"] = clean_deleted
+            data = json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")
             if sample is not None:
                 sample.encoded_bytes = len(data)
             return data
@@ -318,7 +344,11 @@ class ManagedLaspSessionStore:
     def _inspect(self, metadata: bytes, wal: bytes):
         if not metadata and wal.strip():
             raise ValueError('LASP ledger: WAL without session metadata; original files preserved')
-        records, legacy = self._decode_payload(metadata.decode('utf-8')) if metadata else ([], {})
+        raw_text = metadata.decode('utf-8') if metadata else ""
+        records, legacy = self._decode_payload(raw_text) if metadata else ([], {})
+        deleted_ids = self._decode_deleted_ids(raw_text) if metadata else []
+        with self._lock:
+            self._pending_deleted_instance_ids = deleted_ids
         streams, count, skipped = _scan(wal, legacy)
         self._warn_skipped(skipped, self._wal_path())
         known = {r.lasp_instance_id for r in records}
@@ -424,7 +454,8 @@ class ManagedLaspSessionStore:
             base = _wal_encode(self._wal_records_from_buffered(payload.get('buffered_events') or {}))
             if not wal.startswith(base):
                 next_wal = wal = base + wal
-            next_meta = self._encode_payload(records, {})
+            deleted_ids = self._decode_deleted_ids(metadata.decode('utf-8'))
+            next_meta = self._encode_payload(records, {}, deleted_instance_ids=deleted_ids)
             records, streams, count = self._inspect(next_meta, wal)
         spans, tables = _positions(streams)
         return next_wal, next_meta, self._loaded(records, streams), count, len(wal), spans, tables
@@ -493,10 +524,21 @@ class ManagedLaspSessionStore:
     def load_all(self) -> tuple[list[ManagedClientSessionRecord], dict[str, list[dict[str, Any]]]]:
         return self._load_state_sync()
 
-    def save_sessions(self, records: list[ManagedClientSessionRecord]) -> None:
+    def save_sessions(
+        self,
+        records: list[ManagedClientSessionRecord],
+        *,
+        deleted_instance_ids: Sequence[str] | None = None,
+    ) -> None:
         with self._lock:
             self._prepare_sync()
-            self._replace_bytes(self._file_path(), self._encode_payload(records, {}))
+            if deleted_instance_ids is not None:
+                self._pending_deleted_instance_ids = self._normalize_deleted_ids(deleted_instance_ids)
+            pending_deleted = list(self._pending_deleted_instance_ids)
+            self._replace_bytes(
+                self._file_path(),
+                self._encode_payload(records, {}, deleted_instance_ids=pending_deleted),
+            )
 
     def save_all(
         self,
@@ -578,14 +620,30 @@ class ManagedLaspSessionStore:
         if end != expected_end:
             raise OSError('LASP ledger append at unexpected position; reopen required')
 
-    async def asave_sessions(self, records: list[ManagedClientSessionRecord]) -> None:
+    async def asave_sessions(
+        self,
+        records: list[ManagedClientSessionRecord],
+        *,
+        deleted_instance_ids: Sequence[str] | None = None,
+    ) -> None:
         """Publish v2 metadata only after the old embedded log is safe in the WAL."""
         async with self._write_lock():
             await self._prepare_async()
+            if deleted_instance_ids is not None:
+                with self._lock:
+                    self._pending_deleted_instance_ids = self._normalize_deleted_ids(deleted_instance_ids)
+            with self._lock:
+                pending_deleted = list(self._pending_deleted_instance_ids)
             if self._file_io_service is None:
-                await self._in_thread(lambda: self.save_sessions(records), "save_sessions")
+                await self._in_thread(
+                    lambda: self.save_sessions(records, deleted_instance_ids=pending_deleted),
+                    "save_sessions",
+                )
                 return
-            data = await self._in_thread(lambda: self._encode_payload(records, {}), "encode_sessions")
+            data = await self._in_thread(
+                lambda: self._encode_payload(records, {}, deleted_instance_ids=pending_deleted),
+                "encode_sessions",
+            )
             await self._file_io_service.atomic_write(self._file_path(), data, durability=Durability.BUFFERED)
 
     async def asave_all(

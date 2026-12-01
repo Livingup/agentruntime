@@ -68,7 +68,7 @@ LASP_DISPATCH_STAGES = {
     'message.inject_user': ResourceStage.LASP_INJECT, 'interaction.respond': ResourceStage.LASP_RESPOND,
     'conversation.event_ack': ResourceStage.LASP_EVENT_ACK,
 }
-LASP_FRAME_BUCKETS = (*LASP_DISPATCH_STAGES, 'client.register_ack', 'unknown')
+LASP_FRAME_BUCKETS = (*LASP_DISPATCH_STAGES, 'client.register_ack', 'instance.deleted_ack', 'unknown')
 LASP_CONNECTION_STATES = ('stopped', 'disabled', 'connecting', 'registering', 'replaying', 'online', 'backoff')
 LASP_ACK_SKIPS = ('malformed', 'unknown_instance', 'epoch_mismatch', 'not_advanced', 'beyond_local', 'not_sent')
 LASP_HUB_DISPATCH_STATES = (
@@ -77,7 +77,8 @@ LASP_HUB_DISPATCH_STATES = (
 )
 LASP_HUB_RPC_OUTCOMES = ('ok', 'timeout', 'rpc_error', 'disconnected')
 LASP_HUB_FRAME_BUCKETS = (
-    'conversation.event', 'instance.state_changed', 'client.agents_updated',
+    'conversation.event', 'instance.state_changed', 'instance.reset_completed',
+    'instance.deleted', 'client.agents_updated',
     'rpc_ack', 'ping', 'unknown',
 )
 LASP_DESKTOP_ACTIONS = (

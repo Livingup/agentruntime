@@ -181,7 +181,13 @@ _DISPATCH_CLOSE_GRACE = 2.0
 
 def _hub_frame_bucket(msg: Mapping[str, Any]) -> str:
     raw = str(msg.get("type") or "").strip()
-    if raw in ("conversation.event", "instance.state_changed", "client.agents_updated"):
+    if raw in (
+        "conversation.event",
+        "instance.state_changed",
+        "instance.reset_completed",
+        "instance.deleted",
+        "client.agents_updated",
+    ):
         return raw
     if raw in ("ping", "client.ping"):
         return "ping"
@@ -718,15 +724,29 @@ class LaspHubService:
                 last_error=None,
             )
 
-            def _reconcile_on_register() -> tuple[list[dict[str, Any]], list[ManagedLaspInstance]]:
+            def _reconcile_on_register() -> tuple[
+                list[dict[str, Any]],
+                list[ManagedLaspInstance],
+                list[tuple[ManagedLaspInstance, int]],
+                list[str],
+                list[str],
+            ]:
                 self._store_repository.upsert_client(client_record)
                 existing_instances = {
                     inst.instance_id: inst
                     for inst in self._store_repository.list_instances(include_deleted=True)
                     if inst.client_id == client_id
                 }
+                deleted_ids = {
+                    str(item).strip()
+                    for item in (frame.get("deleted_instance_ids") or ())
+                    if isinstance(item, str) and item.strip()
+                }
                 cursors: list[dict[str, Any]] = []
                 updated_instances: list[ManagedLaspInstance] = []
+                reset_instances: list[tuple[ManagedLaspInstance, int]] = []
+                deleted_inst_ids: list[str] = []
+                stale_attachment_paths: list[str] = []
                 reported_ids: set[str] = set()
                 for item in (frame.get("instances") or ()):
                     if not isinstance(item, dict):
@@ -784,18 +804,35 @@ class LaspHubService:
                         updated_at=now,
                     )
                     self._store_repository.upsert_instance(reconciled)
-                    updated_instances.append(reconciled)
+                    if rep_epoch > existing.active_epoch:
+                        for ep in range(existing.active_epoch, rep_epoch):
+                            for r in self._store_repository.list_attachments_for_instance_epoch(existing.instance_id, ep):
+                                stale_attachment_paths.append(r.rel_path)
+                        reset_instances.append((reconciled, existing.active_epoch))
+                    else:
+                        updated_instances.append(reconciled)
                     cursors.append(
                         {"instance_id": inst_id, "epoch": rep_epoch, "acked_seq": acked_seq}
                     )
                 for inst_id, existing in existing_instances.items():
                     if not existing.deleted and inst_id not in reported_ids:
-                        disc = replace(existing, state="disconnected", updated_at=now)
-                        self._store_repository.upsert_instance(disc)
-                        updated_instances.append(disc)
-                return cursors, updated_instances
+                        if inst_id in deleted_ids:
+                            del_inst = replace(existing, deleted=True, state="disconnected", updated_at=now)
+                            self._store_repository.upsert_instance(del_inst)
+                            for r in self._store_repository.list_attachments_for_instance_epoch(
+                                existing.instance_id, existing.active_epoch,
+                            ):
+                                stale_attachment_paths.append(r.rel_path)
+                            deleted_inst_ids.append(existing.instance_id)
+                        else:
+                            disc = replace(existing, state="disconnected", updated_at=now)
+                            self._store_repository.upsert_instance(disc)
+                            updated_instances.append(disc)
+                if reset_instances or deleted_inst_ids:
+                    self._store_repository.prune_if_needed()
+                return cursors, updated_instances, reset_instances, deleted_inst_ids, stale_attachment_paths
 
-            cursors, updated_instances = await self._db_call(
+            cursors, updated_instances, reset_instances, deleted_inst_ids, stale_attachment_paths = await self._db_call(
                 _reconcile_on_register, operation="ws.client_register",
             )
             session = _ActiveWsSession(
@@ -874,6 +911,27 @@ class LaspHubService:
                         key=f"inst:{inst.instance_id}",
                         coro_factory=lambda item=inst: self._publish_sse(
                             "lasp.instance.updated", {"instance": item.to_dict()}, committed=True,
+                        ),
+                    )
+                for rel in stale_attachment_paths:
+                    await self._attachment_storage.delete_attachment(rel)
+                for del_inst_id in deleted_inst_ids:
+                    await self._delete_bound_dispatches_for_instance(del_inst_id)
+                    await self._submit_ws_inbound_work(
+                        session,
+                        key=f"inst:{del_inst_id}",
+                        coro_factory=lambda target_id=del_inst_id: self._publish_sse(
+                            "lasp.instance.deleted", {"instance_id": target_id}, committed=True,
+                        ),
+                    )
+                for rst_inst, old_ep in reset_instances:
+                    await self._submit_ws_inbound_work(
+                        session,
+                        key=f"inst:{rst_inst.instance_id}",
+                        coro_factory=lambda item=rst_inst, prev=old_ep: self._publish_sse(
+                            "lasp.instance.reset",
+                            {"instance": item.to_dict(), "previous_epoch": prev},
+                            committed=True,
                         ),
                     )
                 await reader_task
@@ -1057,6 +1115,14 @@ class LaspHubService:
             await self._handle_state_changed(session, msg)
             return
 
+        if msg_type == "instance.reset_completed":
+            await self._handle_client_reset_completed(session, msg)
+            return
+
+        if msg_type == "instance.deleted":
+            await self._handle_client_instance_deleted(session, msg, send_frame)
+            return
+
         if msg_type == "conversation.event":
             await self._handle_conversation_event(session, msg, send_frame)
             return
@@ -1076,19 +1142,144 @@ class LaspHubService:
         now = _utc_now_iso()
         epoch = int(msg.get("epoch") or 0)
 
-        def _update() -> ManagedLaspInstance | None:
+        def _update() -> tuple[ManagedLaspInstance | None, bool]:
             inst = self._store_repository.get_instance(inst_id)
             if inst is None or inst.deleted or inst.client_id != session.client_id:
-                return None
+                return None, False
             if epoch and epoch != inst.active_epoch:
-                return None
+                return None, epoch > inst.active_epoch
             updated = replace(inst, state=new_state, updated_at=now)  # type: ignore[arg-type]
             self._store_repository.upsert_instance(updated)
-            return updated
+            return updated, False
 
-        updated = await self._db_call(_update, operation="ws.state_changed")
+        updated, advanced = await self._db_call(_update, operation="ws.state_changed")
+        if advanced:
+            await self._apply_client_reset(
+                session,
+                inst_id=inst_id,
+                new_epoch=epoch,
+                new_state=new_state,
+                clear_nickname=True,
+                operation="ws.state_changed_reset",
+            )
+            return
         if updated is not None:
             await self._publish_sse("lasp.instance.updated", {"instance": updated.to_dict()})
+
+    async def _apply_client_reset(
+        self,
+        session: _ActiveWsSession,
+        *,
+        inst_id: str,
+        new_epoch: int,
+        new_state: str = "idle_empty",
+        prev_epoch: int | None = None,
+        require_exact_prev_epoch: bool = False,
+        clear_nickname: bool = True,
+        request_id: str = "",
+        operation: str = "ws.instance_reset",
+    ) -> None:
+        clean_state = new_state if new_state in VALID_LASP_INSTANCE_STATES else "idle_empty"
+
+        def _reconcile() -> tuple[ManagedLaspInstance | None, int | None, list[str]]:
+            existing = self._store_repository.get_instance(inst_id)
+            if existing is None or existing.deleted or existing.client_id != session.client_id:
+                return None, None, []
+            if new_epoch <= existing.active_epoch:
+                return None, None, []
+            if require_exact_prev_epoch and prev_epoch is not None and prev_epoch != existing.active_epoch:
+                return None, None, []
+            old_ep = existing.active_epoch
+            updated = replace(
+                existing,
+                nickname=None if clear_nickname else existing.nickname,
+                task_summary=None,
+                active_epoch=new_epoch,
+                acked_seq=0,
+                state=clean_state,  # type: ignore[arg-type]
+                updated_at=_utc_now_iso(),
+            )
+            self._store_repository.upsert_instance(updated)
+            stale: list[str] = []
+            for ep in range(old_ep, new_epoch):
+                stale.extend(
+                    r.rel_path for r in self._store_repository.list_attachments_for_instance_epoch(existing.instance_id, ep)
+                )
+            self._store_repository.prune_if_needed()
+            return updated, old_ep, stale
+
+        updated, old_epoch, stale_paths = await self._db_call(_reconcile, operation=operation)
+        if updated is None or old_epoch is None:
+            return
+        clean_req = request_id.strip()[:64]
+        if clean_req:
+            self._record_seen_reset_request(updated.instance_id, clean_req)
+        for rel in stale_paths:
+            await self._attachment_storage.delete_attachment(rel)
+        await self._publish_sse(
+            "lasp.instance.reset",
+            {"instance": updated.to_dict(), "previous_epoch": old_epoch},
+            committed=True,
+        )
+
+    async def _handle_client_reset_completed(self, session: _ActiveWsSession, msg: dict[str, Any]) -> None:
+        inst_id = str(msg.get("instance_id") or "").strip()
+        raw_new = msg.get("new_epoch") if msg.get("new_epoch") is not None else msg.get("epoch")
+        raw_prev = msg.get("previous_epoch")
+        if not inst_id or raw_new is None:
+            return
+        try:
+            new_epoch = int(raw_new)
+            prev_epoch = int(raw_prev) if raw_prev is not None else None
+        except (TypeError, ValueError):
+            return
+        new_state = str(msg.get("state") or "idle_empty").strip()
+        clear_nickname = bool(msg.get("clear_nickname", True))
+        await self._apply_client_reset(
+            session,
+            inst_id=inst_id,
+            new_epoch=new_epoch,
+            new_state=new_state,
+            prev_epoch=prev_epoch,
+            require_exact_prev_epoch=False,
+            clear_nickname=clear_nickname,
+            operation="ws.instance_reset_completed",
+        )
+
+    async def _handle_client_instance_deleted(
+        self,
+        session: _ActiveWsSession,
+        msg: dict[str, Any],
+        send_frame: Callable[[dict[str, Any]], Any],
+    ) -> None:
+        inst_id = str(msg.get("instance_id") or "").strip()
+        if not inst_id:
+            return
+        now = _utc_now_iso()
+
+        def _mark_deleted() -> tuple[ManagedLaspInstance | None, list[str]]:
+            existing = self._store_repository.get_instance(inst_id)
+            if existing is None or existing.deleted or existing.client_id != session.client_id:
+                return None, []
+            updated = replace(existing, deleted=True, state="disconnected", updated_at=now)
+            self._store_repository.upsert_instance(updated)
+            records = self._store_repository.list_attachments_for_instance_epoch(
+                existing.instance_id, existing.active_epoch,
+            )
+            self._store_repository.prune_if_needed()
+            return updated, [r.rel_path for r in records]
+
+        deleted_inst, stale_paths = await self._db_call(_mark_deleted, operation="ws.instance_deleted")
+        if deleted_inst is not None:
+            for rel in stale_paths:
+                await self._attachment_storage.delete_attachment(rel)
+            await self._delete_bound_dispatches_for_instance(deleted_inst.instance_id)
+            await self._publish_sse(
+                "lasp.instance.deleted",
+                {"instance_id": deleted_inst.instance_id},
+                committed=True,
+            )
+        await send_frame({"type": "instance.deleted_ack", "instance_id": inst_id, "success": True})
 
     async def _handle_conversation_event(
         self,
@@ -1383,44 +1574,17 @@ class LaspHubService:
         except (TypeError, ValueError):
             return
         new_state = str(ack.get("state") or "idle_empty")
-        if new_state not in VALID_LASP_INSTANCE_STATES:
-            new_state = "idle_empty"
-
-        def _reconcile() -> tuple[ManagedLaspInstance | None, int | None, list[str]]:
-            existing = self._store_repository.get_instance(inst_id)
-            if existing is None or existing.deleted or existing.client_id != session.client_id:
-                return None, None, []
-            if new_epoch <= existing.active_epoch:
-                return None, None, []
-            if prev_epoch is not None and prev_epoch != existing.active_epoch:
-                return None, None, []
-            old_ep = existing.active_epoch
-            updated = replace(
-                existing,
-                nickname=None,
-                task_summary=None,
-                active_epoch=new_epoch,
-                acked_seq=0,
-                state=new_state,  # type: ignore[arg-type]
-                updated_at=_utc_now_iso(),
-            )
-            self._store_repository.upsert_instance(updated)
-            records = self._store_repository.list_attachments_for_instance_epoch(existing.instance_id, old_ep)
-            self._store_repository.prune_if_needed()
-            return updated, old_ep, [r.rel_path for r in records]
-
-        updated, old_epoch, stale_paths = await self._db_call(_reconcile, operation="ws.late_reset_ack")
-        if updated is None or old_epoch is None:
-            return
         req_id = str(ack.get("request_id") or "").strip()[:64]
-        if req_id:
-            self._record_seen_reset_request(updated.instance_id, req_id)
-        for rel in stale_paths:
-            await self._attachment_storage.delete_attachment(rel)
-        await self._publish_sse(
-            "lasp.instance.reset",
-            {"instance": updated.to_dict(), "previous_epoch": old_epoch},
-            committed=True,
+        await self._apply_client_reset(
+            session,
+            inst_id=inst_id,
+            new_epoch=new_epoch,
+            new_state=new_state,
+            prev_epoch=prev_epoch,
+            require_exact_prev_epoch=True,
+            clear_nickname=True,
+            request_id=req_id,
+            operation="ws.late_reset_ack",
         )
 
     def _prune_seen_reset_requests(self) -> None:
