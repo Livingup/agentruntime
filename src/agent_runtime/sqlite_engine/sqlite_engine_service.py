@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from agent_runtime.sqlite_engine.infrastructure.cold_writer import ColdWritePool
-from agent_runtime.sqlite_engine.infrastructure.connection_factory import inspect_sealed_file, prepare_sealed_file
+from agent_runtime.sqlite_engine.infrastructure.connection_factory import (
+    inspect_sealed_file,
+    prepare_sealed_file,
+    require_same_sealed_file,
+)
 from agent_runtime.sqlite_engine.infrastructure.hot_writer import HotDatabaseWriter
 from agent_runtime.sqlite_engine.infrastructure.read_pool import DualReadPool
 from agent_runtime.sqlite_engine.infrastructure.telemetry import SqliteTelemetryRegistry
@@ -392,8 +396,8 @@ class SqliteEngineService:
     async def register_sealed_reader(self, db_id: str, path: Path | str) -> SealedReaderHandle:
         """Register a closed, checkpointed shard; cancellation cannot publish an orphan handle."""
         self._capture_running_loop()
-        source = Path(path).expanduser()
-        profile = await asyncio.to_thread(self._prepare_sealed, db_id, source)
+        profile = await asyncio.to_thread(self._prepare_sealed, db_id, path)
+        # Cancellation may discard a prepared profile, never a published generation.
         return self._publish_sealed(profile)
 
     def register_sealed_reader_sync(self, db_id: str, path: Path | str) -> SealedReaderHandle:
@@ -404,7 +408,7 @@ class SqliteEngineService:
             running = None
         if running is not None:
             raise RuntimeError('register_sealed_reader_sync cannot block an event loop; use await register_sealed_reader().')
-        return self._publish_sealed(self._prepare_sealed(db_id, Path(path).expanduser()))
+        return self._publish_sealed(self._prepare_sealed(db_id, path))
 
     def _check_sealed_slot(self, db_id: str, path: Path) -> None:
         self._ensure_open()
@@ -417,7 +421,8 @@ class SqliteEngineService:
         if any(p.resolved_path == path for p in self._profiles.values()):
             raise SqliteSealedFileError(db_id, 'managed_path', 'another live registration owns this path')
 
-    def _prepare_sealed(self, db_id: str, path: Path) -> SealedReaderProfile:
+    def _prepare_sealed(self, db_id: str, source: Path | str) -> SealedReaderProfile:
+        path = Path(source).expanduser()
         with self._registry:
             self._check_sealed_slot(db_id, path)
             self._inspecting_sealed += 1
@@ -426,17 +431,18 @@ class SqliteEngineService:
             # one for a missing or linked path. Repeat all checks once physically leased.
             inspect_sealed_file(db_id, path)
             with self._maintenance_lease.operation_lease(path):
-                return prepare_sealed_file(db_id, path)
+                profile = prepare_sealed_file(db_id, path)
+                require_same_sealed_file(profile)
+                return profile
         finally:
             with self._registry:
                 self._inspecting_sealed -= 1
                 self._registry.notify_all()
 
     def _publish_sealed(self, profile: SealedReaderProfile) -> SealedReaderHandle:
+        """Publish in memory only, rechecking admission after the worker released its lease."""
         with self._registry:
             self._check_sealed_slot(profile.db_id, profile.resolved_path)
-            from agent_runtime.sqlite_engine.infrastructure.connection_factory import require_same_sealed_file
-            require_same_sealed_file(profile)
             self._read_pool.register_database(profile)
             self._telemetry.register_db_provider(profile.db_id, lambda: self._sealed_metrics(profile))
             self._sealed[profile.db_id] = profile

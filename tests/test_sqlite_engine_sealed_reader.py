@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
@@ -22,6 +23,7 @@ from agent_runtime.sqlite_engine import (
     SealedReaderContract,
     DatabaseNotRegisteredError,
 )
+from agent_runtime.sqlite_engine.infrastructure import read_pool
 
 
 def _make_sealed(path: Path, *, rows: tuple[tuple[int, str], ...] = ((1, "one"),)) -> None:
@@ -38,14 +40,15 @@ def _make_sealed(path: Path, *, rows: tuple[tuple[int, str], ...] = ((1, "one"),
 class _GateLease:
     def __init__(self) -> None:
         self.block = False
-        self.entered = threading.Event()
+        self.loop = asyncio.get_running_loop()
+        self.entered = asyncio.Event()
         self.release = threading.Event()
 
     @contextmanager
     def operation_lease(self, db_path: Path):
         del db_path
         if self.block:
-            self.entered.set()
+            self.loop.call_soon_threadsafe(self.entered.set)
             if not self.release.wait(5):
                 raise TimeoutError("test lease gate was not released")
         yield
@@ -54,10 +57,18 @@ class _GateLease:
 def test_missing_database_is_not_created_and_has_no_registration(tmp_path: Path) -> None:
     async def run() -> None:
         path = tmp_path / "missing" / "sealed.db"
-        engine = SqliteEngineFactory.create()
+
+        class NoLeaseExpected:
+            def operation_lease(self, db_path):
+                pytest.fail(f"unsafe/missing file reached host lease: {db_path}")
+
+        engine = SqliteEngineFactory.create(maintenance_lease=NoLeaseExpected())
         try:
             with pytest.raises(FileNotFoundError):
                 await engine.register_sealed_reader("missing", path)
+            with pytest.raises(SqliteSealedFileError) as unsafe:
+                await engine.register_sealed_reader("unsafe", path.parent / ".." / "sealed.db")
+            assert unsafe.value.reason == "unsafe_path"
             assert not path.exists()
             assert not path.parent.exists()
             assert engine.list_databases() == ()
@@ -174,7 +185,7 @@ def test_active_reader_pins_file_until_generation_close_returns_true(tmp_path: P
         handle = await engine.register_sealed_reader("pinned", path)
         lease.block = True
         query = asyncio.create_task(handle.query_all("SELECT id FROM kv"))
-        assert await asyncio.to_thread(lease.entered.wait, 2)
+        await asyncio.wait_for(lease.entered.wait(), 2)
         release = asyncio.create_task(handle.aclose())
         await asyncio.sleep(0.03)
         assert not release.done()
@@ -198,8 +209,9 @@ def test_old_generation_neither_reopens_deleted_path_nor_closes_replacement(tmp_
         assert await old.aclose() is True
         old_path.unlink()
         assert not old_path.exists()
-        with pytest.raises(DatabaseNotRegisteredError):
+        with pytest.raises(DatabaseNotRegisteredError) as error:
             await old.query_all("SELECT id FROM kv")
+        assert (error.value.code, error.value.db_id) == ("db_not_registered", "rotating")
         assert not old_path.exists()
         new_path = tmp_path / "replacement.db"
         _make_sealed(new_path, rows=((2, "new"),))
@@ -225,7 +237,7 @@ def test_engine_stop_waits_for_worker_and_old_handle_reports_not_owned_release(t
         handle = await engine.register_sealed_reader("stop", path)
         lease.block = True
         query = asyncio.create_task(handle.query_one("SELECT id FROM kv"))
-        assert await asyncio.to_thread(lease.entered.wait, 2)
+        await asyncio.wait_for(lease.entered.wait(), 2)
         stopped = asyncio.create_task(engine.aclose())
         await asyncio.sleep(0.03)
         assert not stopped.done()
@@ -233,8 +245,11 @@ def test_engine_stop_waits_for_worker_and_old_handle_reports_not_owned_release(t
         with pytest.raises(SqliteEngineClosedError):
             await query
         await asyncio.wait_for(stopped, 3)
-        assert handle.close_sync() is False
         path.unlink()
+        with pytest.raises(SqliteEngineClosedError) as error:
+            await handle.query_one("SELECT id FROM kv")
+        assert error.value.code == "sqlite_engine_closed"
+        assert await handle.aclose() is False
         assert not path.exists()
 
     asyncio.run(run())
@@ -320,5 +335,250 @@ def test_false_close_is_not_a_delete_fence_when_another_id_pins_same_path(tmp_pa
         assert await second.aclose() is True
         path.unlink()
         await engine.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("entry", ["async", "sync_worker"])
+def test_registration_validates_files_on_worker_outside_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    async def run() -> None:
+        path = tmp_path / "registration.db"
+        _make_sealed(path)
+        loop_tid = threading.get_ident()
+        local = threading.local()
+        observations = []
+
+        class ObservedLease:
+            @contextmanager
+            def operation_lease(self, lease_path: Path):
+                assert lease_path == path
+                local.leased = True
+                try:
+                    yield
+                finally:
+                    local.leased = False
+
+        engine = SqliteEngineFactory.create(maintenance_lease=ObservedLease())
+        real_lstat, real_open = Path.lstat, Path.open
+
+        def observe(kind, target):
+            observations.append((kind, target, threading.get_ident() == loop_tid,
+                                 engine._registry._is_owned(), getattr(local, "leased", False)))
+
+        def observed_lstat(target, *args, **kwargs):
+            observe("stat", target)
+            return real_lstat(target, *args, **kwargs)
+
+        def observed_open(target, *args, **kwargs):
+            observe("open", target)
+            return real_open(target, *args, **kwargs)
+
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(Path, "lstat", observed_lstat)
+                m.setattr(Path, "open", observed_open)
+                if entry == "async":
+                    handle = await engine.register_sealed_reader("checked", path)
+                else:
+                    handle = await asyncio.to_thread(engine.register_sealed_reader_sync, "checked", path)
+            # Let the OS validate the path: observe the real calls, not a mocked success.
+            misplaced = [(kind, on_loop, held, leased) for kind, _, on_loop, held, leased in observations
+                         if on_loop or held]
+            assert not misplaced, f"file I/O on loop or under registry: {misplaced}"
+            header = next(i for i, event in enumerate(observations) if event[:2] == ("open", path))
+            assert observations[header][4]  # header read inside operation_lease
+            assert ("stat", path, False, False, False) in observations[:header]  # pre-lease guard
+            final_stats = {p for kind, p, _, _, leased in observations[header + 1:] if kind == "stat" and leased}
+            assert {path, *(Path(f"{path}{suffix}") for suffix in ("-wal", "-shm", "-journal"))} <= final_stats
+            assert (await handle.query_one("SELECT id FROM kv")).rows == ((1,),)
+            assert await handle.aclose() is True
+        finally:
+            await engine.aclose()
+
+    asyncio.run(run())
+
+
+def test_cancelling_registration_never_publishes_an_orphan(tmp_path: Path) -> None:
+    async def run() -> None:
+        # A marker on this same single worker fences any non-cancellable executor work.
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+        lease = _GateLease()
+        lease.block = True
+        engine = SqliteEngineFactory.create(maintenance_lease=lease)
+        path = tmp_path / "cancel-registration.db"
+        _make_sealed(path)
+        registering = asyncio.create_task(engine.register_sealed_reader("cancelled", path))
+        try:
+            await asyncio.wait_for(lease.entered.wait(), 2)
+            registering.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(registering, 2)
+            lease.release.set()
+            await asyncio.wait_for(asyncio.to_thread(lambda: None), 2)
+            assert "cancelled" not in engine.telemetry.snapshot().databases
+            assert "cancelled" not in engine._read_pool._profiles
+            owner = await engine.register_sealed_reader("cancelled", path)
+            assert (await owner.query_one("SELECT id FROM kv")).rows == ((1,),)
+            assert await owner.aclose() is True
+        finally:
+            lease.release.set()
+            await engine.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("entry", ["async", "sync_worker"])
+def test_stop_drains_registration_and_prevents_late_publish(tmp_path: Path, entry: str) -> None:
+    async def run() -> None:
+        lease = _GateLease()
+        lease.block = True
+        engine = SqliteEngineFactory.create(maintenance_lease=lease)
+        path = tmp_path / "stop-registration.db"
+        _make_sealed(path)
+        registering = asyncio.create_task(
+            engine.register_sealed_reader("closing", path) if entry == "async" else
+            asyncio.to_thread(engine.register_sealed_reader_sync, "closing", path)
+        )
+        try:
+            await asyncio.wait_for(lease.entered.wait(), 2)
+            stopping = asyncio.create_task(engine.aclose())
+            await asyncio.sleep(0)  # let aclose close admission while the file is still leased
+            assert engine.is_closed and not stopping.done()
+            assert "closing" not in engine.telemetry.snapshot().databases
+            lease.release.set()
+            with pytest.raises(SqliteEngineClosedError):
+                await asyncio.wait_for(registering, 2)
+            await asyncio.wait_for(stopping, 2)
+            assert "closing" not in engine._sealed and "closing" not in engine._read_pool._profiles
+            assert "closing" not in engine.telemetry.snapshot().databases
+            path.unlink()
+        finally:
+            lease.release.set()
+            await engine.aclose()
+
+    asyncio.run(run())
+
+
+def test_registration_result_delivered_after_shutdown_cannot_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        path = tmp_path / "late-delivery.db"
+        _make_sealed(path)
+        engine = SqliteEngineFactory.create()
+        prepared, deliver = asyncio.Event(), asyncio.Event()
+        submit = asyncio.to_thread
+
+        async def paused_delivery(fn, *args, **kwargs):
+            result = await submit(fn, *args, **kwargs)
+            if fn == engine._prepare_sealed:
+                prepared.set()
+                await deliver.wait()
+            return result
+
+        monkeypatch.setattr(asyncio, "to_thread", paused_delivery)
+        registering = asyncio.create_task(engine.register_sealed_reader("late", path))
+        try:
+            await asyncio.wait_for(prepared.wait(), 2)
+            await asyncio.wait_for(engine.aclose(), 2)
+            assert not registering.done()
+            deliver.set()
+            with pytest.raises(SqliteEngineClosedError):
+                await asyncio.wait_for(registering, 2)
+            assert "late" not in engine._sealed and "late" not in engine._read_pool._profiles
+            assert "late" not in engine.telemetry.snapshot().databases
+        finally:
+            deliver.set()
+            await asyncio.gather(registering, return_exceptions=True)
+            await engine.aclose()
+
+    asyncio.run(run())
+
+
+def test_cancelled_sealed_read_is_drained_by_handle_retirement_and_engine_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        lease = _GateLease()
+        engine = SqliteEngineFactory.create(maintenance_lease=lease)
+        path = tmp_path / "cancel-read.db"
+        _make_sealed(path)
+        handle = await engine.register_sealed_reader("retiring", path)
+        loop = asyncio.get_running_loop()
+        draining = asyncio.Event()
+        real_close = engine._read_pool.close_database_readers
+
+        def observed_close(db_id):
+            loop.call_soon_threadsafe(draining.set)
+            real_close(db_id)
+
+        monkeypatch.setattr(engine._read_pool, "close_database_readers", observed_close)
+        lease.block = True
+        query = asyncio.create_task(handle.query_one("SELECT id FROM kv"))
+        try:
+            await asyncio.wait_for(lease.entered.wait(), 2)
+            query.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(query, 2)
+            retire = asyncio.create_task(handle.aclose())
+            await asyncio.wait_for(draining.wait(), 2)
+            stopping = asyncio.create_task(engine.aclose())
+            await asyncio.sleep(0)
+            assert engine.is_closed and not retire.done() and not stopping.done()
+            lease.release.set()
+            assert await asyncio.wait_for(retire, 2) is True
+            await asyncio.wait_for(stopping, 2)
+            assert await handle.aclose() is False
+            assert "retiring" not in engine.telemetry.snapshot().databases
+            path.unlink()  # single-owner fixture, no competing writer/registration
+        finally:
+            lease.release.set()
+            await engine.aclose()
+
+    asyncio.run(run())
+
+
+def test_sealed_fast_and_heavy_execute_sql_at_the_same_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        path = tmp_path / "two-lanes.db"
+        _make_sealed(path)
+        config = SqliteEngineConfig(read_pool=ReadPoolConfig(fast_max_workers=1, heavy_max_workers=1))
+        engine = SqliteEngineFactory.create(config)
+        handle = await engine.register_sealed_reader("two-lanes", path)
+        loop = asyncio.get_running_loop()
+        entered = {lane.value: asyncio.Event() for lane in (ReadLane.FAST, ReadLane.HEAVY)}
+        release = threading.Event()
+        real_open = read_pool.open_reader_connection
+
+        def inside_select(lane):
+            loop.call_soon_threadsafe(entered[lane].set)
+            if not release.wait(5):
+                raise TimeoutError("both sealed SQLite VMs must enter the scalar function")
+            return lane
+
+        def open_instrumented(profile):
+            conn = real_open(profile)
+            conn.create_function("observe_lane", 1, inside_select)
+            return conn
+
+        monkeypatch.setattr(read_pool, "open_reader_connection", open_instrumented)
+        queries = [asyncio.create_task(handle.query_one(
+            "SELECT observe_lane(?), value FROM kv WHERE id=1", (lane.value,), lane=lane,
+        )) for lane in (ReadLane.FAST, ReadLane.HEAVY)]
+        try:
+            await asyncio.wait_for(asyncio.gather(*(gate.wait() for gate in entered.values())), 3)
+            pools = engine.telemetry.snapshot().pools
+            assert pools["sqlite-read-fast"].active_workers == pools["sqlite-read-heavy"].active_workers == 1
+            release.set()
+            fast, heavy = await asyncio.wait_for(asyncio.gather(*queries), 2)
+            assert (fast.lane, fast.rows) == ("fast", (("fast", "one"),))
+            assert (heavy.lane, heavy.rows) == ("heavy", (("heavy", "one"),))
+            assert engine.database_metrics_snapshot("two-lanes").reads_total == 2
+        finally:
+            release.set()
+            await asyncio.gather(*queries, return_exceptions=True)
+            await engine.aclose()
 
     asyncio.run(run())

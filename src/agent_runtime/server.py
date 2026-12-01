@@ -1145,7 +1145,7 @@ def create_app(
                 pass
             try:
                 if lasp_client_holder[0] is not None:
-                    await lasp_client_holder[0].stop()
+                    await lasp_client_holder[0].aclose()
             except (Exception, asyncio.CancelledError):
                 logger.exception("LASP client 关闭失败。")
             try:
