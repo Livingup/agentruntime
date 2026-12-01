@@ -290,3 +290,83 @@ def test_read_git_repository_status_fallbacks_when_porcelain_v2_fails(tmp_path: 
         ("--no-optional-locks", "status", "--porcelain=v2", "--branch"),
         ("branch", "--show-current"),
     ]
+
+
+def test_git_discovery_skips_windows_directory_junctions_and_deduplicates_canonical_paths(
+    tmp_path: Path,
+) -> None:
+    import os
+    from agent_runtime.prompt_template.prompt_variables import discover_git_roots_under
+
+    real_repo = tmp_path / "real-repo"
+    (real_repo / ".git").mkdir(parents=True)
+    link_parent = tmp_path / "tmp"
+    link_parent.mkdir(parents=True)
+    linked_repo = link_parent / "linked-repo"
+
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/d", "/c", "mklink", "/J", str(linked_repo), str(real_repo)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        os.symlink(real_repo, linked_repo)
+
+    try:
+        discovered, truncated = adapter._discover_git_repositories(tmp_path)
+        assert truncated is False
+        assert discovered == [real_repo]
+
+        deduped = adapter._sort_repository_paths(tmp_path, [linked_repo, real_repo])
+        assert deduped == [real_repo]
+
+        assert discover_git_roots_under(tmp_path) == [str(real_repo)]
+    finally:
+        if os.name == "nt":
+            if linked_repo.exists():
+                os.rmdir(linked_repo)
+        elif linked_repo.is_symlink():
+            linked_repo.unlink()
+
+
+@pytest.mark.asyncio
+async def test_file_io_iter_dir_does_not_descend_into_windows_directory_junction(
+    tmp_path: Path,
+) -> None:
+    import os
+    from agent_runtime.agent.agent_execution_engine import _is_git_directory
+    from agent_runtime.file_io.file_io_factory import FileIoFactory
+    from agent_runtime.prompt_template.prompt_variables import GIT_SCAN_PRUNE_DIRS
+
+    real_repo = tmp_path / "real-repo"
+    (real_repo / ".git").mkdir(parents=True)
+    link_parent = tmp_path / "tmp"
+    link_parent.mkdir(parents=True)
+    linked_repo = link_parent / "linked-repo"
+
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/d", "/c", "mklink", "/J", str(linked_repo), str(real_repo)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        os.symlink(real_repo, linked_repo)
+
+    try:
+        async with FileIoFactory.create() as files:
+            found: list[str] = []
+            async for batch in files.iter_dir(
+                tmp_path,
+                predicate=_is_git_directory,
+                prune_dir_names=GIT_SCAN_PRUNE_DIRS,
+            ):
+                found.extend(str(Path(entry.path).parent) for entry in batch)
+        assert found == [str(real_repo)]
+    finally:
+        if os.name == "nt":
+            if linked_repo.exists():
+                os.rmdir(linked_repo)
+        elif linked_repo.is_symlink():
+            linked_repo.unlink()

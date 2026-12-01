@@ -11,6 +11,7 @@ import logging
 import os
 import platform
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -266,17 +267,46 @@ GIT_SCAN_PRUNE_DIRS = frozenset({
 _GIT_SCAN_PRUNE_DIRS_FOLDED = frozenset(name.casefold() for name in GIT_SCAN_PRUNE_DIRS)
 
 
+def _is_symlink_or_junction_path(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        if os.name == "nt":
+            st = os.lstat(path)
+            return getattr(st, "st_reparse_tag", 0) in (
+                getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+                getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+            )
+    except OSError:
+        return True
+    return False
+
+
+def _canonical_repo_key(path: Path) -> str:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    text = str(resolved)
+    return text.casefold() if os.name == "nt" else text
+
+
 def discover_git_roots_under(root: Path) -> list[str]:
     """在指定目录下递归发现 Git 仓库根目录。"""
-    if not root.exists() or not root.is_dir():
+    if not root.exists() or not root.is_dir() or _is_symlink_or_junction_path(root):
         return []
-    discovered: list[str] = []
+    discovered: dict[str, str] = {}
     for current_root, dir_names, _file_names in os.walk(root):
         current_path = Path(current_root)
         if ".git" in dir_names:
-            discovered.append(str(current_path))
-        dir_names[:] = [name for name in dir_names if name.casefold() not in _GIT_SCAN_PRUNE_DIRS_FOLDED]
-    return sorted(discovered)
+            discovered.setdefault(_canonical_repo_key(current_path), str(current_path))
+        dir_names[:] = [
+            name
+            for name in dir_names
+            if name.casefold() not in _GIT_SCAN_PRUNE_DIRS_FOLDED
+            and not _is_symlink_or_junction_path(current_path / name)
+        ]
+    return sorted(discovered.values())
 
 
 def build_prompt_variable_values(

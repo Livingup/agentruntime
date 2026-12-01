@@ -5,6 +5,7 @@ import asyncio
 import errno
 import mmap
 import os
+import stat
 import sys
 import time
 from collections.abc import AsyncIterator, Callable
@@ -175,6 +176,21 @@ class ReadOnlyMmapHandle:
                 self._stream.close()
 
         await self._driver.submit("scan", _close_sync)
+
+
+def _is_entry_symlink_or_junction(entry: os.DirEntry[str]) -> bool:
+    if entry.is_symlink():
+        return True
+    if os.name == "nt":
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            return True
+        return getattr(st, "st_reparse_tag", 0) in (
+            getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+            getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+        )
+    return False
 
 
 class BulkScanner:
@@ -360,7 +376,7 @@ class BulkScanner:
                         for entry in entries:
                             entry_path = Path(entry.path)
                             try:
-                                is_sym = entry.is_symlink()
+                                is_sym = _is_entry_symlink_or_junction(entry)
                                 is_dir = entry.is_dir(follow_symlinks=False)
                                 is_file = entry.is_file(follow_symlinks=False)
                                 size: int | None = None

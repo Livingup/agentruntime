@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import stat
 import subprocess
 import threading
 import time
@@ -834,7 +835,7 @@ def _discover_git_repositories(root: Path) -> tuple[list[Path], bool]:
                     if entry.name.casefold() in _GIT_SCAN_EXCLUDED_NAMES:
                         continue
                     try:
-                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        if _is_symlink_or_junction_entry(entry) or not entry.is_dir(follow_symlinks=False):
                             continue
                     except OSError:
                         continue
@@ -845,20 +846,44 @@ def _discover_git_repositories(root: Path) -> tuple[list[Path], bool]:
     return [Path(repository_path) for repository_path in repositories], False
 
 
+def _is_symlink_or_junction_entry(entry: os.DirEntry[str]) -> bool:
+    if entry.is_symlink():
+        return True
+    if os.name == "nt":
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            return True
+        return getattr(st, "st_reparse_tag", 0) in (
+            getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+            getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+        )
+    return False
+
+
 def _has_git_metadata_marker(directory_path: str) -> bool:
     git_metadata_path = os.path.join(directory_path, ".git")
     return os.path.isdir(git_metadata_path) or os.path.isfile(git_metadata_path)
 
 
+def _canonical_repository_key(repository_path: Path) -> str:
+    try:
+        resolved = repository_path.resolve()
+    except OSError:
+        resolved = repository_path
+    return _normalise_path_for_compare(resolved)
+
+
 def _sort_repository_paths(workspace_root: Path, repository_paths: list[Path]) -> list[Path]:
-    unique_repository_paths = {
-        _normalise_path_for_compare(repository_path): repository_path
-        for repository_path in repository_paths
-    }
-    return sorted(
-        unique_repository_paths.values(),
+    sorted_candidates = sorted(
+        repository_paths,
         key=lambda repository_path: _repository_sort_key(workspace_root, repository_path),
     )
+    unique_repository_paths: dict[str, Path] = {}
+    for repository_path in sorted_candidates:
+        canonical_key = _canonical_repository_key(repository_path)
+        unique_repository_paths.setdefault(canonical_key, repository_path)
+    return list(unique_repository_paths.values())
 
 
 def _relative_path_for_workspace(workspace_root: Path, repository_path: Path) -> str:
