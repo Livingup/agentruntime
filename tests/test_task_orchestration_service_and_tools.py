@@ -185,7 +185,8 @@ async def test_tool_execution_schema_and_explicit_permissions(tmp_path):
     run = await execute('bind_assignment', action='BIND', node_id='P2', role='EXECUTE', child_agent_instance_id='worker', agent_definition_id='Scout')
     assert run.success and run.output['assignment_id'] == run.output['assignment']['assignment_id'] == 'R1'
     order = run.output['work_order_markdown']
-    assert all(text in order for text in ('R1', 'P2', 'P1: Coordinate', 'HARD', 'owned_paths', 'codebase-rag', '交卷模板'))
+    assert all(text in order for text in ('R1', 'P2', 'P1: Coordinate', 'HARD', 'owned_paths', '交卷模板', '改动范围与交付状态'))
+    assert '工程记忆与知识同步' not in order and 'codebase-rag' not in order
     solved = await execute('adjudicate', action='SETTLE_ASSIGNMENT', assignment_id='R1', verdict='SOLVED', resolution_summary='Tested',
                            claims_to_record=[{'claim_type': 'FACT', 'statement': 'Passed', 'status': 'VERIFIED'}])
     assert solved.success, solved.error_message

@@ -594,10 +594,10 @@ class Graph:
         for fid in artifacts:
             a = self.artifacts[fid]
             lines.append(f'- {fid} [{a.kind}] {a.uri} — {a.summary}' + (f' ({a.checksum})' if a.checksum else ''))
-        lines.extend(('## 工程记忆与知识同步',
-                      '若修改源码：按项目约定同步 .agent/（或 AGENTS.md/DESIGN.md）与 codebase-rag（业务需求约束与全局/专题技术架构约束须保持最新终态）。并行时勿越界写共享记忆，列出待汇总项交给 MEMORY_SYNC；只读任务不写盘。',
-                      instructions, '## 交卷模板', f'工单/节点：{rid} / {n.node_id}',
-                      '结论与完工标准覆盖：', '证据与产物（路径、命令、结果）：', '改动范围与记忆同步：', '遗留问题与建议裁决：'))
+        if instructions:
+            lines.append(instructions)
+        lines.extend(('## 交卷模板', f'工单/节点：{rid} / {n.node_id}',
+                      '结论与完工标准覆盖：', '证据与产物（路径、命令、结果）：', '改动范围与交付状态：', '遗留问题与建议裁决：'))
         return '\n'.join(lines)
 
     def record_artifacts(self, nid: str, assignment_id: str, drafts) -> list[str]:

@@ -1,21 +1,12 @@
 {
-  "agent_id": "software-builder",
-  "name": "软件建造师",
-  "description": "面向长期演进的软件工程建造师，遵循“代码与工程约束记忆同等重要”核心理念，自主完成需求五维召回、UI视觉与切图沉淀、高质量全栈架构编码及记忆回写闭环",
+  "agent_id": "problem-worker-example",
+  "name": "通用问题求解器示例",
+  "description": "面向持续迭代工程的通用问题求解与执行 Agent 示例：缺背景上下文时委派 Scout 召回三类项目资产，自身按问题性质组合专业 Skill 完成目标实现与工程闭环（记忆更新、Git 知识点同步与精确提交）。",
   "group": "coding",
   "general_system_prompt": {
     "template_id": "runtime.general"
   },
   "system_prompt": [
-    {
-      "template_id": "General-purpose self-learning agent"
-    },
-    {
-      "template_id": "MCP服务使用"
-    },
-    {
-      "template_id": "生命周期工具调用规范"
-    },
     {
       "template_id": "System-runtime-platform-base"
     },
@@ -23,23 +14,29 @@
       "template_id": "project-memory-system"
     },
     {
-      "template_id": "software-builder-core"
+      "template_id": "problem-worker-core"
     }
   ],
   "tool_ids": [
+    "focus",
+    "resolve",
     "message_user",
-    "end_task",
-    "fail_task",
     "pause_task",
+    "create_subagent",
+    "end_subagent",
+    "get_agent_status",
+    "list_subagents",
+    "send_agent_message",
+    "context_document_discover",
     "directory_explore",
-    "file_create",
-    "file_modify",
-    "file_delete",
-    "file_move",
     "file_name_search",
     "file_read",
     "file_read_line_slice",
     "text_search",
+    "file_create",
+    "file_modify",
+    "file_delete",
+    "file_move",
     "terminal_create",
     "terminal_execute_command",
     "terminal_list",
@@ -51,11 +48,6 @@
     "image_read",
     "image_save",
     "frontend_debug_open",
-    "create_subagent",
-    "end_subagent",
-    "get_agent_status",
-    "list_subagents",
-    "send_agent_message",
     "mcp_call_tool",
     "mcp_get_service_detail",
     "mcp_get_tool_detail",
@@ -69,9 +61,10 @@
         "codebase_search",
         "project_status",
         "list_projects",
-        "codebase_context_analysis",
         "get_file_knowledge",
-        "add_file_knowledge"
+        "add_file_knowledge",
+        "register_project",
+        "manage_project_ignore"
       ]
     },
     {
@@ -84,19 +77,26 @@
     }
   ],
   "skill_ids": [
-    "context-recall-standard",
-    "ui-design-standard",
-    "memory-index-maintenance",
+    "problem-worker",
+    "system-design-methodology",
+    "backend-architecture-standard",
+    "tech-architecture-standard",
     "frontend-architecture-standard",
     "frontend-tech-architecture-standard",
-    "backend-architecture-standard",
-    "tech-architecture-standard"
+    "ui-design-standard",
+    "verification-and-debugging",
+    "chrome-cdp",
+    "DevOps",
+    "spread-ai-config-management",
+    "memory-index-maintenance",
+    "git-file-knowledge-sync"
   ],
   "available_sub_agent_ids": [
-    "assistant"
+    "Scout"
   ],
-  "default_llm_policy_group_id": "gpt-6-astra",
+  "default_llm_policy_group_id": "gpt-6.2-astra",
   "allowed_llm_policy_group_ids": [],
   "builtin_background_agent": false,
-  "disabled": false
+  "disabled": false,
+  "lasp_exposed": false
 }

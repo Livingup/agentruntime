@@ -115,11 +115,11 @@ Agent 定义属于纯逻辑元数据定义，其 JSON Payload 必须严格遵循
 ### 1. 模板机制与生效范围
 - 提示词以独立对象保存在云端 PostgreSQL 数据库（命名空间 `prompt_snippet`）。
 - **修改影响范围**：修改某个提示词模板正文后，所有引用该模板的 Agent 在**下一次启动新会话实例时立即自动生效**；已在运行中的旧会话实例保持启动时的正文。
-- **动态内置变量**：提示词正文中可使用系统运行时动态注入的变量插槽：
-  - `{{agent_name}}`, `{{agent_instance_id}}`
-  - `{{parent_agent_name}}`, `{{parent_instance_id}}`
-  - `{{subagent_name}}`, `{{subagent_role_description}}`, `{{subagent_initial_task}}`
-  - `{{available_multimodal_resources_list}}`
+- **动态内置变量**：提示词正文中可使用系统运行时动态注入的变量插槽（以 `prompt_variables.py` 为准）：
+  - 实例与拓扑：`{{agent_name}}`, `{{agent_instance_id}}`, `{{parent_agent_instance_id}}`
+  - 工作空间与环境：`{{current_working_directory}}`, `{{git_repo_roots}}`, `{{os_platform}}`, `{{os_release}}`, `{{os_version}}`, `{{system_architecture}}`, `{{python_version}}`
+  - 专属经验与能力清单：`{{skill_root_directory}}`, `{{dedicated_skill_file}}`, `{{dedicated_memory_file}}`, `{{available_tools}}`, `{{available_skills}}`, `{{available_mcp_services}}`, `{{available_subagents}}`
+  - 通道排版：`{{frontend_channel}}`, `{{supported_text_formats}}`, `{{preferred_text_format}}`
 
 ### 2. 精细化行级编辑 (edit-content)
 对于大段提示词，强烈建议使用行级编辑指令，避免全量覆盖引发并发覆盖冲突：
