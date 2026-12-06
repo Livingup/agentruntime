@@ -439,15 +439,27 @@ def test_since_wait_does_not_drop_signal_between_probe_and_register() -> None:
         probe_done = asyncio.Event()
         allow_register = asyncio.Event()
 
-        original_list = service._read_output_repo_list
+        original_list = service._output_ring.list_chunks
+        injected = False
 
-        async def gated_list(**kwargs):
-            result = await original_list(**kwargs)
-            probe_done.set()
-            await allow_register.wait()
+        def gated_list(*args, **kwargs):
+            nonlocal injected
+            result = original_list(*args, **kwargs)
+            if not injected:
+                injected = True
+                # Simulate output arriving right after empty probe before wait registration.
+                service._output_ring.append(
+                    terminal_id=terminal.terminal_id,
+                    command_id=command_id,
+                    chunk_index=0,
+                    stream="pty",
+                    chunk="late-chunk\n",
+                )
+                service._signal_command_output(command_id)
+                probe_done.set()
             return result
 
-        service._read_output_repo_list = gated_list  # type: ignore[method-assign]
+        service._output_ring.list_chunks = gated_list  # type: ignore[method-assign]
         waiter = asyncio.create_task(
             service._wait_for_read(
                 terminal_id=terminal.terminal_id,
@@ -458,11 +470,8 @@ def test_since_wait_does_not_drop_signal_between_probe_and_register() -> None:
             )
         )
         await asyncio.wait_for(probe_done.wait(), timeout=1)
-        # Signal in the window after empty probe returned and before event wait registration.
-        await service._handle_output(scope, terminal.terminal_id, command_id, "pty", "late-chunk\n")
-        allow_register.set()
         await asyncio.wait_for(waiter, timeout=1)
-        chunks = repo.list_output_chunks(terminal.terminal_id, command_id=command_id)
+        chunks = service._output_ring.list_chunks(terminal.terminal_id, command_id=command_id)
         assert any("late-chunk" in c.chunk for c in chunks)
 
     asyncio.run(run_case())
@@ -654,8 +663,8 @@ def test_ready_flushes_prompt_before_registry_cleanup() -> None:
         await service._handle_output(scope, terminal.terminal_id, command_id, "pty", "PS prompt>")
         assert command_id in service._command_finish_events
         await pm.ready(terminal.terminal_id)
-        # READY must flush pending prompt before cleaning registry.
-        chunks = repo.list_output_chunks(terminal.terminal_id, command_id=command_id)
+        # READY must flush pending prompt into ring before cleaning registry.
+        chunks = service._output_ring.list_chunks(terminal.terminal_id, command_id=command_id)
         assert any("PS prompt>" in c.chunk for c in chunks)
         assert command_id not in service._command_finish_events
         assert command_id not in service._command_output_versions
@@ -811,7 +820,7 @@ def test_since_multi_waiter_cancel_one_still_wakes_on_output() -> None:
         accepted = await service.execute_command(scope, command_line="echo multi-since", terminal_id=terminal.terminal_id)
         command_id = accepted.command.command_id
         # Baseline after any execute-time output so waiters truly block for a new generation.
-        existing = repo.list_output_chunks(terminal.terminal_id, command_id=command_id)
+        existing = service._output_ring.list_chunks(terminal.terminal_id, command_id=command_id)
         after = existing[-1].chunk_index if existing else -1
         w1 = asyncio.create_task(
             service._wait_for_read(
@@ -838,7 +847,7 @@ def test_since_multi_waiter_cancel_one_still_wakes_on_output() -> None:
             await w1
         await service._handle_output(scope, terminal.terminal_id, command_id, "pty", "shared-output\n")
         await asyncio.wait_for(w2, timeout=1)
-        assert any("shared-output" in c.chunk for c in repo.chunks)
+        assert any("shared-output" in c.chunk for c in service._output_ring.list_chunks(terminal.terminal_id, command_id=command_id))
 
     asyncio.run(run_case())
 
@@ -1048,7 +1057,7 @@ def test_cancel_after_db_commit_does_not_duplicate_chunk() -> None:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(flush_task, timeout=1)
         await service._flush_command_outputs(terminal.terminal_id, command_id)
-        matches = [c for c in repo.chunks if "only-once" in c.chunk]
+        matches = [c for c in service._output_ring.list_chunks(terminal.terminal_id, command_id=command_id) if "only-once" in c.chunk]
         assert len(matches) == 1
         assert pending_key not in service._pending_outputs
 

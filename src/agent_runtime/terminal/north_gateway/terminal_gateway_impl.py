@@ -118,6 +118,13 @@ class TerminalGatewayImpl:
     def capacity_snapshot(self) -> dict[str, int]:
         return self._service.capacity_snapshot()
 
+    def command_concurrency_snapshot(self) -> dict[str, int]:
+        return self._service.command_concurrency_snapshot()
+
+    def start_idle_reaper(self) -> None:
+        if self._lifecycle == 'open':
+            self._service.start_idle_reaper()
+
     def output_persistence_snapshot(self) -> dict[str, Any]:
         return self._service.output_persistence_snapshot()
 

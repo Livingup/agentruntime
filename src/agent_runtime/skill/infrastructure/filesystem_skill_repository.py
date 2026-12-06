@@ -83,12 +83,18 @@ class _SkillDirectoryEventHandler(FileSystemEventHandler):
         event_type = getattr(event, "event_type", None)
         if event_type not in self._MUTATING_EVENT_TYPES:
             return False
+        paths = [
+            Path(str(raw))
+            for raw in (getattr(event, "src_path", ""), getattr(event, "dest_path", ""))
+            if raw
+        ]
         if event.is_directory:
-            return event_type != EVENT_TYPE_MODIFIED
-        for raw_path in (getattr(event, "src_path", ""), getattr(event, "dest_path", "")):
-            if not raw_path:
+            if event_type == EVENT_TYPE_MODIFIED:
+                return False
+            return any(path.name and not path.name.startswith(".") for path in paths) if paths else True
+        for path in paths:
+            if path.name.startswith("."):
                 continue
-            path = Path(str(raw_path))
             # Direct child removal on Windows may lack is_directory=True; SKILL.md anywhere matches too.
             if path.name == _SKILL_MD or path.parent == self._root_path:
                 return True

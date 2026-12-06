@@ -253,11 +253,17 @@ class WorkspaceGitStatusService:
         self._refresh_tasks[ws_key] = task
 
     async def _sweep_loop(self) -> None:
+        current_task = asyncio.current_task()
+        registry = get_runtime_task_registry()
         while not self._stopped:
             await asyncio.sleep(self._sweep_interval_seconds)
             if self._stopped:
                 return
+            if current_task is not None:
+                registry.mark_progress(current_task)
             await self.sweep_once()
+            if current_task is not None:
+                registry.mark_progress(current_task)
 
     async def sweep_once(self) -> None:
         """Scan active client workspaces once and push diffs only to affected scene streams."""

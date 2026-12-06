@@ -572,5 +572,26 @@ async def test_hosted_skill_repository_uses_watchdog_and_skips_idle_polling(tmp_
         await files.aclose()
 
 
+def test_skill_watch_handler_ignores_hidden_dot_files_and_lockfiles(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from watchdog.events import EVENT_TYPE_CREATED, EVENT_TYPE_DELETED
+    from agent_runtime.skill.infrastructure.filesystem_skill_repository import _SkillDirectoryEventHandler
+
+    changes = 0
+
+    def _on_change() -> None:
+        nonlocal changes
+        changes += 1
+
+    handler = _SkillDirectoryEventHandler(_on_change, root_path=tmp_path)
+    handler.on_any_event(SimpleNamespace(event_type=EVENT_TYPE_CREATED, is_directory=False, src_path=str(tmp_path / ".spread-ai-config-management.install.lock"), dest_path=""))
+    handler.on_any_event(SimpleNamespace(event_type=EVENT_TYPE_DELETED, is_directory=False, src_path=str(tmp_path / ".spread-ai-config-management.install.lock"), dest_path=""))
+    handler.on_any_event(SimpleNamespace(event_type=EVENT_TYPE_CREATED, is_directory=True, src_path=str(tmp_path / ".tmp-stage"), dest_path=""))
+    assert changes == 0
+
+    handler.on_any_event(SimpleNamespace(event_type=EVENT_TYPE_CREATED, is_directory=False, src_path=str(tmp_path / "demo" / "SKILL.md"), dest_path=""))
+    assert changes == 1
+
+
 if __name__ == "__main__":
     unittest.main()

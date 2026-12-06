@@ -323,8 +323,10 @@ def test_output_coalesce_batches_chunks_before_persist() -> None:
         await asyncio.sleep(0.08)
         # Ensure delayed flush completed even if pool was reconfigured mid-suite.
         await service._flush_command_outputs(terminal.terminal_id, "cmd-1")
-        assert len(repo.chunks) == 1
-        assert repo.chunks[0].chunk == "hello world"
+        assert repo.chunks == []
+        ring_chunks = service._output_ring.list_chunks(terminal.terminal_id, command_id="cmd-1")
+        assert len(ring_chunks) == 1
+        assert ring_chunks[0].chunk == "hello world"
 
     try:
         asyncio.run(run_case())
@@ -625,4 +627,61 @@ def test_terminal_config_reload_keeps_host_gateway_and_running_command(tmp_path,
                 await engine.aclose()
 
     asyncio.run(check())
+
+
+def test_dynamic_hardware_terminal_limits_and_rest_limit_chars() -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from agent_runtime.config import _build_terminal_config
+    from agent_runtime.terminal.north_gateway.terminal_rest_adapter import create_terminal_router
+    from agent_runtime.terminal.terminal_config import (
+        default_max_concurrent_commands,
+        default_max_live_terminals,
+        default_max_live_terminals_per_agent,
+        detect_hardware_terminal_limits,
+    )
+
+    max_live, per_agent, max_concurrent = detect_hardware_terminal_limits()
+    assert 8 <= max_live <= 48
+    assert 4 <= per_agent <= 16
+    assert per_agent <= max_live
+    assert 4 <= max_concurrent <= 16
+
+    built = _build_terminal_config({})
+    assert built.max_live_terminals == default_max_live_terminals()
+    assert built.max_live_terminals_per_agent == default_max_live_terminals_per_agent()
+    assert built.max_concurrent_commands == default_max_concurrent_commands()
+    assert built.output_snapshot_max_lines == 500
+    assert built.idle_reap_seconds == 600.0
+
+    class _DummyGateway:
+        async def read_output(self, req):
+            class _Res:
+                terminal_id = req.terminal_id
+                command_id = req.command_id
+                command_status = None
+                command_exit_code = None
+                command_completed_at = None
+                command_finished = None
+                status = "idle"
+                text = ""
+                chunks_returned = 0
+                truncated = False
+                start_chunk_index = None
+                end_chunk_index = None
+                next_chunk_index = None
+                has_more = False
+                awaiting_input_suspect = False
+                active_line_tail = ""
+            return _Res()
+
+    app = FastAPI()
+    app.include_router(create_terminal_router(_DummyGateway()))
+    client = TestClient(app)
+    resp = client.get(
+        "/s1/terminals/t1/output",
+        params={"workspace_path": "D:/w", "agent_instance_id": "a1", "limit_chars": 100000},
+    )
+    assert resp.status_code == 200
 

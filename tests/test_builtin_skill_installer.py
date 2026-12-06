@@ -132,6 +132,90 @@ class BuiltinSkillInstallerTests(unittest.TestCase):
         self.assertTrue(skill_md_exists)
         self.assertFalse(manifest_exists)
 
+    def test_existing_target_returns_without_creating_lockfile(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_root = root / "builtin-skills"
+            target_root = root / "user-skills"
+            _write_source_skill(source_root)
+            user_dir = target_root / BUILTIN_CONFIG_MANAGEMENT_SKILL_ID
+            user_dir.mkdir(parents=True)
+            (user_dir / "SKILL.md").write_text("user content", encoding="utf-8")
+
+            events: list[str] = []
+            import agent_runtime.skill.builtin_skill_installer as mod
+
+            original_lockfile = mod._install_lockfile
+            try:
+                def fail_lockfile(*args, **kwargs):
+                    events.append("lockfile_acquired")
+                    return original_lockfile(*args, **kwargs)
+
+                mod._install_lockfile = fail_lockfile  # type: ignore[assignment]
+                installer = BuiltinSkillInstaller(source_root=source_root)
+                result = installer.install_all(target_root)[0]
+            finally:
+                mod._install_lockfile = original_lockfile
+
+        self.assertEqual(result.status, "unchanged")
+        self.assertEqual(events, [])
+        self.assertFalse((target_root / f".{BUILTIN_CONFIG_MANAGEMENT_SKILL_ID}.install.lock").exists())
+
+    def test_gateway_ensures_builtin_skills_once_per_root_and_repairs_on_explicit_ensure(self) -> None:
+        import asyncio
+        from unittest.mock import patch
+
+        from agent_runtime.file_io import FileIoFactory
+        from agent_runtime.skill.infrastructure.filesystem_skill_repository import FilesystemSkillRepository
+        from agent_runtime.skill.infrastructure.skill_group_store import SkillGroupStore
+        from agent_runtime.skill.north_gateway.skill_gateway_impl import SkillGatewayImpl
+        from agent_runtime.skill.settings_repository import SkillSettingsRepository
+        from agent_runtime.skill.skill_service import SkillService
+
+        async def _run() -> None:
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source_root = root / "builtin-skills"
+                skills_dir_a = root / "skills-a"
+                skills_dir_b = root / "skills-b"
+                _write_source_skill(source_root)
+                files = FileIoFactory.create()
+                installer = BuiltinSkillInstaller(source_root=source_root)
+                gateway = SkillGatewayImpl(
+                    lambda d: SkillService(FilesystemSkillRepository(lambda: d, auto_refresh_enabled_accessor=lambda: False, file_io_service=files)),
+                    SkillGroupStore(lambda: str(root / "groups.yaml"), file_io_service=files),
+                    settings_repository=SkillSettingsRepository(lambda: str(root / "settings")),
+                    default_skills_dir_accessor=lambda: str(skills_dir_a),
+                    builtin_skill_installer=installer,
+                    file_io_service=files,
+                )
+                try:
+                    with patch.object(installer, "install_all", wraps=installer.install_all) as spy_install:
+                        await gateway.aopen()
+                        self.assertEqual(spy_install.call_count, 1)
+
+                        # Subsequent read paths for the same root do NOT re-run installer.
+                        snap = await gateway.acatalog_snapshot(include_skills=True)
+                        self.assertEqual([s.skill_id for s in snap.skills], [BUILTIN_CONFIG_MANAGEMENT_SKILL_ID])
+                        info = await gateway.aget_skill(BUILTIN_CONFIG_MANAGEMENT_SKILL_ID)
+                        self.assertEqual(info.skill_id, BUILTIN_CONFIG_MANAGEMENT_SKILL_ID)
+                        self.assertEqual(spy_install.call_count, 1)
+
+                        # Explicit ensure forces a repair check.
+                        await gateway.aensure_builtin_skills()
+                        self.assertEqual(spy_install.call_count, 2)
+
+                        # Switching root via asave_settings ensures the new root.
+                        await gateway.asave_settings(skills_dir=str(skills_dir_b))
+                        self.assertEqual(spy_install.call_count, 3)
+                        await gateway.acatalog_snapshot(include_skills=True)
+                        self.assertEqual(spy_install.call_count, 3)
+                finally:
+                    await gateway.aclose()
+                    await files.aclose()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@
 """Skill 北向网关实现。"""
 from __future__ import annotations
 
-import time
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from threading import RLock
@@ -12,7 +12,6 @@ from agent_runtime.file_io import CallContext, FileIoService
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 
 from agent_runtime.skill.builtin_skill_installer import (
-    BUILTIN_CONFIG_MANAGEMENT_SKILL_ID,
     BuiltinSkillInstaller,
     BuiltinSkillInstallResult,
 )
@@ -56,7 +55,6 @@ class SkillGatewayImpl:
         self._default_skills_dir_accessor = default_skills_dir_accessor
         self._builtin_skill_installer = builtin_skill_installer
         self._builtin_skill_ensure_lock = RLock()
-        self._builtin_skill_last_ensured_at = 0.0
         self._builtin_skill_last_skills_dir: str | None = None
 
     def _service_at(self, root: str, *, rescan: bool = False) -> SkillService:
@@ -174,45 +172,31 @@ class SkillGatewayImpl:
         return self._install_at(root, force=force)
 
     async def aensure_builtin_skills(self) -> list[BuiltinSkillInstallResult]:
-        return await self._ainstall_at((await self.aget_settings()).skills_dir)
+        return await self._ainstall_at((await self.aget_settings()).skills_dir, force=True)
 
     async def _ainstall_at(self, root: str, *, service: SkillService | None = None,
                            force: bool = False, rescan: bool = False) -> list[BuiltinSkillInstallResult]:
         if self._file_io is None:
             return await _assets('skill.assets.ensure', self._install_at, root, force=force, rescan=rescan)
+        if not force and self._builtin_skill_last_skills_dir == root:
+            return []
         if service is None:
             service = self._service_at(root)
-        if (not force and self._builtin_skill_last_skills_dir == root
-                and time.monotonic() - self._builtin_skill_last_ensured_at < 1.0):
-            try:
-                await service.aget_skill(BUILTIN_CONFIG_MANAGEMENT_SKILL_ID)
-            except KeyError:
-                pass
-            else:
-                return []
         # Installation is independent of the catalog; never scan from the installer worker.
         results = await _assets('skill.assets.install', self._builtin_skill_installer.install_all, root)
         if rescan or any(result.changed for result in results):
             await service.arefresh()
         self._builtin_skill_last_skills_dir = root
-        self._builtin_skill_last_ensured_at = time.monotonic()
         return results
 
     def _install_at(self, root: str, *, force: bool = False, rescan: bool = False) -> list[BuiltinSkillInstallResult]:
         if self._file_io is not None:
             raise RuntimeError('Use the async catalog API with an injected file service.')
         with self._builtin_skill_ensure_lock:
-            if (not force and self._builtin_skill_last_skills_dir == root
-                    and time.monotonic() - self._builtin_skill_last_ensured_at < 1.0):
-                try:
-                    self._service_at(root).get_skill(BUILTIN_CONFIG_MANAGEMENT_SKILL_ID)
-                except KeyError:
-                    pass  # missing despite the throttle; try the installer
-                else:
-                    return []
+            if not force and self._builtin_skill_last_skills_dir == root:
+                return []
             results = self._builtin_skill_installer.install_all(root)
             self._builtin_skill_last_skills_dir = root
-            self._builtin_skill_last_ensured_at = time.monotonic()
             if rescan or any(result.changed for result in results):
                 self._service_at(root, rescan=True)
             return results

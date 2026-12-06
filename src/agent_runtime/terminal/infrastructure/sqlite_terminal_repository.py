@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_TERMINAL_OUTPUT_LINE_RETENTION_LIMIT = 5000
+_TERMINAL_OUTPUT_LINE_RETENTION_LIMIT = 500
 _LINE_BREAK_PATTERN = re.compile(r"\r\n|\r|\n")
 _LEGACY_TERMINAL_STATUS_CLOSED = "closed"
 _LEGACY_TERMINAL_STATUS_WAITING_INPUT = "waiting_input"
@@ -1882,6 +1882,74 @@ class SqliteTerminalRepository:
             self._record_committed_epoch(db_path, receipt.write_epoch)
         return chunk
 
+    def save_command_output_snapshot(
+        self,
+        terminal_id: str,
+        command_id: str,
+        chunks: list[TerminalOutputChunk],
+        *,
+        retention_lines: int = _TERMINAL_OUTPUT_LINE_RETENTION_LIMIT,
+    ) -> int:
+        """命令结束时一次性写入不超过 retention_lines 行的输出快照并裁剪旧行。"""
+        if not chunks:
+            return 0
+        rows = [_chunk_to_row(chunk) for chunk in chunks]
+        if self._sqlite_engine is not None:
+            handle = self._ensure_registered_for_current_path()
+            db_path = handle.profile.resolved_path
+            written, receipt = handle.write_transaction_sync(
+                lambda conn: _exec_save_command_output_snapshot(
+                    conn, rows, terminal_id, command_id, retention_lines,
+                ),
+                ctx=CallContext(caller_id="terminal", operation_name="terminal.save_command_output_snapshot"),
+            )
+            with self._lock:
+                self._record_committed_epoch(db_path, receipt.write_epoch)
+            return int(written)
+        with sqlite_operation_lease(self._resolve_db_path()):
+            with self._lock:
+                conn = self._connection()
+                written = _exec_save_command_output_snapshot(
+                    conn, rows, terminal_id, command_id, retention_lines,
+                )
+                conn.commit()
+                return int(written)
+
+    async def asave_command_output_snapshot(
+        self,
+        terminal_id: str,
+        command_id: str,
+        chunks: list[TerminalOutputChunk],
+        *,
+        retention_lines: int = _TERMINAL_OUTPUT_LINE_RETENTION_LIMIT,
+    ) -> int:
+        if not chunks:
+            return 0
+        if self._sqlite_engine is None:
+            return await monitored_to_thread(
+                self.save_command_output_snapshot,
+                terminal_id,
+                command_id,
+                chunks,
+                retention_lines=retention_lines,
+                operation="terminal.repo.asave_command_output_snapshot",
+                caller="SqliteTerminalRepository.asave_command_output_snapshot",
+                pool=BlockingPool.DB_TRACE_LOG,
+                log=logger,
+            )
+        handle = self._ensure_registered_for_current_path()
+        db_path = handle.profile.resolved_path
+        rows = [_chunk_to_row(chunk) for chunk in chunks]
+        written, receipt = await handle.write_transaction(
+            lambda conn: _exec_save_command_output_snapshot(
+                conn, rows, terminal_id, command_id, retention_lines,
+            ),
+            ctx=CallContext(caller_id="terminal", operation_name="terminal.save_command_output_snapshot"),
+        )
+        with self._lock:
+            self._record_committed_epoch(db_path, receipt.write_epoch)
+        return int(written)
+
     def next_output_chunk_index(self, terminal_id: str, command_id: str) -> int:
         if self._sqlite_engine is not None:
             row = self._engine_readonly_query(
@@ -2186,6 +2254,23 @@ def _row_to_chunk(row: tuple[Any, ...]) -> TerminalOutputChunk:
         encoding=row[6],
         created_at=_text_to_datetime(row[7]),
     )
+
+
+def _exec_save_command_output_snapshot(
+    conn: sqlite3.Connection,
+    rows: list[tuple[Any, ...]],
+    terminal_id: str,
+    command_id: str,
+    retention_lines: int,
+) -> int:
+    conn.execute(
+        "DELETE FROM terminal_output_chunks WHERE terminal_id = ? AND command_id = ?",
+        (terminal_id, command_id),
+    )
+    if rows:
+        conn.executemany(_INSERT_CHUNK_SQL, rows)
+    _prune_terminal_output_lines(conn, terminal_id, retention_lines)
+    return len(rows)
 
 
 def _prune_terminal_output_lines(conn: sqlite3.Connection, terminal_id: str, max_lines: int) -> None:

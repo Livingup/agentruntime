@@ -165,20 +165,8 @@ class FocusJobScheduler:
         )
 
     async def recover_on_startup(self):
+        # 启动仅重排因进程中断遗留的 focus RUNNING 任务，避免全量扫读所有历史对话触发主循环卡顿。
         await self.repository.arequeue_running_on_startup()
-        for metadata in await self.conversations.list_metadata():
-            try:
-                conv = deepcopy(await self.conversations.get(metadata['id']))
-                conv.state.focus_state = reconcile_state(conv).to_dict()
-                await self.service.aensure_jobs(
-                    conv,
-                    RuntimeCommunicationContext(
-                        stream_id=f'stream-agent-task-{metadata["task_id"]}',
-                        metadata=metadata,
-                    ),
-                )
-            except Exception:
-                logger.exception('Focus reconciliation failed for %s', metadata['id'])
         await self.kick()
 
     async def close(self):

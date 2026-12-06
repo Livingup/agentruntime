@@ -1129,3 +1129,56 @@ def test_file_modify_cache_freeze_waits_only_for_its_own_writer(tmp_path, monkey
     assert not {first, other}.intersection(cache._CONVERSATIONS)
 
 
+@pytest.mark.asyncio
+async def test_scheduler_recover_on_startup_skips_historical_conversation_scan(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from agent_runtime.conversation_message.infrastructure.sqlite_conversation_repository import (
+        SqliteConversationRepository,
+    )
+    from agent_runtime.focus_context.job_scheduler import FocusJobScheduler
+
+    repo = MagicMock()
+    repo.arequeue_running_on_startup = AsyncMock()
+    repo.aget_runnable_jobs = AsyncMock(return_value=[])
+
+    conversations = MagicMock()
+    conversations.list_metadata = AsyncMock(
+        side_effect=AssertionError("recover_on_startup must not scan historical conversations")
+    )
+
+    scheduler = FocusJobScheduler(
+        repository=repo,
+        conversation_repository=conversations,
+        runner=MagicMock(),
+        service=MagicMock(),
+    )
+    await scheduler.recover_on_startup()
+    repo.arequeue_running_on_startup.assert_awaited_once()
+    repo.aget_runnable_jobs.assert_awaited_once()
+    conversations.list_metadata.assert_not_awaited()
+
+    from agent_runtime.file_io import FileIoFactory
+
+    seen_use_cache: list[bool] = []
+    files = FileIoFactory.create()
+    conv_repo = SqliteConversationRepository(tmp_path, file_io_service=files)
+    try:
+        msg_path = conv_repo._msg_path("task-1", "conv-1")
+        msg_path.parent.mkdir(parents=True, exist_ok=True)
+        msg_path.write_text("", encoding="utf-8")
+        original_read = files.read
+
+        async def _spy_read(path, *, use_cache=True, ctx=None):
+            if str(path) == str(msg_path):
+                seen_use_cache.append(use_cache)
+            return await original_read(path, use_cache=use_cache, ctx=ctx)
+
+        monkeypatch.setattr(files, "read", _spy_read)
+        await conv_repo._read_messages_file_async("task-1", "conv-1")
+        assert seen_use_cache == [False]
+    finally:
+        await conv_repo.aclose()
+        await files.aclose()
+
+
+

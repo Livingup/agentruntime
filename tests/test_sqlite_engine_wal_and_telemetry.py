@@ -257,4 +257,15 @@ def test_wal_idle_truncate_and_epoch_dedup_and_subquery_scan_false_positive(tmp_
             assert rows.rows[0][0] == 30
             assert any(r.caller_id == "subquery-reader" and r.has_full_table_scan is False for r in slow_events)
 
+            # CTE CO-ROUTINE / MATERIALIZE alias SCAN must NOT be flagged as full table scan.
+            slow_events.clear()
+            cte_rows = await db.query_all(
+                "WITH latest_bubbles AS (SELECT id FROM logs WHERE category = ?) "
+                "SELECT COUNT(*) FROM latest_bubbles",
+                ("cat",),
+                ctx=CallContext(caller_id="cte-reader"),
+            )
+            assert cte_rows.rows[0][0] == 30
+            assert any(r.caller_id == "cte-reader" and r.has_full_table_scan is False for r in slow_events)
+
     asyncio.run(run())

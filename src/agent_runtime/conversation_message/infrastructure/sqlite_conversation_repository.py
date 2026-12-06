@@ -730,7 +730,7 @@ class SqliteConversationRepository:
             live = self._live_at(key, await self._file_stamp(path))
             if live is not None and live.decoded is not None:
                 return live.decoded, live.version
-            res = await self._file_io_service.read(path, use_cache=True, ctx=self._fio_ctx())
+            res = await self._file_io_service.read(path, use_cache=False, ctx=self._fio_ctx())
             facts = await _history_codec('decode_live_file', _decode_live_file, res.data)
             return self._remember_read(key, _stamp(res.stat), facts, not res.data or res.data.endswith(b'\n'))
         return await monitored_to_thread(

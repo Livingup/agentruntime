@@ -319,76 +319,237 @@ def test_read_output_search_offload_diagnostics_do_not_log_query(caplog: pytest.
     assert "super-secret-query" not in caplog.text
 
 
-def test_output_byte_backpressure_waits_for_low_water_then_appends() -> None:
+def test_live_output_stays_in_ring_until_command_exit_saves_500_line_snapshot() -> None:
+    class _SnapshotPM:
+        def __init__(self) -> None:
+            self.on_output = None
+            self.on_exit = None
+            self.on_ready = None
+
+        async def start_terminal(self, request, *, on_exit=None, on_shell_ready=None, on_command_finished=None) -> bool:
+            self.on_ready = on_shell_ready
+            return True
+
+        async def start_command(self, request, *, on_output, on_exit) -> None:
+            self.on_output = on_output
+            self.on_exit = on_exit
+
+        async def terminate_terminal(self, terminal_id: str) -> None:
+            return None
+
+        async def shutdown(self) -> None:
+            return None
+
     repo = _FakeTerminalRepository()
-    repo.persistence_snapshot.update({"pending_count": 1, "pending_bytes": 120})
+    repo.chunks = []
+    mutated_paths: list[str] = []
+    pm = _SnapshotPM()
     service = TerminalService(
         repository=repo,
-        process_manager=_UnusedProcessManager(),
+        process_manager=pm,
         scope_resolver=TerminalRuntimeScopeResolver(),
         output_coalesce_interval_ms=0,
-        output_pending_high_water_bytes=100,
-        output_pending_low_water_bytes=40,
+        output_snapshot_max_lines=500,
+        on_workspace_mutated=lambda path: mutated_paths.append(str(path)),
     )
 
     async def run_case() -> None:
-        output_task = asyncio.create_task(service._handle_output(_scope(), "term-1", "cmd-1", "stdout", "new-output"))
-        await asyncio.sleep(0.06)
-        assert not output_task.done()
-        waiting = service.output_persistence_snapshot()
-        assert waiting["backpressure_active"] is True
-        assert waiting["backpressure_waiters"] == 1
-        assert len(repo.chunks) == 3
+        scope = _scope()
+        terminal = await service.create_terminal(scope, cwd="D:/workspace")
+        accepted = await service.execute_command(scope, command_line="seq 700", terminal_id=terminal.terminal_id)
+        command_id = accepted.command.command_id
 
-        repo.persistence_snapshot.update({"pending_count": 0, "pending_bytes": 30})
-        await asyncio.wait_for(output_task, timeout=1)
-        assert repo.chunks[-1].chunk == "new-output"
-        resumed = service.output_persistence_snapshot()
-        assert resumed["backpressure_active"] is False
-        assert resumed["backpressure_waiters"] == 0
-        assert resumed["backpressure_wait_count"] == 1
+        payload = "".join(f"L-{i}\n" for i in range(700))
+        await service._handle_output(scope, terminal.terminal_id, command_id, "stdout", payload)
+        await service._flush_command_outputs(terminal.terminal_id, command_id)
 
-    try:
-        asyncio.run(run_case())
-    finally:
-        shutdown_blocking_executors(wait=True, cancel_futures=True)
+        # Streaming must NOT write live chunks to SQLite.
+        assert repo.chunks == []
+        live_read = await service.read_output(
+            scope, terminal_id=terminal.terminal_id, command_id=command_id, mode="tail", tail_lines=100,
+        )
+        assert "L-699" in live_read.text
+        assert repo.list_threads == []
+
+        # Command completion persists <=500 trailing lines and invokes workspace mutation hook.
+        await pm.on_exit(0, None)
+        assert repo.get_command(command_id).status == "completed"
+        assert mutated_paths == ["D:\\workspace"] or mutated_paths == ["D:/workspace"]
+        persisted_text = "".join(c.chunk for c in repo.chunks if c.command_id == command_id)
+        assert "L-699\n" in persisted_text
+        assert "L-200\n" in persisted_text
+        assert "L-199\n" not in persisted_text
+
+    asyncio.run(run_case())
 
 
-def test_output_chunk_hard_cap_backpressures_without_byte_threshold() -> None:
-    repo = _FakeTerminalRepository()
-    repo.persistence_snapshot.update({"pending_count": 8192, "pending_bytes": 1})
-    service = _service(repo)
+def test_wait_for_read_does_not_poll_sqlite_while_command_running() -> None:
+    class _RunningPM:
+        async def start_terminal(self, request, *, on_exit=None, on_shell_ready=None, on_command_finished=None) -> bool:
+            return True
+
+        async def start_command(self, request, *, on_output, on_exit) -> None:
+            return None
+
+        async def terminate_terminal(self, terminal_id: str) -> None:
+            return None
+
+        async def shutdown(self) -> None:
+            return None
+
+    class _CountingRepo(_FakeTerminalRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.chunks = []
+            self.get_command_calls = 0
+
+        def get_command(self, command_id: str):
+            self.get_command_calls += 1
+            return super().get_command(command_id)
+
+    repo = _CountingRepo()
+    service = TerminalService(
+        repository=repo,
+        process_manager=_RunningPM(),
+        scope_resolver=TerminalRuntimeScopeResolver(),
+        output_coalesce_interval_ms=0,
+    )
 
     async def run_case() -> None:
-        output_task = asyncio.create_task(service._handle_output(_scope(), "term-1", "cmd-1", "stdout", "after-cap"))
-        await asyncio.sleep(0.06)
-        assert not output_task.done()
-        repo.persistence_snapshot["pending_count"] = 8191
-        await asyncio.wait_for(output_task, timeout=1)
-        await service._flush_command_outputs("term-1", "cmd-1")
-        assert repo.chunks[-1].chunk == "after-cap"
+        scope = _scope()
+        terminal = await service.create_terminal(scope, cwd="D:/workspace")
+        accepted = await service.execute_command(scope, command_line="sleep 5", terminal_id=terminal.terminal_id)
+        command_id = accepted.command.command_id
+        calls_before_wait = repo.get_command_calls
+        list_before_wait = len(repo.list_threads)
+        rounds = await service._wait_for_read(
+            terminal_id=terminal.terminal_id,
+            command_id=command_id,
+            mode="tail",
+            after_chunk_index=None,
+            wait_timeout_ms=650,
+        )
+        assert rounds >= 1
+        assert repo.get_command_calls == calls_before_wait
+        assert len(repo.list_threads) == list_before_wait
 
-    try:
-        asyncio.run(run_case())
-    finally:
-        shutdown_blocking_executors(wait=True, cancel_futures=True)
+    asyncio.run(run_case())
 
 
-def test_output_backpressure_cancellation_releases_waiter() -> None:
-    repo = _FakeTerminalRepository()
-    repo.persistence_snapshot.update({"pending_count": 8192})
-    service = _service(repo)
+def test_command_concurrency_and_idle_reaper_preserve_logical_terminal() -> None:
+    from agent_runtime.terminal.north_gateway.terminal_contracts import ExecuteTerminalCommandRequest
+    from agent_runtime.terminal.north_gateway.terminal_gateway_impl import TerminalGatewayImpl
+    from agent_runtime.terminal.terminal_errors import TerminalCapacityExceededError
+
+    class _ReapPM:
+        def __init__(self) -> None:
+            self.started_terminals: list[str] = []
+            self.live_terminals: set[str] = set()
+            self.terminated_terminals: list[str] = []
+            self.callbacks: dict[str, tuple] = {}
+
+        async def start_terminal(self, request, *, on_exit=None, on_shell_ready=None, on_command_finished=None) -> bool:
+            self.callbacks[request.terminal_id] = (on_exit, on_shell_ready, on_command_finished)
+            if request.terminal_id in self.live_terminals:
+                return False
+            self.live_terminals.add(request.terminal_id)
+            self.started_terminals.append(request.terminal_id)
+            return True
+
+        async def start_command(self, request, *, on_output, on_exit) -> None:
+            self.callbacks[request.terminal_id] = (*self.callbacks[request.terminal_id][:1], self.callbacks[request.terminal_id][1], on_exit)
+            await on_output("stdout", f"ran:{request.command_line}\n")
+
+        async def interrupt_terminal(self, terminal_id: str) -> None:
+            raise KeyError(terminal_id)
+
+        async def terminate_terminal(self, terminal_id: str) -> None:
+            self.live_terminals.discard(terminal_id)
+            self.terminated_terminals.append(terminal_id)
+
+        async def shutdown(self) -> None:
+            return None
+
+    class _MultiRepo(_FakeTerminalRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.terminals: dict[str, TerminalInstance] = {}
+            self.commands: dict[str, TerminalCommand] = {}
+            self.chunks = []
+
+        def save_terminal(self, terminal: TerminalInstance) -> TerminalInstance:
+            self.terminals[terminal.terminal_id] = terminal
+            return terminal
+
+        def get_terminal(self, terminal_id: str):
+            return self.terminals.get(terminal_id)
+
+        def list_terminals_by_owner(self, owner_type: str, owner_id: str, *, include_deleted: bool = False):
+            return [t for t in self.terminals.values() if t.owner_type == owner_type and t.owner_id == owner_id]
+
+        def save_command(self, command: TerminalCommand) -> TerminalCommand:
+            self.commands[command.command_id] = command
+            return command
+
+        def get_command(self, command_id: str):
+            return self.commands.get(command_id)
+
+        def list_commands_by_terminal(self, terminal_id: str, *, limit: int = 100):
+            return [c for c in self.commands.values() if c.terminal_id == terminal_id][:limit]
+
+    repo = _MultiRepo()
+    pm = _ReapPM()
+    service = TerminalService(
+        repository=repo,
+        process_manager=pm,
+        scope_resolver=TerminalRuntimeScopeResolver(),
+        max_live_terminals=6,
+        max_live_terminals_per_agent=6,
+        max_concurrent_commands=2,
+        command_concurrency_wait_seconds=0.05,
+        idle_reap_seconds=30.0,
+        output_coalesce_interval_ms=0,
+    )
+    gateway = TerminalGatewayImpl(service)
 
     async def run_case() -> None:
-        output_task = asyncio.create_task(service._handle_output(_scope(), "term-1", "cmd-1", "stdout", "cancelled"))
-        await asyncio.sleep(0.06)
-        output_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await output_task
-        snapshot = service.output_persistence_snapshot()
-        assert snapshot["backpressure_waiters"] == 0
-        assert snapshot["backpressure_active"] is False
-        assert len(repo.chunks) == 3
+        scope_a = TerminalRuntimeScope(owner_type="task", owner_id="task-1", default_cwd="D:/workspace", agent_instance_id="a1")
+        scope_b = TerminalRuntimeScope(owner_type="task", owner_id="task-1", default_cwd="D:/workspace", agent_instance_id="a2")
+        t1 = await service.create_terminal(scope_a, cwd="D:/workspace")
+        t2 = await service.create_terminal(scope_b, cwd="D:/workspace")
+        c1 = await service.execute_command(scope_a, command_line="first", terminal_id=t1.terminal_id)
+        await service.execute_command(scope_b, command_line="second", terminal_id=t2.terminal_id)
+        with pytest.raises(TerminalCapacityExceededError) as exc_info:
+            await service.execute_command(
+                TerminalRuntimeScope(owner_type="task", owner_id="task-1", default_cwd="D:/workspace", agent_instance_id="a3"),
+                command_line="third",
+            )
+        assert exc_info.value.scope == "command_concurrency"
+
+        # Finish command 1 -> idle reap after threshold keeps logical terminal & ring output.
+        await pm.callbacks[t1.terminal_id][2](0, None)
+        await pm.callbacks[t1.terminal_id][1](t1.terminal_id)
+        service._last_activity_monotonic[t1.terminal_id] -= 31.0
+        reaped = await service.reap_idle_terminals_once()
+        assert t1.terminal_id in reaped
+        assert repo.get_terminal(t1.terminal_id).status == "idle"
+        assert "ran:first" in (await service.read_output(scope_a, terminal_id=t1.terminal_id, mode="tail")).text
+        # Idempotent ctrl_c on reaped terminal returns 0 cleanly.
+        assert await service.write_input(scope_a, terminal_id=t1.terminal_id, control="ctrl_c") == 0
+
+        # Next execute_command on logical terminal_id transparently respawns PTY with zero extra tool fields.
+        res = await gateway.execute_command(
+            ExecuteTerminalCommandRequest(
+                workspace_path="D:/workspace",
+                task_id="task-1",
+                agent_instance_id="a1",
+                terminal_id=t1.terminal_id,
+                command_line="after-reap",
+            )
+        )
+        assert res.terminal_id == t1.terminal_id
+        assert pm.started_terminals.count(t1.terminal_id) == 2
+        assert not hasattr(res, "pty_restarted")
 
     asyncio.run(run_case())
 

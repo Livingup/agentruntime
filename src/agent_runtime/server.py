@@ -888,6 +888,7 @@ def create_app(
                 owner_id="runtime_lifespan",
                 task_class="lasp_start",
             )
+        terminal_gateway.start_idle_reaper()
 
     from agent_runtime.agent.north_gateway.agent_runtime_contracts import DetachSceneRequest
     from agent_runtime.agent.agent_instance import AGENT_INSTANCE_STATUS_RUNNING

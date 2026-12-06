@@ -581,3 +581,36 @@ async def test_workspace_git_status_service_debounces_diffs_and_pushes_to_active
         await service.aclose()
         await files.aclose()
         await sql.aclose()
+
+
+@pytest.mark.asyncio
+async def test_workspace_git_status_sweep_loop_marks_progress(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from agent_runtime.file_io.file_io_factory import FileIoFactory
+    from agent_runtime.file_tools.workspace_git_status_service import WorkspaceGitStatusService
+    from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
+
+    files = FileIoFactory.create()
+    registry = get_runtime_task_registry()
+    progress_calls: list[object] = []
+    original_mark = registry.mark_progress
+
+    def spy_mark(task, *, diagnostic_context=None):
+        progress_calls.append(task)
+        return original_mark(task, diagnostic_context=diagnostic_context)
+
+    monkeypatch.setattr(registry, "mark_progress", spy_mark)
+    service = WorkspaceGitStatusService(
+        file_io_service=files,
+        sweep_interval_seconds=0.05,
+        debounce_seconds=0.02,
+    )
+    service.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while len(progress_calls) < 2 and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert len(progress_calls) >= 2
+    finally:
+        await service.aclose()
+        await files.aclose()

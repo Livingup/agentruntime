@@ -892,7 +892,28 @@ def _build_lasp_client_config(data: dict[str, Any]) -> LaspClientConfig:
 
 
 def _build_terminal_config(data: dict[str, Any]) -> TerminalConfig:
+    from agent_runtime.terminal.terminal_config import (
+        default_max_concurrent_commands,
+        default_max_live_terminals,
+        default_max_live_terminals_per_agent,
+    )
+
     max_chars = data.get("output_coalesce_max_chars", data.get("output_coalesce_max_bytes", 16_384))
+    max_live = (
+        int(data["max_live_terminals"])
+        if data.get("max_live_terminals") is not None
+        else default_max_live_terminals()
+    )
+    max_per_agent = (
+        int(data["max_live_terminals_per_agent"])
+        if data.get("max_live_terminals_per_agent") is not None
+        else min(default_max_live_terminals_per_agent(), max(1, max_live))
+    )
+    max_concurrent = (
+        int(data["max_concurrent_commands"])
+        if data.get("max_concurrent_commands") is not None
+        else default_max_concurrent_commands()
+    )
     return TerminalConfig(
         data_dir=str(data.get("data_dir") or _default_data_path("terminal")),
         default_shell=(
@@ -901,8 +922,13 @@ def _build_terminal_config(data: dict[str, Any]) -> TerminalConfig:
             else None
         ),
         max_output_chars_per_read=int(data.get("max_output_chars_per_read", 100_000)),
-        max_live_terminals=int(data.get("max_live_terminals", 200)),
-        max_live_terminals_per_agent=int(data.get("max_live_terminals_per_agent", 16)),
+        max_live_terminals=max_live,
+        max_live_terminals_per_agent=max_per_agent,
+        max_concurrent_commands=max_concurrent,
+        command_concurrency_wait_seconds=float(data.get("command_concurrency_wait_seconds", 3.0)),
+        idle_reap_seconds=float(data.get("idle_reap_seconds", 600.0)),
+        idle_reap_interval_seconds=float(data.get("idle_reap_interval_seconds", 60.0)),
+        output_snapshot_max_lines=int(data.get("output_snapshot_max_lines", 500)),
         output_coalesce_interval_ms=int(data.get("output_coalesce_interval_ms", 50)),
         output_coalesce_max_chars=int(max_chars),
         output_coalesce_max_chunks=int(data.get("output_coalesce_max_chunks", 32)),

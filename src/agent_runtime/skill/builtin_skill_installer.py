@@ -85,6 +85,10 @@ class BuiltinSkillInstaller:
             logger.warning(result.message)
             return result
 
+        existing = self._existing_target_result(skill_id, target)
+        if existing is not None:
+            return existing
+
         try:
             target_root.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -119,20 +123,9 @@ class BuiltinSkillInstaller:
         target: Path,
     ) -> BuiltinSkillInstallResult:
         """Install after process/file lock acquisition; re-check target state inside lock."""
-        if target.exists():
-            if target.is_dir():
-                return BuiltinSkillInstallResult(
-                    skill_id=skill_id,
-                    target_path=str(target),
-                    status="unchanged",
-                    message="目标 Skill 目录已存在，跳过安装。",
-                )
-            return BuiltinSkillInstallResult(
-                skill_id=skill_id,
-                target_path=str(target),
-                status="skipped_conflict",
-                message="目标路径已存在但不是目录，已跳过内置 Skill 安装。",
-            )
+        existing = self._existing_target_result(skill_id, target)
+        if existing is not None:
+            return existing
 
         self._replace_managed_skill(source, target)
         return BuiltinSkillInstallResult(
@@ -140,6 +133,24 @@ class BuiltinSkillInstaller:
             target_path=str(target),
             status="installed",
             message="内置 Skill 已安装。",
+        )
+
+    @staticmethod
+    def _existing_target_result(skill_id: str, target: Path) -> BuiltinSkillInstallResult | None:
+        if not target.exists():
+            return None
+        if target.is_dir():
+            return BuiltinSkillInstallResult(
+                skill_id=skill_id,
+                target_path=str(target),
+                status="unchanged",
+                message="目标 Skill 目录已存在，跳过安装。",
+            )
+        return BuiltinSkillInstallResult(
+            skill_id=skill_id,
+            target_path=str(target),
+            status="skipped_conflict",
+            message="目标路径已存在但不是目录，已跳过内置 Skill 安装。",
         )
 
     def _replace_managed_skill(

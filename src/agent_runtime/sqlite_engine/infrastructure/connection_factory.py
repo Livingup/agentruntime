@@ -20,6 +20,8 @@ _IN_LIST_RE = re.compile(r"\bIN\s*\(\s*\?(?:\s*,\s*\?)+\s*\)", re.IGNORECASE)
 _FULL_SCAN_RE = re.compile(r"\bSCAN\b", re.IGNORECASE)
 _INDEXED_SCAN_RE = re.compile(r"\bUSING\s+(?:COVERING\s+)?(?:INDEX|INTEGER\s+PRIMARY\s+KEY)\b", re.IGNORECASE)
 _SUBQUERY_SCAN_RE = re.compile(r"\bSCAN\s+(?:SUBQUERY\b|\(subquery-\d+\)|CONSTANT\s+ROW\b)", re.IGNORECASE)
+_CTE_DECL_RE = re.compile(r"\b(?:CO-ROUTINE|MATERIALIZE)\s+([^\s(]+)", re.IGNORECASE)
+_SCAN_TARGET_RE = re.compile(r"\bSCAN\s+([^\s(]+)", re.IGNORECASE)
 
 
 @functools.lru_cache(maxsize=1024)
@@ -227,14 +229,22 @@ def detect_full_table_scan(
                 cur.close()
             except Exception:
                 pass
+    details = [str(row[-1]) if row else "" for row in plan_rows]
+    cte_aliases = {
+        match.group(1).lower()
+        for detail in details
+        if (match := _CTE_DECL_RE.search(detail)) is not None
+    }
     has_scan = False
-    for row in plan_rows:
-        detail = str(row[-1]) if row else ""
+    for detail in details:
         if (
             _FULL_SCAN_RE.search(detail)
             and not _INDEXED_SCAN_RE.search(detail)
             and not _SUBQUERY_SCAN_RE.search(detail)
         ):
+            target_match = _SCAN_TARGET_RE.search(detail)
+            if target_match is not None and target_match.group(1).lower() in cte_aliases:
+                continue
             has_scan = True
             break
     return has_scan
