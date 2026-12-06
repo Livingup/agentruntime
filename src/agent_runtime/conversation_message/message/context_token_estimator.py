@@ -21,7 +21,11 @@ _RESOURCE_REFERENCE_TOKENS = 16
 
 try:
     import tiktoken
-    _TIKTOKEN_ENCODING = tiktoken.get_encoding("o200k_base")
+    try:
+        _TIKTOKEN_ENCODING = tiktoken.get_encoding("o200k_base")
+    except Exception:
+        from tiktoken_ext import openai_public as _tiktoken_openai_public
+        _TIKTOKEN_ENCODING = tiktoken.Encoding(**_tiktoken_openai_public.o200k_base())
 except Exception:
     _TIKTOKEN_ENCODING = None
 
