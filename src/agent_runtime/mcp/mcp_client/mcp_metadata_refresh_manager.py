@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _DEFAULT_METADATA_POLL_INTERVAL_SECONDS = 30.0
+_DEFAULT_PUSH_FALLBACK_POLL_INTERVAL_SECONDS = 300.0
+_DEFAULT_NOTIFICATION_DEBOUNCE_SECONDS = 0.2
 _DEFAULT_METADATA_OPERATION_TIMEOUT_SECONDS = 15.0
 _METADATA_CHECKPOINT_SECONDS = 600.0
 _METADATA_DIAGNOSTIC_SLOW_PHASE_SECONDS = 1.0
@@ -95,16 +97,37 @@ class McpMetadataRefreshManager:
         snapshot_repository: JsonMcpMetadataSnapshotRepository,
         poll_interval_seconds: float = _DEFAULT_METADATA_POLL_INTERVAL_SECONDS,
         operation_timeout_seconds: float = _DEFAULT_METADATA_OPERATION_TIMEOUT_SECONDS,
+        push_fallback_poll_interval_seconds: float = _DEFAULT_PUSH_FALLBACK_POLL_INTERVAL_SECONDS,
+        notification_debounce_seconds: float = _DEFAULT_NOTIFICATION_DEBOUNCE_SECONDS,
     ) -> None:
         self._service = service
         self._registry = registry
         self._snapshot_repository = snapshot_repository
         self._poll_interval_seconds = poll_interval_seconds
         self._operation_timeout_seconds = operation_timeout_seconds
+        self._push_fallback_poll_interval_seconds = max(poll_interval_seconds, float(push_fallback_poll_interval_seconds))
+        self._notification_debounce_seconds = max(0.0, float(notification_debounce_seconds))
         self._poll_task: asyncio.Task[None] | None = None
         self._stop_event: asyncio.Event | None = None
+        self._wakeup_event: asyncio.Event | None = None
+        self._dirty_services: set[str] = set()
+        self._last_success_monotonic: dict[str, float] = {}
         self._persist_tasks: set[asyncio.Task[None]] = set()
         self._next_checkpoint: dict[str, float] = {}
+
+    def notify_metadata_changed(self, service_id: str, kind: str = "tools") -> None:
+        """非阻塞标记某服务元数据需即时刷新（来自 Push 通知），并唤醒后台刷新环。"""
+        self._dirty_services.add(service_id)
+        wakeup = self._wakeup_event
+        if wakeup is not None:
+            wakeup.set()
+
+    def notify_service_connected(self, service_id: str) -> None:
+        """非阻塞通知某服务刚建立连接，安排尽快补刷其元数据。"""
+        self._dirty_services.add(service_id)
+        wakeup = self._wakeup_event
+        if wakeup is not None:
+            wakeup.set()
 
     @property
     def running(self) -> bool:
@@ -136,6 +159,9 @@ class McpMetadataRefreshManager:
         if self.running:
             return
         self._stop_event = asyncio.Event()
+        self._wakeup_event = asyncio.Event()
+        if self._dirty_services:
+            self._wakeup_event.set()
         self._poll_task = get_runtime_task_registry().create_task(
             self._poll_loop(),
             task_name="mcp-metadata-refresh-poller",
@@ -144,6 +170,7 @@ class McpMetadataRefreshManager:
             task_class="poller",
             diagnostic_context={
                 "poll_interval_seconds": self._poll_interval_seconds,
+                "push_fallback_poll_interval_seconds": self._push_fallback_poll_interval_seconds,
                 "operation_timeout_seconds": self._operation_timeout_seconds,
             },
         )
@@ -153,6 +180,9 @@ class McpMetadataRefreshManager:
         stop_event = self._stop_event
         if stop_event is not None:
             stop_event.set()
+        wakeup_event = self._wakeup_event
+        if wakeup_event is not None:
+            wakeup_event.set()
         task = self._poll_task
         if task is not None and not task.done():
             get_runtime_task_registry().cancel(
@@ -164,6 +194,8 @@ class McpMetadataRefreshManager:
                 await task
         self._poll_task = None
         self._stop_event = None
+        self._wakeup_event = None
+        self._dirty_services.clear()
 
         persist_tasks = tuple(self._persist_tasks)
         if persist_tasks:
@@ -171,13 +203,34 @@ class McpMetadataRefreshManager:
                 await asyncio.wait(persist_tasks, timeout=5.0)
         self._persist_tasks.clear()
 
-    async def refresh_once(self) -> None:
+    def _supports_full_push(self, service_id: str) -> bool:
+        get_caps = getattr(self._service, "get_capabilities", None)
+        if not callable(get_caps):
+            return False
+        caps = get_caps(service_id)
+        if caps is None:
+            return False
+        if not (caps.supports_tools or caps.supports_resources):
+            return False
+        if caps.supports_tools and not getattr(caps, "supports_tools_list_changed", False):
+            return False
+        if caps.supports_resources and not getattr(caps, "supports_resources_list_changed", False):
+            return False
+        return True
+
+    async def refresh_once(self, *, respect_push_interval: bool = False) -> None:
         """执行一轮完整元数据刷新。单个服务失败不影响其他服务。"""
         definitions = {definition.service_id: definition for definition in await self._service.alist_services()}
         current_service_ids = set(definitions)
         for service_id in tuple(self._next_checkpoint):
             if service_id not in definitions or not definitions[service_id].enabled:
                 del self._next_checkpoint[service_id]
+        for service_id in tuple(self._last_success_monotonic):
+            if service_id not in definitions or not definitions[service_id].enabled:
+                del self._last_success_monotonic[service_id]
+        for service_id in tuple(self._dirty_services):
+            if service_id not in definitions or not definitions[service_id].enabled:
+                self._dirty_services.discard(service_id)
 
         for service_id in self._registry.service_ids():
             definition = definitions.get(service_id)
@@ -188,10 +241,25 @@ class McpMetadataRefreshManager:
         for definition in definitions.values():
             if not definition.enabled:
                 continue
-            await self.refresh_service(definition.service_id)
+            sid = definition.service_id
+            is_dirty = sid in self._dirty_services
+            self._dirty_services.discard(sid)
+            if respect_push_interval and not is_dirty:
+                snapshot = self._registry.get_snapshot(sid)
+                last_ok = self._last_success_monotonic.get(sid)
+                if (
+                    snapshot is not None
+                    and snapshot.last_refresh_succeeded
+                    and last_ok is not None
+                    and self._supports_full_push(sid)
+                    and (time.monotonic() - last_ok) < self._push_fallback_poll_interval_seconds
+                ):
+                    continue
+            await self.refresh_service(sid)
 
     async def refresh_service(self, service_id: str) -> None:
         """刷新单个 MCP 服务的元数据。"""
+        self._dirty_services.discard(service_id)
         defer_checker = getattr(self._service, "get_metadata_refresh_defer_reason", None)
         if callable(defer_checker):
             try:
@@ -199,6 +267,12 @@ class McpMetadataRefreshManager:
             except Exception:
                 defer_reason = None
             if defer_reason:
+                if str(defer_reason).startswith("on_demand_idle"):
+                    logger.debug(
+                        "MCP 按需服务处于休眠态，跳过后台元数据刷新并保留快照: service_id=%s",
+                        service_id,
+                    )
+                    return
                 logger.debug(
                     "MCP 服务处于重连退避或连接中，跳过本轮主动元数据刷新: service_id=%s, reason=%s",
                     service_id,
@@ -217,6 +291,7 @@ class McpMetadataRefreshManager:
 
         try:
             snapshot = await self._build_success_snapshot(service_id)
+            self._last_success_monotonic[service_id] = time.monotonic()
         except Exception as exc:  # noqa: BLE001 - 刷新异常只影响该服务本轮新鲜度
             logger.warning(
                 "MCP 元数据刷新失败，保留旧缓存: service_id=%s, error_type=%s, error=%s",
@@ -510,26 +585,75 @@ class McpMetadataRefreshManager:
                 timeout_seconds=timeout_seconds,
             )
 
+    async def _refresh_dirty_services(self) -> None:
+        dirty_ids = sorted(self._dirty_services)
+        self._dirty_services.clear()
+        if not dirty_ids:
+            return
+        definitions = {definition.service_id: definition for definition in await self._service.alist_services()}
+        for sid in dirty_ids:
+            definition = definitions.get(sid)
+            if definition is None or not definition.enabled:
+                continue
+            await self.refresh_service(sid)
+
     async def _poll_loop(self) -> None:
         stop_event = self._stop_event
         if stop_event is None:
             return
+        if self._wakeup_event is None:
+            self._wakeup_event = asyncio.Event()
+        wakeup_event = self._wakeup_event
         try:
+            next_poll_at = time.monotonic()
             while not stop_event.is_set():
-                get_runtime_task_registry().mark_progress(
-                    asyncio.current_task() or "mcp-metadata-refresh-poller",
-                    diagnostic_context={"phase": "refresh_once_started"},
-                )
-                await self.refresh_once()
-                get_runtime_task_registry().mark_progress(
-                    asyncio.current_task() or "mcp-metadata-refresh-poller",
-                    diagnostic_context={"phase": "refresh_once_completed"},
-                )
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(
-                        stop_event.wait(),
-                        timeout=self._poll_interval_seconds,
+                now = time.monotonic()
+                if now >= next_poll_at:
+                    get_runtime_task_registry().mark_progress(
+                        asyncio.current_task() or "mcp-metadata-refresh-poller",
+                        diagnostic_context={"phase": "refresh_once_started"},
                     )
+                    await self.refresh_once(respect_push_interval=True)
+                    get_runtime_task_registry().mark_progress(
+                        asyncio.current_task() or "mcp-metadata-refresh-poller",
+                        diagnostic_context={"phase": "refresh_once_completed"},
+                    )
+                    next_poll_at = time.monotonic() + self._poll_interval_seconds
+                    continue
+
+                if wakeup_event.is_set() or self._dirty_services:
+                    wakeup_event.clear()
+                    if self._notification_debounce_seconds > 0:
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(
+                                stop_event.wait(),
+                                timeout=self._notification_debounce_seconds,
+                            )
+                    if stop_event.is_set():
+                        break
+                    wakeup_event.clear()
+                    await self._refresh_dirty_services()
+                    continue
+
+                wait_timeout = max(0.0, next_poll_at - time.monotonic())
+                stop_wait = asyncio.create_task(stop_event.wait())
+                wake_wait = asyncio.create_task(wakeup_event.wait())
+                try:
+                    _done, pending = await asyncio.wait(
+                        {stop_wait, wake_wait},
+                        timeout=wait_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                except asyncio.CancelledError:
+                    for task in (stop_wait, wake_wait):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(stop_wait, wake_wait, return_exceptions=True)
+                    raise
         except asyncio.CancelledError:
             raise
         except Exception:

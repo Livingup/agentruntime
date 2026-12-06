@@ -203,6 +203,7 @@ Desktop.ini
 !/tests/test_json_validation.py
 !/tests/test_terminal_resize.py
 !/tests/test_mcp_config_scheduling.py
+!/tests/test_mcp_governance.py
 
 /web-frontend/
 

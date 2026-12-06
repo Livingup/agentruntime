@@ -400,9 +400,11 @@ Agent 执行引擎
                 ▼
 ┌──── MCP 模块 ──────────────────────────┐
 │                                         │
-│  McpClientManager 查找 "project-mgr"    │
-│    → 已有连接？复用                     │
-│    → 没有连接？按 YAML 配置建立         │
+│  McpClientService / SessionManager      │
+│    → 元工具详情/列表读内存+磁盘元数据快照 │
+│    → call_tool: persistent 未连快速失败 │
+│      并重连；on_demand 按需唤醒（受冷却  │
+│      保护）+ 单服务 FIFO 并发闸门保护    │
 │                                         │
 │  session.call_tool(                     │
 │    "create_task",                       │
@@ -503,9 +505,9 @@ class StreamableHttpTransportConfig:
 ```
 
 ### Streamable HTTP 传输与会话超时约束
-- `StreamableHttpTransport` 基于 SSE / HTTP 维持长连接流。使用 Python MCP SDK 的 `streamable_http_client` 时，若需要传递 headers 或设置网络超时，必须使用 `mcp.client.streamable_http.create_mcp_http_client` 包装并在进入 session 前由 `exit_stack` 管理。
+- `StreamableHttpTransport` 基于 SSE / HTTP 维持长连接流。使用 Python MCP SDK 的 `streamable_http_client` 时，需通过 `get_shared_httpx_ssl_context(caller="mcp.session_manager")` 在 `BlockingPool.NETWORK` 离环单飞构建/复用进程级共享 `SSLContext`，并显式构造 `httpx.AsyncClient(verify=ssl_context, follow_redirects=True, headers=..., timeout=...)` 后交由 `exit_stack` 管理，避免每客户端同步初始化系统证书库卡住主事件循环。
 - `httpx.AsyncClient` 默认的 read timeout 为 5.0 秒；如果未显式将其配置为匹配业务工具超时（`_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS`，30 分钟），上游工具响应若超过 5 秒，httpx 将切断底层 SSE 流，而 Python MCP SDK 会静默忽略该 ReadTimeout 异常，导致 `session.call_tool` 永久挂起并触发 30 分钟硬超时。
-- 业务工具调用发生超时时，必须通过 `mark_connection_lost_nowait` 将该服务失效的 session 立即从连接池驱逐，防止后续请求复用已断流的坏 session。
+- 业务工具调用发生超时或传输协议故障时，必须在连接 `generation` 一致的前提下通过 `mark_connection_lost_nowait` 将失效 session 立即驱逐并安排恢复（并发护栏超限 `McpCallConcurrencyError` 绝不驱逐健康连接）；`on_demand` 服务还支持 `mcp-idle-reaper` 空闲回收与 `mcp-health-prober` `ping` 探活（含 `-32601` 优雅降级）。
 
 ---
 

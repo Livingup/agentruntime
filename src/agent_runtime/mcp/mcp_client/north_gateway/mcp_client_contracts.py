@@ -33,6 +33,11 @@ class McpServiceSummary:
     next_retry_at: float | None = None
     group: str = "default"
     """服务分组标签。"""
+    lifecycle_mode: str = "persistent"
+    idle_timeout_seconds: int = 300
+    max_concurrent_calls: int | None = None
+    effective_max_concurrent_calls: int = 16
+    call_queue_timeout_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +63,11 @@ class McpServiceInfo:
     group: str = "default"
     """服务分组标签。"""
     usage_guide: str | None = None
+    lifecycle_mode: str = "persistent"
+    idle_timeout_seconds: int = 300
+    max_concurrent_calls: int | None = None
+    effective_max_concurrent_calls: int = 16
+    call_queue_timeout_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +86,10 @@ class McpServiceAddRequest:
     group: str = "default"
     """服务分组标签。"""
     usage_guide: str | None = None
+    lifecycle_mode: str = "persistent"
+    idle_timeout_seconds: int = 300
+    max_concurrent_calls: int | None = None
+    call_queue_timeout_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +107,10 @@ class McpServiceUpdateRequest:
     group: str | None = None
     """服务分组标签。"""
     usage_guide: str | None = None
+    lifecycle_mode: str | None = None
+    idle_timeout_seconds: int | None = None
+    max_concurrent_calls: int | None = None
+    call_queue_timeout_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -283,7 +301,15 @@ class McpClientGateway(Protocol):
         """读取指定资源内容。"""
         ...
 
-    # ── 生命周期 ──
+    # ── 生命周期与运行态观测 ──
+
+    def start_maintenance(self) -> None:
+        """启动后台空闲连接回收器与主动健康探活器。"""
+        ...
+
+    def capacity_snapshot(self) -> dict[str, int]:
+        """返回低基数 MCP 并发与生命周期计数快照。"""
+        ...
 
     async def shutdown(self) -> None:
         """断开所有 MCP 连接（应用关闭或 CLI 命令结束时调用）。"""

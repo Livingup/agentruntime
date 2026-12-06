@@ -23,6 +23,7 @@ from agent_runtime.tool.tool_execution_models import (
     build_tool_error_result,
 )
 from agent_runtime.tool.tool_decorator import tool
+from agent_runtime.mcp.mcp_client.mcp_value_objects import McpCallConcurrencyError
 from agent_runtime.mcp.mcp_client.north_gateway.mcp_client_contracts import (
     McpClientGateway,
 )
@@ -287,6 +288,8 @@ async def mcp_call_tool(request: McpCallToolRequest) -> str | BaseToolResult:
     try:
         gw = _get_gateway()
         result = await gw.call_tool(request.service_id, request.tool_name, args_dict)
+    except McpCallConcurrencyError as e:
+        return _tool_error(f"MCP 工具并发受限: {e}", error_code="McpConcurrencyExceeded")
     except (Exception, asyncio.CancelledError) as e:
         return _tool_error(f"MCP 工具执行失败: {e}")
     output = await normalize_mcp_tool_content_for_llm(result.content_blocks, fallback_text=result.content)

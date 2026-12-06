@@ -59,6 +59,11 @@ class ResourceStage(Enum):
     LASP_HUB_SHARD_PRUNE = 'lasp_hub.shard_prune'
     LASP_HUB_SHARD_CONTEXT_AGGREGATE = 'lasp_hub.shard_context_aggregate'
     LASP_HUB_EVENT_ACK_LAG = 'lasp_hub.event_ack_lag'
+    # MCP 服务治理（单服务并发护栏、按需建连与 Ping 探活）：低基数聚合，绝不带 service_id/tool_name
+    MCP_CALL_QUEUE_WAIT = 'mcp.call_queue_wait'
+    MCP_CALL_EXEC = 'mcp.call_exec'
+    MCP_CONNECT = 'mcp.connect'
+    MCP_PING = 'mcp.ping'
 
 
 # Constant vocabulary shared by the producer and its whitelisting projection. Never intern wire input.

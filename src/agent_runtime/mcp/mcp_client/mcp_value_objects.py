@@ -15,6 +15,41 @@ MCP_CONNECTION_STATUS_RECONNECTING = "reconnecting"
 MCP_CONNECTION_STATUS_FAILED = "failed"
 MCP_CONNECTION_STATUS_DISCONNECTED = "disconnected"
 MCP_CONNECTION_STATUS_DISABLED = "disabled"
+MCP_CONNECTION_STATUS_IDLE = "idle"
+
+
+class McpCallConcurrencyError(RuntimeError):
+    """单服务 MCP 工具调用达到并发上限或排队超时（不拆健康共享连接）。"""
+
+    def __init__(
+        self,
+        *,
+        service_id: str,
+        limit: int,
+        in_flight: int,
+        queued: int,
+        queue_limit: int,
+        reason: str,
+        wait_timeout_seconds: float | None = None,
+    ) -> None:
+        self.service_id = service_id
+        self.limit = limit
+        self.in_flight = in_flight
+        self.queued = queued
+        self.queue_limit = queue_limit
+        self.reason = reason
+        self.wait_timeout_seconds = wait_timeout_seconds
+        if reason == "queue_timeout":
+            detail = (
+                f"MCP 服务 '{service_id}' 并发调用排队超过 {wait_timeout_seconds}s "
+                f"（上限 {limit}，在途 {in_flight}，排队 {queued}/{queue_limit}），已拒绝本次调用。"
+            )
+        else:
+            detail = (
+                f"MCP 服务 '{service_id}' 并发调用已满 "
+                f"（上限 {limit}，在途 {in_flight}，排队 {queued}/{queue_limit}），已拒绝本次调用。"
+            )
+        super().__init__(detail)
 
 
 @dataclass(frozen=True)
@@ -49,6 +84,12 @@ class McpServiceCapabilities:
 
     instructions: str | None = None
     """服务级使用指南（来自 initialize 响应的 instructions 字段）。"""
+
+    supports_tools_list_changed: bool = False
+    """服务端是否声明支持 notifications/tools/list_changed 推送。"""
+
+    supports_resources_list_changed: bool = False
+    """服务端是否声明支持 notifications/resources/list_changed 推送。"""
 
 
 @dataclass(frozen=True)

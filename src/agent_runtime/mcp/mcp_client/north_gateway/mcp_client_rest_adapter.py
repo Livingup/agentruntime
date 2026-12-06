@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.mcp.mcp_client.mcp_transport_config import MCP_SECRET_MASK
+from agent_runtime.mcp.mcp_client.mcp_value_objects import McpCallConcurrencyError
 from agent_runtime.mcp.mcp_client.north_gateway.mcp_client_contracts import (
     McpClientGateway,
     McpServiceAddRequest,
@@ -40,6 +41,11 @@ class McpServiceSummaryResponse(BaseModel):
     retry_attempt: int = 0
     next_retry_at: float | None = None
     group: str = "default"
+    lifecycle_mode: str = "persistent"
+    idle_timeout_seconds: int = 300
+    max_concurrent_calls: int | None = None
+    effective_max_concurrent_calls: int = 16
+    call_queue_timeout_seconds: float | None = None
 
 
 class McpServiceInfoResponse(BaseModel):
@@ -62,6 +68,11 @@ class McpServiceInfoResponse(BaseModel):
     next_retry_at: float | None = None
     group: str = "default"
     usage_guide: str | None = None
+    lifecycle_mode: str = "persistent"
+    idle_timeout_seconds: int = 300
+    max_concurrent_calls: int | None = None
+    effective_max_concurrent_calls: int = 16
+    call_queue_timeout_seconds: float | None = None
 
 
 class McpServiceAddBody(BaseModel):
@@ -77,6 +88,10 @@ class McpServiceAddBody(BaseModel):
     enabled: bool = True
     group: str = "default"
     usage_guide: str | None = None
+    lifecycle_mode: str = "persistent"
+    idle_timeout_seconds: int = 300
+    max_concurrent_calls: int | None = None
+    call_queue_timeout_seconds: float | None = None
 
 
 class McpServiceUpdateBody(BaseModel):
@@ -90,6 +105,10 @@ class McpServiceUpdateBody(BaseModel):
     transport: dict[str, Any] | None = None
     group: str | None = None
     usage_guide: str | None = None
+    lifecycle_mode: str | None = None
+    idle_timeout_seconds: int | None = None
+    max_concurrent_calls: int | None = None
+    call_queue_timeout_seconds: float | None = None
 
 
 class McpTestResultResponse(BaseModel):
@@ -214,6 +233,11 @@ def create_mcp_config_router(gateway: McpClientGateway) -> APIRouter:
                 "retry_attempt": s.retry_attempt,
                 "next_retry_at": s.next_retry_at,
                 "group": s.group,
+                "lifecycle_mode": s.lifecycle_mode,
+                "idle_timeout_seconds": s.idle_timeout_seconds,
+                "max_concurrent_calls": s.max_concurrent_calls,
+                "effective_max_concurrent_calls": s.effective_max_concurrent_calls,
+                "call_queue_timeout_seconds": s.call_queue_timeout_seconds,
             }
             for s in services
         ]
@@ -245,6 +269,11 @@ def create_mcp_config_router(gateway: McpClientGateway) -> APIRouter:
             "next_retry_at": info.next_retry_at,
             "group": info.group,
             "usage_guide": info.usage_guide,
+            "lifecycle_mode": info.lifecycle_mode,
+            "idle_timeout_seconds": info.idle_timeout_seconds,
+            "max_concurrent_calls": info.max_concurrent_calls,
+            "effective_max_concurrent_calls": info.effective_max_concurrent_calls,
+            "call_queue_timeout_seconds": info.call_queue_timeout_seconds,
         }
 
     @router.post("/", response_model=StatusResponse, status_code=201)
@@ -259,6 +288,10 @@ def create_mcp_config_router(gateway: McpClientGateway) -> APIRouter:
                 enabled=body.enabled,
                 group=body.group,
                 usage_guide=body.usage_guide,
+                lifecycle_mode=body.lifecycle_mode,
+                idle_timeout_seconds=body.idle_timeout_seconds,
+                max_concurrent_calls=body.max_concurrent_calls,
+                call_queue_timeout_seconds=body.call_queue_timeout_seconds,
             )
             await monitored_to_thread(
                 gateway.add_service,
@@ -282,6 +315,10 @@ def create_mcp_config_router(gateway: McpClientGateway) -> APIRouter:
                 transport=body.transport,
                 group=body.group,
                 usage_guide=body.usage_guide,
+                lifecycle_mode=body.lifecycle_mode,
+                idle_timeout_seconds=body.idle_timeout_seconds,
+                max_concurrent_calls=body.max_concurrent_calls,
+                call_queue_timeout_seconds=body.call_queue_timeout_seconds,
             )
             await monitored_to_thread(
                 gateway.update_service,
@@ -465,6 +502,8 @@ def create_mcp_router(gateway: McpClientGateway) -> APIRouter:
             )
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
+        except McpCallConcurrencyError as e:
+            raise HTTPException(status_code=429, detail=str(e))
         except (ConnectionError, ValueError) as e:
             raise HTTPException(status_code=502, detail=str(e))
         data: dict[str, Any] = {

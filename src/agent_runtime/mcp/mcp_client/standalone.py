@@ -60,7 +60,7 @@ async def open_mcp_session(definition: McpServiceDefinition) -> AsyncIterator[Mc
     if not definition.enabled:
         raise ValueError(f"MCP 服务 '{definition.service_id}' 已禁用")
     registry = RuntimeTaskRegistry()
-    manager = McpSessionManager(task_registry=registry)
+    manager = McpSessionManager(task_registry=registry, observe_host_metrics=False)
     try:
         capabilities = await manager.connect(definition)
         yield McpSession(definition.service_id, capabilities, manager)

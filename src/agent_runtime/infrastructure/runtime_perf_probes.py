@@ -100,7 +100,7 @@ class ResourceStagesPerfProbe:
             stage_latencies={k: PerfLatencySummary(**v['latency_ms']) for k, v in stages.items()},
             gauges=sizes | {f'{k}.{field}': v[field] for k, v in stages.items()
                     for field in ('active', 'peak', 'finished', 'cancelled', 'timed_out', 'failed')},
-            details={k: raw[k] for k in ('available', 'window_seconds', 'sample_limit', 'terminal_capacity') if k in raw},
+            details={k: raw[k] for k in ('available', 'window_seconds', 'sample_limit', 'terminal_capacity', 'mcp_capacity') if k in raw},
         )
 
 

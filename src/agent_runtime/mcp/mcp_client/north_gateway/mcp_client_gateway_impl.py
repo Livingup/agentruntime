@@ -157,6 +157,11 @@ class McpClientGatewayImpl:
                     retry_attempt=status.retry_attempt,
                     next_retry_at=status.next_retry_at,
                     group=d.group,
+                    lifecycle_mode=d.lifecycle_mode,
+                    idle_timeout_seconds=d.idle_timeout_seconds,
+                    max_concurrent_calls=d.max_concurrent_calls,
+                    effective_max_concurrent_calls=d.effective_max_concurrent_calls,
+                    call_queue_timeout_seconds=d.call_queue_timeout_seconds,
                 )
             )
         return items
@@ -178,6 +183,11 @@ class McpClientGatewayImpl:
             next_retry_at=status.next_retry_at,
             group=d.group,
             usage_guide=d.usage_guide,
+            lifecycle_mode=d.lifecycle_mode,
+            idle_timeout_seconds=d.idle_timeout_seconds,
+            max_concurrent_calls=d.max_concurrent_calls,
+            effective_max_concurrent_calls=d.effective_max_concurrent_calls,
+            call_queue_timeout_seconds=d.call_queue_timeout_seconds,
         )
 
     def add_service(self, config: McpServiceAddRequest) -> None:
@@ -192,6 +202,10 @@ class McpClientGatewayImpl:
             enabled=config.enabled,
             group=config.group,
             usage_guide=config.usage_guide,
+            lifecycle_mode=config.lifecycle_mode,
+            idle_timeout_seconds=config.idle_timeout_seconds,
+            max_concurrent_calls=config.max_concurrent_calls,
+            call_queue_timeout_seconds=config.call_queue_timeout_seconds,
         )
         self._service.add_service(definition)
 
@@ -215,6 +229,14 @@ class McpClientGatewayImpl:
             kwargs["group"] = update.group
         if update.usage_guide is not None:
             kwargs["usage_guide"] = update.usage_guide
+        if update.lifecycle_mode is not None:
+            kwargs["lifecycle_mode"] = update.lifecycle_mode
+        if update.idle_timeout_seconds is not None:
+            kwargs["idle_timeout_seconds"] = update.idle_timeout_seconds
+        if update.max_concurrent_calls is not None:
+            kwargs["max_concurrent_calls"] = update.max_concurrent_calls
+        if update.call_queue_timeout_seconds is not None:
+            kwargs["call_queue_timeout_seconds"] = update.call_queue_timeout_seconds
         self._service.update_service(service_id, **kwargs)
         self._remove_metadata_snapshot(service_id)
 
@@ -393,9 +415,18 @@ class McpClientGatewayImpl:
             blob=content.blob,
         )
 
-    # ── 生命周期 ──
+    # ── 生命周期与运行态观测 ──
+
+    def start_maintenance(self) -> None:
+        """启动后台空闲连接回收器与主动健康探活器。"""
+        self._session_manager.start_maintenance_loops()
+
+    def capacity_snapshot(self) -> dict[str, int]:
+        """返回低基数 MCP 并发与生命周期计数快照。"""
+        return self._session_manager.capacity_snapshot()
 
     async def shutdown(self) -> None:
-        """停止元数据刷新并断开所有 MCP 连接。"""
+        """停止元数据刷新、后台维护循环并断开所有 MCP 连接。"""
         await self.stop_metadata_refresh()
+        await self._session_manager.stop_maintenance_loops()
         await self._session_manager.disconnect_all()

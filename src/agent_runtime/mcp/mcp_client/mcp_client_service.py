@@ -9,13 +9,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import suppress
 from typing import Any
 
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
-from agent_runtime.mcp.mcp_client.mcp_service_definition import McpServiceDefinition
+from agent_runtime.mcp.mcp_client.mcp_service_definition import (
+    MCP_LIFECYCLE_MODE_ON_DEMAND,
+    MCP_LIFECYCLE_MODE_PERSISTENT,
+    McpServiceDefinition,
+)
 from agent_runtime.mcp.mcp_client.mcp_service_repository import McpServiceRepository
 from agent_runtime.mcp.mcp_client.mcp_value_objects import (
+    MCP_CONNECTION_STATUS_FAILED,
+    McpCallConcurrencyError,
     McpConnectionStatus,
     McpResourceContent,
     McpResourceInfo,
@@ -201,7 +208,11 @@ class McpClientService:
             if not definition.enabled:
                 await self._session_manager.mark_disabled(definition.service_id)
                 continue
-            self._session_manager.schedule_reconnect(definition)
+            self._session_manager.configure_service_policy(definition)
+            if definition.lifecycle_mode == MCP_LIFECYCLE_MODE_ON_DEMAND:
+                await self._session_manager.mark_idle(definition.service_id)
+            else:
+                self._session_manager.schedule_reconnect(definition)
             status = self._session_manager.get_connection_status(definition.service_id)
             results[definition.service_id] = status.last_error
 
@@ -213,9 +224,8 @@ class McpClientService:
 
         对比仓储中的服务定义与 McpSessionManager 中的活跃连接：
         - 已删除或已禁用的服务 → 断开连接
-        - 已启用但未连接的服务 → 尝试连接（失败只记日志）
-
-        用于配置文件被外部修改后（CLI / 手动编辑 YAML）自动恢复一致性。
+        - 传输参数已变更的连接 → 先断开旧会话再按新配置建连/休眠
+        - 已启用的 persistent 服务 → 调度连接；on_demand 未连接服务 → 置 idle
         """
         definitions = {d.service_id: d for d in await self.alist_services()}
         known_ids = self._session_manager.known_service_ids()
@@ -226,10 +236,18 @@ class McpClientService:
                 await self._session_manager.mark_disabled(sid)
 
         for sid, defn in definitions.items():
-            if defn.enabled:
-                self._session_manager.schedule_reconnect(defn)
-            else:
+            if not defn.enabled:
                 await self._session_manager.mark_disabled(sid)
+                continue
+            self._session_manager.configure_service_policy(defn)
+            if self._session_manager.is_connected(sid) and self._session_manager.needs_transport_reconnect(defn):
+                logger.info("Reconcile: 传输配置变化，断开并重构 MCP 服务连接: %s", sid)
+                await self._session_manager.disconnect(sid)
+            if defn.lifecycle_mode == MCP_LIFECYCLE_MODE_ON_DEMAND:
+                if not self._session_manager.is_connected(sid):
+                    await self._session_manager.mark_idle(sid)
+            else:
+                self._session_manager.schedule_reconnect(defn)
 
     # ══════════════════════════════════════════
     # 协议操作用例
@@ -271,13 +289,19 @@ class McpClientService:
         self.get_service(service_id)
         return self._session_manager.get_connection_status(service_id)
 
+    def get_capabilities(self, service_id: str) -> McpServiceCapabilities | None:
+        """读取已连接 MCP 服务的能力快照（供元数据刷新判断是否支持 listChanged 推送）。"""
+        return self._session_manager.get_capabilities(service_id)
+
     async def get_metadata_refresh_defer_reason(self, service_id: str) -> str | None:
-        """若目标服务未连接且处于重连退避冷却期或正在连接中，返回跳过周期性主动刷新的原因。"""
+        """若目标服务未连接且处于 on_demand 休眠、重连退避冷却期或正在连接中，返回跳过周期性主动刷新的原因。"""
         if self._session_manager.is_connected(service_id):
             return None
         definition = await self.aget_service(service_id)
         if not definition.enabled:
             return None
+        if definition.lifecycle_mode == MCP_LIFECYCLE_MODE_ON_DEMAND:
+            return f"on_demand_idle: MCP 服务 '{service_id}' 处于按需休眠态，跳过后台主动刷新"
         reason = self._session_manager.get_reconnect_backoff_reason(service_id)
         if reason is not None:
             self._session_manager.schedule_reconnect(definition)
@@ -381,16 +405,33 @@ class McpClientService:
         definition = await self.aget_service(service_id)
         if not definition.enabled:
             raise ValueError(f"MCP 服务 '{service_id}' 已禁用")
+        self._session_manager.configure_service_policy(definition)
 
         status = self._session_manager.get_connection_status(service_id)
         if not status.connected:
-            if definition.enabled:
+            if definition.lifecycle_mode == MCP_LIFECYCLE_MODE_ON_DEMAND:
+                if (
+                    status.status == MCP_CONNECTION_STATUS_FAILED
+                    and status.next_retry_at is not None
+                    and time.time() < status.next_retry_at
+                ):
+                    raise ConnectionError(self._build_unavailable_message(service_id, status))
+                await self._session_manager.connect(definition)
+            else:
                 self._session_manager.schedule_reconnect(definition)
-            raise ConnectionError(self._build_unavailable_message(service_id, status))
+                raise ConnectionError(self._build_unavailable_message(service_id, status))
 
         generation = self._session_manager.connection_generation(service_id)
         try:
-            return await self._session_manager.call_tool(service_id, tool_name, arguments)
+            return await self._session_manager.call_tool(
+                service_id,
+                tool_name,
+                arguments,
+                definition=definition,
+            )
+        except McpCallConcurrencyError:
+            # 单服务并发限流/排队超时绝不能驱逐或破坏健康共享连接
+            raise
         except Exception as e:
             # Caller cancellation is not a failure of the shared connection.
             await self._handle_protocol_failure(service_id, e, tool_generation=generation)
@@ -408,8 +449,23 @@ class McpClientService:
             raise ConnectionError(f"MCP 服务 '{service_id}' 资源列表获取失败: {e}") from e
 
     async def read_resource(self, service_id: str, uri: str) -> McpResourceContent:
-        """读取指定资源内容。"""
-        await self.ensure_connected(service_id)
+        """读取指定资源内容（支持 on_demand 服务按需唤醒）。"""
+        definition = await self.aget_service(service_id)
+        if not definition.enabled:
+            raise ValueError(f"MCP 服务 '{service_id}' 已禁用")
+        self._session_manager.configure_service_policy(definition)
+        status = self._session_manager.get_connection_status(service_id)
+        if not status.connected:
+            if definition.lifecycle_mode == MCP_LIFECYCLE_MODE_ON_DEMAND:
+                if (
+                    status.status == MCP_CONNECTION_STATUS_FAILED
+                    and status.next_retry_at is not None
+                    and time.time() < status.next_retry_at
+                ):
+                    raise ConnectionError(self._build_unavailable_message(service_id, status))
+                await self._session_manager.connect(definition)
+            else:
+                await self.ensure_connected(service_id)
         try:
             return await self._session_manager.read_resource(service_id, uri)
         except (Exception, asyncio.CancelledError) as e:
@@ -468,5 +524,5 @@ class McpClientService:
                 manager.mark_connection_lost_nowait(service_id, str(error))
             else:
                 return
-            if definition.enabled:
+            if definition.enabled and definition.lifecycle_mode == MCP_LIFECYCLE_MODE_PERSISTENT:
                 manager.schedule_reconnect(definition)

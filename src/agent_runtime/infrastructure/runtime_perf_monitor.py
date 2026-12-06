@@ -94,6 +94,7 @@ class RuntimePerfMonitor:
         self._attachments: list[tuple[str, _Attachment]] = []
         self._resource_sub: ResourceStageSubscription | None = None
         self._capacity_source: Callable[[], Mapping[str, int]] | None = None
+        self._mcp_capacity_source: Callable[[], Mapping[str, int]] | None = None
         self._resource_probe_mounted = False
         self._head_reads: _HeadReads | None = None
 
@@ -162,17 +163,31 @@ class RuntimePerfMonitor:
                 data['terminal_capacity'] = {k: int(raw[k]) for k in fields}
         except Exception:
             data['terminal_capacity'] = None  # unavailable, never pretend zero
+        try:
+            mcp_source = self._mcp_capacity_source
+            if mcp_source is not None:
+                raw_mcp = mcp_source()
+                mcp_fields = (
+                    'connected_services', 'idle_services', 'active_calls', 'peak_active_calls',
+                    'queued_calls', 'peak_queued_calls', 'rejected_queue_full', 'rejected_queue_timeout',
+                    'idle_reaped_total', 'ping_ok_total', 'ping_failed_total', 'list_changed_notifications_total',
+                )
+                data['mcp_capacity'] = {k: int(raw_mcp[k]) for k in mcp_fields}
+        except Exception:
+            data['mcp_capacity'] = None  # unavailable, never pretend zero
         return data
 
     @classmethod
     def mount(cls, *, file_io: Any, sqlite_engine: Any, event_hub_snapshot: Callable[[], Mapping[str, Any]],
               runtime_config: Callable[[], Any], task_registry: RuntimeTaskRegistry,
               terminal_capacity: Callable[[], Mapping[str, int]] | None = None,
+              mcp_capacity: Callable[[], Mapping[str, int]] | None = None,
               lasp_client_snapshot: Callable[[], Mapping[str, Any]] | None = None,
               lasp_head_source: Callable[[], _HeadSource | None] | None = None,
               lasp_hub_snapshot: Callable[[], Mapping[str, Any]] | None = None) -> RuntimePerfMonitor:
         binding = cls()
         binding._capacity_source = terminal_capacity
+        binding._mcp_capacity_source = mcp_capacity
         try:
             from agent_runtime.perf_monitor import PerfMonitorFactory, PerfMonitorConfig, PerfWriterConfig, resolve_perf_log_path
 

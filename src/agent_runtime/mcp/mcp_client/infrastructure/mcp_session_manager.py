@@ -8,27 +8,43 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from collections.abc import Callable
+from contextlib import AsyncExitStack, suppress
+from dataclasses import dataclass, field
+import hashlib
+import inspect
+import json
 import logging
 import math
 import time
-from contextlib import AsyncExitStack, suppress
-from dataclasses import dataclass, field
 from typing import Any
 
+import anyio
 from mcp import ClientSession, types
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import McpError
 
 from agent_runtime.infrastructure.http_ssl import get_shared_httpx_ssl_context
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage
 from agent_runtime.infrastructure.runtime_task_registry import RuntimeTaskRegistry, get_runtime_task_registry
-from agent_runtime.mcp.mcp_client.mcp_service_definition import McpServiceDefinition
+from agent_runtime.mcp.mcp_client.mcp_service_definition import (
+    MCP_DEFAULT_CALL_QUEUE_TIMEOUT_SECONDS,
+    MCP_DEFAULT_HTTP_MAX_CONCURRENT_CALLS,
+    MCP_LIFECYCLE_MODE_ON_DEMAND,
+    MCP_LIFECYCLE_MODE_PERSISTENT,
+    McpServiceDefinition,
+)
 from agent_runtime.mcp.mcp_client.mcp_value_objects import (
     MCP_CONNECTION_STATUS_CONNECTED,
     MCP_CONNECTION_STATUS_CONNECTING,
     MCP_CONNECTION_STATUS_DISABLED,
     MCP_CONNECTION_STATUS_DISCONNECTED,
     MCP_CONNECTION_STATUS_FAILED,
+    MCP_CONNECTION_STATUS_IDLE,
     MCP_CONNECTION_STATUS_RECONNECTING,
+    McpCallConcurrencyError,
     McpConnectionStatus,
     McpResourceContent,
     McpResourceInfo,
@@ -47,6 +63,20 @@ _MCP_DIAGNOSTIC_SLOW_PHASE_SECONDS = 1.0
 _MCP_STOP_OWNER_TASK_TIMEOUT_SECONDS = 5.0
 _MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS = 30 * 60.0
 _MCP_MAX_CONCURRENT_BACKGROUND_CONNECTS = 2
+_MCP_IDLE_REAP_INTERVAL_SECONDS = 15.0
+_MCP_HEALTH_PROBE_INTERVAL_SECONDS = 30.0
+_MCP_PING_TIMEOUT_SECONDS = 5.0
+_MCP_PING_FAILURE_THRESHOLD = 2
+_JSONRPC_METHOD_NOT_FOUND = -32601
+
+
+def _transport_fingerprint(transport: Any) -> str:
+    try:
+        payload = transport.to_dict() if hasattr(transport, "to_dict") else {"raw": repr(transport)}
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        raw = repr(transport)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _duration_ms_since(started_at: float) -> int:
@@ -118,7 +148,7 @@ def _dump_mcp_content_block(content: Any) -> dict[str, Any]:
 class _ManagedConnection:
     """一个受管理的 MCP 服务连接。
 
-    封装 AsyncExitStack + ClientSession + 缓存的能力信息。
+    封装 AsyncExitStack + ClientSession + 缓存的能力信息与生命周期状态。
     """
 
     def __init__(
@@ -127,11 +157,150 @@ class _ManagedConnection:
         capabilities: McpServiceCapabilities,
         close_event: asyncio.Event,
         owner_task: asyncio.Task,
+        *,
+        definition: McpServiceDefinition | None = None,
+        transport_fingerprint: str = "",
+        lifecycle_mode: str = MCP_LIFECYCLE_MODE_PERSISTENT,
+        idle_timeout_seconds: int = 300,
+        last_activity_at: float | None = None,
     ) -> None:
         self.session = session
         self.capabilities = capabilities
         self.close_event = close_event
         self.owner_task = owner_task
+        self.definition = definition
+        self.transport_fingerprint = transport_fingerprint
+        self.lifecycle_mode = lifecycle_mode
+        self.idle_timeout_seconds = idle_timeout_seconds
+        self.last_activity_at = time.monotonic() if last_activity_at is None else last_activity_at
+        self.supports_ping = True
+        self.consecutive_ping_failures = 0
+        self.active_resource_reads = 0
+
+
+@dataclass
+class _ServiceCallGate:
+    """单服务维度的 MCP 工具并发闸门与 FIFO 有界排队器。"""
+
+    service_id: str
+    limit: int = MCP_DEFAULT_HTTP_MAX_CONCURRENT_CALLS
+    queue_timeout_seconds: float = MCP_DEFAULT_CALL_QUEUE_TIMEOUT_SECONDS
+    in_flight: int = 0
+    waiters: deque[asyncio.Future[None]] = field(default_factory=deque)
+
+    @property
+    def queue_limit(self) -> int:
+        return max(4, self.limit * 2)
+
+    def _prune_dead_waiters(self) -> None:
+        while self.waiters and self.waiters[0].done():
+            self.waiters.popleft()
+
+    def _wake_waiters_for_capacity(self, *, on_active_changed: Callable[[], None]) -> None:
+        while self.in_flight < self.limit and self.waiters:
+            fut = self.waiters.popleft()
+            if fut.done():
+                continue
+            self.in_flight += 1
+            on_active_changed()
+            fut.set_result(None)
+
+    def update_policy(
+        self,
+        *,
+        limit: int,
+        queue_timeout_seconds: float,
+        on_active_changed: Callable[[], None],
+        on_queue_changed: Callable[[], None],
+    ) -> None:
+        self.limit = max(1, int(limit))
+        self.queue_timeout_seconds = max(0.0, float(queue_timeout_seconds))
+        self._wake_waiters_for_capacity(on_active_changed=on_active_changed)
+        on_queue_changed()
+
+    async def acquire(
+        self,
+        *,
+        observe_metrics: bool,
+        on_active_changed: Callable[[], None],
+        on_queue_changed: Callable[[], None],
+        on_rejected_full: Callable[[], None],
+        on_rejected_timeout: Callable[[], None],
+    ) -> None:
+        self._prune_dead_waiters()
+        if self.in_flight < self.limit and not self.waiters:
+            self.in_flight += 1
+            on_active_changed()
+            return
+        if self.queue_timeout_seconds <= 0.0 or len(self.waiters) >= self.queue_limit:
+            on_rejected_full()
+            raise McpCallConcurrencyError(
+                service_id=self.service_id,
+                limit=self.limit,
+                in_flight=self.in_flight,
+                queued=len(self.waiters),
+                queue_limit=self.queue_limit,
+                reason="queue_full",
+            )
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        self.waiters.append(fut)
+        on_queue_changed()
+        try:
+            with observe_stage(ResourceStage.MCP_CALL_QUEUE_WAIT, enabled=observe_metrics):
+                await asyncio.wait_for(asyncio.shield(fut), timeout=self.queue_timeout_seconds)
+        except TimeoutError:
+            try:
+                self.waiters.remove(fut)
+            except ValueError:
+                pass
+            if fut.done() and not fut.cancelled():
+                exc = fut.exception()
+                if exc is None:
+                    self.release(on_active_changed=on_active_changed)
+                else:
+                    raise exc
+            else:
+                fut.cancel()
+            on_rejected_timeout()
+            raise McpCallConcurrencyError(
+                service_id=self.service_id,
+                limit=self.limit,
+                in_flight=self.in_flight,
+                queued=len(self.waiters),
+                queue_limit=self.queue_limit,
+                reason="queue_timeout",
+                wait_timeout_seconds=self.queue_timeout_seconds,
+            ) from None
+        except asyncio.CancelledError:
+            try:
+                self.waiters.remove(fut)
+            except ValueError:
+                pass
+            if fut.done() and not fut.cancelled():
+                if fut.exception() is None:
+                    self.release(on_active_changed=on_active_changed)
+            else:
+                fut.cancel()
+            raise
+
+    def release(self, *, on_active_changed: Callable[[], None]) -> None:
+        while self.waiters and self.in_flight <= self.limit:
+            fut = self.waiters.popleft()
+            if fut.done():
+                continue
+            fut.set_result(None)
+            on_active_changed()
+            return
+        if self.in_flight > 0:
+            self.in_flight -= 1
+        self._wake_waiters_for_capacity(on_active_changed=on_active_changed)
+
+    def fail_waiters(self, exc: BaseException) -> None:
+        while self.waiters:
+            fut = self.waiters.popleft()
+            if not fut.done():
+                fut.set_exception(exc)
 
 
 @dataclass
@@ -151,7 +320,7 @@ class McpSessionManager:
     """MCP 会话连接池管理器。
 
     维护 service_id → _ManagedConnection 的映射，
-    提供连接建立、协议操作和优雅关闭的统一入口。
+    提供连接建立、协议操作、并发护栏、按需空闲回收、主动探活和优雅关闭的统一入口。
     """
 
     def __init__(
@@ -159,13 +328,38 @@ class McpSessionManager:
         *,
         task_registry: RuntimeTaskRegistry | None = None,
         max_concurrent_background_connects: int = _MCP_MAX_CONCURRENT_BACKGROUND_CONNECTS,
+        observe_host_metrics: bool = True,
+        idle_reap_interval_seconds: float = _MCP_IDLE_REAP_INTERVAL_SECONDS,
+        health_probe_interval_seconds: float = _MCP_HEALTH_PROBE_INTERVAL_SECONDS,
+        ping_timeout_seconds: float = _MCP_PING_TIMEOUT_SECONDS,
+        ping_failure_threshold: int = _MCP_PING_FAILURE_THRESHOLD,
     ) -> None:
         self._tasks = task_registry if task_registry is not None else get_runtime_task_registry()
         self._max_concurrent_background_connects = max(1, int(max_concurrent_background_connects))
+        self._observe_host_metrics = bool(observe_host_metrics)
+        self._idle_reap_interval_seconds = max(0.05, float(idle_reap_interval_seconds))
+        self._health_probe_interval_seconds = max(0.05, float(health_probe_interval_seconds))
+        self._ping_timeout_seconds = max(0.05, float(ping_timeout_seconds))
+        self._ping_failure_threshold = max(1, int(ping_failure_threshold))
         self._background_connect_semaphore: asyncio.Semaphore | None = None
         self._background_connect_semaphore_loop: asyncio.AbstractEventLoop | None = None
         self._connections: dict[str, _ManagedConnection] = {}
         self._runtime_states: dict[str, _ConnectionRuntimeState] = {}
+        self._call_gates: dict[str, _ServiceCallGate] = {}
+        self._metadata_change_listeners: list[Callable[[str, str], None]] = []
+        self._connected_listeners: list[Callable[[str], None]] = []
+        self._maintenance_stop_event: asyncio.Event | None = None
+        self._idle_reaper_task: asyncio.Task[None] | None = None
+        self._health_prober_task: asyncio.Task[None] | None = None
+        # 宿主只读聚合遥测计数（低基数，无业务标识）
+        self._peak_active_calls: int = 0
+        self._peak_queued_calls: int = 0
+        self._rejected_queue_full: int = 0
+        self._rejected_queue_timeout: int = 0
+        self._idle_reaped_total: int = 0
+        self._ping_ok_total: int = 0
+        self._ping_failed_total: int = 0
+        self._list_changed_notifications_total: int = 0
 
     def _get_background_connect_semaphore(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
@@ -176,6 +370,123 @@ class McpSessionManager:
             self._background_connect_semaphore = asyncio.Semaphore(self._max_concurrent_background_connects)
             self._background_connect_semaphore_loop = loop
         return self._background_connect_semaphore
+
+    # ── 监听器与并发/生命周期治理策略 ──
+
+    def add_metadata_change_listener(self, listener: Callable[[str, str], None]) -> None:
+        """注册元数据变更推送监听（由 ClientSession message_handler 同步无阻塞触发）。"""
+        if listener not in self._metadata_change_listeners:
+            self._metadata_change_listeners.append(listener)
+
+    def add_connected_listener(self, listener: Callable[[str], None]) -> None:
+        """注册建连成功监听（用于在按需唤醒或重连后尽快刷新元数据）。"""
+        if listener not in self._connected_listeners:
+            self._connected_listeners.append(listener)
+
+    def _notify_connected_listeners(self, service_id: str) -> None:
+        for listener in tuple(self._connected_listeners):
+            try:
+                listener(service_id)
+            except Exception:
+                logger.exception("MCP 建连成功监听回调失败: service_id=%s", service_id)
+
+    def _refresh_call_peaks(self) -> None:
+        total_active = sum(gate.in_flight for gate in self._call_gates.values())
+        if total_active > self._peak_active_calls:
+            self._peak_active_calls = total_active
+
+    def _refresh_queue_peaks(self) -> None:
+        total_queued = sum(len(gate.waiters) for gate in self._call_gates.values())
+        if total_queued > self._peak_queued_calls:
+            self._peak_queued_calls = total_queued
+
+    def _get_call_gate(self, service_id: str) -> _ServiceCallGate:
+        gate = self._call_gates.get(service_id)
+        if gate is None:
+            conn = self._connections.get(service_id)
+            defn = getattr(conn, "definition", None) if conn is not None else None
+            limit = defn.effective_max_concurrent_calls if defn is not None else MCP_DEFAULT_HTTP_MAX_CONCURRENT_CALLS
+            queue_timeout = (
+                defn.effective_call_queue_timeout_seconds
+                if defn is not None
+                else MCP_DEFAULT_CALL_QUEUE_TIMEOUT_SECONDS
+            )
+            gate = _ServiceCallGate(
+                service_id=service_id,
+                limit=limit,
+                queue_timeout_seconds=queue_timeout,
+            )
+            self._call_gates[service_id] = gate
+        return gate
+
+    def _fail_service_waiters(self, service_id: str, exc: BaseException) -> None:
+        gate = self._call_gates.get(service_id)
+        if gate is not None:
+            gate.fail_waiters(exc)
+
+    def configure_service_policy(self, definition: McpServiceDefinition) -> None:
+        """同步更新单服务的并发配额与生命周期策略。"""
+        gate = self._call_gates.get(definition.service_id)
+        if gate is None:
+            self._call_gates[definition.service_id] = _ServiceCallGate(
+                service_id=definition.service_id,
+                limit=definition.effective_max_concurrent_calls,
+                queue_timeout_seconds=definition.effective_call_queue_timeout_seconds,
+            )
+        else:
+            gate.update_policy(
+                limit=definition.effective_max_concurrent_calls,
+                queue_timeout_seconds=definition.effective_call_queue_timeout_seconds,
+                on_active_changed=self._refresh_call_peaks,
+                on_queue_changed=self._refresh_queue_peaks,
+            )
+        conn = self._connections.get(definition.service_id)
+        if conn is not None:
+            conn.definition = definition
+            conn.lifecycle_mode = definition.lifecycle_mode
+            conn.idle_timeout_seconds = definition.idle_timeout_seconds
+
+    def needs_transport_reconnect(self, definition: McpServiceDefinition) -> bool:
+        """判断当前已连接会话的传输配置指纹是否已过期（如修改了 command/url/env/headers）。"""
+        conn = self._connections.get(definition.service_id)
+        if conn is None or not conn.transport_fingerprint:
+            return False
+        return conn.transport_fingerprint != _transport_fingerprint(definition.transport)
+
+    async def mark_idle(self, service_id: str) -> None:
+        """标记服务进入按需休眠态（取消后台重连，但不破坏既有连接）。"""
+        await self.cancel_reconnect(service_id)
+        state = self._state(service_id)
+        if self.is_connected(service_id) or state.lock.locked():
+            return
+        state.status = MCP_CONNECTION_STATUS_IDLE
+        state.last_error = None
+        state.retry_attempt = 0
+        state.next_retry_at = None
+
+    def capacity_snapshot(self) -> dict[str, int]:
+        """返回纯低基数 MCP 并发与生命周期计数快照（零 service_id / 业务正文）。"""
+        active_calls = sum(gate.in_flight for gate in self._call_gates.values())
+        queued_calls = sum(len(gate.waiters) for gate in self._call_gates.values())
+        idle_services = sum(
+            1
+            for sid, state in self._runtime_states.items()
+            if state.status == MCP_CONNECTION_STATUS_IDLE and sid not in self._connections
+        )
+        return {
+            "connected_services": len(self._connections),
+            "idle_services": idle_services,
+            "active_calls": active_calls,
+            "peak_active_calls": self._peak_active_calls,
+            "queued_calls": queued_calls,
+            "peak_queued_calls": self._peak_queued_calls,
+            "rejected_queue_full": self._rejected_queue_full,
+            "rejected_queue_timeout": self._rejected_queue_timeout,
+            "idle_reaped_total": self._idle_reaped_total,
+            "ping_ok_total": self._ping_ok_total,
+            "ping_failed_total": self._ping_failed_total,
+            "list_changed_notifications_total": self._list_changed_notifications_total,
+        }
 
     # ── 连接管理 ──
 
@@ -193,11 +504,13 @@ class McpSessionManager:
         Raises:
             ConnectionError: 连接或初始化失败。
         """
+        self.configure_service_policy(definition)
         return await self._connect(definition, status=MCP_CONNECTION_STATUS_CONNECTING)
 
     async def disconnect(self, service_id: str) -> None:
         """断开指定服务的连接。"""
         await self.cancel_reconnect(service_id)
+        self._fail_service_waiters(service_id, ConnectionError(f"MCP 服务 '{service_id}' 已断开连接"))
         state = self._state(service_id)
         async with state.lock:
             await self._close_connection(service_id)
@@ -207,7 +520,8 @@ class McpSessionManager:
             state.last_disconnected_at = time.time()
 
     async def disconnect_all(self) -> None:
-        """断开所有连接（应用关闭时调用）。"""
+        """断开所有连接并停止维护循环（应用关闭时调用）。"""
+        await self.stop_maintenance_loops()
         service_ids = sorted(self._connections.keys() | self._runtime_states.keys())
         results = await asyncio.gather(
             *(self.disconnect(service_id) for service_id in service_ids), return_exceptions=True,
@@ -224,6 +538,7 @@ class McpSessionManager:
     async def mark_disabled(self, service_id: str) -> None:
         """标记服务禁用并停止重连。"""
         await self.cancel_reconnect(service_id)
+        self._fail_service_waiters(service_id, ValueError(f"MCP 服务 '{service_id}' 已禁用"))
         state = self._state(service_id)
         async with state.lock:
             await self._close_connection(service_id)
@@ -234,6 +549,7 @@ class McpSessionManager:
 
     async def mark_connection_lost(self, service_id: str, error: str) -> None:
         """标记已连接服务异常断连。"""
+        self._fail_service_waiters(service_id, ConnectionError(error))
         state = self._state(service_id)
         async with state.lock:
             await self._close_connection(service_id)
@@ -241,6 +557,7 @@ class McpSessionManager:
 
     def mark_connection_lost_nowait(self, service_id: str, error: str) -> None:
         """在热路径中标记连接异常，不等待 owner task 清理完成。"""
+        self._fail_service_waiters(service_id, ConnectionError(error))
         state = self._state(service_id)
         conn = self._connections.pop(service_id, None)
         if conn is None and state.status == MCP_CONNECTION_STATUS_FAILED:
@@ -402,69 +719,106 @@ class McpSessionManager:
                 return tools
 
     async def call_tool(
-        self, service_id: str, tool_name: str, arguments: dict[str, Any]
+        self,
+        service_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        definition: McpServiceDefinition | None = None,
     ) -> McpToolResult:
-        """执行 MCP 工具。
+        """执行 MCP 工具（受单服务并发闸门保护并记录活跃时间）。
 
         解析 CallToolResult，提取文本内容和结构化内容。
         """
-        session = self._get_session(service_id)
-        generation = self.connection_generation(service_id)
-        call_task = self._tasks.create_task(
-            session.call_tool(tool_name, arguments),
-            task_name=f"mcp-call-tool-{service_id}-{tool_name}",
-            owner_type="mcp_session_manager",
-            owner_id=service_id,
-            task_class="protocol_call",
-            diagnostic_context={
-                "service_id": service_id,
-                "tool_name": tool_name,
-                "phase": "protocol_call.started",
-                "timeout_seconds": _MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS,
-            },
+        if definition is not None:
+            self.configure_service_policy(definition)
+        # 校验当前存在连接，避免未连接服务占队列；拿到槽位后还会再取一次连接
+        self._get_session(service_id)
+        gate = self._get_call_gate(service_id)
+
+        def _inc_queue_full() -> None:
+            self._rejected_queue_full += 1
+
+        def _inc_queue_timeout() -> None:
+            self._rejected_queue_timeout += 1
+
+        await gate.acquire(
+            observe_metrics=self._observe_host_metrics,
+            on_active_changed=self._refresh_call_peaks,
+            on_queue_changed=self._refresh_queue_peaks,
+            on_rejected_full=_inc_queue_full,
+            on_rejected_timeout=_inc_queue_timeout,
         )
         try:
-            done, _pending = await asyncio.wait({call_task}, timeout=_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS)
-        except asyncio.CancelledError:
-            # asyncio.wait does not cancel its children when the caller leaves.
-            self._tasks.cancel(call_task, message="mcp tool caller cancelled")
-            raise
-        if call_task not in done:
-            self._tasks.cancel(
-                call_task,
-                message="mcp tool call timeout",
-                diagnostic_context={
-                    "service_id": service_id,
-                    "tool_name": tool_name,
-                    "phase": "protocol_call.timeout",
-                    "timeout_seconds": _MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS,
-                },
+            conn = self._connections.get(service_id)
+            if conn is None:
+                raise ConnectionError(f"MCP 服务 '{service_id}' 未连接")
+            conn.last_activity_at = time.monotonic()
+            session = conn.session
+            generation = self.connection_generation(service_id)
+            with observe_stage(ResourceStage.MCP_CALL_EXEC, enabled=self._observe_host_metrics):
+                call_task = self._tasks.create_task(
+                    session.call_tool(tool_name, arguments),
+                    task_name=f"mcp-call-tool-{service_id}-{tool_name}",
+                    owner_type="mcp_session_manager",
+                    owner_id=service_id,
+                    task_class="protocol_call",
+                    diagnostic_context={
+                        "service_id": service_id,
+                        "tool_name": tool_name,
+                        "phase": "protocol_call.started",
+                        "timeout_seconds": _MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS,
+                    },
+                )
+                try:
+                    done, _pending = await asyncio.wait(
+                        {call_task}, timeout=_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS
+                    )
+                except asyncio.CancelledError:
+                    # asyncio.wait does not cancel its children when the caller leaves.
+                    self._tasks.cancel(call_task, message="mcp tool caller cancelled")
+                    raise
+                if call_task not in done:
+                    self._tasks.cancel(
+                        call_task,
+                        message="mcp tool call timeout",
+                        diagnostic_context={
+                            "service_id": service_id,
+                            "tool_name": tool_name,
+                            "phase": "protocol_call.timeout",
+                            "timeout_seconds": _MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS,
+                        },
+                    )
+                    detail = f"MCP 服务 '{service_id}' 工具 '{tool_name}' 执行超时：超过 {_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS}s 未返回"
+                    if self.connection_generation(service_id) == generation:
+                        self.mark_connection_lost_nowait(service_id, detail)
+                    raise TimeoutError(detail)
+                try:
+                    result = call_task.result()
+                except asyncio.CancelledError as exc:
+                    # The caller's cancellation is handled at asyncio.wait above. Here
+                    # the SDK task itself ended without yielding a protocol result.
+                    raise ConnectionError(f"MCP 服务 '{service_id}' 工具 '{tool_name}' 的协议调用被中断") from exc
+
+            # 拼接所有 TextContent
+            text_parts: list[str] = []
+            content_blocks: list[dict[str, Any]] = []
+            for content in result.content:
+                content_blocks.append(_dump_mcp_content_block(content))
+                if isinstance(content, types.TextContent):
+                    text_parts.append(content.text)
+
+            return McpToolResult(
+                content="\n".join(text_parts),
+                content_blocks=tuple(content_blocks),
+                structured_content=result.structuredContent,
+                is_error=result.isError,
             )
-            detail = f"MCP 服务 '{service_id}' 工具 '{tool_name}' 执行超时：超过 {_MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS}s 未返回"
-            if self.connection_generation(service_id) == generation:
-                self.mark_connection_lost_nowait(service_id, detail)
-            raise TimeoutError(detail)
-        try:
-            result = call_task.result()
-        except asyncio.CancelledError as exc:
-            # The caller's cancellation is handled at asyncio.wait above. Here
-            # the SDK task itself ended without yielding a protocol result.
-            raise ConnectionError(f"MCP 服务 '{service_id}' 工具 '{tool_name}' 的协议调用被中断") from exc
-
-        # 拼接所有 TextContent
-        text_parts: list[str] = []
-        content_blocks: list[dict[str, Any]] = []
-        for content in result.content:
-            content_blocks.append(_dump_mcp_content_block(content))
-            if isinstance(content, types.TextContent):
-                text_parts.append(content.text)
-
-        return McpToolResult(
-            content="\n".join(text_parts),
-            content_blocks=tuple(content_blocks),
-            structured_content=result.structuredContent,
-            is_error=result.isError,
-        )
+        finally:
+            active_conn = self._connections.get(service_id)
+            if active_conn is not None and hasattr(active_conn, "last_activity_at"):
+                active_conn.last_activity_at = time.monotonic()
+            gate.release(on_active_changed=self._refresh_call_peaks)
 
     async def list_resources(self, service_id: str) -> list[McpResourceInfo]:
         """列出指定服务的所有资源。
@@ -498,7 +852,16 @@ class McpSessionManager:
         from pydantic import AnyUrl
 
         session = self._get_session(service_id)
-        result = await session.read_resource(AnyUrl(uri))
+        conn = self._connections.get(service_id)
+        if conn is not None:
+            conn.active_resource_reads += 1
+            conn.last_activity_at = time.monotonic()
+        try:
+            result = await session.read_resource(AnyUrl(uri))
+        finally:
+            if conn is not None:
+                conn.active_resource_reads = max(0, conn.active_resource_reads - 1)
+                conn.last_activity_at = time.monotonic()
 
         # 取第一个内容项
         if not result.contents:
@@ -658,16 +1021,17 @@ class McpSessionManager:
                         "timeout_seconds": _MCP_CONNECT_TIMEOUT_SECONDS,
                     },
                 )
-                try:
-                    session, capabilities = await asyncio.wait_for(
-                        asyncio.shield(ready_future),
-                        timeout=_MCP_CONNECT_TIMEOUT_SECONDS,
-                    )
-                except TimeoutError:
-                    if ready_future.done() and not ready_future.cancelled() and ready_future.exception() is None:
-                        session, capabilities = ready_future.result()
-                    else:
-                        raise
+                with observe_stage(ResourceStage.MCP_CONNECT, enabled=self._observe_host_metrics):
+                    try:
+                        session, capabilities = await asyncio.wait_for(
+                            asyncio.shield(ready_future),
+                            timeout=_MCP_CONNECT_TIMEOUT_SECONDS,
+                        )
+                    except TimeoutError:
+                        if ready_future.done() and not ready_future.cancelled() and ready_future.exception() is None:
+                            session, capabilities = ready_future.result()
+                        else:
+                            raise
                 ready_wait_ms = _duration_ms_since(ready_wait_started_at)
                 self._tasks.mark_progress(
                     owner_task,
@@ -699,12 +1063,19 @@ class McpSessionManager:
                     capabilities=capabilities,
                     close_event=close_event,
                     owner_task=owner_task,
+                    definition=definition,
+                    transport_fingerprint=_transport_fingerprint(definition.transport),
+                    lifecycle_mode=definition.lifecycle_mode,
+                    idle_timeout_seconds=definition.idle_timeout_seconds,
+                    last_activity_at=time.monotonic(),
                 )
+                self.configure_service_policy(definition)
                 state.status = MCP_CONNECTION_STATUS_CONNECTED
                 state.last_error = None
                 state.retry_attempt = 0
                 state.next_retry_at = None
                 state.last_connected_at = time.time()
+                self._notify_connected_listeners(service_id)
                 self._tasks.mark_progress(
                     owner_task,
                     diagnostic_context={
@@ -1518,10 +1889,22 @@ class McpSessionManager:
                 transport_type=transport_type,
             )
 
-            session_started_at = time.perf_counter()
-            session = await exit_stack.enter_async_context(
-                ClientSession(read_stream, write_stream)
+            try:
+                accepts_handler = "message_handler" in inspect.signature(ClientSession).parameters
+            except (TypeError, ValueError):
+                accepts_handler = True
+
+            session_ctx = (
+                ClientSession(
+                    read_stream,
+                    write_stream,
+                    message_handler=self._make_message_handler(service_id),
+                )
+                if accepts_handler
+                else ClientSession(read_stream, write_stream)
             )
+            session_started_at = time.perf_counter()
+            session = await exit_stack.enter_async_context(session_ctx)
             session_ms = _duration_ms_since(session_started_at)
             _log_mcp_phase(
                 _slow_or_debug(session_ms),
@@ -1571,4 +1954,305 @@ class McpSessionManager:
             server_name=info.name if info else "",
             server_version=info.version if info else "",
             instructions=init_result.instructions,
+            supports_tools_list_changed=bool(caps.tools is not None and getattr(caps.tools, "listChanged", False)),
+            supports_resources_list_changed=bool(caps.resources is not None and getattr(caps.resources, "listChanged", False)),
         )
+
+    # ── Push 通知、空闲回收与主动健康探活 ──
+
+    def _make_message_handler(self, service_id: str):
+        """构造非阻塞 MCP Server 推送消息处理器（严禁在回调内发起同步/网络 await）。"""
+        async def _on_message(message: Any) -> None:
+            try:
+                if not isinstance(message, types.ServerNotification):
+                    return
+                root = getattr(message, "root", None)
+                kind: str | None = None
+                if isinstance(root, types.ToolListChangedNotification):
+                    kind = "tools"
+                elif isinstance(root, types.ResourceListChangedNotification):
+                    kind = "resources"
+                if kind is None:
+                    return
+                self._list_changed_notifications_total += 1
+                for listener in tuple(self._metadata_change_listeners):
+                    try:
+                        listener(service_id, kind)
+                    except Exception:
+                        logger.exception(
+                            "MCP 元数据变更监听回调失败: service_id=%s kind=%s",
+                            service_id,
+                            kind,
+                        )
+            except Exception:
+                logger.exception("MCP message_handler 处理异常: service_id=%s", service_id)
+
+        return _on_message
+
+    def start_maintenance_loops(self) -> None:
+        """幂等启动空闲连接回收器与主动健康探活器。"""
+        if self._maintenance_stop_event is None or self._maintenance_stop_event.is_set():
+            self._maintenance_stop_event = asyncio.Event()
+        if self._idle_reaper_task is None or self._idle_reaper_task.done():
+            self._idle_reaper_task = self._tasks.create_task(
+                self._idle_reaper_loop(),
+                task_name="mcp-idle-reaper",
+                owner_type="mcp_session_manager",
+                owner_id="global",
+                task_class="idle_reaper",
+                diagnostic_context={"interval_seconds": self._idle_reap_interval_seconds},
+            )
+        if self._health_prober_task is None or self._health_prober_task.done():
+            self._health_prober_task = self._tasks.create_task(
+                self._health_prober_loop(),
+                task_name="mcp-health-prober",
+                owner_type="mcp_session_manager",
+                owner_id="global",
+                task_class="health_prober",
+                diagnostic_context={
+                    "interval_seconds": self._health_probe_interval_seconds,
+                    "ping_timeout_seconds": self._ping_timeout_seconds,
+                    "failure_threshold": self._ping_failure_threshold,
+                },
+            )
+
+    async def stop_maintenance_loops(self) -> None:
+        """优雅停止后台空闲回收与健康探活循环。"""
+        stop_event = self._maintenance_stop_event
+        if stop_event is not None:
+            stop_event.set()
+        for attr in ("_idle_reaper_task", "_health_prober_task"):
+            task = getattr(self, attr)
+            if task is not None and not task.done():
+                self._tasks.cancel(
+                    task,
+                    message="mcp maintenance loop stop",
+                    diagnostic_context={"task_attr": attr},
+                )
+                with suppress(Exception, asyncio.CancelledError):
+                    await task
+            setattr(self, attr, None)
+        self._maintenance_stop_event = None
+
+    async def _idle_reaper_loop(self) -> None:
+        stop_event = self._maintenance_stop_event
+        if stop_event is None:
+            return
+        try:
+            while not stop_event.is_set():
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        stop_event.wait(),
+                        timeout=self._idle_reap_interval_seconds,
+                    )
+                if stop_event.is_set():
+                    break
+                await self.reap_idle_connections_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("MCP 空闲回收循环异常退出。")
+
+    async def reap_idle_connections_once(self) -> list[str]:
+        """扫描并优雅关闭所有达到空闲阈值的 on_demand 连接。"""
+        reaped: list[str] = []
+        now_mono = time.monotonic()
+        for service_id, conn in list(self._connections.items()):
+            lifecycle_mode = getattr(conn, "lifecycle_mode", MCP_LIFECYCLE_MODE_PERSISTENT)
+            idle_timeout = getattr(conn, "idle_timeout_seconds", 300)
+            if lifecycle_mode != MCP_LIFECYCLE_MODE_ON_DEMAND or idle_timeout <= 0:
+                continue
+            gate = self._call_gates.get(service_id)
+            active_reads = getattr(conn, "active_resource_reads", 0)
+            if (gate is not None and (gate.in_flight > 0 or len(gate.waiters) > 0)) or active_reads > 0:
+                continue
+            state = self._state(service_id)
+            if state.lock.locked():
+                continue
+            last_activity = getattr(conn, "last_activity_at", now_mono)
+            if (now_mono - last_activity) < idle_timeout:
+                continue
+            async with state.lock:
+                current = self._connections.get(service_id)
+                if current is not conn:
+                    continue
+                cur_mode = getattr(current, "lifecycle_mode", MCP_LIFECYCLE_MODE_PERSISTENT)
+                cur_timeout = getattr(current, "idle_timeout_seconds", 300)
+                if cur_mode != MCP_LIFECYCLE_MODE_ON_DEMAND or cur_timeout <= 0:
+                    continue
+                current_gate = self._call_gates.get(service_id)
+                if (
+                    (current_gate is not None and (current_gate.in_flight > 0 or len(current_gate.waiters) > 0))
+                    or getattr(current, "active_resource_reads", 0) > 0
+                ):
+                    continue
+                if (time.monotonic() - getattr(current, "last_activity_at", now_mono)) < cur_timeout:
+                    continue
+                await self._close_connection(service_id)
+                state.status = MCP_CONNECTION_STATUS_IDLE
+                state.last_error = None
+                state.retry_attempt = 0
+                state.next_retry_at = None
+                state.last_disconnected_at = time.time()
+                self._idle_reaped_total += 1
+                reaped.append(service_id)
+                logger.info(
+                    "MCP 按需服务空闲回收: service_id=%s idle_timeout_seconds=%s",
+                    service_id,
+                    current.idle_timeout_seconds,
+                )
+        return reaped
+
+    async def _health_prober_loop(self) -> None:
+        stop_event = self._maintenance_stop_event
+        if stop_event is None:
+            return
+        try:
+            while not stop_event.is_set():
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        stop_event.wait(),
+                        timeout=self._health_probe_interval_seconds,
+                    )
+                if stop_event.is_set():
+                    break
+                await self.probe_health_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("MCP 健康探活循环异常退出。")
+
+    async def probe_health_once(self) -> dict[str, str]:
+        """对当前空闲且支持的已连接 MCP 服务执行轻量 ping 健康探活。"""
+        outcomes: dict[str, str] = {}
+        for service_id, conn in list(self._connections.items()):
+            state = self._state(service_id)
+            generation = state.generation
+            owner_task = getattr(conn, "owner_task", None)
+            if owner_task is not None and owner_task.done():
+                self._evict_unhealthy_connection(
+                    service_id,
+                    conn,
+                    generation=generation,
+                    reason=f"MCP 服务 '{service_id}' 连接 owner 任务已意外退出",
+                )
+                outcomes[service_id] = "evicted_owner_done"
+                continue
+            if not getattr(conn, "supports_ping", True):
+                outcomes[service_id] = "skipped_unsupported"
+                continue
+            gate = self._call_gates.get(service_id)
+            if (gate is not None and gate.in_flight > 0) or getattr(conn, "active_resource_reads", 0) > 0 or state.lock.locked():
+                outcomes[service_id] = "skipped_busy"
+                continue
+            send_ping = getattr(conn.session, "send_ping", None)
+            if not callable(send_ping):
+                conn.supports_ping = False
+                outcomes[service_id] = "skipped_unsupported"
+                continue
+            try:
+                with observe_stage(ResourceStage.MCP_PING, enabled=self._observe_host_metrics):
+                    await asyncio.wait_for(send_ping(), timeout=self._ping_timeout_seconds)
+                if self._connections.get(service_id) is conn and state.generation == generation:
+                    conn.consecutive_ping_failures = 0
+                    self._ping_ok_total += 1
+                    outcomes[service_id] = "ok"
+            except McpError as exc:
+                error_code = getattr(getattr(exc, "error", None), "code", None)
+                if error_code == _JSONRPC_METHOD_NOT_FOUND:
+                    conn.supports_ping = False
+                    conn.consecutive_ping_failures = 0
+                    logger.info("MCP 服务不支持 ping 探活，已自动降级跳过: service_id=%s", service_id)
+                    outcomes[service_id] = "unsupported_downgraded"
+                    continue
+                self._ping_failed_total += 1
+                if self._connections.get(service_id) is conn and state.generation == generation:
+                    conn.consecutive_ping_failures += 1
+                    if conn.owner_task.done() or conn.consecutive_ping_failures >= self._ping_failure_threshold:
+                        self._evict_unhealthy_connection(
+                            service_id,
+                            conn,
+                            generation=generation,
+                            reason=f"MCP 服务 '{service_id}' ping 探活失败: {exc}",
+                        )
+                        outcomes[service_id] = "evicted"
+                    else:
+                        outcomes[service_id] = "failed"
+            except (anyio.ClosedResourceError, BrokenPipeError, ConnectionResetError, EOFError) as exc:
+                self._ping_failed_total += 1
+                self._evict_unhealthy_connection(
+                    service_id,
+                    conn,
+                    generation=generation,
+                    reason=f"MCP 服务 '{service_id}' 连接已关闭: {exc}",
+                )
+                outcomes[service_id] = "evicted"
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+                self._ping_failed_total += 1
+                self._evict_unhealthy_connection(
+                    service_id,
+                    conn,
+                    generation=generation,
+                    reason=f"MCP 服务 '{service_id}' ping 探活被传输取消",
+                )
+                outcomes[service_id] = "evicted"
+            except Exception as exc:
+                self._ping_failed_total += 1
+                if self._connections.get(service_id) is conn and state.generation == generation:
+                    conn.consecutive_ping_failures += 1
+                    if conn.owner_task.done() or conn.consecutive_ping_failures >= self._ping_failure_threshold:
+                        self._evict_unhealthy_connection(
+                            service_id,
+                            conn,
+                            generation=generation,
+                            reason=f"MCP 服务 '{service_id}' ping 探活连续失败: {exc}",
+                        )
+                        outcomes[service_id] = "evicted"
+                    else:
+                        outcomes[service_id] = "failed"
+        return outcomes
+
+    def _evict_unhealthy_connection(
+        self,
+        service_id: str,
+        conn: _ManagedConnection,
+        *,
+        generation: int,
+        reason: str,
+    ) -> None:
+        state = self._state(service_id)
+        if self._connections.get(service_id) is not conn or state.generation != generation:
+            return
+        if conn.lifecycle_mode == MCP_LIFECYCLE_MODE_ON_DEMAND:
+            popped = self._connections.pop(service_id, None)
+            if popped is not conn:
+                return
+            state.generation += 1
+            state.status = MCP_CONNECTION_STATUS_IDLE
+            state.last_error = None
+            state.retry_attempt = 0
+            state.next_retry_at = None
+            state.last_disconnected_at = time.time()
+            self._fail_service_waiters(service_id, ConnectionError(reason))
+            self._tasks.create_task(
+                self._stop_owner_task(
+                    conn.owner_task,
+                    conn.close_event,
+                    service_id=service_id,
+                    operation="mcp.health_probe.idle_cleanup",
+                ),
+                task_name=f"mcp-connection-cleanup-{service_id}",
+                owner_type="mcp_session_manager",
+                owner_id=service_id,
+                task_class="connection_cleanup",
+                diagnostic_context={"service_id": service_id, "reason": "health_probe_on_demand_evict"},
+            )
+            logger.warning("MCP 按需服务探活异常已重置为空闲待唤醒态: service_id=%s", service_id)
+            return
+        self.mark_connection_lost_nowait(service_id, reason)
+        if conn.definition is not None and conn.definition.enabled:
+            self.schedule_reconnect(conn.definition)
+        logger.warning("MCP 常驻服务探活异常已驱逐并调度重连: service_id=%s", service_id)

@@ -590,6 +590,7 @@ def create_app(
         file_io=file_io_service, sqlite_engine=sqlite_engine,
         event_hub_snapshot=lambda: communication_gateway.event_hub_snapshot(),
         terminal_capacity=lambda: terminal_gateway.capacity_snapshot(),
+        mcp_capacity=lambda: mcp_gateway.capacity_snapshot(),
         runtime_config=ConfigRegistry.instance, task_registry=get_runtime_task_registry(),
         lasp_client_snapshot=lambda: (
             lasp_client_holder[0].perf_snapshot() if lasp_client_holder[0] is not None else {}
@@ -902,6 +903,7 @@ def create_app(
                 task_class="lasp_start",
             )
         terminal_gateway.start_idle_reaper()
+        mcp_gateway.start_maintenance()
 
     from agent_runtime.agent.north_gateway.agent_runtime_contracts import DetachSceneRequest
     from agent_runtime.agent.agent_instance import AGENT_INSTANCE_STATUS_RUNNING

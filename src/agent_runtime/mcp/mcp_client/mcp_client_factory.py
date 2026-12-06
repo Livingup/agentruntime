@@ -86,6 +86,8 @@ class McpClientFactory:
             registry=metadata_registry,
             snapshot_repository=metadata_repository,
         )
+        session_manager.add_metadata_change_listener(metadata_refresh_manager.notify_metadata_changed)
+        session_manager.add_connected_listener(metadata_refresh_manager.notify_service_connected)
         gateway = McpClientGatewayImpl(
             service,
             session_manager,
