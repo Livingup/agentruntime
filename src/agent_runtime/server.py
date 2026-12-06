@@ -604,6 +604,7 @@ def create_app(
     detach_tasks: set[asyncio.Task[None]] = set()
     auto_connect_task: asyncio.Task | None = None
     mcp_metadata_start_task: asyncio.Task | None = None
+    mcp_metadata_cache_loaded = False
     mcp_metadata_management_started = False
     lacp_start_task: asyncio.Task | None = None
     lasp_start_task: asyncio.Task | None = None
@@ -625,10 +626,10 @@ def create_app(
         except (Exception, asyncio.CancelledError) as e:
             logger.exception("MCP 服务后台连接调度发生未预期错误，REST API 服务将继续启动：%s", e)
 
-    async def start_mcp_metadata_management() -> None:
-        """先加载本地元数据缓存，再启动 MCP 元数据后台轮询。"""
-        nonlocal mcp_metadata_management_started
-        if mcp_metadata_management_started:
+    async def load_mcp_cached_metadata() -> None:
+        """先加载本地元数据快照缓存到内存。"""
+        nonlocal mcp_metadata_cache_loaded
+        if mcp_metadata_cache_loaded:
             return
         try:
             await mcp_gateway.load_cached_metadata()
@@ -636,6 +637,17 @@ def create_app(
             raise
         except Exception as e:
             logger.warning("MCP 元数据本地缓存加载失败，将以空缓存启动后台刷新：%s", e, exc_info=True)
+        mcp_metadata_cache_loaded = True
+
+    async def start_mcp_metadata_management() -> None:
+        """先确保本地元数据缓存已加载且后台建连已入队，再启动 MCP 元数据后台轮询。"""
+        nonlocal mcp_metadata_management_started
+        if mcp_metadata_management_started:
+            return
+        await load_mcp_cached_metadata()
+        if auto_connect_task is not None and not auto_connect_task.done():
+            with suppress(Exception):
+                await auto_connect_task
         mcp_gateway.start_metadata_refresh()
         mcp_metadata_management_started = True
 
@@ -660,7 +672,7 @@ def create_app(
             codex_provider_ready = True
 
     def _rebuild_full_mode_components() -> None:
-        nonlocal lacp_client, mcp_metadata_management_started, codex_provider_ready
+        nonlocal lacp_client, mcp_metadata_cache_loaded, mcp_metadata_management_started, codex_provider_ready
 
         reset_file_resource_services_for_runtime_mode_change()
         LacpFactory.reset_for_runtime_mode_change()
@@ -734,6 +746,7 @@ def create_app(
                 sqlite_engine=sqlite_engine,
             )
         )
+        mcp_metadata_cache_loaded = False
         mcp_metadata_management_started = False
         codex_provider_ready = False
 
@@ -836,17 +849,6 @@ def create_app(
                 owner_id="runtime_lifespan", task_class="focus_context_recovery",
             )
 
-        if (
-            not mcp_metadata_management_started
-            and (mcp_metadata_start_task is None or mcp_metadata_start_task.done())
-        ):
-            mcp_metadata_start_task = get_runtime_task_registry().create_task(
-                start_mcp_metadata_management(),
-                task_name="mcp-metadata-management-start",
-                owner_type="server",
-                owner_id="runtime_lifespan",
-                task_class="mcp_metadata_start",
-            )
         if config_cache_poll_task is None or config_cache_poll_task.done():
             config_cache_poll_task = PostgresUserConfigStore.start_background_revision_polling(
                 lambda: ConfigRegistry.instance().cloud_user_config_database, sqlite_engine,
@@ -866,6 +868,17 @@ def create_app(
                 owner_type="server",
                 owner_id="runtime_lifespan",
                 task_class="mcp_auto_connect",
+            )
+        if (
+            not mcp_metadata_management_started
+            and (mcp_metadata_start_task is None or mcp_metadata_start_task.done())
+        ):
+            mcp_metadata_start_task = get_runtime_task_registry().create_task(
+                start_mcp_metadata_management(),
+                task_name="mcp-metadata-management-start",
+                owner_type="server",
+                owner_id="runtime_lifespan",
+                task_class="mcp_metadata_start",
             )
         if lacp_start_task is None or lacp_start_task.done():
             lacp_start_task = get_runtime_task_registry().create_task(
@@ -1052,7 +1065,7 @@ def create_app(
             )
             if runtime_full_mode_active:
                 await ensure_codex_builtin_provider()
-                await start_mcp_metadata_management()
+                await load_mcp_cached_metadata()
                 _start_full_mode_background_services_on_loop()
                 if focus_recovery_task is not None:
                     await focus_recovery_task

@@ -202,6 +202,7 @@ Desktop.ini
 !/tests/test_sqlite_engine_runtime_adoption.py
 !/tests/test_json_validation.py
 !/tests/test_terminal_resize.py
+!/tests/test_mcp_config_scheduling.py
 
 /web-frontend/
 

@@ -19,6 +19,7 @@ from mcp import ClientSession, types
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
+from agent_runtime.infrastructure.http_ssl import get_shared_httpx_ssl_context
 from agent_runtime.infrastructure.runtime_task_registry import RuntimeTaskRegistry, get_runtime_task_registry
 from agent_runtime.mcp.mcp_client.mcp_service_definition import McpServiceDefinition
 from agent_runtime.mcp.mcp_client.mcp_value_objects import (
@@ -45,6 +46,7 @@ _MCP_RECONNECT_MAX_DELAY_SECONDS = 60.0
 _MCP_DIAGNOSTIC_SLOW_PHASE_SECONDS = 1.0
 _MCP_STOP_OWNER_TASK_TIMEOUT_SECONDS = 5.0
 _MCP_TOOL_CALL_BUSINESS_TIMEOUT_SECONDS = 30 * 60.0
+_MCP_MAX_CONCURRENT_BACKGROUND_CONNECTS = 2
 
 
 def _duration_ms_since(started_at: float) -> int:
@@ -152,10 +154,28 @@ class McpSessionManager:
     提供连接建立、协议操作和优雅关闭的统一入口。
     """
 
-    def __init__(self, *, task_registry: RuntimeTaskRegistry | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        task_registry: RuntimeTaskRegistry | None = None,
+        max_concurrent_background_connects: int = _MCP_MAX_CONCURRENT_BACKGROUND_CONNECTS,
+    ) -> None:
         self._tasks = task_registry if task_registry is not None else get_runtime_task_registry()
+        self._max_concurrent_background_connects = max(1, int(max_concurrent_background_connects))
+        self._background_connect_semaphore: asyncio.Semaphore | None = None
+        self._background_connect_semaphore_loop: asyncio.AbstractEventLoop | None = None
         self._connections: dict[str, _ManagedConnection] = {}
         self._runtime_states: dict[str, _ConnectionRuntimeState] = {}
+
+    def _get_background_connect_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if (
+            self._background_connect_semaphore is None
+            or self._background_connect_semaphore_loop is not loop
+        ):
+            self._background_connect_semaphore = asyncio.Semaphore(self._max_concurrent_background_connects)
+            self._background_connect_semaphore_loop = loop
+        return self._background_connect_semaphore
 
     # ── 连接管理 ──
 
@@ -271,7 +291,7 @@ class McpSessionManager:
         )
 
     def get_reconnect_backoff_reason(self, service_id: str) -> str | None:
-        """若服务当前未连接且正处于建立连接中或指数退避冷却期，返回延后主动刷新的原因。"""
+        """若服务当前未连接且正处于建立连接中、排队等待或指数退避冷却期，返回延后主动刷新的原因。"""
         if self.is_connected(service_id):
             return None
         state = self._runtime_states.get(service_id)
@@ -283,6 +303,8 @@ class McpSessionManager:
         if state.retry_attempt > 0 and state.next_retry_at is not None and now < state.next_retry_at:
             remaining = max(state.next_retry_at - now, 0.0)
             return state.last_error or f"MCP 服务 '{service_id}' 处于重连退避冷却期（剩余 {remaining:.1f}s）"
+        if state.reconnect_task is not None and not state.reconnect_task.done():
+            return state.last_error or f"MCP 服务 '{service_id}' 后台连接已排队或正在建立中"
         return None
 
     async def reconnect_now(self, definition: McpServiceDefinition) -> McpServiceCapabilities:
@@ -636,10 +658,16 @@ class McpSessionManager:
                         "timeout_seconds": _MCP_CONNECT_TIMEOUT_SECONDS,
                     },
                 )
-                session, capabilities = await asyncio.wait_for(
-                    asyncio.shield(ready_future),
-                    timeout=_MCP_CONNECT_TIMEOUT_SECONDS,
-                )
+                try:
+                    session, capabilities = await asyncio.wait_for(
+                        asyncio.shield(ready_future),
+                        timeout=_MCP_CONNECT_TIMEOUT_SECONDS,
+                    )
+                except TimeoutError:
+                    if ready_future.done() and not ready_future.cancelled() and ready_future.exception() is None:
+                        session, capabilities = ready_future.result()
+                    else:
+                        raise
                 ready_wait_ms = _duration_ms_since(ready_wait_started_at)
                 self._tasks.mark_progress(
                     owner_task,
@@ -1344,16 +1372,31 @@ class McpSessionManager:
                         diagnostic_context={
                             "service_id": service_id,
                             "transport_type": transport_type,
-                            "phase": "reconnect_loop.connecting",
+                            "phase": "reconnect_loop.waiting_slot",
                             "task_id": reconnect_task_id,
                             "retry_attempt": state.retry_attempt,
                             "reconnect_attempt": state.retry_attempt,
                         },
                     )
-                    await self._connect(
-                        definition,
-                        status=MCP_CONNECTION_STATUS_RECONNECTING,
-                    )
+                    enabled_before_wait = definition.enabled
+                    async with self._get_background_connect_semaphore():
+                        if self.is_connected(service_id) or (enabled_before_wait and not definition.enabled):
+                            return
+                        self._tasks.mark_progress(
+                            reconnect_task_or_id,
+                            diagnostic_context={
+                                "service_id": service_id,
+                                "transport_type": transport_type,
+                                "phase": "reconnect_loop.connecting",
+                                "task_id": reconnect_task_id,
+                                "retry_attempt": state.retry_attempt,
+                                "reconnect_attempt": state.retry_attempt,
+                            },
+                        )
+                        await self._connect(
+                            definition,
+                            status=MCP_CONNECTION_STATUS_RECONNECTING,
+                        )
                     self._tasks.mark_progress(
                         reconnect_task_or_id,
                         diagnostic_context={
@@ -1439,11 +1482,12 @@ class McpSessionManager:
                     stdio_client(params)
                 )
             elif isinstance(tc, StreamableHttpTransportConfig):
-                from mcp.client.streamable_http import create_mcp_http_client
                 import httpx
 
+                ssl_context = await get_shared_httpx_ssl_context(caller="mcp.session_manager")
                 http_client = await exit_stack.enter_async_context(
-                    create_mcp_http_client(
+                    httpx.AsyncClient(
+                        follow_redirects=True,
                         headers=tc.headers if tc.headers else None,
                         timeout=httpx.Timeout(
                             connect=15.0,
@@ -1451,6 +1495,7 @@ class McpSessionManager:
                             write=30.0,
                             pool=30.0,
                         ),
+                        verify=ssl_context,
                     )
                 )
                 read_stream, write_stream, _ = await exit_stack.enter_async_context(

@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable, Protocol
 import httpx
 
 from agent_runtime.conversation_message.message.claude_protocol import ClaudeRenderResult
+from agent_runtime.infrastructure.http_ssl import get_shared_httpx_ssl_context
 from agent_runtime.conversation_message.message.gemini_protocol import GeminiRenderResult
 from agent_runtime.conversation_message.message.openai_chat_protocol import OpenAIChatRenderResult
 from agent_runtime.conversation_message.message.openai_protocol import (
@@ -599,7 +600,9 @@ async def _post_json(
             connect=_DEFAULT_LLM_HTTP_CONNECT_TIMEOUT_SECONDS,
         )
         _raise_if_cancelled(cancellation_checker)
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        ssl_context = await get_shared_httpx_ssl_context(caller="llm_client.post_json")
+        _raise_if_cancelled(cancellation_checker)
+        async with httpx.AsyncClient(timeout=timeout, verify=ssl_context) as client:
             async with client.stream("POST", url, content=payload, headers=request_headers) as response:
                 _raise_if_cancelled(cancellation_checker)
                 status_code = response.status_code
@@ -1027,7 +1030,10 @@ async def _post_count_tokens_json(
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
     timeout = httpx.Timeout(30.0, connect=10.0)
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        _raise_if_cancelled(cancellation_checker)
+        ssl_context = await get_shared_httpx_ssl_context(caller="llm_client.count_tokens")
+        _raise_if_cancelled(cancellation_checker)
+        async with httpx.AsyncClient(timeout=timeout, verify=ssl_context) as client:
             response = await client.post(url, content=payload, headers=headers)
             _raise_if_cancelled(cancellation_checker)
             if response.status_code >= 400:
