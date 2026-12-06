@@ -2276,12 +2276,27 @@ class AgentExecutionEngine:
                 if not is_openai_compact_enabled and self._focus_service is not None and resolved_candidates:
                     first_model = getattr(resolved_candidates[0], "resolved_model", resolved_candidates[0])
                     hw_tokens = getattr(first_model, "compression_threshold", None) or 350_000
-                    await self._focus_service.maybe_run_t2_compaction(
-                        conversation,
-                        communication_context,
-                        resolved_model=first_model,
-                        high_water_tokens=hw_tokens,
-                    )
+                    target_tokens = min(150_000, max(1, int(hw_tokens * 0.5)))
+                    try:
+                        await self._focus_service.maybe_run_t2_compaction(
+                            conversation,
+                            communication_context,
+                            resolved_model=first_model,
+                            high_water_tokens=hw_tokens,
+                            target_budget_tokens=target_tokens,
+                            cancellation_checker=lambda state=interrupt_state: state.requested,
+                        )
+                    except LlmRequestCancelled:
+                        return await self._pause_for_user_interrupt(
+                            task=task,
+                            instance=instance,
+                            conversation_id=conversation.id,
+                            trace_path=trace_path,
+                            communication_context=communication_context,
+                            interrupt_state=interrupt_state,
+                            assistant_message=None,
+                            process_log=process_log,
+                        )
                 if is_openai_compact_enabled and resolved_candidates:
                     await self._maybe_trigger_openai_responses_compact(
                         instance=instance,

@@ -76,6 +76,8 @@ class FocusState:
     compaction_sources: dict[str, dict[str, Any]] = field(default_factory=dict)
     bloat_reminded_segment_ids: tuple[str, ...] = ()
     t2_no_safe_snapshot_id: str | None = None
+    active_t2_conversation_id: str | None = None
+    active_t2_until_message_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -100,6 +102,8 @@ class FocusState:
             compaction_sources=compaction_sources,
             bloat_reminded_segment_ids=tuple(data.get('bloat_reminded_segment_ids', ())),
             t2_no_safe_snapshot_id=data.get('t2_no_safe_snapshot_id'),
+            active_t2_conversation_id=data.get('active_t2_conversation_id'),
+            active_t2_until_message_id=data.get('active_t2_until_message_id'),
         )
 
 

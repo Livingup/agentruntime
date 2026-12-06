@@ -58,6 +58,8 @@ from agent_runtime.llm_client.llm_protocol_clients import (
 from agent_runtime.llm_client.llm_request_models import (
     LlmPromptRequest,
     LlmPromptResponse,
+    LlmTokenCountRequest,
+    LlmTokenCountResult,
 )
 from agent_runtime.llm_client.llm_runtime_event_publish_queue import LlmRuntimeEventPublishQueue
 from agent_runtime.llm_client.llm_stream_events import LlmSemanticStreamParser
@@ -191,6 +193,137 @@ class LlmRequestService:
     async def refresh_conversation_statistics(self, conversation) -> None:
         from agent_runtime.conversation_message.message.conversation_state import recompute_state
         conversation.state = await recompute_state(conversation.messages, self._resource_resolver, conversation.state)
+
+    async def count_tokens(self, request: LlmTokenCountRequest) -> LlmTokenCountResult:
+        """按统一会话投影到目标协议并调用远端精确计数端点；不支持或失败时降级到校准估算。"""
+        from agent_runtime.conversation_message.message.context_token_estimator import estimate_message_tokens
+        from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+
+        resolved = request.resolved_model
+        if resolved.provider_id == CODEX_PROVIDER_ID and resolved.api_format != API_FORMAT_CODEX_RESPONSES:
+            resolved = replace(resolved, api_format=API_FORMAT_CODEX_RESPONSES)
+
+        async def _fallback(reason: str) -> LlmTokenCountResult:
+            if request.cancellation_checker is not None and request.cancellation_checker():
+                raise LlmRequestCancelled("LLM request cancelled.")
+            msg_tokens = await monitored_to_thread(
+                lambda msgs: sum(estimate_message_tokens(m) for m in msgs),
+                tuple(request.conversation.messages),
+                caller="llm_client",
+                operation="llm.count_tokens.fallback",
+                pool=BlockingPool.CPU_RENDER,
+            )
+            total = max(0, int(msg_tokens) + max(0, int(request.fallback_overhead_tokens)))
+            return LlmTokenCountResult(
+                input_tokens=total,
+                measurement_source="calibrated_local_estimate",
+                api_format=resolved.api_format,
+                fallback_reason=reason,
+            )
+
+        client = self._protocol_clients.get(resolved.api_format)
+        count_fn = getattr(client, "count_tokens", None) if client is not None else None
+        if client is None or not callable(count_fn):
+            return await _fallback(f"unsupported_api_format:{resolved.api_format}")
+
+        owns_credentials = bool(getattr(client, "owns_credentials_and_retries", False))
+        if not owns_credentials:
+            headers = dict(resolved.custom_headers)
+            if not any(key.lower() == "x-relay-session-id" for key in headers):
+                headers["x-relay-session-id"] = request.conversation.id
+            resolved = replace(resolved, custom_headers=headers)
+
+        if self._definition_resolver is None:
+            return await _fallback("missing_definition_resolver")
+
+        prompt_like_request = LlmPromptRequest(
+            conversation=request.conversation,
+            resolved_model=resolved,
+            render_options=dict(request.render_options),
+            request_overrides=dict(request.request_overrides),
+            cancellation_checker=request.cancellation_checker,
+        )
+        request_params = _merge_request_params(prompt_like_request)
+        request_params.pop("stream", None)
+        reserved = {"instructions", "system", "systemInstruction", "tools", "messages", "input", "contents", "cachedContent"}
+        if reserved.intersection(request_params):
+            return await _fallback("reserved_request_override_conflict")
+
+        try:
+            definitions = await self.resolve_request_definitions(prompt_like_request, resolved)
+            render_options = {
+                **request.render_options,
+                "request_params": request_params,
+                "supported_input_modalities": resolved.supported_input_modalities,
+                "agent_definitions": definitions.agent_definitions,
+                "definition_fingerprint": definitions.fingerprint,
+            }
+            if "prompt_cache_breakpoint" in request_params:
+                render_options["prompt_cache_breakpoint"] = request_params.pop("prompt_cache_breakpoint")
+            rendered_messages = await render_messages(
+                request.conversation,
+                resolved.api_format,
+                self._resource_resolver,
+                render_options,
+            )
+        except asyncio.CancelledError:
+            raise
+        except LlmRequestCancelled:
+            raise
+        except Exception as exc:
+            logger.warning("count_tokens 渲染阶段失败，降级本地校准估算: api_format=%s err=%s", resolved.api_format, exc)
+            return await _fallback(f"render_error:{exc.__class__.__name__}")
+
+        api_key_items = [] if owns_credentials else list(resolved.api_keys)
+        api_keys: list[str | None] = [item.key for item in api_key_items]
+        if owns_credentials or not api_keys:
+            api_keys = [None]
+
+        last_reason = f"endpoint_unsupported:{resolved.api_format}"
+        for raw_api_key in api_keys:
+            if request.cancellation_checker is not None and request.cancellation_checker():
+                raise LlmRequestCancelled("LLM request cancelled.")
+            try:
+                api_key = None if owns_credentials else (
+                    _resolve_api_key(raw_api_key) if raw_api_key is not None else None
+                )
+            except Exception as exc:
+                last_reason = f"api_key_error:{exc.__class__.__name__}"
+                continue
+            try:
+                counted = await count_fn(
+                    resolved_model=resolved,
+                    rendered_messages=rendered_messages,
+                    system_prompt=definitions.instructions,
+                    tools=definitions.tools,
+                    request_params=dict(request_params),
+                    api_key=api_key,
+                    cancellation_checker=request.cancellation_checker,
+                )
+            except LlmRequestCancelled:
+                raise
+            except asyncio.CancelledError:
+                if request.cancellation_checker is not None and request.cancellation_checker():
+                    raise LlmRequestCancelled("LLM request cancelled.") from None
+                raise
+            except Exception as exc:
+                status_code = getattr(exc, "status_code", None)
+                last_reason = f"http_{status_code}" if status_code is not None else f"remote_error:{exc.__class__.__name__}"
+                logger.info(
+                    "远端 count_tokens 不可用，尝试下一把 Key 或降级估算: api_format=%s reason=%s",
+                    resolved.api_format,
+                    last_reason,
+                )
+                continue
+            if counted is None:
+                return await _fallback(f"endpoint_unsupported:{resolved.api_format}")
+            return LlmTokenCountResult(
+                input_tokens=int(counted),
+                measurement_source="provider_api",
+                api_format=resolved.api_format,
+            )
+
+        return await _fallback(last_reason)
     async def request_standard_responses(
         self,
         *,

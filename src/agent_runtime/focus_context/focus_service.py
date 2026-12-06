@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import asdict, replace
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -29,6 +30,7 @@ from .inner_brain_prompt import PROMPT_VERSION
 from agent_runtime.communication.runtime_event_publisher import (
     RuntimeCommunicationContext,
 )
+from agent_runtime.llm_client.llm_protocol_clients import LlmRequestCancelled
 from agent_runtime.conversation_message.message.context_token_estimator import (
     _estimate_part_tokens,
     estimate_message_tokens,
@@ -37,6 +39,7 @@ from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monit
 from agent_runtime.conversation_message.message.models import (
     AgentDefinitionMessage,
     AssistantMessage,
+    Conversation,
     HostedToolPart,
     MessageHistory,
     SystemMessage,
@@ -59,7 +62,7 @@ ACTIVE_SEGMENT_READ_BLOAT_TOKENS = 70_000
 TOTAL_CONTEXT_NEAR_BLOAT_TOKENS = 300_000
 ACTIVE_SEGMENT_READ_NEAR_BLOAT_TOKENS = 30_000
 DEFAULT_T2_HIGH_WATER_TOKENS = 350_000
-DEFAULT_T2_TARGET_BUDGET_TOKENS = 200_000
+DEFAULT_T2_TARGET_BUDGET_TOKENS = 150_000
 
 
 def new_problem_id() -> str:
@@ -304,6 +307,8 @@ def _t2_snapshot_id(messages, state: FocusState, collaboration, target_budget: i
     semantic_state = state.to_dict()
     semantic_state.pop('session_version', None)
     semantic_state.pop('t2_no_safe_snapshot_id', None)
+    semantic_state.pop('active_t2_conversation_id', None)
+    semantic_state.pop('active_t2_until_message_id', None)
     payload = [unit_hash(messages), semantic_state, collaboration, target_budget, PROMPT_VERSION]
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
 
@@ -852,48 +857,121 @@ class FocusContextService:
         *,
         resolved_model,
         high_water_tokens: int = DEFAULT_T2_HIGH_WATER_TOKENS,
-        target_budget_tokens: int = DEFAULT_T2_TARGET_BUDGET_TOKENS,
+        target_budget_tokens: int | None = None,
+        cancellation_checker=None,
     ) -> bool:
         """T2 水位以最近一次 LLM 请求返回的真实 usage 判定（与前端上下文窗口显示一致）。
 
-        本地估算器只覆盖消息本体、不含系统提示/工具 Schema/协议渲染开销；真实 usage 缺失时
-        才退回本地估算，并用进入时的「真实-估算」差值校准 T1 落地后的复核，避免误触发。
+        启动前优先检查是否存在未完结的持久化 T2 会话断点（active_t2_conversation_id）：
+        存在即按范围锚点（active_t2_until_message_id）无缝恢复续压，并将重启后新增消息保留在尾部；
+        否则按高水位判定并先等在途 T1 落地，验收通过后原子替换主会话前缀并清理临时 T2 会话。
         """
+        if target_budget_tokens is None:
+            target_budget_tokens = min(
+                DEFAULT_T2_TARGET_BUDGET_TOKENS,
+                max(1, int(high_water_tokens * 0.5)),
+            )
         pending_check = getattr(self.conversations, 'has_pending_tool_results', None)
         if pending_check and await pending_check(conversation.id):
             return False
-        await self.apply_ready_patches(conversation, ctx, allow_last_assistant=True)
-        used, recorded = _usage_baseline(conversation)
-        if used is not None and recorded == len(conversation.messages) and used < high_water_tokens:
-            return False
-        overhead = await monitored_to_thread(
-            _t2_overhead, tuple(conversation.messages), used, recorded, high_water_tokens,
-            caller='focus_context', operation='focus.t2.watermark', pool=BlockingPool.CPU_RENDER,
-        )
-        if overhead is None:
-            return False
 
-        # Wait for all pending/running T1 jobs of this conversation to complete and apply them first
-        await self.aensure_jobs(conversation, ctx)
-        if self.scheduler is not None:
-            await self.scheduler.kick()
-            if hasattr(self.scheduler, 'wait_for_conversation_jobs'):
-                await self.scheduler.wait_for_conversation_jobs(conversation.id)
-        await self.apply_ready_patches(conversation, ctx, allow_last_assistant=True)
+        entry_state = _detached_focus_state(FocusState.from_dict(conversation.state.focus_state))
+        resuming_t2_id: str | None = None
+        until_message_id: str | None = None
+        prefix_messages = list(conversation.messages)
+        new_tail: list[Any] = []
+        t2_pointer_persisted = False
 
-        # T1 落地后复核：usage 已过期（反映压缩前上下文），用「本地消息估算 + 已校准开销」投影当前水位
-        projected_tokens = await _t2_count(conversation.messages) + overhead
-        if projected_tokens < high_water_tokens:
-            return True
+        if entry_state.active_t2_conversation_id:
+            can_read_repo = (
+                self.conversations is not None
+                and hasattr(self.conversations, 'get')
+                and hasattr(self.conversations, 'save')
+            )
+            anchor_id = entry_state.active_t2_until_message_id
+            anchor_idx = (
+                conversation.message_position(anchor_id)
+                if anchor_id and hasattr(conversation, 'message_position')
+                else next((i for i, m in enumerate(conversation.messages) if m.message_id == anchor_id), -1)
+                if anchor_id
+                else -1
+            )
+            valid_resume = False
+            if can_read_repo and anchor_idx >= 0:
+                try:
+                    await self.conversations.get(entry_state.active_t2_conversation_id)
+                    valid_resume = True
+                except Exception:
+                    valid_resume = False
+            if valid_resume:
+                resuming_t2_id = entry_state.active_t2_conversation_id
+                until_message_id = anchor_id
+                prefix_messages = list(conversation.messages[: anchor_idx + 1])
+                new_tail = list(conversation.messages[anchor_idx + 1 :])
+                t2_pointer_persisted = True
+            else:
+                # 断点会话已丢失或范围锚点失效：清理无效指针并回退到正常水位判定
+                cleaned_state = replace(
+                    entry_state,
+                    active_t2_conversation_id=None,
+                    active_t2_until_message_id=None,
+                )
+                conversation.state.focus_state = cleaned_state.to_dict()
+                if self.conversations is not None and hasattr(self.conversations, 'save'):
+                    await self.conversations.save(conversation)
+                entry_state = cleaned_state
+
+        overhead = 0
+        if resuming_t2_id is None:
+            await self.apply_ready_patches(conversation, ctx, allow_last_assistant=True)
+            used, recorded = _usage_baseline(conversation)
+            if used is not None and recorded == len(conversation.messages) and used < high_water_tokens:
+                return False
+            overhead = await monitored_to_thread(
+                _t2_overhead, tuple(conversation.messages), used, recorded, high_water_tokens,
+                caller='focus_context', operation='focus.t2.watermark', pool=BlockingPool.CPU_RENDER,
+            )
+            if overhead is None:
+                return False
+
+            # Wait for all pending/running T1 jobs of this conversation to complete and apply them first
+            await self.aensure_jobs(conversation, ctx)
+            if self.scheduler is not None:
+                await self.scheduler.kick()
+                if hasattr(self.scheduler, 'wait_for_conversation_jobs'):
+                    await self.scheduler.wait_for_conversation_jobs(conversation.id)
+            await self.apply_ready_patches(conversation, ctx, allow_last_assistant=True)
+
+            # T1 落地后复核：usage 已过期（反映压缩前上下文），用「本地消息估算 + 已校准开销」投影当前水位
+            projected_tokens = await _t2_count(conversation.messages) + overhead
+            if projected_tokens < high_water_tokens:
+                return True
+            prefix_messages = list(conversation.messages)
+            new_tail = []
+            until_message_id = prefix_messages[-1].message_id if prefix_messages else None
+        else:
+            used, recorded = _usage_baseline(conversation)
+            if used is not None:
+                local_all = await _t2_count(conversation.messages)
+                tail_est = await _t2_count(conversation.messages[recorded:])
+                overhead = max(0, (used + tail_est) - local_all)
 
         if self.t2_runner is None:
             return False
 
         current_state = _detached_focus_state(FocusState.from_dict(conversation.state.focus_state))
         version = _history_version(conversation.messages)
+
+        def _strip_t2_pointers(st: FocusState) -> FocusState:
+            return replace(st, active_t2_conversation_id=None, active_t2_until_message_id=None)
+
+        baseline_semantic = _strip_t2_pointers(current_state)
+
         def still_current():
-            return (_history_version(conversation.messages) == version and
-                    FocusState.from_dict(conversation.state.focus_state) == current_state)
+            if _history_version(conversation.messages) != version:
+                return False
+            live_state = FocusState.from_dict(conversation.state.focus_state)
+            return _strip_t2_pointers(live_state) == baseline_semantic
 
         instance_id = ctx.metadata.get('agent_instance_id')
         reader = getattr(self.t2_runner, 'acollaboration_snapshot', None)
@@ -904,14 +982,17 @@ class FocusContextService:
             collaboration = (await monitored_to_thread(reader, instance_id, operation='focus.t2.collaboration',
                                                        caller='focus_context', pool=BlockingPool.DB_CORE)
                              if callable(reader) else {})
-        signature = await monitored_to_thread(
-            _t2_snapshot_id, tuple(conversation.messages), current_state, collaboration, target_budget_tokens,
-            operation='focus.t2.signature', caller='focus_context', pool=BlockingPool.CPU_RENDER,
-        )
-        if not still_current():
-            return False
-        if current_state.t2_no_safe_snapshot_id == signature:
-            return False
+
+        if resuming_t2_id is None:
+            signature = await monitored_to_thread(
+                _t2_snapshot_id, tuple(conversation.messages), current_state, collaboration, target_budget_tokens,
+                operation='focus.t2.signature', caller='focus_context', pool=BlockingPool.CPU_RENDER,
+            )
+            if not still_current():
+                return False
+            if current_state.t2_no_safe_snapshot_id == signature:
+                return False
+
         await self.publish(
             ctx,
             conversation.id,
@@ -919,15 +1000,61 @@ class FocusContextService:
             current_state.session_version,
             'compaction_started',
         )
+
+        async def _persist_t2_pointer(t2_conv_id: str) -> None:
+            nonlocal t2_pointer_persisted
+            if self.conversations is None or not hasattr(self.conversations, 'save'):
+                return
+            live = FocusState.from_dict(conversation.state.focus_state)
+            conversation.state.focus_state = replace(
+                live,
+                active_t2_conversation_id=t2_conv_id,
+                active_t2_until_message_id=until_message_id,
+            ).to_dict()
+            await self.conversations.save(conversation)
+            t2_pointer_persisted = True
+
+        scope_conv = Conversation(
+            id=conversation.id,
+            general_system_prompt_template_id=getattr(conversation, 'general_system_prompt_template_id', 'runtime.general'),
+            tool_ids=tuple(getattr(conversation, 'tool_ids', ()) or ()),
+            messages=prefix_messages,
+            provider_state=deepcopy(getattr(conversation, 'provider_state', {}) or {}),
+        )
+        scope_conv.state.focus_state = current_state.to_dict()
+
+        run_kwargs: dict[str, Any] = {
+            'resolved_model': resolved_model,
+            'target_budget_tokens': target_budget_tokens,
+            'high_water_tokens': high_water_tokens,
+            'task_id': ctx.metadata.get('task_id'),
+            'agent_instance_id': ctx.metadata.get('agent_instance_id'),
+            'communication_context': ctx,
+            'resume_t2_conversation_id': resuming_t2_id,
+            'until_message_id': until_message_id,
+            'tail_messages_after_anchor': tuple(new_tail),
+            'fallback_overhead_tokens': overhead,
+            'cancellation_checker': cancellation_checker,
+            'on_t2_conversation_created': _persist_t2_pointer,
+        }
         try:
-            new_messages, new_state, summary = await self.t2_runner.run(
-                conversation,
-                resolved_model=resolved_model,
-                target_budget_tokens=target_budget_tokens,
-                task_id=ctx.metadata.get('task_id'),
-                agent_instance_id=ctx.metadata.get('agent_instance_id'),
-                communication_context=ctx,
+            sig = inspect.signature(self.t2_runner.run)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
+            if not accepts_var_kw:
+                run_kwargs = {k: v for k, v in run_kwargs.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            pass
+
+        try:
+            run_target = conversation if resuming_t2_id is None and not new_tail and not t2_pointer_persisted and isinstance(self.t2_runner, object) and 'resume_t2_conversation_id' not in run_kwargs else scope_conv
+            compressed_prefix, new_state, summary = await self.t2_runner.run(
+                run_target,
+                **run_kwargs,
+            )
+        except LlmRequestCancelled:
+            raise
         except Exception:
             await self.publish(
                 ctx,
@@ -937,25 +1064,51 @@ class FocusContextService:
                 'compaction_failed',
             )
             raise
+
+        final_messages = [*compressed_prefix, *new_tail]
+        if new_tail:
+            merged_conv = Conversation(
+                id=conversation.id,
+                general_system_prompt_template_id=getattr(conversation, 'general_system_prompt_template_id', 'runtime.general'),
+                tool_ids=tuple(getattr(conversation, 'tool_ids', ()) or ()),
+                messages=final_messages,
+            )
+            merged_conv.state.focus_state = new_state.to_dict()
+            new_state = reconcile_state(merged_conv)
+
         no_safe_id = (
             await monitored_to_thread(
-                _t2_snapshot_id, tuple(new_messages), new_state, collaboration, target_budget_tokens,
+                _t2_snapshot_id, tuple(final_messages), new_state, collaboration, target_budget_tokens,
                 operation='focus.t2.signature', caller='focus_context', pool=BlockingPool.CPU_RENDER,
             )
             if summary.get('completion_reason') == 'no_safe_candidates' and summary.get('review_completed')
             else None
         )
-        new_state = replace(new_state, t2_no_safe_snapshot_id=no_safe_id)
+        new_state = replace(
+            new_state,
+            t2_no_safe_snapshot_id=no_safe_id,
+            active_t2_conversation_id=None,
+            active_t2_until_message_id=None,
+        )
         if not still_current():
             return False
-        if new_messages != conversation.messages or new_state != current_state:
-            # 在发布新消息/状态前完成估算：取消不能留下只替换了一半的会话。
-            projected_used = await _t2_count(new_messages) + overhead
+
+        messages_changed = final_messages != conversation.messages
+        state_changed = new_state != _strip_t2_pointers(current_state) or t2_pointer_persisted
+        t2_conv_id = summary.get('t2_conversation_id') or resuming_t2_id
+
+        if messages_changed or state_changed:
+            # 在发布新消息/状态前完成估算：优先采用线上计数 API 测得的真实 Token，未提供时再跑本地估算
+            real_input_tokens = summary.get('real_input_tokens')
+            if isinstance(real_input_tokens, int) and real_input_tokens > 0:
+                projected_used = real_input_tokens
+            else:
+                projected_used = await _t2_count(final_messages) + overhead
             if not still_current():
                 return False
             old_messages, old_conversation_state = conversation.messages, deepcopy(conversation.state)
             updated_state = replace(new_state, session_version=new_state.session_version + 1)
-            conversation.messages = new_messages
+            conversation.messages = final_messages
             conversation.state.focus_state = updated_state.to_dict()
             # 新 usage 与压缩后的消息集匹配，避免重试时重复触发。
             previous_usage = old_conversation_state.last_context_usage or {}
@@ -967,7 +1120,7 @@ class FocusContextService:
                 'binding_id': previous_usage.get('binding_id'),
                 'model_id': previous_usage.get('model_id'),
                 'model_alias': previous_usage.get('model_alias'),
-                'recorded_message_count': len(new_messages),
+                'recorded_message_count': len(final_messages),
             }
             try:
                 if self.statistics_refresher is not None:
@@ -976,7 +1129,12 @@ class FocusContextService:
             except BaseException:
                 conversation.messages, conversation.state = old_messages, old_conversation_state
                 raise
-            reconcile_file_modify_cache_after_t2(conversation.id, new_messages)
+            reconcile_file_modify_cache_after_t2(conversation.id, final_messages)
+            if t2_conv_id and self.conversations is not None and hasattr(self.conversations, 'delete'):
+                try:
+                    await self.conversations.delete(t2_conv_id)
+                except Exception:
+                    logger.warning('清理临时 T2 会话失败: t2_conversation_id=%s', t2_conv_id, exc_info=True)
             await self.publish(
                 ctx,
                 conversation.id,

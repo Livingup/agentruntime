@@ -78,6 +78,20 @@ class LlmProtocolClient(Protocol):
         """发送一次 LLM 请求并返回 JSON 响应。"""
         ...
 
+    async def count_tokens(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> int | None:
+        """调用远端协议精确计数端点；协议不支持时返回 None。"""
+        ...
+
 
 class OpenAIResponsesProtocolClient:
     """OpenAI Responses API 请求客户端。"""
@@ -156,6 +170,27 @@ class OpenAIResponsesProtocolClient:
             cancellation_checker=cancellation_checker,
         )
 
+    async def count_tokens(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> int | None:
+        return await _count_openai_responses_tokens(
+            resolved_model=resolved_model,
+            rendered_messages=rendered_messages,
+            system_prompt=system_prompt,
+            tools=tools,
+            request_params=request_params,
+            api_key=api_key,
+            cancellation_checker=cancellation_checker,
+        )
+
 
 class OpenAIChatCompletionsProtocolClient:
     """OpenAI Chat Completions API 请求客户端。"""
@@ -208,6 +243,20 @@ class OpenAIChatCompletionsProtocolClient:
             cancellation_checker=cancellation_checker,
         )
 
+    async def count_tokens(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> int | None:
+        del resolved_model, rendered_messages, system_prompt, tools, request_params, api_key, cancellation_checker
+        return None
+
 
 class AnthropicMessagesProtocolClient:
     """Anthropic Messages API 请求客户端。"""
@@ -257,6 +306,27 @@ class AnthropicMessagesProtocolClient:
             stream_event_handler=stream_event_handler,
             http_trace_service=http_trace_service,
             http_trace_context=http_trace_context,
+            cancellation_checker=cancellation_checker,
+        )
+
+    async def count_tokens(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> int | None:
+        return await _count_anthropic_messages_tokens(
+            resolved_model=resolved_model,
+            rendered_messages=rendered_messages,
+            system_prompt=system_prompt,
+            tools=tools,
+            request_params=request_params,
+            api_key=api_key,
             cancellation_checker=cancellation_checker,
         )
 
@@ -325,6 +395,27 @@ class GeminiGenerateContentProtocolClient:
             cancellation_checker=cancellation_checker,
         )
 
+    async def count_tokens(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> int | None:
+        return await _count_gemini_tokens(
+            resolved_model=resolved_model,
+            rendered_messages=rendered_messages,
+            system_prompt=system_prompt,
+            tools=tools,
+            request_params=request_params,
+            api_key=api_key,
+            cancellation_checker=cancellation_checker,
+        )
+
 
 class ZhipuChatCompletionsProtocolClient:
     """智谱 GLM Chat Completions API 请求客户端。"""
@@ -383,6 +474,20 @@ class ZhipuChatCompletionsProtocolClient:
             http_trace_context=http_trace_context,
             cancellation_checker=cancellation_checker,
         )
+
+    async def count_tokens(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> int | None:
+        del resolved_model, rendered_messages, system_prompt, tools, request_params, api_key, cancellation_checker
+        return None
 
 
 def serialize_render_result(value: Any) -> dict[str, Any]:
@@ -908,3 +1013,171 @@ class LlmHttpRequestError(RuntimeError):
 
 class LlmProviderResponseError(RuntimeError):
     pass
+
+
+async def _post_count_tokens_json(
+    url: str,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    *,
+    cancellation_checker: CancellationChecker | None = None,
+) -> dict[str, Any]:
+    """Send a short-timeout JSON POST request to a provider's count-tokens endpoint."""
+    _raise_if_cancelled(cancellation_checker)
+    payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    timeout = httpx.Timeout(30.0, connect=10.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(url, content=payload, headers=headers)
+            _raise_if_cancelled(cancellation_checker)
+            if response.status_code >= 400:
+                from agent_runtime.llm_client.provider_admission import parse_retry_after_seconds
+
+                raise LlmHttpRequestError(
+                    response.status_code,
+                    response.text,
+                    retry_after_seconds=parse_retry_after_seconds(response.headers.get("retry-after")),
+                )
+            data = response.json()
+            if not isinstance(data, dict):
+                raise LlmProviderResponseError("count_tokens response is not a JSON object.")
+            return data
+    except asyncio.CancelledError:
+        if cancellation_checker is not None and cancellation_checker():
+            raise LlmRequestCancelled("LLM request cancelled.") from None
+        raise
+
+
+def _parse_non_negative_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise LlmProviderResponseError(f"count_tokens missing valid integer field: {field_name}={value!r}")
+    return value
+
+
+async def _count_openai_responses_tokens(
+    *,
+    resolved_model: ResolvedLlmProviderModel,
+    rendered_messages: Any,
+    system_prompt: str | None,
+    tools: tuple[dict[str, Any], ...],
+    request_params: dict[str, Any],
+    api_key: str | None,
+    cancellation_checker: CancellationChecker | None = None,
+) -> int:
+    if not isinstance(rendered_messages, OpenAIRenderResult):
+        raise TypeError("openai_responses 渲染结果类型不正确。")
+    body: dict[str, Any] = {
+        "model": resolved_model.model_alias,
+        "input": copy.deepcopy(rendered_messages.input),
+    }
+    if system_prompt is not None:
+        body["instructions"] = system_prompt
+    if tools:
+        body["tools"] = copy.deepcopy(list(tools))
+        if "parallel_tool_calls" in request_params:
+            body["parallel_tool_calls"] = request_params["parallel_tool_calls"]
+    for passthrough_key in ("reasoning", "text", "tool_choice", "truncation"):
+        if passthrough_key in request_params:
+            body[passthrough_key] = copy.deepcopy(request_params[passthrough_key])
+    base_url = (resolved_model.api_base_url or "").rstrip("/")
+    if base_url.endswith("/responses"):
+        base_url = base_url[:-len("/responses")].rstrip("/")
+    url = _join_url(base_url, "responses/input_tokens")
+    headers = _json_headers(resolved_model.custom_headers)
+    if api_key:
+        headers.setdefault("Authorization", f"Bearer {api_key}")
+    data = await _post_count_tokens_json(
+        url, headers, body, cancellation_checker=cancellation_checker,
+    )
+    return _parse_non_negative_int(data.get("input_tokens"), "input_tokens")
+
+
+async def _count_anthropic_messages_tokens(
+    *,
+    resolved_model: ResolvedLlmProviderModel,
+    rendered_messages: Any,
+    system_prompt: str | None,
+    tools: tuple[dict[str, Any], ...],
+    request_params: dict[str, Any],
+    api_key: str | None,
+    cancellation_checker: CancellationChecker | None = None,
+) -> int:
+    if not isinstance(rendered_messages, ClaudeRenderResult):
+        raise TypeError("anthropic_messages 渲染结果类型不正确。")
+    body: dict[str, Any] = {
+        "model": resolved_model.model_alias,
+        "messages": copy.deepcopy(rendered_messages.messages),
+    }
+    if system_prompt:
+        body["system"] = _build_claude_cached_system(system_prompt)
+    if tools:
+        body["tools"] = _build_claude_cached_tools(tools)
+    for passthrough_key in ("thinking", "tool_choice", "output_config"):
+        if passthrough_key in request_params:
+            body[passthrough_key] = copy.deepcopy(request_params[passthrough_key])
+    base_url = (resolved_model.api_base_url or "").rstrip("/")
+    if base_url.endswith("/messages"):
+        base_url = base_url[:-len("/messages")].rstrip("/")
+    if base_url and not base_url.endswith("/v1"):
+        base_url = f"{base_url}/v1"
+    url = _join_url(base_url, "messages/count_tokens") if base_url else _join_url("", "v1/messages/count_tokens")
+    headers = _json_headers(resolved_model.custom_headers)
+    if api_key:
+        headers.setdefault("x-api-key", api_key)
+    headers.setdefault("anthropic-version", "2023-06-01")
+    data = await _post_count_tokens_json(
+        url, headers, body, cancellation_checker=cancellation_checker,
+    )
+    return _parse_non_negative_int(data.get("input_tokens"), "input_tokens")
+
+
+async def _count_gemini_tokens(
+    *,
+    resolved_model: ResolvedLlmProviderModel,
+    rendered_messages: Any,
+    system_prompt: str | None,
+    tools: tuple[dict[str, Any], ...],
+    request_params: dict[str, Any],
+    api_key: str | None,
+    cancellation_checker: CancellationChecker | None = None,
+) -> int:
+    if not isinstance(rendered_messages, GeminiRenderResult):
+        raise TypeError("gemini_generate_content 渲染结果类型不正确。")
+    del request_params
+    gen_req: dict[str, Any] = {
+        "model": f"models/{resolved_model.model_alias}",
+        "contents": copy.deepcopy(rendered_messages.contents),
+    }
+    if system_prompt:
+        gen_req["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+    if tools:
+        fn_decls = [copy.deepcopy(t) for t in tools if "name" in t]
+        gemini_tools: list[dict[str, Any]] = []
+        if fn_decls:
+            gemini_tools.append({"functionDeclarations": fn_decls})
+        gemini_tools.extend([copy.deepcopy(t) for t in tools if "name" not in t])
+        gen_req["tools"] = gemini_tools
+    body = {"generateContentRequest": gen_req}
+    base_url = (resolved_model.api_base_url or "").rstrip("/")
+    if base_url:
+        for method in (":streamGenerateContent", ":generateContent", ":countTokens"):
+            if base_url.endswith(method):
+                base_url = base_url[:-len(method)].rstrip("/")
+        if base_url.endswith("/models"):
+            base_url = base_url[:-len("/models")].rstrip("/")
+        if not (base_url.endswith("/v1beta") or base_url.endswith("/v1")):
+            base_url = f"{base_url}/v1beta"
+    url = _join_url(
+        base_url or "v1beta",
+        f"models/{urllib.parse.quote(resolved_model.model_alias, safe='')}:countTokens",
+    )
+    if api_key and "key=" not in url:
+        separator = "&" if "?" in url else "?"
+        url = f"{url}{separator}key={urllib.parse.quote(api_key)}"
+    headers = _json_headers(resolved_model.custom_headers)
+    if api_key:
+        headers.setdefault("x-goog-api-key", api_key)
+    data = await _post_count_tokens_json(
+        url, headers, body, cancellation_checker=cancellation_checker,
+    )
+    return _parse_non_negative_int(data.get("totalTokens"), "totalTokens")

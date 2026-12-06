@@ -47,6 +47,9 @@ from agent_runtime.llm_client.llm_protocol_clients import (
     LlmProviderResponseError,
     LlmRequestCancelled,
     StreamEventHandler,
+    _count_anthropic_messages_tokens,
+    _count_gemini_tokens,
+    _count_openai_responses_tokens,
 )
 from agent_runtime.llm_client.provider_admission import parse_retry_after_seconds
 from agent_runtime.llm_client.settings_repository import aresolve_llm_response_header_timeout_seconds
@@ -347,6 +350,20 @@ class PythonSdkOpenAIChatCompletionsClient:
             },
         }
 
+    async def count_tokens(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> int | None:
+        del resolved_model, rendered_messages, system_prompt, tools, request_params, api_key, cancellation_checker
+        return None
+
 
 class PythonSdkZhipuChatCompletionsClient:
     """基于 pythonsdk 的智谱 GLM Chat Completions API 协议客户端。"""
@@ -429,6 +446,20 @@ class PythonSdkZhipuChatCompletionsClient:
                 "completion_tokens_details": {"reasoning_tokens": usage_dict.get("reasoning_tokens", 0)},
             },
         }
+
+    async def count_tokens(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> int | None:
+        del resolved_model, rendered_messages, system_prompt, tools, request_params, api_key, cancellation_checker
+        return None
 
 
 class PythonSdkClaudeMessagesClient:
@@ -518,6 +549,27 @@ class PythonSdkClaudeMessagesClient:
                 "cache_creation_input_tokens": usage_dict.get("cache_creation_input_tokens", 0),
             },
         }
+
+    async def count_tokens(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> int | None:
+        return await _count_anthropic_messages_tokens(
+            resolved_model=resolved_model,
+            rendered_messages=rendered_messages,
+            system_prompt=system_prompt,
+            tools=tools,
+            request_params=request_params,
+            api_key=api_key,
+            cancellation_checker=cancellation_checker,
+        )
 
 
 class PythonSdkGeminiStreamClient:
@@ -652,6 +704,27 @@ class PythonSdkGeminiStreamClient:
             },
         }
 
+    async def count_tokens(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> int | None:
+        return await _count_gemini_tokens(
+            resolved_model=resolved_model,
+            rendered_messages=rendered_messages,
+            system_prompt=system_prompt,
+            tools=tools,
+            request_params=request_params,
+            api_key=api_key,
+            cancellation_checker=cancellation_checker,
+        )
+
 
 class PythonSdkOpenAIResponsesClient:
     """基于 pythonsdk 的 OpenAI Responses API 协议客户端。"""
@@ -766,3 +839,24 @@ class PythonSdkOpenAIResponsesClient:
                 "output_tokens_details": {"reasoning_tokens": usage_dict.get("reasoning_tokens", 0)},
             },
         }
+
+    async def count_tokens(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> int | None:
+        return await _count_openai_responses_tokens(
+            resolved_model=resolved_model,
+            rendered_messages=rendered_messages,
+            system_prompt=system_prompt,
+            tools=tools,
+            request_params=request_params,
+            api_key=api_key,
+            cancellation_checker=cancellation_checker,
+        )

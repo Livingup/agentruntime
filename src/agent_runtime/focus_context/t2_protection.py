@@ -4,8 +4,10 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from agent_runtime.conversation_message.message.context_token_estimator import estimate_message_tokens
+from agent_runtime.conversation_message.message.message_codec import message_from_dict, message_to_dict
 from agent_runtime.conversation_message.message.models import (
     AgentDefinitionMessage, AssistantMessage, CompactionMessage, LocalAgentMessage,
     Message, RemoteAgentMessage, ToolMessage, ToolUsePart, UserMessage,
@@ -49,6 +51,26 @@ class T2Protection:
             'recent_preserved_rounds': self.recent_rounds,
             'recent_preserved_tokens': self.recent_tokens,
         }
+
+    def to_checkpoint_dict(self) -> dict[str, Any]:
+        return {
+            'records': [message_to_dict(m) for m in self.records],
+            'reasons': {mid: list(items) for mid, items in self.reasons.items()},
+            'recent_message_ids': sorted(self.recent_message_ids),
+            'recent_rounds': int(self.recent_rounds),
+            'recent_tokens': int(self.recent_tokens),
+        }
+
+    @classmethod
+    def from_checkpoint_dict(cls, data: dict[str, Any]) -> T2Protection:
+        raw_reasons = data.get('reasons') or {}
+        return cls(
+            records=tuple(message_from_dict(item) for item in (data.get('records') or ())),
+            reasons={str(mid): tuple(str(r) for r in (items or ())) for mid, items in raw_reasons.items()},
+            recent_message_ids=frozenset(str(mid) for mid in (data.get('recent_message_ids') or ())),
+            recent_rounds=int(data.get('recent_rounds', 0)),
+            recent_tokens=int(data.get('recent_tokens', 0)),
+        )
 
 
 def build_t2_protection(

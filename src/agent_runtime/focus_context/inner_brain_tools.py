@@ -86,6 +86,15 @@ class DeleteProblemWorkEdit(BaseToolRequest):
     problem_ids: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1)
 
 
+class CompactProblemWorkEdit(BaseToolRequest):
+    op: Literal["compact_problem_work"]
+    problem_id: str = Field(min_length=1)
+    replacement_content: str = Field(
+        min_length=1,
+        description="将目标问题的全部非保护内部工作过程压缩替换为一条高密度工作压缩消息的完整正文，不含消息头；穿插其中的沟通与拓扑记录由 Runtime 原地保留。",
+    )
+
+
 class DeleteCallsWorkEdit(BaseToolRequest):
     op: Literal["delete_calls"]
     call_ids: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1)
@@ -128,6 +137,7 @@ class DeleteInheritedBackgroundWorkEdit(BaseToolRequest):
 
 WorkEditItem = (
     DeleteProblemWorkEdit
+    | CompactProblemWorkEdit
     | DeleteCallsWorkEdit
     | CompactCallsWorkEdit
     | DeleteMessageWorkEdit
@@ -232,8 +242,9 @@ def submit_read_extraction(request: SubmitReadExtractionRequest) -> Any:
 @tool(
     name="edit_work",
     description=(
-        "对保护区之外的当前／挂起／已终结问题按信息价值精确删执行、多对一工作归并；仅已终结问题可整题删除。"
-        "单条工作消息删除／替换，以及继承背景整体改写／删除；强制跳过沟通、拓扑及所有 Agent 定义。"
+        "对保护区之外的当前／挂起／已终结问题及段外孤立工作按信息价值精确删执行、多对一工作归并（允许跨穿插沟通）、"
+        "整题工作压缩（compact_problem_work，原地保留穿插沟通与挂起锚点）；仅已终结问题可整题删除。"
+        "支持单条工作消息删除／替换（替换必须比原文更精简）及继承背景整体改写／删除；强制跳过沟通、拓扑及所有 Agent 定义。"
         "同一批中的每个 op 独立校验与回滚。仅限 context_compactor 串行调用。"
     ),
     group="context_compaction_internal",
@@ -278,8 +289,9 @@ def edit_communication(request: EditCommunicationRequest) -> Any:
 @tool(
     name="finish_compaction",
     description=(
-        "提交结束原因、全范围审阅与保留理由，校验暂存副本并返回实际token与保护统计；预算非硬门槛。runner返回暂存 messages/state，"
-        "由外层 Runtime 校验、保存并原子替换原始会话，保存失败恢复原始状态。本工具不直接写原始会话。仅限 context_compactor 串行调用。"
+        "提交结束原因、全范围审阅与保留理由，校验暂存副本并由 Runtime 调用线上精确 Token 计数验收目标线（默认 150k）。"
+        "若超出目标线且未达打回上限，工具直接返回执行失败与真实 Token 账单，要求继续提纯压缩。"
+        "runner 返回暂存 messages/state，由外层 Runtime 校验、保存并原子替换原始会话，保存失败恢复原始状态。仅限 context_compactor 串行调用。"
     ),
     group="context_compaction_internal",
     category="system",

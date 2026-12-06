@@ -1,7 +1,7 @@
 """T2 (context_compactor) global context compaction staging editor and runner."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 import json
@@ -13,10 +13,14 @@ from typing import Any
 
 from .inner_brain_binding import current_t2_compactor_editor
 from .inner_brain_prompt import render_prompt_template, select_context_compactor_prompt
-from .inner_brain_tools import COMPACTION_HELPER_TOOL_NAMES, T2_HELPER_TOOL_NAMES
+from .inner_brain_tools import (
+    COMPACTION_HELPER_TOOL_NAMES,
+    FinishCompactionRequest,
+    T2_HELPER_TOOL_NAMES,
+)
 from .models import FocusState, Problem, ProblemSegment
 from .protocol_check import check_messages
-from .t2_protection import build_t2_protection
+from .t2_protection import T2Protection, build_t2_protection
 from .retention_policy import (
     apply_unified_assistant_message_rule_to_message,
     get_part_call_id,
@@ -28,7 +32,12 @@ from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
     call_runtime_gateway_async,
 )
 from agent_runtime.conversation_message.message.context_token_estimator import (
+    _estimate_part_tokens,
     estimate_message_tokens,
+)
+from agent_runtime.conversation_message.message.message_codec import (
+    message_from_dict,
+    message_to_dict,
 )
 from agent_runtime.conversation_message.message.projection import supports_developer
 from agent_runtime.conversation_message.message.models import (
@@ -58,7 +67,11 @@ from agent_runtime.conversation_message.message.tool_result_output import (
     normalize_tool_result_output,
 )
 from agent_runtime.communication.runtime_event_publisher import RuntimeCommunicationContext
-from agent_runtime.llm_client.llm_request_models import LlmPromptRequest
+from agent_runtime.llm_client.llm_protocol_clients import LlmRequestCancelled
+from agent_runtime.llm_client.llm_request_models import (
+    LlmPromptRequest,
+    LlmTokenCountRequest,
+)
 from agent_runtime.llm_client.llm_request_service import accept_prompt_response
 from agent_runtime.prompt_template.runtime_templates import (
     GENERAL_TEMPLATE_ID as DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID,
@@ -72,6 +85,27 @@ logger = logging.getLogger(__name__)
 # 前端 LLM TimeLine 依据该 purpose 将 T2 压缩轮次渲染为独立的压缩样式块。
 T2_LLM_PURPOSE = 't2_context_compaction'
 T2_MAX_REQUEST_ROUNDS = 50
+T2_MAX_FINISH_REJECTS = 2
+_ANTI_NOOP_MIN_SOURCE_TOKENS = 16
+
+
+def _non_media_message_tokens(message: Message) -> int:
+    total = estimate_message_tokens(message)
+    media = 0
+    for part in message_parts(message):
+        if isinstance(part, _MEDIA_PART_TYPES):
+            media += _estimate_part_tokens(part)
+        elif isinstance(part, ToolResultPart):
+            for item in part.output:
+                if isinstance(item, _MEDIA_PART_TYPES):
+                    media += _estimate_part_tokens(item)
+    return max(0, total - media)
+
+
+def _text_token_estimate(text: str) -> int:
+    if not text:
+        return 0
+    return _estimate_part_tokens(TextPart(text=text))
 
 
 def _preview_text(value: Any, limit: int = 2000) -> str:
@@ -156,14 +190,21 @@ class T2StagingEditor:
         self,
         conversation: Conversation,
         *,
-        target_budget_tokens: int = 200_000,
+        target_budget_tokens: int = 150_000,
+        high_water_tokens: int = 350_000,
         job_id: str | None = None,
         collaboration_context: dict[str, Any] | None = None,
         require_review: bool = False,
+        finish_reject_count: int = 0,
+        protection_override: T2Protection | None = None,
+        initial_tokens_override: int | None = None,
+        rounds: int = 0,
+        revision: int = 0,
     ) -> None:
         self.conversation_id = conversation.id
         self.job_id = job_id or ('t2_' + uuid.uuid4().hex)
         self.target_budget_tokens = max(1, int(target_budget_tokens))
+        self.high_water_tokens = max(1, int(high_water_tokens))
         self.staging_messages: list[Message] = deepcopy(list(conversation.messages))
         self._protected_agent_definitions = tuple(
             m for m in self.staging_messages if isinstance(m, AgentDefinitionMessage)
@@ -173,25 +214,80 @@ class T2StagingEditor:
         self.live_agent_ids = {
             str(item['instance_id']) for item in self.collaboration_context.get('unreleased_agents', ())
         }
-        relationship_ids: list[str] = []
-        results = {r.tool_use_id: r for m in self.staging_messages if isinstance(m, ToolMessage) for r in m.results}
-        for message in self.staging_messages:
-            if not isinstance(message, AssistantMessage):
-                continue
-            for part in message.content:
-                if isinstance(part, ToolUsePart) and part.name == 'create_subagent':
-                    aid = _extract_subagent_id_from_create(arguments(part.input), results.get(part.tool_use_id))
-                    if aid in self.live_agent_ids:
-                        relationship_ids.append(message.message_id)
-        self.protection = build_t2_protection(
-            self.staging_messages, self.state, relationship_message_ids=relationship_ids,
-        )
+        if protection_override is not None:
+            self.protection = protection_override
+        else:
+            relationship_ids: list[str] = []
+            results = {r.tool_use_id: r for m in self.staging_messages if isinstance(m, ToolMessage) for r in m.results}
+            for message in self.staging_messages:
+                if not isinstance(message, AssistantMessage):
+                    continue
+                for part in message.content:
+                    if isinstance(part, ToolUsePart) and part.name == 'create_subagent':
+                        aid = _extract_subagent_id_from_create(arguments(part.input), results.get(part.tool_use_id))
+                        if aid in self.live_agent_ids:
+                            relationship_ids.append(message.message_id)
+            self.protection = build_t2_protection(
+                self.staging_messages, self.state, relationship_message_ids=relationship_ids,
+            )
         self.require_review = require_review
+        self.finish_reject_count = max(0, int(finish_reject_count))
         self.finish_summary: dict[str, Any] | None = None
-        self.initial_tokens: int = self._estimate_tokens(self.staging_messages)
+        self.initial_tokens: int = (
+            int(initial_tokens_override)
+            if initial_tokens_override is not None
+            else self._estimate_tokens(self.staging_messages)
+        )
         self.finished: bool = False
-        self.rounds: int = 0
-        self.revision: int = 0
+        self.rounds: int = max(0, int(rounds))
+        self.revision: int = max(0, int(revision))
+
+    def export_checkpoint(self, *, source_conversation_id: str, until_message_id: str | None) -> dict[str, Any]:
+        return {
+            't2_job_id': self.job_id,
+            'source_conversation_id': source_conversation_id,
+            'until_message_id': until_message_id,
+            'high_water_tokens': self.high_water_tokens,
+            'target_tokens': self.target_budget_tokens,
+            'initial_tokens': self.initial_tokens,
+            'rounds_used': self.rounds,
+            'revision': self.revision,
+            'finish_reject_count': self.finish_reject_count,
+            'staging_focus_state': self.state.to_dict(),
+            'staging_messages': [message_to_dict(m) for m in self.staging_messages],
+            'protection': self.protection.to_checkpoint_dict(),
+        }
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        checkpoint: dict[str, Any],
+        *,
+        collaboration_context: dict[str, Any] | None = None,
+        require_review: bool = True,
+    ) -> T2StagingEditor:
+        source_cid = str(checkpoint.get('source_conversation_id') or 'conv_resumed')
+        staging_msgs = [message_from_dict(item) for item in (checkpoint.get('staging_messages') or ())]
+        temp_conv = Conversation(
+            id=source_cid,
+            general_system_prompt_template_id='runtime.general',
+            messages=staging_msgs,
+        )
+        temp_conv.state.focus_state = deepcopy(checkpoint.get('staging_focus_state') or {})
+        protection = T2Protection.from_checkpoint_dict(checkpoint.get('protection') or {})
+        return cls(
+            temp_conv,
+            target_budget_tokens=int(checkpoint.get('target_tokens', 150_000)),
+            high_water_tokens=int(checkpoint.get('high_water_tokens', 350_000)),
+            job_id=checkpoint.get('t2_job_id'),
+            collaboration_context=collaboration_context,
+            require_review=require_review,
+            finish_reject_count=int(checkpoint.get('finish_reject_count', 0)),
+            protection_override=protection,
+            initial_tokens_override=int(checkpoint.get('initial_tokens', 0)),
+            rounds=int(checkpoint.get('rounds_used', 0)),
+            revision=int(checkpoint.get('revision', 0)),
+        )
 
     @staticmethod
     def _estimate_tokens(messages: Sequence[Message]) -> int:
@@ -692,12 +788,21 @@ class T2StagingEditor:
         tokens_before = self.current_tokens()
         applied: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
+        batch_has_delete_message = any(
+            str(item.get('op') or '').strip() == 'delete_message'
+            for item in (operations or ())
+            if isinstance(item, dict)
+        )
 
         for op_index, raw_op in enumerate(operations or ()):
             op_type = str(raw_op.get('op') or '').strip()
             snapshot_msgs, snapshot_state = self._rollback_guard()
             try:
-                delta = self._apply_single_work_op(op_type, raw_op)
+                delta = self._apply_single_work_op(
+                    op_type,
+                    raw_op,
+                    batch_has_delete_message=batch_has_delete_message,
+                )
                 if isinstance(delta, str):
                     self.staging_messages, self.state = snapshot_msgs, snapshot_state
                     rejected.append(
@@ -747,8 +852,179 @@ class T2StagingEditor:
             'budget_met': tokens_after <= self.target_budget_tokens,
         }
 
-    def _apply_single_work_op(self, op_type: str, op: dict[str, Any]) -> dict[str, Any] | str:
+    def _apply_single_work_op(
+        self,
+        op_type: str,
+        op: dict[str, Any],
+        *,
+        batch_has_delete_message: bool = False,
+    ) -> dict[str, Any] | str:
         call_locations, msg_ownership, problems_by_id, seg_pairs = self._build_index()
+
+        if op_type == 'compact_problem_work':
+            pid = str(op.get('problem_id') or '').strip()
+            replacement_content = str(op.get('replacement_content') or op.get('new_content') or '').strip()
+            if not pid or not replacement_content:
+                return 'invalid_arguments'
+            if pid not in problems_by_id:
+                return 'target_not_found'
+            prob = problems_by_id[pid]
+            if prob.state == 'open' or pid == self.state.current_problem_id:
+                return 'active_problem_protected'
+            keep_focus_resolve = prob.state != 'closed'
+
+            calls_to_delete: set[str] = set()
+            for cid, loc in call_locations.items():
+                if loc.problem_id != pid or loc.in_inherited_prefix or loc.in_active_segment:
+                    continue
+                if is_communication_or_topology_call(loc.tool_name, loc.params):
+                    continue
+                if loc.tool_name in {'focus', 'resolve'} and keep_focus_resolve:
+                    continue
+                if self._call_is_protected(loc):
+                    return 'protected_target'
+                calls_to_delete.add(cid)
+
+            work_msg_ids: set[str] = set()
+            for m in self.staging_messages:
+                own = msg_ownership.get(m.message_id)
+                if own is None or own.problem_id != pid or own.in_inherited_prefix or own.in_active_segment:
+                    continue
+                is_work_msg = False
+                if isinstance(m, CompactionMessage) and m.raw is None:
+                    text = output_text(m.content) or ''
+                    is_work_msg = not text.startswith('[通信记录摘要')
+                elif isinstance(m, SystemMessage) and not own.is_boundary:
+                    is_work_msg = True
+                elif isinstance(m, AssistantMessage) and not any(
+                    isinstance(p, (ToolUsePart, HostedToolPart)) for p in m.content
+                ):
+                    is_work_msg = True
+                if is_work_msg:
+                    if m.message_id in self.protection.reasons:
+                        return 'protected_target'
+                    work_msg_ids.add(m.message_id)
+
+            if not calls_to_delete and not work_msg_ids:
+                return 'target_not_found'
+
+            # 捕捉全部被删内容涉及的媒体和原始 token（不含保留的沟通/拓扑和保留媒体）
+            result_by_tuid: dict[str, ToolResultPart] = {}
+            for m in self.staging_messages:
+                if isinstance(m, ToolMessage):
+                    for r in m.results:
+                        if isinstance(r, ToolResultPart):
+                            result_by_tuid[r.tool_use_id] = r
+
+            candidate_media: dict[str, Any] = {}
+            for cid in calls_to_delete:
+                loc = call_locations[cid]
+                asst = self.staging_messages[loc.assistant_index]
+                for item in _extract_media_parts(asst.content):
+                    rid = _media_resource_id(item)
+                    if rid and rid not in candidate_media:
+                        candidate_media[rid] = item
+                res = result_by_tuid.get(loc.tool_use_id or '')
+                if res is not None:
+                    for item in res.output:
+                        rid = _media_resource_id(item)
+                        if rid and rid not in candidate_media:
+                            candidate_media[rid] = item
+            for m in self.staging_messages:
+                if m.message_id in work_msg_ids:
+                    for item in _extract_media_parts(message_parts(m)):
+                        rid = _media_resource_id(item)
+                        if rid and rid not in candidate_media:
+                            candidate_media[rid] = item
+
+            # 计算整题待压工作区（删除前后消息列表净文本差）以及插入锚点
+            affected_msg_indices: list[int] = [
+                call_locations[cid].assistant_index for cid in calls_to_delete
+            ] + [
+                call_locations[cid].tool_message_index
+                for cid in calls_to_delete
+                if call_locations[cid].tool_message_index is not None
+            ] + [
+                msg_ownership[mid].index for mid in work_msg_ids
+            ]
+            first_work_idx = min(affected_msg_indices)
+
+            # 估算纯被删工作（排除保护/沟通）非媒体 token，并记录首个不被删除的后续消息作为插入锚点
+            before_total_non_media = sum(_non_media_message_tokens(m) for m in self.staging_messages)
+            pre_delete_snapshot = list(self.staging_messages)
+            delta = self._delete_call_ids_from_messages(calls_to_delete, call_locations)
+            deleted_id_set = set(delta['deleted_message_ids']) | work_msg_ids
+
+            # 找到原列表在 first_work_idx 之后第一条完全存活的消息（用于定位插入点）
+            next_surviving_id: str | None = None
+            for idx in range(first_work_idx, len(pre_delete_snapshot)):
+                orig_mid = pre_delete_snapshot[idx].message_id
+                if orig_mid in deleted_id_set:
+                    continue
+                next_surviving_id = delta['message_id_map'].get(orig_mid, orig_mid)
+                break
+
+            filtered_msgs: list[Message] = []
+            for m in self.staging_messages:
+                if m.message_id in work_msg_ids:
+                    continue
+                filtered_msgs.append(m)
+            self.staging_messages = filtered_msgs
+            self._remove_compaction_sources(work_msg_ids)
+
+            after_delete_non_media = sum(_non_media_message_tokens(m) for m in self.staging_messages)
+            original_work_non_media = max(0, before_total_non_media - after_delete_non_media)
+            new_text_tokens = _text_token_estimate(replacement_content)
+            if (
+                original_work_non_media >= _ANTI_NOOP_MIN_SOURCE_TOKENS
+                and new_text_tokens >= original_work_non_media
+            ):
+                return 'no_token_reduction'
+
+            existing_ids = self._all_media_resource_ids()
+            orphan_media = [
+                deepcopy(item)
+                for rid, item in candidate_media.items()
+                if rid not in existing_ids
+            ]
+            comp_msg = CompactionMessage(
+                message_id='msg_' + uuid.uuid4().hex,
+                content=(TextPart(text=replacement_content), *orphan_media),
+            )
+            self.state = replace(
+                self.state,
+                compaction_sources={
+                    **self.state.compaction_sources,
+                    comp_msg.message_id: {
+                        'tier': 't2',
+                        'problem_id': pid,
+                        'segment_id': None,
+                        'source_call_ids': sorted(calls_to_delete),
+                    },
+                },
+            )
+            if next_surviving_id is not None:
+                insert_pos = next(
+                    (i for i, m in enumerate(self.staging_messages) if m.message_id == next_surviving_id),
+                    len(self.staging_messages),
+                )
+                self.staging_messages.insert(insert_pos, comp_msg)
+            else:
+                self.staging_messages.append(comp_msg)
+
+            delta['deleted_message_ids'] = list(delta['deleted_message_ids']) + sorted(work_msg_ids)
+            delta['created_messages'] = [
+                {
+                    'message_id': comp_msg.message_id,
+                    'content': replacement_content,
+                    'problem_id': pid,
+                    'source_call_ids': sorted(calls_to_delete),
+                    'attachments': [rid for rid in candidate_media if rid not in existing_ids],
+                }
+            ]
+            delta.setdefault('expanded_call_ids', [])
+            delta.setdefault('updated_records', [])
+            return delta
 
         if op_type == 'delete_problem_work':
             raw_pids = op.get('problem_ids') or ([op.get('problem_id')] if op.get('problem_id') else [])
@@ -824,9 +1100,7 @@ class T2StagingEditor:
                     return 'protected_target'
                 if self._call_is_protected(loc):
                     return 'protected_target'
-                if not loc.problem_id or (
-                    not loc.segment_id and not self._is_problem_terminal(loc.problem_id, problems_by_id)
-                ):
+                if loc.problem_id and not loc.segment_id and not self._is_problem_terminal(loc.problem_id, problems_by_id):
                     return 'closed_segment_required'
                 if is_communication_or_topology_call(loc.tool_name, loc.params):
                     return 'protected_target'
@@ -869,9 +1143,7 @@ class T2StagingEditor:
                     return 'protected_target'
                 if self._call_is_protected(loc):
                     return 'protected_target'
-                if not loc.problem_id or (
-                    not loc.segment_id and not self._is_problem_terminal(loc.problem_id, problems_by_id)
-                ):
+                if not loc.problem_id or (not loc.segment_id and not self._is_problem_terminal(loc.problem_id, problems_by_id)):
                     return 'closed_segment_required'
                 if loc.tool_name in {'focus', 'resolve'} or is_communication_or_topology_call(loc.tool_name, loc.params):
                     return 'protected_target'
@@ -889,10 +1161,13 @@ class T2StagingEditor:
                 if (
                     cid not in selected_cids
                     and first_assistant <= other.assistant_index <= last_assistant
+                    and not is_communication_or_topology_call(other.tool_name, other.params)
                 ):
                     return 'non_contiguous_calls_not_allowed'
             for index in range(first_assistant, last_assistant + 1):
                 message = self.staging_messages[index]
+                if type(message) is UserMessage or isinstance(message, (LocalAgentMessage, RemoteAgentMessage)):
+                    continue
                 if not isinstance(message, (AssistantMessage, ToolMessage)):
                     return 'non_contiguous_calls_not_allowed'
                 if isinstance(message, AssistantMessage) and not any(
@@ -931,7 +1206,15 @@ class T2StagingEditor:
                         if rid and rid not in candidate_media:
                             candidate_media[rid] = item
 
+            before_non_media = sum(_non_media_message_tokens(m) for m in self.staging_messages)
             delta = self._delete_call_ids_from_messages(set(cids), call_locations)
+            after_delete_non_media = sum(_non_media_message_tokens(m) for m in self.staging_messages)
+            original_calls_non_media = max(0, before_non_media - after_delete_non_media)
+            if (
+                original_calls_non_media >= _ANTI_NOOP_MIN_SOURCE_TOKENS
+                and _text_token_estimate(replacement_content) >= original_calls_non_media
+            ):
+                return 'no_token_reduction'
             existing_ids = self._all_media_resource_ids()
             orphan_media = [
                 deepcopy(item)
@@ -985,9 +1268,7 @@ class T2StagingEditor:
                 return 'protected_target'
             if mid in self.protection.reasons:
                 return 'protected_target'
-            if not own.problem_id or (
-                not own.segment_id and not self._is_problem_terminal(own.problem_id, problems_by_id)
-            ):
+            if own.problem_id and not own.segment_id and not self._is_problem_terminal(own.problem_id, problems_by_id):
                 return 'closed_segment_required'
             target_msg = self.staging_messages[own.index]
             pure_assistant = isinstance(target_msg, AssistantMessage) and not any(
@@ -1014,6 +1295,13 @@ class T2StagingEditor:
             replacement_content = str(op.get('replacement_content') or op.get('new_content') or '').strip()
             if not replacement_content:
                 return 'invalid_arguments'
+            if not batch_has_delete_message:
+                original_non_media = _non_media_message_tokens(target_msg)
+                if (
+                    original_non_media >= _ANTI_NOOP_MIN_SOURCE_TOKENS
+                    and _text_token_estimate(replacement_content) >= original_non_media
+                ):
+                    return 'no_token_reduction'
             # 同类型原位替换；全部附件默认原样保留（不增加资源选择参数）
             retained_media = _extract_media_parts(target_msg.content)
             new_msg = replace_message(
@@ -1057,6 +1345,12 @@ class T2StagingEditor:
             removed_interval = [
                 m for m in interval if not isinstance(m, AgentDefinitionMessage)
             ]
+            original_non_media = sum(_non_media_message_tokens(m) for m in removed_interval)
+            if (
+                original_non_media >= _ANTI_NOOP_MIN_SOURCE_TOKENS
+                and _text_token_estimate(replacement_content) >= original_non_media
+            ):
+                return 'no_token_reduction'
             # 保留区间内失去引用的原多模态并去重挂载
             retained_media = _extract_media_parts(
                 [p for m in removed_interval for p in message_parts(m)]
@@ -1241,6 +1535,15 @@ class T2StagingEditor:
                     'updated_records': [],
                 }
             else:
+                old_text = '\n'.join(
+                    p.text for p in target_msg.content if isinstance(p, TextPart) and p.text
+                )
+                old_body_tokens = _text_token_estimate(old_text)
+                if (
+                    old_body_tokens >= _ANTI_NOOP_MIN_SOURCE_TOKENS
+                    and _text_token_estimate(replacement_content) >= old_body_tokens
+                ):
+                    return 'no_token_reduction'
                 # 同类型原位替换，保留身份、通信双方、原事件时刻与全部附件
                 new_msg = self._replace_message_content_preserving_attachments(target_msg, replacement_content)
                 self.staging_messages[own.index] = new_msg
@@ -1296,6 +1599,12 @@ class T2StagingEditor:
 
         new_params = dict(loc.params)
         if body_field is not None:
+            old_body_tokens = _text_token_estimate(str(loc.params.get(body_field) or ''))
+            if (
+                old_body_tokens >= _ANTI_NOOP_MIN_SOURCE_TOKENS
+                and _text_token_estimate(replacement_content) >= old_body_tokens
+            ):
+                return 'no_token_reduction'
             new_params[body_field] = replacement_content
         else:
             # mcp_call_tool 包装的 LACP 发信：保持 MCP 包装，仅改 arguments 解析对象中的 content
@@ -1306,6 +1615,12 @@ class T2StagingEditor:
                 return 'invalid_arguments'
             if not isinstance(parsed_args, dict):
                 return 'invalid_arguments'
+            old_body_tokens = _text_token_estimate(str(parsed_args.get('content') or ''))
+            if (
+                old_body_tokens >= _ANTI_NOOP_MIN_SOURCE_TOKENS
+                and _text_token_estimate(replacement_content) >= old_body_tokens
+            ):
+                return 'no_token_reduction'
             parsed_args['content'] = replacement_content
             new_params['arguments'] = json.dumps(parsed_args, ensure_ascii=False)
         if not str(new_params.get(body_field) if body_field else new_params.get('arguments') or '').strip():
@@ -1351,17 +1666,16 @@ class T2StagingEditor:
                 continue
             if loc.tool_name in {'create_subagent', 'end_subagent', 'focus', 'resolve'}:
                 continue
-            if loc.problem_id or loc.tool_name in {'message_user', 'send_agent_message'} or is_lacp_send_message_call(loc.tool_name, loc.params):
-                candidates.add(loc.assistant_message_id)
-                if loc.tool_message_index is not None:
-                    candidates.add(self.staging_messages[loc.tool_message_index].message_id)
+            candidates.add(loc.assistant_message_id)
+            if loc.tool_message_index is not None:
+                candidates.add(self.staging_messages[loc.tool_message_index].message_id)
         for message in self.staging_messages:
             own = ownership.get(message.message_id)
             if own is None or own.in_inherited_prefix or own.is_boundary or message.message_id in self.protection.reasons:
                 continue
             if type(message) is UserMessage or isinstance(message, (LocalAgentMessage, RemoteAgentMessage)):
                 candidates.add(message.message_id)
-            elif own.problem_id and (
+            elif (
                 isinstance(message, (SystemMessage, CompactionMessage))
                 or isinstance(message, AssistantMessage) and not any(
                     isinstance(p, (ToolUsePart, HostedToolPart)) for p in message.content
@@ -1456,9 +1770,11 @@ def render_t2_compactor_index(
     else:
         for p in editor.state.problems:
             can_delete_whole = p.state == 'closed' and p.outcome in {'solved', 'unsolvable', 'obsolete'}
+            can_compact_whole = p.state in {'closed', 'shelved'}
             lines.append(
                 f'- problem_id={p.problem_id} | title="{p.title}" | state={p.state} | outcome={p.outcome} '
                 f'| conclusion="{p.conclusion or ""}" | 整题删除状态资格={can_delete_whole}（仍须无价值且不触及保护）'
+                f' | 整题工作压缩资格={can_compact_whole}（保留穿插沟通及挂起锚点）'
             )
     lines.append('')
 
@@ -1478,36 +1794,39 @@ def render_t2_compactor_index(
                 )
     lines.append('')
 
-    lines.append('## 4. 保护区之外的工作候选（含当前段；需按价值判断）')
+    lines.append('## 4. 保护区之外的工作候选（含当前段与段外孤立工作；需按价值判断）')
     work_items_shown = False
     for m in editor.staging_messages:
         own = msg_ownership.get(m.message_id)
-        if (own is None or own.in_inherited_prefix or own.is_boundary or not own.problem_id
+        if (own is None or own.in_inherited_prefix or own.is_boundary
                 or m.message_id in editor.protection.reasons):
             continue
+        pid_label = own.problem_id or '(段外)'
         if isinstance(m, CompactionMessage):
+            if m.raw is not None:
+                continue
             work_items_shown = True
             tokens = estimate_message_tokens(m)
             lines.append(
-                f'- [user｜@上下文压缩] message_id={m.message_id} | problem_id={own.problem_id} | tokens≈{tokens}'
+                f'- [user｜@上下文压缩] message_id={m.message_id} | problem_id={pid_label} | tokens≈{tokens}'
             )
         elif isinstance(m, SystemMessage):
             work_items_shown = True
             tokens = estimate_message_tokens(m)
             lines.append(
-                f'- [user｜@系统] message_id={m.message_id} | problem_id={own.problem_id} | tokens≈{tokens}'
+                f'- [user｜@系统] message_id={m.message_id} | problem_id={pid_label} | tokens≈{tokens}'
             )
         elif isinstance(m, AssistantMessage) and not any(isinstance(p, (ToolUsePart, HostedToolPart)) for p in m.content):
             work_items_shown = True
-            lines.append(f'- [assistant 纯工作消息] message_id={m.message_id} | problem_id={own.problem_id}')
+            lines.append(f'- [assistant 纯工作消息] message_id={m.message_id} | problem_id={pid_label}')
     for cid, loc in call_locations.items():
-        if loc.in_inherited_prefix or editor._call_is_protected(loc) or not loc.problem_id:
+        if loc.in_inherited_prefix or editor._call_is_protected(loc):
             continue
         if is_communication_or_topology_call(loc.tool_name, loc.params):
             continue
         work_items_shown = True
         lines.append(
-            f'- [assistant 工作工具调用 + 配对 tool 结果] call_id={cid} | tool={loc.tool_name} | problem_id={loc.problem_id}'
+            f'- [assistant 工作工具调用 + 配对 tool 结果] call_id={cid} | tool={loc.tool_name} | problem_id={loc.problem_id or "(段外)"}'
         )
     if not work_items_shown:
         lines.append('- (无保护区之外的工作候选)')
@@ -1576,7 +1895,7 @@ def render_t2_compactor_index(
 
 
 class T2CompactorRunner:
-    """Synchronous-blocking runner for T2 context_compactor on a forked prefix."""
+    """Persistent-conversation runner for T2 context_compactor on a bounded source prefix."""
 
     def __init__(
         self,
@@ -1586,6 +1905,7 @@ class T2CompactorRunner:
         llm_registry_gateway,
         runtime_gateway,
         repository=None,
+        conversation_repository=None,
         event_publisher=None,
     ) -> None:
         self.llm = llm_request_service
@@ -1593,6 +1913,7 @@ class T2CompactorRunner:
         self.registry = llm_registry_gateway
         self.runtime = runtime_gateway
         self.repository = repository
+        self.conversations = conversation_repository
         self.event_publisher = event_publisher
 
     async def _publish_tool_event(
@@ -1777,69 +2098,249 @@ class T2CompactorRunner:
             },
         )
 
+    def _can_persist_t2_conversation(self) -> bool:
+        return (
+            self.conversations is not None
+            and hasattr(self.conversations, 'create')
+            and hasattr(self.conversations, 'get')
+            and hasattr(self.conversations, 'save')
+        )
+
+    async def _repair_interrupted_t2_turn(self, t2_conv: Conversation) -> bool:
+        """若上次进程强杀在 AssistantMessage 已落盘但 ToolMessage 未写入时发生，补齐中断结果以恢复会话。"""
+        if not t2_conv.messages:
+            return False
+        last_msg = t2_conv.messages[-1]
+        if not isinstance(last_msg, AssistantMessage):
+            return False
+        tool_uses = [p for p in last_msg.content if isinstance(p, ToolUsePart)]
+        if not tool_uses:
+            return False
+        repaired_results = [
+            ToolResultPart(
+                tool_use_id=call.tool_use_id,
+                is_error=True,
+                output=normalize_tool_result_output(
+                    '上次压缩进程意外中断，该工具调用未完成执行。请基于当前暂存索引继续检查并编辑。'
+                ),
+            )
+            for call in tool_uses
+        ]
+        t2_conv.append_message(ToolMessage(results=repaired_results))
+        if self._can_persist_t2_conversation():
+            await self.conversations.save(t2_conv)
+        return True
+
+    async def _evaluate_finish_compaction(
+        self,
+        editor: T2StagingEditor,
+        review_args: dict[str, Any],
+        *,
+        source_conversation: Conversation,
+        tail_messages_after_anchor: Sequence[Message],
+        resolved_model: Any,
+        fallback_overhead_tokens: int,
+        cancellation_checker: Callable[[], bool] | None,
+    ) -> tuple[bool, Any]:
+        """校验结构与审阅字段，并在异步循环调用线上精确计数 API 验收目标线。"""
+        validated = FinishCompactionRequest.model_validate(review_args).model_dump(mode='json')
+        errors = editor._staging_errors()
+        if errors:
+            raise ValueError('; '.join(errors))
+
+        preview_conv = Conversation(
+            id=source_conversation.id,
+            general_system_prompt_template_id=(
+                source_conversation.general_system_prompt_template_id
+                or DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID
+            ),
+            tool_ids=tuple(source_conversation.tool_ids) if source_conversation.tool_ids else self._all_tool_ids(),
+            messages=[*editor.staging_messages, *tail_messages_after_anchor],
+            provider_state=deepcopy(getattr(source_conversation, 'provider_state', {}) or {}),
+        )
+        count_fn = getattr(self.llm, 'count_tokens', None)
+        has_live_counter = callable(count_fn)
+        if has_live_counter:
+            count_res = await count_fn(
+                LlmTokenCountRequest(
+                    conversation=preview_conv,
+                    resolved_model=resolved_model,
+                    cancellation_checker=cancellation_checker,
+                    fallback_overhead_tokens=fallback_overhead_tokens,
+                )
+            )
+            real_tokens = int(count_res.input_tokens)
+            measurement_source = str(count_res.measurement_source)
+            fallback_reason = count_res.fallback_reason
+        else:
+            real_tokens = (
+                sum(estimate_message_tokens(m) for m in preview_conv.messages)
+                + max(0, int(fallback_overhead_tokens))
+            )
+            measurement_source = 'calibrated_local_estimate'
+            fallback_reason = None
+
+        target = editor.target_budget_tokens
+        if has_live_counter and real_tokens > target and editor.finish_reject_count < T2_MAX_FINISH_REJECTS:
+            editor.finish_reject_count += 1
+            metrics = editor.token_metrics()
+            diagnostic = {
+                'status': 'rejected_over_target',
+                'reason': 'context_above_target_budget',
+                'real_input_tokens': real_tokens,
+                'target_token_budget': target,
+                'measurement_source': measurement_source,
+                'fallback_reason': fallback_reason,
+                'reject_attempt': editor.finish_reject_count,
+                'max_reject_attempts': T2_MAX_FINISH_REJECTS,
+                'protected_tokens': metrics['protected_tokens'],
+                'editable_candidate_tokens': metrics['editable_candidate_tokens'],
+                'message': (
+                    f'上下文压缩尚不充分：经 {measurement_source} 测算目标会话完整输入仍为 '
+                    f'{real_tokens} tokens，超出目标线 {target} tokens'
+                    f'（可编辑候选估算仍占 {metrics["editable_candidate_tokens"]} tokens；'
+                    f'第 {editor.finish_reject_count}/{T2_MAX_FINISH_REJECTS} 次打回）。'
+                    '请重点复核原样保留的片段：把“有用但掺杂大量过程噪声/无关源码/重复输出”的内容'
+                    '使用 compact_problem_work / compact_calls / replace_message / edit_communication(replace) '
+                    '提纯压缩，并彻底删除已无关内容后，再次调用 finish_compaction。严禁删掉硬约束或精确锚点来凑数。'
+                ),
+            }
+            return False, diagnostic
+
+        if real_tokens <= target:
+            quality_status = 'target_met'
+        elif real_tokens < editor.high_water_tokens:
+            quality_status = 'over_target_below_high_water'
+        else:
+            quality_status = 'over_high_water_exhausted'
+
+        summary = editor.finish_compaction(review=validated)
+        summary['real_input_tokens'] = real_tokens
+        summary['measurement_source'] = measurement_source
+        summary['fallback_reason'] = fallback_reason
+        summary['quality_status'] = quality_status
+        summary['finish_reject_count'] = editor.finish_reject_count
+        editor.finish_summary = deepcopy(summary)
+        return True, deepcopy(summary)
+
     async def run(
         self,
         conversation: Conversation,
         *,
         resolved_model,
-        target_budget_tokens: int = 200_000,
+        target_budget_tokens: int = 150_000,
+        high_water_tokens: int = 350_000,
         task_id: str | None = None,
         agent_instance_id: str | None = None,
         communication_context: RuntimeCommunicationContext | None = None,
+        resume_t2_conversation_id: str | None = None,
+        until_message_id: str | None = None,
+        tail_messages_after_anchor: Sequence[Message] = (),
+        fallback_overhead_tokens: int = 0,
+        cancellation_checker: Callable[[], bool] | None = None,
+        on_t2_conversation_created: Callable[[str], Awaitable[None]] | None = None,
     ) -> tuple[list[Message], FocusState, dict[str, Any]]:
-        editor = T2StagingEditor(
-            conversation,
-            target_budget_tokens=target_budget_tokens,
-            collaboration_context=await self.acollaboration_snapshot(agent_instance_id),
-            require_review=True,
-        )
         developer_supported = supports_developer(
             str(getattr(resolved_model, 'api_format', '')), {},
         )
-        if self.repository is not None:
-            # 审计链：T2 启动标记（含初始水位与预算，便于事后追溯触发条件）
-            await self.repository.aappend_t2_edit_log(
-                t2_id=editor.job_id,
-                conversation_id=conversation.id,
-                request_round=0,
-                tool_name='__t2_start__',
-                tool_arguments={},
-                result={
-                    'initial_tokens': editor.initial_tokens,
-                    'target_token_budget': editor.target_budget_tokens,
-                    'task_id': task_id,
-                    'agent_instance_id': agent_instance_id,
-                    'message_count': len(editor.staging_messages),
-                },
-            )
-        forked = Conversation(
-            id='conv_t2_' + uuid.uuid4().hex,
-            general_system_prompt_template_id=(
-                conversation.general_system_prompt_template_id
-                or DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID
-            ),
-            tool_ids=(
-                tuple(dict.fromkeys((*conversation.tool_ids, *T2_HELPER_TOOL_NAMES)))
-                if conversation.tool_ids else self._all_tool_ids()
-            ),
-        )
-        for message in deepcopy(conversation.messages):
-            forked.append_message(message)
+        can_persist = self._can_persist_t2_conversation()
+        anchor_id = until_message_id or (conversation.messages[-1].message_id if conversation.messages else None)
+        collaboration = await self.acollaboration_snapshot(agent_instance_id)
 
-        forked.append_message(
-            AgentDefinitionMessage(agent_definition_id='context_compactor')
-        )
-        forked.append_message(
-            UserMessage(
-                content=[TextPart(text=render_t2_compactor_index(
-                    editor, developer_supported=developer_supported,
-                ))]
+        if resume_t2_conversation_id and can_persist:
+            forked = await self.conversations.get(resume_t2_conversation_id)
+            checkpoint = dict(getattr(forked.state, 'focus_state', None) or {})
+            editor = T2StagingEditor.from_checkpoint(
+                checkpoint,
+                collaboration_context=collaboration,
+                require_review=True,
             )
-        )
+            await self._repair_interrupted_t2_turn(forked)
+            start_round = editor.rounds + 1
+            if self.repository is not None:
+                await self.repository.aappend_t2_edit_log(
+                    t2_id=editor.job_id,
+                    conversation_id=conversation.id,
+                    request_round=editor.rounds,
+                    tool_name='__t2_resume__',
+                    tool_arguments={'t2_conversation_id': forked.id},
+                    result={
+                        'resumed_at_round': start_round,
+                        'staging_revision': editor.revision,
+                        'current_tokens': editor.current_tokens(),
+                        'finish_reject_count': editor.finish_reject_count,
+                    },
+                )
+        else:
+            editor = T2StagingEditor(
+                conversation,
+                target_budget_tokens=target_budget_tokens,
+                high_water_tokens=high_water_tokens,
+                collaboration_context=collaboration,
+                require_review=True,
+            )
+            if self.repository is not None:
+                # 审计链：T2 启动标记（含初始水位与预算，便于事后追溯触发条件）
+                await self.repository.aappend_t2_edit_log(
+                    t2_id=editor.job_id,
+                    conversation_id=conversation.id,
+                    request_round=0,
+                    tool_name='__t2_start__',
+                    tool_arguments={},
+                    result={
+                        'initial_tokens': editor.initial_tokens,
+                        'target_token_budget': editor.target_budget_tokens,
+                        'high_water_tokens': editor.high_water_tokens,
+                        'task_id': task_id,
+                        'agent_instance_id': agent_instance_id,
+                        'message_count': len(editor.staging_messages),
+                    },
+                )
+            forked = Conversation(
+                id='conv_t2_' + uuid.uuid4().hex,
+                general_system_prompt_template_id=(
+                    conversation.general_system_prompt_template_id
+                    or DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID
+                ),
+                tool_ids=(
+                    tuple(dict.fromkeys((*conversation.tool_ids, *T2_HELPER_TOOL_NAMES)))
+                    if conversation.tool_ids else self._all_tool_ids()
+                ),
+            )
+            for message in deepcopy(conversation.messages):
+                forked.append_message(message)
+
+            forked.append_message(
+                AgentDefinitionMessage(agent_definition_id='context_compactor')
+            )
+            forked.append_message(
+                UserMessage(
+                    content=[TextPart(text=render_t2_compactor_index(
+                        editor, developer_supported=developer_supported,
+                    ))]
+                )
+            )
+            forked.state.focus_state = editor.export_checkpoint(
+                source_conversation_id=conversation.id,
+                until_message_id=anchor_id,
+            )
+            if can_persist:
+                await self.conversations.create(
+                    forked,
+                    task_id=task_id or conversation.id,
+                    thread_id=f't2:{conversation.id}',
+                    agent_id='context_compactor',
+                    agent_instance_id=f't2:{agent_instance_id or conversation.id}',
+                )
+                if on_t2_conversation_created is not None:
+                    await on_t2_conversation_created(forked.id)
+            start_round = 1
 
         token = current_t2_compactor_editor.set(editor)
         try:
-            for request_round in range(1, T2_MAX_REQUEST_ROUNDS + 1):
+            for request_round in range(max(1, start_round), T2_MAX_REQUEST_ROUNDS + 1):
+                if cancellation_checker is not None and cancellation_checker():
+                    raise LlmRequestCancelled('T2 compaction cancelled.')
                 editor.rounds = request_round
                 render_opts: dict[str, object] = {
                     'helper_agent_definitions': {
@@ -1868,10 +2369,18 @@ class T2CompactorRunner:
                         communication_context=communication_context,
                         purpose=T2_LLM_PURPOSE,
                         llm_call_id=llm_call_id,
+                        cancellation_checker=cancellation_checker,
                     )
                 )
                 assistant = response.assistant_message
                 accept_prompt_response(forked, response)
+                if can_persist:
+                    forked.state.focus_state = editor.export_checkpoint(
+                        source_conversation_id=conversation.id,
+                        until_message_id=anchor_id,
+                    )
+                    await self.conversations.save(forked)
+
                 calls = [p for p in assistant.content if isinstance(p, ToolUsePart)]
                 if not calls:
                     forked.append_message(
@@ -1883,6 +2392,12 @@ class T2CompactorRunner:
                             ]
                         )
                     )
+                    if can_persist:
+                        forked.state.focus_state = editor.export_checkpoint(
+                            source_conversation_id=conversation.id,
+                            until_message_id=anchor_id,
+                        )
+                        await self.conversations.save(forked)
                     continue
 
                 results = []
@@ -1916,18 +2431,31 @@ class T2CompactorRunner:
                             raise PermissionError('Only context_compactor tools are allowed')
                         if editor.finished:
                             raise ValueError('Compaction already finished')
-                        result = await self.tools.execute_tool(
-                            ToolExecuteRequest(
-                                tool_name=call.name,
-                                params=tool_params,
-                                request_id=call.tool_use_id,
-                                task_id=task_id or '',
-                                agent_instance_id=agent_instance_id or '',
-                                conversation_id=forked.id,
+                        if call.name == 'finish_compaction':
+                            success, output = await self._evaluate_finish_compaction(
+                                editor,
+                                tool_params,
+                                source_conversation=conversation,
+                                tail_messages_after_anchor=tail_messages_after_anchor,
+                                resolved_model=resolved_model,
+                                fallback_overhead_tokens=fallback_overhead_tokens,
+                                cancellation_checker=cancellation_checker,
                             )
-                        )
-                        output = result.output if result.success else result.error_message
-                        success = result.success
+                        else:
+                            result = await self.tools.execute_tool(
+                                ToolExecuteRequest(
+                                    tool_name=call.name,
+                                    params=tool_params,
+                                    request_id=call.tool_use_id,
+                                    task_id=task_id or '',
+                                    agent_instance_id=agent_instance_id or '',
+                                    conversation_id=forked.id,
+                                )
+                            )
+                            output = result.output if result.success else result.error_message
+                            success = result.success
+                    except LlmRequestCancelled:
+                        raise
                     except Exception as exc:
                         output, success = str(exc), False
                         await self._publish_tool_event(
@@ -1957,7 +2485,7 @@ class T2CompactorRunner:
                                 'success': success,
                                 'duration_ms': int((time.perf_counter() - tool_started_at) * 1000),
                                 'result_preview': {'output': _preview_text(output)},
-                                'error_message': None if success else str(output or ''),
+                                'error_message': None if success else _preview_text(output, 500),
                                 'llm_call_id': llm_call_id,
                                 'llm_request_id': response.llm_request_id,
                             },
@@ -1980,10 +2508,18 @@ class T2CompactorRunner:
                         )
                     )
                 forked.append_message(ToolMessage(results=results))
+                if can_persist:
+                    forked.state.focus_state = editor.export_checkpoint(
+                        source_conversation_id=conversation.id,
+                        until_message_id=anchor_id,
+                    )
+                    await self.conversations.save(forked)
                 if editor.finished:
                     summary = editor.finish_compaction()
+                    if can_persist:
+                        summary['t2_conversation_id'] = forked.id
                     if self.repository is not None:
-                        # 审计链：提交摘要（token 前后值、staging 版本、budget_met）
+                        # 审计链：提交摘要（token 前后值、staging 版本、budget_met、real_input_tokens）
                         await self.repository.aappend_t2_edit_log(
                             t2_id=editor.job_id,
                             conversation_id=conversation.id,
@@ -1996,6 +2532,8 @@ class T2CompactorRunner:
 
             # Safety exit, not a successful semantic review.
             summary = editor.finish_compaction(limit_reached=True)
+            if can_persist:
+                summary['t2_conversation_id'] = forked.id
             if self.repository is not None:
                 await self.repository.aappend_t2_edit_log(
                     t2_id=editor.job_id,

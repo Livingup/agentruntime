@@ -118,3 +118,25 @@ class LlmPromptResponse:
 
     # 本次 LLM 请求计算出的费用明细（单位：元，未配置价格时为 None）。
     cost: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LlmTokenCountRequest:
+    """统一会话对象到目标协议的精确输入 Token 计数请求。"""
+
+    conversation: Conversation
+    resolved_model: ResolvedLlmProviderModel
+    render_options: dict[str, Any] = field(default_factory=dict)
+    request_overrides: dict[str, Any] = field(default_factory=dict)
+    cancellation_checker: Callable[[], bool] | None = None
+    fallback_overhead_tokens: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class LlmTokenCountResult:
+    """精确或校准降级后的输入 Token 计数结果。"""
+
+    input_tokens: int
+    measurement_source: str  # "provider_api" | "calibrated_local_estimate"
+    api_format: str
+    fallback_reason: str | None = None

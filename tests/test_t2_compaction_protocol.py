@@ -510,7 +510,7 @@ def test_compact_calls_requires_closed_same_segment_and_retains_result_media():
     assert not rejected['applied']
 
 
-def test_compact_calls_rejects_crossing_retained_communication():
+def test_compact_calls_allows_crossing_retained_communication_and_preserves_it():
     conv = _conversation()
     pid = _focus(conv)
     _add_round(conv, 'file_read', {'call_id': 'read-before', 'problem_id': pid})
@@ -522,20 +522,36 @@ def test_compact_calls_rejects_crossing_retained_communication():
     result = editor.edit_work([
         {
             'op': 'compact_calls', 'call_ids': ['read-before', 'read-after'],
-            'replacement_content': 'must not cross user communication',
+            'replacement_content': 'reads summarized across communication',
         }
     ])
 
-    assert result['rejected'][0]['reason'] == 'non_contiguous_calls_not_allowed'
-    assert not result['applied']
+    assert not result['rejected']
+    assert len(result['applied']) == 1
     remaining_ids = [
         p.tool_use_id
         for m in editor.staging_messages if isinstance(m, AssistantMessage)
         for p in m.content if isinstance(p, ToolUsePart)
     ]
-    assert 'read-before' in remaining_ids
-    assert 'read-after' in remaining_ids
+    assert 'read-before' not in remaining_ids
+    assert 'read-after' not in remaining_ids
     assert 'msg_between' in {m.message_id for m in editor.staging_messages}
+
+    # Skipping an unselected non-communication work call in the same segment is still rejected.
+    conv2 = _conversation()
+    pid2 = _focus(conv2)
+    _add_round(conv2, 'file_read', {'call_id': 'w1', 'problem_id': pid2})
+    _add_round(conv2, 'file_read', {'call_id': 'w_skip', 'problem_id': pid2})
+    _add_round(conv2, 'file_read', {'call_id': 'w2', 'problem_id': pid2})
+    _resolve(conv2, pid2)
+    editor2 = T2StagingEditor(conv2)
+    rejected = editor2.edit_work([
+        {
+            'op': 'compact_calls', 'call_ids': ['w1', 'w2'],
+            'replacement_content': 'cannot skip unselected work',
+        }
+    ])
+    assert rejected['rejected'][0]['reason'] == 'non_contiguous_calls_not_allowed'
 
 
 def test_work_and_communication_replace_preserve_attachments_and_reject_wrong_message_kinds():

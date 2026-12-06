@@ -120,6 +120,20 @@ class CodexResponsesProtocolClient:
     def api_format(self) -> str:
         return API_FORMAT_CODEX_RESPONSES
 
+    async def count_tokens(
+        self,
+        *,
+        resolved_model: ResolvedLlmProviderModel,
+        rendered_messages: Any,
+        system_prompt: str | None,
+        tools: tuple[dict[str, Any], ...],
+        request_params: dict[str, Any],
+        api_key: str | None,
+        cancellation_checker: CancellationChecker | None = None,
+    ) -> int | None:
+        del resolved_model, rendered_messages, system_prompt, tools, request_params, api_key, cancellation_checker
+        return None
+
     async def request(
         self,
         *,
