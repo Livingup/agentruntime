@@ -954,6 +954,19 @@ class TerminalService:
         self._terminal_dimensions[terminal_id] = (rows, cols)
         self._owner_default_dimensions[(scope.owner_type, scope.owner_id)] = (rows, cols)
         applied = await self._apply_process_resize(terminal_id, rows=rows, cols=cols)
+        for sibling_id, sibling_scope in list(self._terminal_scopes.items()):
+            if (
+                sibling_id != terminal_id
+                and sibling_id in self._live_slots
+                and sibling_scope.owner_type == scope.owner_type
+                and sibling_scope.owner_id == scope.owner_id
+                and sibling_scope.agent_instance_id == scope.agent_instance_id
+            ):
+                self._terminal_dimensions[sibling_id] = (rows, cols)
+                try:
+                    await self._apply_process_resize(sibling_id, rows=rows, cols=cols)
+                except Exception:
+                    logger.debug("Sibling terminal resize skipped: terminal_id=%s", sibling_id, exc_info=True)
         return TerminalResizeResult(
             terminal_id=terminal_id,
             rows=rows,

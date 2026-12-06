@@ -383,3 +383,103 @@ def test_windows_conpty_resize_keeps_screen_and_prompt_aligned(tmp_path: Path) -
     wake_idx = max(idx for idx, line in enumerate(lines) if "WAKE_OK" in line)
     tail_after_wake = lines[wake_idx + 1 :]
     assert not any(line.startswith("LINE-") for line in tail_after_wake)
+
+
+def test_resize_propagates_to_same_owner_live_siblings_only(tmp_path: Path) -> None:
+    process_manager = _RecordingProcessManager()
+    sqlite_engine, service = _make_service(tmp_path, process_manager)
+    scope_a = TerminalRuntimeScope(
+        owner_type="scene",
+        owner_id="scene-siblings",
+        default_cwd=str(tmp_path),
+        agent_instance_id="agent-a",
+    )
+    scope_b = TerminalRuntimeScope(
+        owner_type="scene",
+        owner_id="scene-siblings",
+        default_cwd=str(tmp_path),
+        agent_instance_id="agent-b",
+    )
+
+    try:
+        async def run() -> None:
+            t1 = await service.create_terminal(scope_a)
+            t2 = await service.create_terminal(scope_a)
+            tb = await service.create_terminal(scope_b)
+            process_manager.resize_calls.clear()
+
+            await service.resize_terminal(scope_a, terminal_id=t1.terminal_id, rows=38, cols=92)
+            assert (t1.terminal_id, 38, 92) in process_manager.resize_calls
+            assert (t2.terminal_id, 38, 92) in process_manager.resize_calls
+            assert all(tid != tb.terminal_id for tid, _, _ in process_manager.resize_calls)
+            assert service._terminal_dimensions[t2.terminal_id] == (38, 92)
+            assert service._terminal_dimensions[tb.terminal_id] == (30, 120)
+
+        asyncio.run(run())
+    finally:
+        async def _cleanup():
+            try:
+                await service.shutdown()
+            finally:
+                await sqlite_engine.aclose()
+
+        asyncio.run(_cleanup())
+
+
+@pytest.mark.skipif(not sys.platform.startswith("win"), reason="Windows ConPTY only")
+def test_windows_conpty_first_command_keeps_prompt_before_echo(tmp_path: Path) -> None:
+    manager = pty.PtyTerminalProcessManager()
+    chunks_cmd1: list[str] = []
+    done_cmd1 = asyncio.Event()
+
+    async def on_exit(_code, _err) -> None:
+        return None
+
+    async def on_cmd_finished(command_id: str, exit_code: int | None, error_message: str | None, final_status: str) -> None:
+        if command_id == "cmd-1":
+            done_cmd1.set()
+
+    async def run() -> None:
+        try:
+            await manager.start_terminal(
+                TerminalSessionStartRequest(
+                    terminal_id="term-win-prompt",
+                    cwd=str(tmp_path),
+                    shell="powershell",
+                    cols=160,
+                    rows=30,
+                ),
+                on_exit=on_exit,
+                on_command_finished=on_cmd_finished,
+            )
+
+            async def on_out(_stream: str, text: str) -> None:
+                chunks_cmd1.append(text)
+
+            await manager.start_command(
+                TerminalProcessStartRequest(
+                    terminal_id="term-win-prompt",
+                    command_id="cmd-1",
+                    command_line='Write-Output "HELLO_ONE" 2>&1; Write-Output "HELLO_TWO"',
+                    cwd=str(tmp_path),
+                    shell="powershell",
+                    timeout_ms=15000,
+                ),
+                on_output=on_out,
+                on_exit=lambda _c, _e: None,
+            )
+            await asyncio.wait_for(done_cmd1.wait(), timeout=15.0)
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())
+
+    from agent_runtime.terminal.terminal_rendering import render_terminal_chunks
+
+    rendered = render_terminal_chunks(chunks_cmd1, columns=160, rows=30, scrollback=1000)
+    lines = rendered.text.splitlines()
+    assert lines[0].startswith("PS[")
+    assert "PS>" in lines[0]
+    assert lines[0].count("HELLO_ONE") == 1
+    assert "HELLO_ONE" in lines[1:]
+    assert "HELLO_TWO" in lines[1:]

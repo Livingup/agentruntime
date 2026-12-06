@@ -47,6 +47,7 @@ _WINDOWS_PTY_CONTROL_SLOW_QUEUE_SECONDS = 0.25
 _SHELL_READY_TIMEOUT_SECONDS = 5.0
 _INTERRUPT_GRACE_SECONDS = 3.0
 _WATCHER_JOIN_SECONDS = 3.0
+_STARTUP_PREAMBLE_MAX_CHARS = 16384
 _T = TypeVar("_T")
 
 
@@ -90,6 +91,8 @@ class _TerminalSession:
     ready_watchdog_task: asyncio.Task[None] | None = None
     exit_notified: bool = False
     integration_paths: list[str] = field(default_factory=list)
+    startup_preamble: list[str] = field(default_factory=list)
+    has_run_command: bool = False
     run_blocking: Callable[..., Awaitable[Any]] = field(default_factory=lambda: monitored_to_thread, repr=False)
 
 
@@ -737,7 +740,15 @@ class PtyTerminalProcessManager(TerminalProcessManager):
             target = session.active_command or session.awaiting_command
             # awaiting_command is already marked completed but still owns prompt text until READY.
             if target is not None and token.text:
-                await target.on_output("pty", token.text)
+                payload = token.text
+                if not session.has_run_command:
+                    session.has_run_command = True
+                    if session.startup_preamble:
+                        payload = "".join(session.startup_preamble) + payload
+                        session.startup_preamble.clear()
+                await target.on_output("pty", payload)
+            elif not session.has_run_command and token.text:
+                _append_startup_preamble(session, token.text)
             return
         if token.kind == TokenKind.DONE:
             active = session.active_command
@@ -787,6 +798,8 @@ class PtyTerminalProcessManager(TerminalProcessManager):
         active.completed = True
         session.active_command = None
         session.awaiting_command = active
+        session.has_run_command = True
+        session.startup_preamble.clear()
         timer, active.timeout_task = active.timeout_task, None
         if timer is not None and timer is not asyncio.current_task():
             self._tasks.cancel(
@@ -805,6 +818,8 @@ class PtyTerminalProcessManager(TerminalProcessManager):
         active.completed = True
         session.active_command = None
         session.awaiting_command = None
+        session.has_run_command = True
+        session.startup_preamble.clear()
         if active.timeout_task is not None:
             self._tasks.cancel(
                 active.timeout_task,
@@ -1531,6 +1546,18 @@ def _is_process_control_exception(exc: BaseException) -> bool:
 def _active_command_id(session: _TerminalSession) -> str | None:
     active = session.active_command
     return active.command_id if active is not None else None
+
+
+def _append_startup_preamble(session: _TerminalSession, text: str) -> None:
+    clear_idx = text.rfind("\x1b[2J")
+    if clear_idx >= 0:
+        session.startup_preamble = [text[clear_idx:]]
+    else:
+        session.startup_preamble.append(text)
+    total_chars = sum(len(part) for part in session.startup_preamble)
+    while total_chars > _STARTUP_PREAMBLE_MAX_CHARS and session.startup_preamble:
+        removed = session.startup_preamble.pop(0)
+        total_chars -= len(removed)
 
 
 def _normalize_terminal_input(text: str) -> str:
