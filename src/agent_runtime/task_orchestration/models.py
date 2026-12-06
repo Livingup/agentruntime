@@ -249,6 +249,7 @@ class NodeBrief:
     assignee_instance_id: str | None = None
     assignee_definition_id: str | None = None
     can_close: bool = False
+    blocked_by: Ids = ()
 
 
 @dataclass(frozen=True, slots=True)

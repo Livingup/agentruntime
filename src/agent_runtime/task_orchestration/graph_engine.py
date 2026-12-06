@@ -494,14 +494,32 @@ class Graph:
                 self.update_node(nid, status='TODO' if blocked.isdisjoint((*n.ancestor_path, nid)) else 'BLOCKED')
 
     def conflicts(self, nid, role, paths, running):
-        others = {r.node_id for r in running}
-        if nid in others:
+        active_routes = {a.node_id: a for a in self.approaches.values() if a.status == 'ACTIVE'}
+        parents = {
+            n.parent_node_id
+            for n in self.nodes.values()
+            if n.status not in m.RETIRED
+            and active_routes.get(n.parent_node_id)
+            and n.approach_id == active_routes[n.parent_node_id].approach_id
+        }
+        running_ids = {r.node_id for r in running}
+        doing_leaves = [
+            n for n in self.nodes.values()
+            if n.status == 'DOING' and n.node_id not in parents and n.node_id not in running_ids and n.node_id != nid
+        ]
+        others = running_ids | {n.node_id for n in doing_leaves}
+        if nid in running_ids:
             return True
         for e in self.edges.values():
             if e.relation == 'CONFLICTS_WITH' and e.status == 'ACTIVE':
                 if e.from_node_id == nid and e.to_node_id in others or e.to_node_id == nid and e.from_node_id in others:
                     return True
-        return role == 'EXECUTE' and any(paths_overlap(paths, r.owned_paths) for r in running if r.role == 'EXECUTE')
+        if role != 'EXECUTE':
+            return False
+        return (
+            any(paths_overlap(paths, r.owned_paths) for r in running if r.role == 'EXECUTE')
+            or any(paths_overlap(paths, n.owned_paths) for n in doing_leaves if n.owned_paths)
+        )
 
     def check_instance(self, run, instance):
         if not instance:
@@ -828,13 +846,20 @@ class Graph:
         unfinished_parents = {n.parent_node_id for n in nodes if n.approach_id in active and n.status != 'DONE'}
         closable = parents - unfinished_parents
         threshold = self.charter.guardrails.max_attempts_before_circuit_break
+        active_blockers = defaultdict(list)
+        for e in sorted(self.edges.values(), key=lambda edge: int(edge.from_node_id[1:])):
+            if e.relation == 'BLOCKS' and e.status == 'ACTIVE':
+                active_blockers[e.to_node_id].append(e.from_node_id)
         def brief(n):
             text = n.resolution_summary if n.status == 'DONE' and n.resolution_summary else n.statement
+            blockers = unique(src for target in (*n.ancestor_path, n.node_id) for src in active_blockers.get(target, ()))[:4]
             return m.NodeBrief(n.node_id, n.parent_node_id, n.depth, n.status, n.priority, text[:96], n.owned_paths[:3],
                                revision=n.revision, needs_recheck=n.needs_recheck, awaiting_verification=n.awaiting_verification,
                                assignee_instance_id=n.assignee_instance_id, assignee_definition_id=n.assignee_definition_id,
-                               can_close=n.status == 'DOING' and n.node_id in closable)
-        busy = {r.node_id for r in running}
+                               can_close=n.status == 'DOING' and n.node_id in closable, blocked_by=blockers)
+        running_ids = {r.node_id for r in running}
+        active_doing_leaves = [n for n in nodes if n.status == 'DOING' and n.node_id not in parents]
+        busy = running_ids | {n.node_id for n in active_doing_leaves}
         unavailable = busy.copy()
         for e in self.edges.values():
             if e.relation == 'CONFLICTS_WITH' and e.status == 'ACTIVE':
@@ -842,7 +867,10 @@ class Graph:
                     unavailable.add(e.to_node_id)
                 if e.to_node_id in busy:
                     unavailable.add(e.from_node_id)
-        reserved_paths = tuple(path for run in running if run.role == 'EXECUTE' for path in run.owned_paths)
+        reserved_paths = unique((
+            *(path for run in running if run.role == 'EXECUTE' for path in run.owned_paths),
+            *(path for n in active_doing_leaves if n.node_id not in running_ids for path in n.owned_paths),
+        ))
         ready = tuple(islice((brief(n) for n in nodes if n.status == 'TODO' and n.node_id not in parents
                               and n.node_id not in unavailable and n.attempt_count < threshold
                               and not paths_overlap(n.owned_paths, reserved_paths)), 15))
@@ -895,6 +923,8 @@ def render_digest(d: m.TurnDigest, awaiting: tuple[m.RunRef, ...]) -> m.TurnDige
     tree_lines = ['## Tree (depth ≤ 2)']
     for n in d.tree:
         tags = [n.status, f'r{n.revision}']
+        if n.blocked_by:
+            tags.append('挡:' + ','.join(n.blocked_by[:3]))
         if n.needs_recheck:
             tags.append('需复核')
         if n.awaiting_verification:

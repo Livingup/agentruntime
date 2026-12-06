@@ -470,3 +470,41 @@ async def test_early_parent_close_and_abandon_all_unfinished_work_remain_atomic(
     assert retired.cancelled_assignment_ids == ('R1', 'R2') and any('E1' in w for w in retired.warnings)
     assert await task.state('P2') == await task.state('P4') == await task.state('P5') == 'CANCELLED'
     assert await task.state('P3') == 'TODO'
+
+
+async def test_digest_exposes_blockers_and_unbound_doing_leaf_conflict_filtering(task):
+    await task.write(charter())
+    await task.plan(
+        create(name='Upstream A', owned_paths=('src/a',)),
+        create(name='Upstream B', owned_paths=('src/b',)),
+        create(name='Downstream', owned_paths=('src/c',)),
+        create(name='Overlap A', owned_paths=('src/a/sub',)),
+        create(name='Conflict A', owned_paths=('src/d',)),
+        link('P2', 'P4'),
+        link('P3', 'P4'),
+        link('P2', 'P6', relation='CONFLICTS_WITH'),
+    )
+    d1 = await task.service.digest(task.task)
+    p4_brief = next(n for n in d1.tree if n.node_id == 'P4')
+    assert p4_brief.blocked_by == ('P2', 'P3')
+    assert '挡:P2,P3' in d1.digest_markdown
+    # Mark P2 DOING without BIND (lightweight mode): both overlapping owned_paths (P5) and CONFLICTS_WITH (P6) must be filtered out.
+    await task.plan(m.PlanOp(op_type='AMEND', node_id='P2', status='DOING', assignee_instance_id='w-light'))
+    d2 = await task.service.digest(task.task)
+    ready_ids = {n.node_id for n in d2.ready_candidates}
+    assert 'P3' in ready_ids and 'P5' not in ready_ids and 'P6' not in ready_ids and 'P4' not in ready_ids
+    # Binding P5 warns of conflict with unbound DOING leaf P2, while binding P2 itself does not self-conflict.
+    self_bind = await task.write(m.BindCommand(action='BIND', node_id='P2', role='EXECUTE', agent_definition_id='worker', child_agent_instance_id='w-light'))
+    assert not any('Conflict' in w for w in self_bind.warnings)
+    await task.write(m.BindCommand(action='CANCEL', assignment_id=self_bind.assignment.assignment_id, reason='back to light', node_next_status='DOING'))
+    overlap_bind = await task.write(m.BindCommand(action='BIND', node_id='P5', role='EXECUTE', agent_definition_id='worker', child_agent_instance_id='w-other'))
+    assert any('Conflict' in w for w in overlap_bind.warnings)
+    # Completing both upstream blockers clears blocked_by and unlocks P4.
+    await task.plan(
+        m.PlanOp(op_type='AMEND', node_id='P2', status='DONE', resolution_summary='a done'),
+        m.PlanOp(op_type='AMEND', node_id='P3', status='DONE', resolution_summary='b done'),
+    )
+    d3 = await task.service.digest(task.task)
+    p4_unlocked = next(n for n in d3.tree if n.node_id == 'P4')
+    assert p4_unlocked.blocked_by == () and 'P4' in {n.node_id for n in d3.ready_candidates}
+    assert '挡:' not in d3.digest_markdown
