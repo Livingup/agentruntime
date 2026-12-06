@@ -58,6 +58,12 @@ from agent_runtime.terminal.terminal_rendering import render_terminal_chunks
 
 ReadMode = Literal["tail", "page", "since", "search"]
 MAX_TERMINAL_READ_WAIT_TIMEOUT_MS = 600_000
+_DEFAULT_TERMINAL_ROWS = 30
+_DEFAULT_TERMINAL_COLS = 120
+_MIN_TERMINAL_ROWS = 5
+_MAX_TERMINAL_ROWS = 500
+_MIN_TERMINAL_COLS = 20
+_MAX_TERMINAL_COLS = 500
 TERMINAL_COMMAND_FINISHED_STATUSES = frozenset({
     TERMINAL_COMMAND_STATUS_COMPLETED,
     TERMINAL_COMMAND_STATUS_FAILED,
@@ -127,6 +133,14 @@ class TerminalOutputReadResult:
     has_more: bool
     awaiting_input_suspect: bool = False
     active_line_tail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalResizeResult:
+    terminal_id: str
+    rows: int
+    cols: int
+    applied: bool
 
 
 @dataclass(slots=True, kw_only=True)
@@ -330,6 +344,8 @@ class TerminalService:
         self._terminal_wait_commands: dict[str, set[str]] = {}
         # (terminal_id, command_id) -> in-flight flush futures used as completion barriers
         self._inflight_output_flushes: dict[tuple[str, str], set[asyncio.Future[None]]] = {}
+        self._terminal_dimensions: dict[str, tuple[int, int]] = {}
+        self._owner_default_dimensions: dict[tuple[str, str], tuple[int, int]] = {}
         self._idle_reaper_task: asyncio.Task[None] | None = None
 
     def resolve_scope(
@@ -711,9 +727,12 @@ class TerminalService:
                         else "terminal.read_output.repo_tail_terminal_chunks"
                     ),
                 )
+            render_rows, render_cols = self._resolve_terminal_dimensions(terminal_id, scope)
             rendered = await monitored_to_thread(
                 render_terminal_chunks,
                 [chunk.chunk for chunk in chunks],
+                columns=render_cols,
+                rows=render_rows,
                 operation="terminal.read_output.render_tail",
                 caller="TerminalService.read_output",
                 pool=BlockingPool.TERMINAL_RENDER,
@@ -753,9 +772,12 @@ class TerminalService:
                 int((time.perf_counter() - started_at) * 1000),
             )
             return result
+        render_rows, render_cols = self._resolve_terminal_dimensions(terminal_id, scope)
         rendered = await monitored_to_thread(
             render_terminal_chunks,
             [chunk.chunk for chunk in chunks],
+            columns=render_cols,
+            rows=render_rows,
             operation="terminal.read_output.render",
             caller="TerminalService.read_output",
             pool=BlockingPool.TERMINAL_RENDER,
@@ -916,6 +938,29 @@ class TerminalService:
         )
         return bytes_written
 
+    async def resize_terminal(
+        self,
+        scope: TerminalRuntimeScope,
+        *,
+        terminal_id: str,
+        rows: int,
+        cols: int,
+    ) -> TerminalResizeResult:
+        if isinstance(rows, bool) or not isinstance(rows, int) or rows < _MIN_TERMINAL_ROWS or rows > _MAX_TERMINAL_ROWS:
+            raise ValueError(f"终端行数 rows 必须在 [{_MIN_TERMINAL_ROWS}, {_MAX_TERMINAL_ROWS}] 之间。")
+        if isinstance(cols, bool) or not isinstance(cols, int) or cols < _MIN_TERMINAL_COLS or cols > _MAX_TERMINAL_COLS:
+            raise ValueError(f"终端列数 cols 必须在 [{_MIN_TERMINAL_COLS}, {_MAX_TERMINAL_COLS}] 之间。")
+        await self._arequire_usable_terminal(scope, terminal_id)
+        self._terminal_dimensions[terminal_id] = (rows, cols)
+        self._owner_default_dimensions[(scope.owner_type, scope.owner_id)] = (rows, cols)
+        applied = await self._apply_process_resize(terminal_id, rows=rows, cols=cols)
+        return TerminalResizeResult(
+            terminal_id=terminal_id,
+            rows=rows,
+            cols=cols,
+            applied=applied,
+        )
+
     async def close_terminal(self, scope: TerminalRuntimeScope, terminal_id: str) -> TerminalInstance:
         terminal = await self._arequire_usable_terminal(scope, terminal_id)
         active_command_ids = list(self._terminal_wait_commands.get(terminal_id, ()))
@@ -1023,6 +1068,8 @@ class TerminalService:
             self._next_chunk_indices.clear()
             self._terminal_scopes.clear()
             self._last_activity_monotonic.clear()
+            self._terminal_dimensions.clear()
+            self._owner_default_dimensions.clear()
             aclose = getattr(self._repo, "aclose", None)
             if inspect.iscoroutinefunction(aclose):
                 await aclose()
@@ -1138,6 +1185,25 @@ class TerminalService:
         self._repo.save_terminal(recovered)
         return recovered
 
+    def _resolve_terminal_dimensions(
+        self,
+        terminal_id: str,
+        scope: TerminalRuntimeScope | None = None,
+    ) -> tuple[int, int]:
+        if terminal_id in self._terminal_dimensions:
+            return self._terminal_dimensions[terminal_id]
+        if scope is not None:
+            owner_dims = self._owner_default_dimensions.get((scope.owner_type, scope.owner_id))
+            if owner_dims is not None:
+                return owner_dims
+        return (_DEFAULT_TERMINAL_ROWS, _DEFAULT_TERMINAL_COLS)
+
+    async def _apply_process_resize(self, terminal_id: str, *, rows: int, cols: int) -> bool:
+        resize_fn = getattr(self._process_manager, "resize_terminal", None)
+        if inspect.iscoroutinefunction(resize_fn):
+            return bool(await resize_fn(terminal_id, rows=rows, cols=cols))
+        return False
+
     async def _ensure_terminal_runtime(
         self,
         scope: TerminalRuntimeScope,
@@ -1147,6 +1213,8 @@ class TerminalService:
         shell: str,
     ) -> None:
         runtime_token = _new_id("runtime")
+        initial_rows, initial_cols = self._resolve_terminal_dimensions(terminal.terminal_id, scope)
+        self._terminal_dimensions.setdefault(terminal.terminal_id, (initial_rows, initial_cols))
         # Phase 1: reserve capacity quickly without waiting on shell bootstrap.
         async with self._capacity_lock:
             already_live = terminal.terminal_id in self._live_slots
@@ -1162,6 +1230,8 @@ class TerminalService:
                     cwd=cwd,
                     shell=shell,
                     runtime_token=runtime_token,
+                    cols=initial_cols,
+                    rows=initial_rows,
                 ),
                 on_exit=lambda exit_code, error_message: self._handle_terminal_exit(
                     scope,
@@ -1184,6 +1254,9 @@ class TerminalService:
                 self._live_slots[terminal.terminal_id] = scope.agent_instance_id
             if started:
                 self._runtime_tokens[terminal.terminal_id] = runtime_token
+        latest_dims = self._terminal_dimensions.get(terminal.terminal_id)
+        if latest_dims is not None and latest_dims != (initial_rows, initial_cols):
+            await self._apply_process_resize(terminal.terminal_id, rows=latest_dims[0], cols=latest_dims[1])
         self._touch_terminal_activity(terminal.terminal_id, scope=scope)
 
     async def _handle_output(
@@ -1516,6 +1589,7 @@ class TerminalService:
                 self._ring_commands.discard(cmd_id)
                 self._snapshot_saved_commands.discard(cmd_id)
             self._terminal_scopes.pop(terminal_id, None)
+            self._terminal_dimensions.pop(terminal_id, None)
 
     def _ring_limits(self) -> tuple[int, int]:
         config = self._config()

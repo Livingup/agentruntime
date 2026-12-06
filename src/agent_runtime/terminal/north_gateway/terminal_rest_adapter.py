@@ -15,6 +15,7 @@ from agent_runtime.terminal.north_gateway.terminal_contracts import (
     ListTerminalsRequest,
     ReadTerminalOutputRequest,
     ReadTerminalOutputResult,
+    ResizeTerminalRequest,
     TerminalGateway,
     TerminalInfo,
     WriteTerminalInputRequest,
@@ -110,6 +111,26 @@ class WriteTerminalInputResponse(BaseModel):
     accepted: bool
     terminal_id: str
     bytes_written: int
+
+
+class WriteTerminalInputResponse(BaseModel):
+    accepted: bool
+    terminal_id: str
+    bytes_written: int
+
+
+class ResizeTerminalBody(BaseModel):
+    workspace_path: str = Field(description="当前 scene 所属 workspace 绝对路径。")
+    agent_instance_id: str = Field(min_length=1, description="终端所属 Agent 实例 ID。")
+    rows: int = Field(ge=5, le=500, description="前端终端可视行数。")
+    cols: int = Field(ge=20, le=500, description="前端终端可视列数。")
+
+
+class ResizeTerminalResponse(BaseModel):
+    terminal_id: str
+    rows: int
+    cols: int
+    applied: bool
 
 
 def create_terminal_router(gateway: TerminalGateway) -> APIRouter:
@@ -250,6 +271,31 @@ def create_terminal_router(gateway: TerminalGateway) -> APIRouter:
             accepted=result.accepted,
             terminal_id=result.terminal_id,
             bytes_written=result.bytes_written,
+        )
+
+    @router.post("/{scene_id}/terminals/{terminal_id}/resize", response_model=ResizeTerminalResponse)
+    async def resize_terminal(scene_id: str, terminal_id: str, body: ResizeTerminalBody) -> ResizeTerminalResponse:
+        try:
+            result = await gateway.resize_terminal(
+                ResizeTerminalRequest(
+                    scene_id=scene_id,
+                    workspace_path=body.workspace_path,
+                    agent_instance_id=body.agent_instance_id,
+                    communication_stream_id=_scene_stream_id(scene_id),
+                    terminal_id=terminal_id,
+                    rows=body.rows,
+                    cols=body.cols,
+                )
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return ResizeTerminalResponse(
+            terminal_id=result.terminal_id,
+            rows=result.rows,
+            cols=result.cols,
+            applied=result.applied,
         )
 
     @router.post("/{scene_id}/terminals/{terminal_id}/close", response_model=TerminalResponse)

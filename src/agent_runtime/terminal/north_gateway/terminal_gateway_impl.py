@@ -13,6 +13,8 @@ from agent_runtime.terminal.north_gateway.terminal_contracts import (
     ListTerminalsRequest,
     ReadTerminalOutputRequest,
     ReadTerminalOutputResult,
+    ResizeTerminalRequest,
+    ResizeTerminalResult,
     TerminalCommandInfo,
     TerminalInfo,
     WriteTerminalInputRequest,
@@ -81,6 +83,21 @@ class TerminalGatewayImpl:
             control=request.control,
         )
         return WriteTerminalInputResult(accepted=True, terminal_id=request.terminal_id, bytes_written=bytes_written)
+
+    async def resize_terminal(self, request: ResizeTerminalRequest) -> ResizeTerminalResult:
+        scope = await self._scope_from_request(request)
+        resized = await self._service.resize_terminal(
+            scope,
+            terminal_id=request.terminal_id,
+            rows=request.rows,
+            cols=request.cols,
+        )
+        return ResizeTerminalResult(
+            terminal_id=resized.terminal_id,
+            rows=resized.rows,
+            cols=resized.cols,
+            applied=resized.applied,
+        )
 
     def list_terminals(self, request: ListTerminalsRequest) -> list[TerminalInfo]:
         scope = self._service.resolve_scope(**self._scope_fields(request))

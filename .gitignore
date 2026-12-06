@@ -201,6 +201,7 @@ Desktop.ini
 !/tests/test_file_io_runtime_adoption.py
 !/tests/test_sqlite_engine_runtime_adoption.py
 !/tests/test_json_validation.py
+!/tests/test_terminal_resize.py
 
 /web-frontend/
 

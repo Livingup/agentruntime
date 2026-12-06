@@ -53,6 +53,9 @@ class TerminalProcessManager(Protocol):
     async def write_input(self, terminal_id: str, text: str) -> int:
         ...
 
+    async def resize_terminal(self, terminal_id: str, *, rows: int, cols: int) -> bool:
+        ...
+
     async def interrupt_terminal(self, terminal_id: str) -> None:
         ...
 

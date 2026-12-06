@@ -68,6 +68,8 @@ class _TerminalSession:
     shell: str
     on_exit: TerminalExitHandler
     runtime_token: str | None = None
+    rows: int = 30
+    cols: int = 120
     process: asyncio.subprocess.Process | None = None
     master_fd: int | None = None
     winpty: Any | None = None
@@ -407,6 +409,50 @@ class PtyTerminalProcessManager(TerminalProcessManager):
             _active_command_id(session),
             int((time.perf_counter() - started_at) * 1000),
         )
+
+    async def resize_terminal(self, terminal_id: str, *, rows: int, cols: int) -> bool:
+        target_rows = max(1, int(rows))
+        target_cols = max(1, int(cols))
+        session = self._sessions.get(terminal_id)
+        if session is None or session.closing:
+            return False
+        if session.rows == target_rows and session.cols == target_cols:
+            return False
+        if session.winpty is not None:
+            setwinsize = getattr(session.winpty, "setwinsize", None)
+            if not callable(setwinsize):
+                return False
+            try:
+                await _run_windows_pty_control(
+                    session,
+                    setwinsize,
+                    target_rows,
+                    target_cols,
+                    operation="terminal.windows_pty.resize",
+                    caller="PtyTerminalProcessManager.resize_terminal",
+                    diagnostic_context={"rows": target_rows, "cols": target_cols},
+                )
+            except (OSError, EOFError):
+                return False
+            except RuntimeError:
+                if session.closing or not _session_alive(session):
+                    return False
+                raise
+        elif session.master_fd is not None:
+            if not _resize_unix_pty(session.master_fd, rows=target_rows, cols=target_cols):
+                return False
+        else:
+            return False
+        session.rows = target_rows
+        session.cols = target_cols
+        logger.info(
+            "PTY terminal resized: terminal_id=%s runtime_token=%s rows=%s cols=%s",
+            terminal_id,
+            session.runtime_token,
+            target_rows,
+            target_cols,
+        )
+        return True
 
     async def terminate_terminal(self, terminal_id: str) -> None:
         session = self._sessions.get(terminal_id)
@@ -939,6 +985,8 @@ async def _start_unix_terminal(request: TerminalSessionStartRequest, *, on_exit:
         shell=canonical_shell,
         on_exit=on_exit,
         runtime_token=request.runtime_token,
+        rows=max(1, request.rows),
+        cols=max(1, request.cols),
         process=process,
         master_fd=master_fd,
         integration_paths=temp_paths,
@@ -956,6 +1004,7 @@ async def _start_windows_terminal(
     # asyncio state, callbacks and watcher only belong to the original event loop.
     return _TerminalSession(
         terminal_id=request.terminal_id, shell=shell, on_exit=on_exit, runtime_token=request.runtime_token,
+        rows=max(1, request.rows), cols=max(1, request.cols),
         winpty=winpty, integration_paths=temp_paths, osc_parser=ConPtyPromptParser(tag),
     )
 
@@ -1069,6 +1118,18 @@ def _windows_pty_start_error(
         f"error_type={exc.__class__.__module__}.{exc.__class__.__name__}, "
         f"error={detail}{native_hint}"
     )
+
+
+def _resize_unix_pty(master_fd: int, *, rows: int, cols: int) -> bool:
+    import fcntl
+    import struct
+    import termios
+
+    try:
+        fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", max(1, rows), max(1, cols), 0, 0))
+    except OSError:
+        return False
+    return True
 
 
 async def _read_unix_pty(master_fd: int) -> bytes:

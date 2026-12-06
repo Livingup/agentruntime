@@ -142,6 +142,28 @@ class WriteTerminalInputResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ResizeTerminalRequest:
+    terminal_id: str
+    rows: int
+    cols: int
+    scene_id: str | None = None
+    task_id: str | None = None
+    agent_instance_id: str | None = None
+    communication_stream_id: str | None = None
+    request_id: str | None = None
+    trace_id: str | None = None
+    workspace_path: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResizeTerminalResult:
+    terminal_id: str
+    rows: int
+    cols: int
+    applied: bool
+
+
+@dataclass(frozen=True, slots=True)
 class ListTerminalsRequest:
     scene_id: str | None = None
     task_id: str | None = None
@@ -175,6 +197,9 @@ class TerminalGateway(Protocol):
         ...
 
     async def write_input(self, request: WriteTerminalInputRequest) -> WriteTerminalInputResult:
+        ...
+
+    async def resize_terminal(self, request: ResizeTerminalRequest) -> ResizeTerminalResult:
         ...
 
     def list_terminals(self, request: ListTerminalsRequest) -> list[TerminalInfo]:
