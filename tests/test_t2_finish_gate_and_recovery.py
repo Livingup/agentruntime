@@ -60,6 +60,8 @@ async def test_finish_compaction_rejects_over_target_without_extra_user_msg_then
     _add_round(conv, 'file_read', {'call_id': 'r-2', 'problem_id': pid}, output='noisy read 2 ' * 40)
     _resolve(conv, pid, call_id='res-1', outcome='solved')
     conv.state.last_context_usage = {'context_window_used_tokens': 360_000, 'recorded_message_count': len(conv.messages)}
+    repo = InMemoryConversationRepository()
+    await repo.create(conv, task_id='task1', thread_id='t1', agent_id='software-builder-v2', agent_instance_id='inst1')
 
     repo = InMemoryConversationRepository()
     await repo.create(conv, task_id='task1', thread_id='t1', agent_id='software-builder-v2', agent_instance_id='inst1')
@@ -118,7 +120,7 @@ async def test_finish_compaction_rejects_over_target_without_extra_user_msg_then
         CTX,
         resolved_model=SimpleNamespace(api_format='openai_responses'),
         high_water_tokens=350_000,
-        target_budget_tokens=150_000,
+        target_budget_tokens=180_000,
     )
     assert changed is True
     assert round_num == 3
@@ -162,7 +164,7 @@ async def test_finish_compaction_accepts_on_third_attempt_after_two_rejects():
         conv,
         resolved_model=SimpleNamespace(api_format='openai_responses'),
         high_water_tokens=350_000,
-        target_budget_tokens=150_000,
+        target_budget_tokens=180_000,
     )
     assert attempts == 3
     assert summary['finish_reject_count'] == 2
@@ -177,6 +179,8 @@ async def test_t2_interrupt_persists_session_and_resumes_after_restart_preservin
     _add_round(conv, 'file_read', {'call_id': 'r-1', 'problem_id': pid1}, output='old log ' * 40)
     _resolve(conv, pid1, call_id='res-1', outcome='solved')
     conv.state.last_context_usage = {'context_window_used_tokens': 360_000, 'recorded_message_count': len(conv.messages)}
+    repo = InMemoryConversationRepository()
+    await repo.create(conv, task_id='task1', thread_id='t1', agent_id='software-builder-v2', agent_instance_id='inst1')
 
     repo = InMemoryConversationRepository()
     await repo.create(conv, task_id='task1', thread_id='t1', agent_id='software-builder-v2', agent_instance_id='inst1')
@@ -221,7 +225,7 @@ async def test_t2_interrupt_persists_session_and_resumes_after_restart_preservin
             CTX,
             resolved_model=SimpleNamespace(api_format='openai_responses'),
             high_water_tokens=350_000,
-            target_budget_tokens=150_000,
+            target_budget_tokens=180_000,
             cancellation_checker=lambda: interrupt['flag'],
         )
     assert phase1_calls == 1
@@ -271,7 +275,7 @@ async def test_t2_interrupt_persists_session_and_resumes_after_restart_preservin
         CTX,
         resolved_model=SimpleNamespace(api_format='openai_responses'),
         high_water_tokens=350_000,
-        target_budget_tokens=150_000,
+        target_budget_tokens=180_000,
     )
     assert resumed is True
     assert len(phase2_seen_round_history) == 1
@@ -295,6 +299,8 @@ async def test_t2_resume_repairs_dangling_assistant_tool_call_from_crash():
     conv.state.last_context_usage = {'context_window_used_tokens': 360_000, 'recorded_message_count': len(conv.messages)}
     repo = InMemoryConversationRepository()
     await repo.create(conv, task_id='task1', thread_id='t1', agent_id='software-builder-v2', agent_instance_id='inst1')
+    repo = InMemoryConversationRepository()
+    await repo.create(conv, task_id='task1', thread_id='t1', agent_id='software-builder-v2', agent_instance_id='inst1')
 
     # Simulate crash right after T2 AssistantMessage(ToolUsePart) saved, before ToolMessage written
     t2_conv = Conversation(id='conv_t2_crashed', general_system_prompt_template_id='runtime.general')
@@ -307,7 +313,7 @@ async def test_t2_resume_repairs_dangling_assistant_tool_call_from_crash():
         )
     )
     from agent_runtime.focus_context.t2_compactor import T2StagingEditor
-    editor = T2StagingEditor(conv, target_budget_tokens=150_000, high_water_tokens=350_000)
+    editor = T2StagingEditor(conv, target_budget_tokens=180_000, high_water_tokens=350_000)
     editor.rounds = 1
     t2_conv.state.focus_state = editor.export_checkpoint(
         source_conversation_id=conv.id,
@@ -351,3 +357,87 @@ async def test_t2_resume_repairs_dangling_assistant_tool_call_from_crash():
         conv, CTX, resolved_model=SimpleNamespace(api_format='openai_responses'),
     )
     assert seen_repair is True
+
+
+@pytest.mark.asyncio
+async def test_proportional_calibration_unifies_edit_feedback_and_180k_finish_gate():
+    from agent_runtime.conversation_message.message.context_token_estimator import estimate_message_tokens
+
+    conv = _base_conv('conv-prop-cal')
+    pid1 = _focus(conv, call_id='f-c1', title='heavy step 1')
+    _add_round(conv, 'file_read', {'call_id': 'r-c1', 'problem_id': pid1}, output='noisy payload ' * 600)
+    _resolve(conv, pid1, call_id='res-c1', outcome='solved')
+    pid2 = _focus(conv, call_id='f-c2', title='active step 2')
+    _add_round(conv, 'file_read', {'call_id': 'r-c2', 'problem_id': pid2}, output='kept small')
+    for idx in range(4):
+        conv.append_message(AssistantMessage(content=[TextPart(text=f'tail {idx}')], source_provider='test'))
+
+    local_entry = sum(estimate_message_tokens(m) for m in conv.messages)
+    # Simulate provider usage = 360k (fixed=40k + scaled messages ~320k) while local_entry is smaller:
+    # Old additive overhead would lock > 180k permanently; proportional calibration scales with deleted messages!
+    conv.state.last_context_usage = {'context_window_used_tokens': 360_000, 'recorded_message_count': len(conv.messages)}
+    repo = InMemoryConversationRepository()
+    await repo.create(conv, task_id='task1', thread_id='t1', agent_id='software-builder-v2', agent_instance_id='inst1')
+
+    observed_edit_receipt: dict[str, object] = {}
+
+    async def send_prompt(req):
+        if len(req.conversation.messages) and isinstance(req.conversation.messages[-1], ToolMessage):
+            import json as _json
+            text = ''.join(p.text for p in req.conversation.messages[-1].results[0].output if hasattr(p, 'text'))
+            observed_edit_receipt.update(_json.loads(text))
+            return _llm_resp(ToolUsePart(tool_use_id='fin-cal', name='finish_compaction', input=_finish_review()))
+        return _llm_resp(
+            ToolUsePart(
+                tool_use_id='ew-cal',
+                name='edit_work',
+                input={'edits': [{'op': 'delete_problem_work', 'problem_ids': [pid1]}]},
+            )
+        )
+
+    from agent_runtime.llm_client.llm_request_service import LlmRequestService
+    from agent_runtime.llm_client.llm_protocol_clients import LlmProtocolClient
+
+    class _UnsupportedClient(LlmProtocolClient):
+        api_format = 'openai_chat_completions'
+        async def request(self, **_kwargs):
+            raise NotImplementedError
+
+    llm_svc = LlmRequestService(
+        protocol_clients=(_UnsupportedClient(),),
+        resource_resolver=None,
+        definition_resolver=SimpleNamespace(
+            resolve=AsyncMock(return_value=SimpleNamespace(instructions='sys ' * 2000, tools=(), agent_definitions={'software-builder-v2': 'DEF'}, fingerprint='fp'))
+        ),
+    )
+    llm_svc.send_prompt = send_prompt  # type: ignore[method-assign]
+    llm_svc.estimate_fixed_tokens = AsyncMock(return_value=40_000)  # type: ignore[method-assign]
+
+    runner = T2CompactorRunner(
+        llm_request_service=llm_svc,
+        local_tool_gateway=LocalToolFactory.create(),
+        llm_registry_gateway=None,
+        runtime_gateway=None,
+        conversation_repository=repo,
+    )
+    svc = FocusContextService(
+        repository=None,
+        conversation_repository=repo,
+        event_publisher=NoopRuntimeEventPublisher(),
+        t2_runner=runner,
+    )
+    from test_llm_count_tokens import _model as _test_model
+    changed = await svc.maybe_run_t2_compaction(
+        conv,
+        CTX,
+        resolved_model=_test_model('openai_chat_completions', provider_id='opencode'),
+        high_water_tokens=350_000,
+        target_budget_tokens=180_000,
+    )
+    assert changed is True
+    assert observed_edit_receipt['calibration_fixed_tokens'] == 40_000
+    assert observed_edit_receipt['calibration_message_scale'] > 1.5
+    assert observed_edit_receipt['estimated_total_tokens_after'] < 180_000
+    assert observed_edit_receipt['budget_met'] is True
+    assert conv.state.last_context_usage['context_window_used_tokens'] == observed_edit_receipt['estimated_total_tokens_after']
+    assert local_entry > 0

@@ -164,14 +164,20 @@ _CONTEXT_COMPACTOR_PROMPT_TEMPLATE = """# 身份与权限
 一条记录可能包含三类信息，按片段处理；不能因“已完成”丢掉仍需细节，也不能因“活跃”保留全部过程。不要猜测遥远未来用途；不确定依赖时保留并在结束审核说明。
 
 # 状态与硬边界
-- 全量历史可见。近期保护只覆盖 Runtime 冻结的连续尾部：最多4个完整业务 LLM 请求轮次，且消息估算不超过20k tokens；不是T2编辑轮数。减少轮数以满足上限，最后完整轮单独超限时近期窗口可为空。
-- Agent 定义、平台原生密文压缩、未处理新来信、未完成工具对、非终态 focus／resolve 状态锚点及必要协作关系独立硬保护，不受20k上限取消。以Runtime实际保护表为准，不尝试绕过。
-- 当前进行中的问题：保护区之外的工作和沟通可以精确删除或替换；保留目标、硬约束、当前状态、未完成事项、下一步所需细节与来源。不可整问题删除、整题压缩、改写状态或伪造完成。
-- 挂起问题（shelved）：不能整问题删除，不删其 focus／resolve；可使用 compact_problem_work 将其内部工作过程一键压成单条高密度摘要（Runtime 自动保留其 focus/resolve 锚点与穿插沟通），务必保留恢复所需的进度、缺口、下一步、精确标识和已证伪路线。
+- 全量历史可见。保护区固定有界，严格限定为以下 6 项（不受编辑，以【6. 保护记录】列出的 message_id 与 call_ids 为准）：
+  1) 近期保护窗口：Runtime 冻结的连续尾部，最多4个完整业务 LLM 请求轮次，且消息估算不超过 20k tokens（不是 T2 编辑轮数；最后完整轮单独超限时近期窗口可为空）；
+  2) 当前唯一未闭合活跃段的 focus 状态锚点；
+  3) 全部 Agent 定义；
+  4) 平台原生密文压缩项；
+  5) 未处理新来信与未完成工具对；
+  6) 未释放子 Agent 的创建关系。
+- 除上述 6 项外，**历史上所有已闭合工作分段（无论所属问题是 open、shelved 还是 closed）均在保护区之外，可按段或按题压缩**；问题主状态与挂起结论由后端持久保留，不靠在消息流里重复死锁旧 focus／resolve 来维持。
+- 当前进行中的问题：保护区之外的工作和沟通可以精确删除或替换，已闭合分段可用 compact_segment_work / delete_segment_work 处理；活跃未闭合段不可整段或整题删除／压缩。
+- 挂起问题（shelved）：不能整问题删除；可使用 compact_problem_work 将其内部工作过程一键压成单条高密度摘要（Runtime 自动折叠其已闭合旧 focus／resolve，原地保留穿插沟通，后端状态机仍完整保留其挂起身份与上次结论）。
 - 已终结问题（solved／unsolvable／obsolete）：先评估依赖；全部工作无价值且无依赖时用 delete_problem_work 整题删除工作（保留沟通）；若仍需保留核心结论与精确标识，用 compact_problem_work 整题压缩工作为一条高密度摘要。
 - 继承背景：只能整体改写或整体删除，不能逐条编辑；整体操作同样不得连带移除硬保护。
 - 用户可能未调用 end_task 就换任务；按有效任务判断旧历史。问题状态是风险和恢复线索，不是信息价值。
-- Runtime 设有参考目标线（默认 150k tokens，以目标协议真实请求 Token 验收）；不要求固定压缩率，保真优先，严禁通过删除有效约束或精确锚点来凑数。若 finish_compaction 经线上验收仍超出目标线且未达打回上限，工具会返回执行失败与真实 Token 账单，要求你继续复核“有用但掺水”的片段做提纯压缩。最多50次T2请求只是防无限循环的强制退出上限，绝不是应耗尽的工作量。
+- Runtime 设有参考目标线（默认 180k tokens，以目标协议真实请求 Token 验收）；不要求固定压缩率，保真优先，严禁通过删除有效约束或精确锚点来凑数。工具回执中的 estimated_total_tokens_after / delta_to_target 与 finish_compaction 验收完全同口径；若 finish_compaction 经线上验收仍超出目标线且未达打回上限，工具会返回执行失败与真实 Token 账单，要求你继续复核“有用但掺水”的片段做提纯压缩。最多50次T2请求只是防无限循环的强制退出上限，绝不是应耗尽的工作量。
 
 # LLM 协议视角与统一术语
 
@@ -190,11 +196,13 @@ _CONTEXT_COMPACTOR_PROMPT_TEMPLATE = """# 身份与权限
 
 # 工作编辑：edit_work(edits)
 
-工作编辑处理保护区之外的业务执行、明文工作压缩、普通系统提示、纯文本／纯思考 assistant（含当前活跃段及段外孤立工作），以及继承背景整体。所有 Agent 定义始终不可修改。每项 op 的可见目标与实际处理范围如下：
-- delete_problem_work + problem_ids：仅当所列问题全部为 solved／unsolvable／obsolete 且工作均无用时使用。删除这些问题的非继承、非活跃段内全部非沟通／非拓扑执行及配对 tool 结果，包括业务读写和 focus／resolve 段边界；删除归属这些问题的明文【@上下文压缩】工作消息（保留以[通信记录摘要开头的沟通摘要）、普通非边界【@系统】提示和纯文本／纯思考 assistant。强制保留【@用户】【@本地Agent】【@角色名】来信、message_user／send_agent_message／LACP 发信、create_subagent／end_subagent 拓扑以及全部 Agent 定义。仅当某已释放子 Agent 的全部沟通随后均被删除时，Runtime 才可自动成对清理其 create_subagent／end_subagent。
-- compact_problem_work + problem_id + replacement_content：用于已终结（closed）或挂起（shelved）问题，将该问题的全部非保护内部工作执行、工作压缩、普通系统提示与纯文本／纯思考 assistant 一步压缩替换为一条高密度【@上下文压缩】消息（必须实质精简，自动抢救失去引用的多模态附件）。穿插其中的全部沟通与拓扑记录由 Runtime 原地保留；挂起问题还会自动保留 focus／resolve 锚点；当前 open 问题不可使用。
-- delete_calls + call_ids：精确删除非继承段、保护区之外的非沟通／非拓扑执行（含段外孤立工作调用）及配对 tool 结果，其他调用保留。终态问题的 focus／resolve 按同一 problem_id + segment_id 成对扩展删除；当前与挂起问题的 focus／resolve 不可删。不能用于沟通、拓扑或 Agent 定义。
-- compact_calls + call_ids + replacement_content：把同一 problem_id + segment_id 内、非继承且不受保护的连续工作执行（含托管执行，**允许中间夹杂沟通来信与发信/拓扑调用**，但不得跳过同段内其他普通工作调用或工作消息）及结果多对一替换为明文【@上下文压缩】。可用于活跃段。不得选择沟通、拓扑、focus／resolve；穿插沟通原地保留，新消息插在所选片段末端，保留失去引用的原媒体，且正文必须实质精简。
+工作编辑处理保护区之外的业务执行、已闭合分段、明文工作压缩、普通系统提示、纯文本／纯思考 assistant（含当前活跃段及段外孤立工作），以及继承背景整体。所有 Agent 定义始终不可修改。每项 op 的可见目标与实际处理范围如下：
+- delete_problem_work + problem_ids：仅当所列问题全部为 solved／unsolvable／obsolete 且工作均无用时使用。支持逐题部分成功（合法问题立即删除，不合法问题进入 rejected_items）。删除这些问题的非继承、非活跃段内全部非沟通／非拓扑执行及配对 tool 结果，包括业务读写和 focus／resolve 段边界；删除归属这些问题的明文【@上下文压缩】工作消息（保留以[通信记录摘要开头的沟通摘要）、普通非边界【@系统】提示和纯文本／纯思考 assistant。强制保留【@用户】【@本地Agent】【@角色名】来信、message_user／send_agent_message／LACP 发信、create_subagent／end_subagent 拓扑以及全部 Agent 定义。仅当某已释放子 Agent 的全部沟通随后均被删除时，Runtime 才可自动成对清理其 create_subagent／end_subagent。
+- compact_problem_work + problem_id + replacement_content：用于已终结（closed）或挂起（shelved）问题，将该问题的全部非保护内部工作执行（含历史已闭合段的 focus／resolve 对）、工作压缩、普通系统提示与纯文本／纯思考 assistant 一步压缩替换为一条高密度【@上下文压缩】消息（必须实质精简，自动抢救失去引用的多模态附件）。穿插其中的全部沟通与拓扑记录由 Runtime 原地保留，后端状态机仍完整保留该问题与挂起结论；当前 open 问题不可使用。
+- delete_segment_work + segment_ids：删除指定已闭合工作分段（含 open 问题的历史已闭合段）内的非保护工作调用、focus／resolve 对与工作消息，原地保留穿插沟通与拓扑。支持逐段部分成功，未通过段在 rejected_items 中逐条说明。
+- compact_segment_work + segment_id + replacement_content：将单个已闭合分段（即使所属问题仍为 open）的非保护工作过程（含该段 focus／resolve 对）一步替换为一条高密度【@上下文压缩】消息，原地保留穿插沟通与拓扑及失去引用的原媒体。
+- delete_calls + call_ids：精确删除非继承段、保护区之外的非沟通／非拓扑执行（含段外孤立或报错工作调用）及配对 tool 结果。支持逐项部分成功：合法 call_id 立即删掉生效，踩中保护区或非法的 ID 单独进入 rejected_items 并写明具体 ID 与原因。已闭合段的 focus／resolve 按同一 segment 成对扩展删除；活跃未闭合段的 focus 锚点不可删。不能用于沟通、拓扑或 Agent 定义。
+- compact_calls + call_ids + replacement_content：把同一 problem_id + segment_id 内、非继承且不受保护的连续工作执行（含托管执行，**允许中间夹杂沟通来信与发信/拓扑调用**，但不得跳过同段内其他普通工作调用或工作消息）及结果多对一替换为明文【@上下文压缩】。可用于活跃段；若被拒绝，Runtime 会返回 offending_ids 指明踩雷的 call_id。不得选择沟通、拓扑、focus／resolve；穿插沟通原地保留，新消息插在所选片段末端，保留失去引用的原媒体，且正文必须实质精简。
 - delete_message + message_id：删除非继承、保护区之外一条明文【@上下文压缩】工作消息、普通【@系统】提示或不含调用的纯文本／纯思考 assistant（含段外孤立工作消息）。不得用于沟通、Agent 定义、原生密文压缩或接力边界。
 - replace_message + message_id + new_content：原位替换上一条所述工作消息的完整正文，new_content 不含消息头。保持消息类别、位置和原事件时间，保留全部附件，并生成新 message_id；旧 ID 随后失效。单条替换须比原文实质精简；若同批配合 delete_message 删除多条前序工作压缩并合入保留条，则允许合并书写；仍有效文件净变化必须忠实保留。
 - replace_inherited_background + replacement_content：把接力边界之前除 Agent 定义外的整个继承背景替换为一条实质精简的明文【@上下文压缩】消息，保留全部 Agent 定义、接力边界及其后内容，并收拢仍需保留的媒体。站在当前任务与进度视角保留用户原话与硬约束、已确认事实与决定、精确标识、分工边界和已证伪路线；replacement_content 不含消息头。
@@ -222,7 +230,7 @@ delete 整条删除来信；replace 保留原消息类别、身份、通信双�
 3. 新消息按返回的新 ID 继续编辑；被拒绝的操作不算已应用。已确认无益的同一编辑不要反复尝试；按最新暂存版本的索引复核。
 4. 安全候选处理完后，检查三类价值是否正确、当前任务与挂起恢复是否仍可继续、沟通身份／授权／指代是否完整；避免“有用但掺水”的片段未提纯就直接结束。
 5. 调用 finish_compaction(completion_reason, reviewed_scopes, retention_reasons)：completion_reason=review_complete 表示完成全范围审阅和所需编辑；no_safe_candidates 表示经审阅已无安全可编辑项。reviewed_scopes 必须含 work、communication、inherited_background；retention_reasons 简述必留细节、未完成依赖与风险，无则说明无。
-6. Runtime 会在你调用 finish_compaction 时，将预编辑后的目标消息列表投影到目标模型协议并调用线上精确计数 API（不可用时用校准估算）核验目标线（默认 150k）。若超出目标线且未达打回上限，finish_compaction 会返回执行失败与真实 Token 账单，要求你继续提纯压缩后再提交；50轮兜底独立标记 request_limit，不能冒充审阅完成。finish 验收通过后不得再编辑。
+6. Runtime 会在你调用 finish_compaction 时，将预编辑后的目标消息列表投影到目标模型协议并调用线上精确计数 API（不可用时用同口径比例校准估算）核验目标线（默认 180k）。若超出目标线且未达打回上限，finish_compaction 会返回执行失败与真实 Token 账单，要求你继续提纯压缩后再提交；50轮兜底独立标记 request_limit，不能冒充审阅完成。finish 验收通过后不得再编辑。
 7. finish_compaction 不直接修改原始会话。runner 返回暂存 messages／state，外层校验、保存并原子替换，保存失败恢复原状态。同一未变化快照且确认无可安全压减时，不重复启动无意义的 T2。
 
 # 当前可用权限与能力范围

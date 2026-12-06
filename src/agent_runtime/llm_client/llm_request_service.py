@@ -194,14 +194,39 @@ class LlmRequestService:
         from agent_runtime.conversation_message.message.conversation_state import recompute_state
         conversation.state = await recompute_state(conversation.messages, self._resource_resolver, conversation.state)
 
+    async def estimate_fixed_tokens(self, request: LlmPromptRequest) -> int | None:
+        """按当前请求定义的系统提示词与工具 Schema 估算固定输入开销。"""
+        from agent_runtime.conversation_message.message.context_token_estimator import estimate_fixed_overhead_tokens
+        from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+
+        if self._definition_resolver is None:
+            return None
+        resolved = request.resolved_model
+        if resolved.provider_id == CODEX_PROVIDER_ID and resolved.api_format != API_FORMAT_CODEX_RESPONSES:
+            resolved = replace(resolved, api_format=API_FORMAT_CODEX_RESPONSES)
+        definitions = await self.resolve_request_definitions(request, resolved)
+        return await monitored_to_thread(
+            estimate_fixed_overhead_tokens,
+            definitions.instructions,
+            definitions.tools,
+            caller="llm_client",
+            operation="llm.estimate_fixed_tokens",
+            pool=BlockingPool.CPU_RENDER,
+        )
+
     async def count_tokens(self, request: LlmTokenCountRequest) -> LlmTokenCountResult:
         """按统一会话投影到目标协议并调用远端精确计数端点；不支持或失败时降级到校准估算。"""
-        from agent_runtime.conversation_message.message.context_token_estimator import estimate_message_tokens
+        from agent_runtime.conversation_message.message.context_token_estimator import (
+            estimate_fixed_overhead_tokens,
+            estimate_message_tokens,
+        )
         from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 
         resolved = request.resolved_model
         if resolved.provider_id == CODEX_PROVIDER_ID and resolved.api_format != API_FORMAT_CODEX_RESPONSES:
             resolved = replace(resolved, api_format=API_FORMAT_CODEX_RESPONSES)
+
+        definitions: Any = None
 
         async def _fallback(reason: str) -> LlmTokenCountResult:
             if request.cancellation_checker is not None and request.cancellation_checker():
@@ -213,7 +238,51 @@ class LlmRequestService:
                 operation="llm.count_tokens.fallback",
                 pool=BlockingPool.CPU_RENDER,
             )
-            total = max(0, int(msg_tokens) + max(0, int(request.fallback_overhead_tokens)))
+            if request.fallback_fixed_tokens is not None and request.fallback_message_scale is not None:
+                total = max(
+                    0,
+                    int(request.fallback_fixed_tokens)
+                    + round(int(msg_tokens) * float(request.fallback_message_scale)),
+                )
+            elif definitions is not None and int(request.fallback_overhead_tokens) == 0:
+                fixed_tokens = await monitored_to_thread(
+                    estimate_fixed_overhead_tokens,
+                    definitions.instructions,
+                    definitions.tools,
+                    caller="llm_client",
+                    operation="llm.count_tokens.fallback_fixed",
+                    pool=BlockingPool.CPU_RENDER,
+                )
+                total = max(0, int(fixed_tokens) + int(msg_tokens))
+            elif (
+                int(request.fallback_overhead_tokens) == 0
+                and request.fallback_fixed_tokens is None
+                and self._definition_resolver is not None
+            ):
+                try:
+                    resolved_defs = await self.resolve_request_definitions(
+                        LlmPromptRequest(
+                            conversation=request.conversation,
+                            resolved_model=resolved,
+                            render_options=dict(request.render_options),
+                            request_overrides=dict(request.request_overrides),
+                            cancellation_checker=request.cancellation_checker,
+                        ),
+                        resolved,
+                    )
+                    fixed_tokens = await monitored_to_thread(
+                        estimate_fixed_overhead_tokens,
+                        resolved_defs.instructions,
+                        resolved_defs.tools,
+                        caller="llm_client",
+                        operation="llm.count_tokens.fallback_fixed",
+                        pool=BlockingPool.CPU_RENDER,
+                    )
+                    total = max(0, int(fixed_tokens) + int(msg_tokens))
+                except Exception:
+                    total = max(0, int(msg_tokens))
+            else:
+                total = max(0, int(msg_tokens) + max(0, int(request.fallback_overhead_tokens)))
             return LlmTokenCountResult(
                 input_tokens=total,
                 measurement_source="calibrated_local_estimate",

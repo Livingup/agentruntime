@@ -62,7 +62,7 @@ ACTIVE_SEGMENT_READ_BLOAT_TOKENS = 70_000
 TOTAL_CONTEXT_NEAR_BLOAT_TOKENS = 300_000
 ACTIVE_SEGMENT_READ_NEAR_BLOAT_TOKENS = 30_000
 DEFAULT_T2_HIGH_WATER_TOKENS = 350_000
-DEFAULT_T2_TARGET_BUDGET_TOKENS = 150_000
+DEFAULT_T2_TARGET_BUDGET_TOKENS = 180_000
 
 
 def new_problem_id() -> str:
@@ -75,12 +75,11 @@ def new_segment_id() -> str:
 
 
 def _shelved_pool_summary(shelved_problems: dict) -> str:
-    """resolve 结果附带的挂起问题池摘要，作为模型的下一轮工作记忆。"""
+    """resolve 与校验提示附带的轻量挂起问题索引（不重复回吐长篇结论；恢复时由 focus 按需回灌）。"""
     items = [
         {
             'problem_id': str(pid),
             'title': str((rec or {}).get('title') or ''),
-            'last_conclusion': str((rec or {}).get('last_conclusion') or ''),
         }
         for pid, rec in shelved_problems.items()
     ]
@@ -398,6 +397,11 @@ class FocusContextService:
                             error_message='FOCUS_PROBLEM_NOT_SHELVED',
                         )
                     pid = p.problem_id
+                    last_conclusion = str(
+                        (state.shelved_problems.get(pid) or {}).get('last_conclusion')
+                        or p.conclusion
+                        or ''
+                    ).strip()
                     seg_id = new_segment_id()
                     seg = ProblemSegment(
                         segment_id=seg_id,
@@ -426,7 +430,7 @@ class FocusContextService:
                         segments=(*state.segments, seg),
                         session_version=state.session_version + 1,
                     )
-                    text = f'已设定焦点 {pid}'
+                    text = f'已设定焦点 {pid}\n上次挂起结论：{last_conclusion}' if last_conclusion else f'已设定焦点 {pid}'
                 else:
                     pid = new_problem_id()
                     seg_id = new_segment_id()

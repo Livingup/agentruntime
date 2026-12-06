@@ -108,20 +108,15 @@ def build_t2_protection(
     for i in range(recent_start, len(messages)):
         protect(i, 'recent_window')
 
-    nonterminal = {p.problem_id for p in state.problems if p.state != 'closed'}
-    if state.current_problem_id:
-        nonterminal.add(state.current_problem_id)
     anchors = {
-        mid
+        segment.focus_message_id
         for segment in state.segments
-        if segment.problem_id in nonterminal or segment.resolve_message_id is None
-        for mid in (segment.focus_message_id, segment.resolve_message_id)
-        if mid
+        if segment.resolve_message_id is None and segment.focus_message_id
     }
-    anchors.update(
-        mid for p in state.problems if p.problem_id in nonterminal
-        for mid in (p.focus_message_id, p.resolve_message_id) if mid
-    )
+    if not anchors and state.current_problem_id:
+        active_prob = next((p for p in state.problems if p.problem_id == state.current_problem_id), None)
+        if active_prob is not None and active_prob.state == 'open' and active_prob.focus_message_id and not active_prob.resolve_message_id:
+            anchors.add(active_prob.focus_message_id)
     boundary_index = next(
         (i for i, m in enumerate(messages) if m.message_id == state.inherited_until_message_id), -1,
     )

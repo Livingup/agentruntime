@@ -118,6 +118,13 @@ _COMM_SUMMARY_PEER_RE = re.compile(r'\[通信记录摘要\s*\|[^|\]]*\|\s*对象
 
 
 @dataclass
+class _OpReject:
+    reason: str
+    offending_ids: list[dict[str, str]] | None = None
+    detail: str | None = None
+
+
+@dataclass
 class _CallLocation:
     call_id: str
     tool_use_id: str | None
@@ -190,7 +197,7 @@ class T2StagingEditor:
         self,
         conversation: Conversation,
         *,
-        target_budget_tokens: int = 150_000,
+        target_budget_tokens: int = 180_000,
         high_water_tokens: int = 350_000,
         job_id: str | None = None,
         collaboration_context: dict[str, Any] | None = None,
@@ -200,11 +207,15 @@ class T2StagingEditor:
         initial_tokens_override: int | None = None,
         rounds: int = 0,
         revision: int = 0,
+        calibration_fixed_tokens: int = 0,
+        calibration_message_scale: float = 1.0,
     ) -> None:
         self.conversation_id = conversation.id
         self.job_id = job_id or ('t2_' + uuid.uuid4().hex)
         self.target_budget_tokens = max(1, int(target_budget_tokens))
         self.high_water_tokens = max(1, int(high_water_tokens))
+        self.calibration_fixed_tokens = max(0, int(calibration_fixed_tokens))
+        self.calibration_message_scale = max(0.01, float(calibration_message_scale))
         self.staging_messages: list[Message] = deepcopy(list(conversation.messages))
         self._protected_agent_definitions = tuple(
             m for m in self.staging_messages if isinstance(m, AgentDefinitionMessage)
@@ -250,6 +261,8 @@ class T2StagingEditor:
             'high_water_tokens': self.high_water_tokens,
             'target_tokens': self.target_budget_tokens,
             'initial_tokens': self.initial_tokens,
+            'calibration_fixed_tokens': self.calibration_fixed_tokens,
+            'calibration_message_scale': self.calibration_message_scale,
             'rounds_used': self.rounds,
             'revision': self.revision,
             'finish_reject_count': self.finish_reject_count,
@@ -277,7 +290,7 @@ class T2StagingEditor:
         protection = T2Protection.from_checkpoint_dict(checkpoint.get('protection') or {})
         return cls(
             temp_conv,
-            target_budget_tokens=int(checkpoint.get('target_tokens', 150_000)),
+            target_budget_tokens=int(checkpoint.get('target_tokens', 180_000)),
             high_water_tokens=int(checkpoint.get('high_water_tokens', 350_000)),
             job_id=checkpoint.get('t2_job_id'),
             collaboration_context=collaboration_context,
@@ -287,6 +300,8 @@ class T2StagingEditor:
             initial_tokens_override=int(checkpoint.get('initial_tokens', 0)),
             rounds=int(checkpoint.get('rounds_used', 0)),
             revision=int(checkpoint.get('revision', 0)),
+            calibration_fixed_tokens=int(checkpoint.get('calibration_fixed_tokens', 0)),
+            calibration_message_scale=float(checkpoint.get('calibration_message_scale', 1.0)),
         )
 
     @staticmethod
@@ -295,6 +310,10 @@ class T2StagingEditor:
 
     def current_tokens(self) -> int:
         return self._estimate_tokens(self.staging_messages)
+
+    def estimated_total_tokens(self, local_msg_tokens: int | None = None) -> int:
+        base = self.current_tokens() if local_msg_tokens is None else int(local_msg_tokens)
+        return max(0, int(self.calibration_fixed_tokens) + round(base * float(self.calibration_message_scale)))
 
     def _staging_errors(self) -> list[str]:
         errors = list(check_messages(self.staging_messages))
@@ -347,6 +366,28 @@ class T2StagingEditor:
         }
         if len(sources) != len(self.state.compaction_sources):
             self.state = replace(self.state, compaction_sources=sources)
+
+    def _prune_removed_segments(self, removed_segment_ids: set[str] | None = None) -> None:
+        """同步移除已无 focus/resolve 消息保留的闭合分段记录（始终完整保留 state.problems 与 shelved_problems）。"""
+        present_ids = {m.message_id for m in self.staging_messages}
+        explicit_removed = set(removed_segment_ids or ())
+        kept: list[ProblemSegment] = []
+        changed = False
+        for seg in self.state.segments:
+            if seg.resolve_message_id is None:
+                kept.append(seg)
+                continue
+            if seg.segment_id in explicit_removed:
+                changed = True
+                continue
+            focus_gone = bool(seg.focus_message_id) and seg.focus_message_id not in present_ids
+            resolve_gone = bool(seg.resolve_message_id) and seg.resolve_message_id not in present_ids
+            if focus_gone and resolve_gone:
+                changed = True
+                continue
+            kept.append(seg)
+        if changed:
+            self.state = replace(self.state, segments=tuple(kept))
 
     def _build_index(self) -> tuple[
         dict[str, _CallLocation],
@@ -782,6 +823,42 @@ class T2StagingEditor:
     def _rollback_guard(self) -> tuple[list[Message], FocusState]:
         return deepcopy(self.staging_messages), deepcopy(self.state)
 
+    def _format_reject_entry(
+        self,
+        *,
+        op_index: int,
+        op_type: str,
+        raw_op: dict[str, Any],
+        rejection: _OpReject | str,
+    ) -> dict[str, Any]:
+        target = (
+            raw_op.get('problem_ids')
+            or raw_op.get('problem_id')
+            or raw_op.get('segment_ids')
+            or raw_op.get('segment_id')
+            or raw_op.get('call_ids')
+            or raw_op.get('message_id')
+            or raw_op.get('call_id')
+        )
+        if isinstance(rejection, _OpReject):
+            entry: dict[str, Any] = {
+                'op_index': op_index,
+                'op': op_type,
+                'target': target,
+                'reason': rejection.reason,
+            }
+            if rejection.offending_ids:
+                entry['offending_ids'] = rejection.offending_ids
+            if rejection.detail:
+                entry['detail'] = rejection.detail
+            return entry
+        return {
+            'op_index': op_index,
+            'op': op_type,
+            'target': target,
+            'reason': rejection,
+        }
+
     def edit_work(self, operations: list[dict[str, Any]]) -> dict[str, Any]:
         if self.finished:
             raise ValueError('Compaction already finished')
@@ -803,15 +880,12 @@ class T2StagingEditor:
                     raw_op,
                     batch_has_delete_message=batch_has_delete_message,
                 )
-                if isinstance(delta, str):
+                if isinstance(delta, (str, _OpReject)):
                     self.staging_messages, self.state = snapshot_msgs, snapshot_state
                     rejected.append(
-                        {
-                            'op_index': op_index,
-                            'op': op_type,
-                            'target': raw_op.get('problem_ids') or raw_op.get('problem_id') or raw_op.get('call_ids') or raw_op.get('message_id'),
-                            'reason': delta,
-                        }
+                        self._format_reject_entry(
+                            op_index=op_index, op_type=op_type, raw_op=raw_op, rejection=delta,
+                        )
                     )
                 else:
                     errors = self._staging_errors()
@@ -822,7 +896,7 @@ class T2StagingEditor:
                             {
                                 'op_index': op_index,
                                 'op': op_type,
-                                'target': raw_op.get('problem_ids') or raw_op.get('problem_id') or raw_op.get('call_ids') or raw_op.get('message_id'),
+                                'target': raw_op.get('problem_ids') or raw_op.get('problem_id') or raw_op.get('segment_ids') or raw_op.get('segment_id') or raw_op.get('call_ids') or raw_op.get('message_id'),
                                 'reason': 'protected_target' if protected_violation else 'protocol_violation',
                                 'details': errors,
                             }
@@ -836,21 +910,71 @@ class T2StagingEditor:
                     {
                         'op_index': op_index,
                         'op': op_type,
-                        'target': raw_op.get('problem_ids') or raw_op.get('problem_id') or raw_op.get('call_ids') or raw_op.get('message_id'),
+                        'target': raw_op.get('problem_ids') or raw_op.get('problem_id') or raw_op.get('segment_ids') or raw_op.get('segment_id') or raw_op.get('call_ids') or raw_op.get('message_id'),
                         'reason': 'invalid_arguments',
                     }
                 )
 
         tokens_after = self.current_tokens()
+        est_total_before = self.estimated_total_tokens(tokens_before)
+        est_total_after = self.estimated_total_tokens(tokens_after)
         return {
             'applied': applied,
             'rejected': rejected,
             'staging_revision': self.revision,
             'tokens_before': tokens_before,
             'tokens_after': tokens_after,
+            'estimated_total_tokens_before': est_total_before,
+            'estimated_total_tokens_after': est_total_after,
+            'delta_to_target': est_total_after - self.target_budget_tokens,
+            'calibration_fixed_tokens': self.calibration_fixed_tokens,
+            'calibration_message_scale': self.calibration_message_scale,
             'target_token_budget': self.target_budget_tokens,
-            'budget_met': tokens_after <= self.target_budget_tokens,
+            'budget_met': est_total_after <= self.target_budget_tokens,
         }
+
+    def _collect_media_for_work(
+        self, calls_to_delete: set[str], work_msg_ids: set[str], call_locations: dict[str, _CallLocation],
+    ) -> dict[str, Any]:
+        result_by_tuid: dict[str, ToolResultPart] = {}
+        for m in self.staging_messages:
+            if isinstance(m, ToolMessage):
+                for r in m.results:
+                    if isinstance(r, ToolResultPart):
+                        result_by_tuid[r.tool_use_id] = r
+        candidate_media: dict[str, Any] = {}
+        for cid in calls_to_delete:
+            loc = call_locations[cid]
+            asst = self.staging_messages[loc.assistant_index]
+            for item in _extract_media_parts(asst.content):
+                rid = _media_resource_id(item)
+                if rid and rid not in candidate_media:
+                    candidate_media[rid] = item
+            res = result_by_tuid.get(loc.tool_use_id or '')
+            if res is not None:
+                for item in res.output:
+                    rid = _media_resource_id(item)
+                    if rid and rid not in candidate_media:
+                        candidate_media[rid] = item
+        for m in self.staging_messages:
+            if m.message_id in work_msg_ids:
+                for item in _extract_media_parts(message_parts(m)):
+                    rid = _media_resource_id(item)
+                    if rid and rid not in candidate_media:
+                        candidate_media[rid] = item
+        return candidate_media
+
+    def _is_removable_work_message(self, m: Message) -> bool:
+        if isinstance(m, CompactionMessage) and m.raw is None:
+            text = output_text(m.content) or ''
+            return not text.startswith('[通信记录摘要')
+        if isinstance(m, SystemMessage):
+            return True
+        if isinstance(m, AssistantMessage) and not any(
+            isinstance(p, (ToolUsePart, HostedToolPart)) for p in m.content
+        ):
+            return True
+        return False
 
     def _apply_single_work_op(
         self,
@@ -858,7 +982,7 @@ class T2StagingEditor:
         op: dict[str, Any],
         *,
         batch_has_delete_message: bool = False,
-    ) -> dict[str, Any] | str:
+    ) -> dict[str, Any] | _OpReject | str:
         call_locations, msg_ownership, problems_by_id, seg_pairs = self._build_index()
 
         if op_type == 'compact_problem_work':
@@ -871,18 +995,17 @@ class T2StagingEditor:
             prob = problems_by_id[pid]
             if prob.state == 'open' or pid == self.state.current_problem_id:
                 return 'active_problem_protected'
-            keep_focus_resolve = prob.state != 'closed'
 
             calls_to_delete: set[str] = set()
+            protected_offenders: list[dict[str, str]] = []
             for cid, loc in call_locations.items():
                 if loc.problem_id != pid or loc.in_inherited_prefix or loc.in_active_segment:
                     continue
                 if is_communication_or_topology_call(loc.tool_name, loc.params):
                     continue
-                if loc.tool_name in {'focus', 'resolve'} and keep_focus_resolve:
-                    continue
                 if self._call_is_protected(loc):
-                    return 'protected_target'
+                    protected_offenders.append({'call_id': cid, 'reason': 'protected_target'})
+                    continue
                 calls_to_delete.add(cid)
 
             work_msg_ids: set[str] = set()
@@ -890,54 +1013,25 @@ class T2StagingEditor:
                 own = msg_ownership.get(m.message_id)
                 if own is None or own.problem_id != pid or own.in_inherited_prefix or own.in_active_segment:
                     continue
-                is_work_msg = False
-                if isinstance(m, CompactionMessage) and m.raw is None:
-                    text = output_text(m.content) or ''
-                    is_work_msg = not text.startswith('[通信记录摘要')
-                elif isinstance(m, SystemMessage) and not own.is_boundary:
-                    is_work_msg = True
-                elif isinstance(m, AssistantMessage) and not any(
-                    isinstance(p, (ToolUsePart, HostedToolPart)) for p in m.content
-                ):
-                    is_work_msg = True
-                if is_work_msg:
+                if self._is_removable_work_message(m) and not own.is_boundary:
                     if m.message_id in self.protection.reasons:
-                        return 'protected_target'
+                        protected_offenders.append({'message_id': m.message_id, 'reason': 'protected_target'})
+                        continue
                     work_msg_ids.add(m.message_id)
 
+            if protected_offenders:
+                return _OpReject(
+                    reason='protected_target',
+                    offending_ids=protected_offenders[:20],
+                    detail='problem contains protected work items inside recent window or protection zone',
+                )
             if not calls_to_delete and not work_msg_ids:
-                return 'target_not_found'
+                return _OpReject(
+                    reason='already_empty',
+                    detail=f'problem {pid} has no remaining editable work items',
+                )
 
-            # 捕捉全部被删内容涉及的媒体和原始 token（不含保留的沟通/拓扑和保留媒体）
-            result_by_tuid: dict[str, ToolResultPart] = {}
-            for m in self.staging_messages:
-                if isinstance(m, ToolMessage):
-                    for r in m.results:
-                        if isinstance(r, ToolResultPart):
-                            result_by_tuid[r.tool_use_id] = r
-
-            candidate_media: dict[str, Any] = {}
-            for cid in calls_to_delete:
-                loc = call_locations[cid]
-                asst = self.staging_messages[loc.assistant_index]
-                for item in _extract_media_parts(asst.content):
-                    rid = _media_resource_id(item)
-                    if rid and rid not in candidate_media:
-                        candidate_media[rid] = item
-                res = result_by_tuid.get(loc.tool_use_id or '')
-                if res is not None:
-                    for item in res.output:
-                        rid = _media_resource_id(item)
-                        if rid and rid not in candidate_media:
-                            candidate_media[rid] = item
-            for m in self.staging_messages:
-                if m.message_id in work_msg_ids:
-                    for item in _extract_media_parts(message_parts(m)):
-                        rid = _media_resource_id(item)
-                        if rid and rid not in candidate_media:
-                            candidate_media[rid] = item
-
-            # 计算整题待压工作区（删除前后消息列表净文本差）以及插入锚点
+            candidate_media = self._collect_media_for_work(calls_to_delete, work_msg_ids, call_locations)
             affected_msg_indices: list[int] = [
                 call_locations[cid].assistant_index for cid in calls_to_delete
             ] + [
@@ -949,13 +1043,11 @@ class T2StagingEditor:
             ]
             first_work_idx = min(affected_msg_indices)
 
-            # 估算纯被删工作（排除保护/沟通）非媒体 token，并记录首个不被删除的后续消息作为插入锚点
             before_total_non_media = sum(_non_media_message_tokens(m) for m in self.staging_messages)
             pre_delete_snapshot = list(self.staging_messages)
             delta = self._delete_call_ids_from_messages(calls_to_delete, call_locations)
             deleted_id_set = set(delta['deleted_message_ids']) | work_msg_ids
 
-            # 找到原列表在 first_work_idx 之后第一条完全存活的消息（用于定位插入点）
             next_surviving_id: str | None = None
             for idx in range(first_work_idx, len(pre_delete_snapshot)):
                 orig_mid = pre_delete_snapshot[idx].message_id
@@ -964,12 +1056,7 @@ class T2StagingEditor:
                 next_surviving_id = delta['message_id_map'].get(orig_mid, orig_mid)
                 break
 
-            filtered_msgs: list[Message] = []
-            for m in self.staging_messages:
-                if m.message_id in work_msg_ids:
-                    continue
-                filtered_msgs.append(m)
-            self.staging_messages = filtered_msgs
+            self.staging_messages = [m for m in self.staging_messages if m.message_id not in work_msg_ids]
             self._remove_compaction_sources(work_msg_ids)
 
             after_delete_non_media = sum(_non_media_message_tokens(m) for m in self.staging_messages)
@@ -1012,6 +1099,7 @@ class T2StagingEditor:
             else:
                 self.staging_messages.append(comp_msg)
 
+            self._prune_removed_segments()
             delta['deleted_message_ids'] = list(delta['deleted_message_ids']) + sorted(work_msg_ids)
             delta['created_messages'] = [
                 {
@@ -1026,37 +1114,260 @@ class T2StagingEditor:
             delta.setdefault('updated_records', [])
             return delta
 
+        if op_type == 'compact_segment_work':
+            sid = str(op.get('segment_id') or '').strip()
+            replacement_content = str(op.get('replacement_content') or op.get('new_content') or '').strip()
+            if not sid or not replacement_content:
+                return 'invalid_arguments'
+            seg = next((s for s in self.state.segments if s.segment_id == sid), None)
+            if seg is None:
+                return 'target_not_found'
+            if seg.resolve_message_id is None:
+                return _OpReject(
+                    reason='active_segment_protected',
+                    offending_ids=[{'segment_id': sid, 'reason': 'active_segment_protected'}],
+                    detail='cannot compact an unclosed active segment as a whole',
+                )
+            calls_to_delete: set[str] = set()
+            protected_offenders: list[dict[str, str]] = []
+            for cid, loc in call_locations.items():
+                if loc.segment_id != sid or loc.in_inherited_prefix or loc.in_active_segment:
+                    continue
+                if is_communication_or_topology_call(loc.tool_name, loc.params):
+                    continue
+                if self._call_is_protected(loc):
+                    protected_offenders.append({'call_id': cid, 'reason': 'protected_target'})
+                    continue
+                calls_to_delete.add(cid)
+            work_msg_ids: set[str] = set()
+            for m in self.staging_messages:
+                own = msg_ownership.get(m.message_id)
+                if own is None or own.segment_id != sid or own.in_inherited_prefix or own.in_active_segment:
+                    continue
+                if self._is_removable_work_message(m) and not own.is_boundary:
+                    if m.message_id in self.protection.reasons:
+                        protected_offenders.append({'message_id': m.message_id, 'reason': 'protected_target'})
+                        continue
+                    work_msg_ids.add(m.message_id)
+            if protected_offenders:
+                return _OpReject(
+                    reason='protected_target',
+                    offending_ids=protected_offenders[:20],
+                    detail=f'segment {sid} touches protected items',
+                )
+            if not calls_to_delete and not work_msg_ids:
+                return _OpReject(
+                    reason='already_empty',
+                    detail=f'segment {sid} has no remaining editable work items',
+                )
+
+            candidate_media = self._collect_media_for_work(calls_to_delete, work_msg_ids, call_locations)
+            affected_indices = (
+                [call_locations[cid].assistant_index for cid in calls_to_delete]
+                + [
+                    call_locations[cid].tool_message_index
+                    for cid in calls_to_delete
+                    if call_locations[cid].tool_message_index is not None
+                ]
+                + [msg_ownership[mid].index for mid in work_msg_ids]
+            )
+            first_work_idx = min(affected_indices)
+            before_total_non_media = sum(_non_media_message_tokens(m) for m in self.staging_messages)
+            pre_delete_snapshot = list(self.staging_messages)
+            delta = self._delete_call_ids_from_messages(calls_to_delete, call_locations)
+            deleted_id_set = set(delta['deleted_message_ids']) | work_msg_ids
+            next_surviving_id: str | None = None
+            for idx in range(first_work_idx, len(pre_delete_snapshot)):
+                orig_mid = pre_delete_snapshot[idx].message_id
+                if orig_mid in deleted_id_set:
+                    continue
+                next_surviving_id = delta['message_id_map'].get(orig_mid, orig_mid)
+                break
+            self.staging_messages = [m for m in self.staging_messages if m.message_id not in work_msg_ids]
+            self._remove_compaction_sources(work_msg_ids)
+
+            after_delete_non_media = sum(_non_media_message_tokens(m) for m in self.staging_messages)
+            original_work_non_media = max(0, before_total_non_media - after_delete_non_media)
+            if (
+                original_work_non_media >= _ANTI_NOOP_MIN_SOURCE_TOKENS
+                and _text_token_estimate(replacement_content) >= original_work_non_media
+            ):
+                return 'no_token_reduction'
+
+            existing_ids = self._all_media_resource_ids()
+            orphan_media = [
+                deepcopy(item) for rid, item in candidate_media.items() if rid not in existing_ids
+            ]
+            comp_msg = CompactionMessage(
+                message_id='msg_' + uuid.uuid4().hex,
+                content=(TextPart(text=replacement_content), *orphan_media),
+            )
+            self.state = replace(
+                self.state,
+                compaction_sources={
+                    **self.state.compaction_sources,
+                    comp_msg.message_id: {
+                        'tier': 't2',
+                        'problem_id': seg.problem_id,
+                        'segment_id': sid,
+                        'source_call_ids': sorted(calls_to_delete),
+                    },
+                },
+            )
+            if next_surviving_id is not None:
+                insert_pos = next(
+                    (i for i, m in enumerate(self.staging_messages) if m.message_id == next_surviving_id),
+                    len(self.staging_messages),
+                )
+                self.staging_messages.insert(insert_pos, comp_msg)
+            else:
+                self.staging_messages.append(comp_msg)
+
+            self._prune_removed_segments({sid})
+            delta['deleted_message_ids'] = list(delta['deleted_message_ids']) + sorted(work_msg_ids)
+            delta['created_messages'] = [
+                {
+                    'message_id': comp_msg.message_id,
+                    'content': replacement_content,
+                    'problem_id': seg.problem_id,
+                    'segment_id': sid,
+                    'source_call_ids': sorted(calls_to_delete),
+                    'attachments': [rid for rid in candidate_media if rid not in existing_ids],
+                }
+            ]
+            delta.setdefault('expanded_call_ids', [])
+            delta.setdefault('updated_records', [])
+            return delta
+
+        if op_type == 'delete_segment_work':
+            raw_sids = op.get('segment_ids') or ([op.get('segment_id')] if op.get('segment_id') else [])
+            sids = [str(s).strip() for s in (raw_sids if isinstance(raw_sids, list) else [raw_sids]) if str(s).strip()]
+            if not sids:
+                return 'invalid_arguments'
+            seg_by_id = {s.segment_id: s for s in self.state.segments}
+            valid_sids: set[str] = set()
+            rejected_items: list[dict[str, str]] = []
+            calls_to_delete: set[str] = set()
+            for sid in sids:
+                seg = seg_by_id.get(sid)
+                if seg is None:
+                    rejected_items.append({'segment_id': sid, 'reason': 'target_not_found'})
+                    continue
+                if seg.resolve_message_id is None:
+                    rejected_items.append({'segment_id': sid, 'reason': 'active_segment_protected'})
+                    continue
+                seg_calls: set[str] = set()
+                seg_prot: str | None = None
+                for cid, loc in call_locations.items():
+                    if loc.segment_id != sid or loc.in_inherited_prefix or loc.in_active_segment:
+                        continue
+                    if is_communication_or_topology_call(loc.tool_name, loc.params):
+                        continue
+                    if self._call_is_protected(loc):
+                        seg_prot = f'call {cid} protected'
+                        break
+                    seg_calls.add(cid)
+                if seg_prot is None:
+                    for m in self.staging_messages:
+                        own = msg_ownership.get(m.message_id)
+                        if own and own.segment_id == sid and not own.in_inherited_prefix and not own.in_active_segment:
+                            if self._is_removable_work_message(m) and not own.is_boundary and m.message_id in self.protection.reasons:
+                                seg_prot = f'message {m.message_id} protected'
+                                break
+                if seg_prot is not None:
+                    rejected_items.append({'segment_id': sid, 'reason': 'protected_target', 'detail': seg_prot})
+                    continue
+                valid_sids.add(sid)
+                calls_to_delete.update(seg_calls)
+
+            if not valid_sids:
+                return _OpReject(
+                    reason=rejected_items[0]['reason'],
+                    offending_ids=rejected_items[:20],
+                    detail='none of the requested segments could be deleted',
+                )
+
+            delta = self._delete_call_ids_from_messages(calls_to_delete, call_locations)
+            filtered_msgs: list[Message] = []
+            removed_ids: list[str] = []
+            for m in self.staging_messages:
+                own = msg_ownership.get(m.message_id)
+                if own and own.segment_id in valid_sids and not own.in_inherited_prefix and not own.in_active_segment:
+                    if isinstance(m, CompactionMessage) and m.raw is not None:
+                        filtered_msgs.append(m)
+                        continue
+                    if self._is_removable_work_message(m) and not own.is_boundary:
+                        removed_ids.append(m.message_id)
+                        continue
+                filtered_msgs.append(m)
+            self.staging_messages = filtered_msgs
+            self._remove_compaction_sources(removed_ids)
+            self._prune_removed_segments(valid_sids)
+            self._cleanup_released_subagents_with_no_communications()
+            delta['deleted_message_ids'] = list(delta['deleted_message_ids']) + removed_ids
+            delta.setdefault('expanded_call_ids', [])
+            delta.setdefault('message_id_map', {})
+            delta.setdefault('created_messages', [])
+            delta.setdefault('updated_records', [])
+            if rejected_items:
+                delta['rejected_items'] = rejected_items
+            return delta
+
         if op_type == 'delete_problem_work':
             raw_pids = op.get('problem_ids') or ([op.get('problem_id')] if op.get('problem_id') else [])
             pids = [str(p).strip() for p in (raw_pids if isinstance(raw_pids, list) else [raw_pids]) if str(p).strip()]
             if not pids:
                 return 'target_not_found'
+            valid_pids: set[str] = set()
+            rejected_items: list[dict[str, str]] = []
             for pid in pids:
                 if pid not in problems_by_id:
-                    return 'target_not_found'
+                    rejected_items.append({'problem_id': pid, 'reason': 'target_not_found'})
+                    continue
                 prob = problems_by_id[pid]
                 if prob.state == 'open' or pid == self.state.current_problem_id:
-                    return 'active_problem_protected'
-                if prob.state == 'shelved' or prob.outcome == 'shelved':
-                    return 'problem_not_terminal'
-                if not self._is_problem_terminal(pid, problems_by_id):
-                    return 'problem_not_terminal'
-            pid_set = set(pids)
+                    rejected_items.append({'problem_id': pid, 'reason': 'active_problem_protected'})
+                    continue
+                if prob.state == 'shelved' or prob.outcome == 'shelved' or not self._is_problem_terminal(pid, problems_by_id):
+                    rejected_items.append({'problem_id': pid, 'reason': 'problem_not_terminal'})
+                    continue
+                prot_hit: str | None = None
+                for cid, loc in call_locations.items():
+                    if loc.problem_id == pid and not loc.in_inherited_prefix and not loc.in_active_segment:
+                        if not is_communication_or_topology_call(loc.tool_name, loc.params) and self._call_is_protected(loc):
+                            prot_hit = f'call {cid} protected'
+                            break
+                if prot_hit is None:
+                    for m in self.staging_messages:
+                        own = msg_ownership.get(m.message_id)
+                        if own and own.problem_id == pid and not own.in_inherited_prefix and not own.in_active_segment:
+                            if self._is_removable_work_message(m) and not own.is_boundary and m.message_id in self.protection.reasons:
+                                prot_hit = f'message {m.message_id} protected'
+                                break
+                if prot_hit is not None:
+                    rejected_items.append({'problem_id': pid, 'reason': 'protected_target', 'detail': prot_hit})
+                    continue
+                valid_pids.add(pid)
 
-            # Collect all read/write/focus/resolve call_ids for this problem
+            if not valid_pids:
+                return _OpReject(
+                    reason=rejected_items[0]['reason'],
+                    offending_ids=rejected_items[:20],
+                    detail='none of the requested problems could be deleted',
+                )
+
             calls_to_delete: set[str] = set()
             for cid, loc in call_locations.items():
-                if loc.problem_id in pid_set and not loc.in_inherited_prefix and not loc.in_active_segment:
+                if loc.problem_id in valid_pids and not loc.in_inherited_prefix and not loc.in_active_segment:
                     if not is_communication_or_topology_call(loc.tool_name, loc.params):
                         calls_to_delete.add(cid)
 
             delta = self._delete_call_ids_from_messages(calls_to_delete, call_locations)
-            # focus/resolve 删除后段归属会消失，必须使用删除前索引清理同段工作消息。
             filtered_msgs: list[Message] = []
             removed_ids: list[str] = []
             for m in self.staging_messages:
                 own = msg_ownership.get(m.message_id)
-                if own and own.problem_id in pid_set and not own.in_inherited_prefix and not own.in_active_segment:
+                if own and own.problem_id in valid_pids and not own.in_inherited_prefix and not own.in_active_segment:
                     if isinstance(m, CompactionMessage) and m.raw is not None:
                         filtered_msgs.append(m)
                         continue
@@ -1075,12 +1386,15 @@ class T2StagingEditor:
                 filtered_msgs.append(m)
             self.staging_messages = filtered_msgs
             self._remove_compaction_sources(removed_ids)
+            self._prune_removed_segments()
             self._cleanup_released_subagents_with_no_communications()
             delta['deleted_message_ids'] = list(delta['deleted_message_ids']) + removed_ids
             delta.setdefault('expanded_call_ids', [])
             delta.setdefault('message_id_map', {})
             delta.setdefault('created_messages', [])
             delta.setdefault('updated_records', [])
+            if rejected_items:
+                delta['rejected_items'] = rejected_items
             return delta
 
         if op_type == 'delete_calls':
@@ -1092,37 +1406,58 @@ class T2StagingEditor:
                 return 'invalid_arguments'
             expanded_cids: set[str] = set()
             expanded_extra: set[str] = set()
+            rejected_items: list[dict[str, str]] = []
             for cid in cids:
                 loc = call_locations.get(cid)
                 if loc is None:
-                    return 'target_not_found'
+                    rejected_items.append({'call_id': cid, 'reason': 'target_not_found'})
+                    continue
                 if loc.in_inherited_prefix:
-                    return 'protected_target'
+                    rejected_items.append({'call_id': cid, 'reason': 'protected_target', 'detail': 'in_inherited_prefix'})
+                    continue
                 if self._call_is_protected(loc):
-                    return 'protected_target'
-                if loc.problem_id and not loc.segment_id and not self._is_problem_terminal(loc.problem_id, problems_by_id):
-                    return 'closed_segment_required'
+                    rejected_items.append({'call_id': cid, 'reason': 'protected_target', 'detail': 'in_protection_zone'})
+                    continue
                 if is_communication_or_topology_call(loc.tool_name, loc.params):
-                    return 'protected_target'
+                    rejected_items.append({'call_id': cid, 'reason': 'protected_target', 'detail': 'communication_or_topology_call'})
+                    continue
                 if loc.tool_name in {'focus', 'resolve'}:
-                    if not self._is_problem_terminal(loc.problem_id, problems_by_id):
-                        return 'protected_target'
-                    # Paired expansion for focus/resolve of the same segment
+                    if loc.in_active_segment:
+                        rejected_items.append({'call_id': cid, 'reason': 'protected_target', 'detail': 'active_segment_anchor'})
+                        continue
+                    pair_cids: set[str] = {cid}
                     for f_cid, r_cid in seg_pairs.get(loc.problem_id or '', ()):
                         if cid in {f_cid, r_cid}:
-                            if f_cid and f_cid not in expanded_cids:
-                                expanded_cids.add(f_cid)
-                                if f_cid != cid:
-                                    expanded_extra.add(f_cid)
-                            if r_cid and r_cid not in expanded_cids:
-                                expanded_cids.add(r_cid)
-                                if r_cid != cid:
-                                    expanded_extra.add(r_cid)
-                expanded_cids.add(cid)
+                            if f_cid:
+                                pair_cids.add(f_cid)
+                            if r_cid:
+                                pair_cids.add(r_cid)
+                    pair_protected = any(
+                        (pair_loc := call_locations.get(pcid)) is not None and self._call_is_protected(pair_loc)
+                        for pcid in pair_cids
+                    )
+                    if pair_protected:
+                        rejected_items.append({'call_id': cid, 'reason': 'protected_target', 'detail': 'paired_anchor_protected'})
+                        continue
+                    for pcid in pair_cids:
+                        expanded_cids.add(pcid)
+                        if pcid != cid:
+                            expanded_extra.add(pcid)
+                else:
+                    expanded_cids.add(cid)
+            if not expanded_cids:
+                return _OpReject(
+                    reason=rejected_items[0]['reason'],
+                    offending_ids=rejected_items[:25],
+                    detail='none of the requested call_ids could be deleted',
+                )
             delta = self._delete_call_ids_from_messages(expanded_cids, call_locations)
+            self._prune_removed_segments()
             delta['expanded_call_ids'] = sorted(expanded_extra)
             delta.setdefault('created_messages', [])
             delta.setdefault('updated_records', [])
+            if rejected_items:
+                delta['rejected_items'] = rejected_items
             return delta
 
         if op_type == 'compact_calls':
@@ -1135,35 +1470,55 @@ class T2StagingEditor:
                 return 'invalid_arguments'
 
             locs: list[_CallLocation] = []
+            bad_items: list[dict[str, str]] = []
             for cid in cids:
                 loc = call_locations.get(cid)
                 if loc is None:
-                    return 'target_not_found'
-                if loc.in_inherited_prefix:
-                    return 'protected_target'
-                if self._call_is_protected(loc):
-                    return 'protected_target'
-                if not loc.problem_id or (not loc.segment_id and not self._is_problem_terminal(loc.problem_id, problems_by_id)):
-                    return 'closed_segment_required'
-                if loc.tool_name in {'focus', 'resolve'} or is_communication_or_topology_call(loc.tool_name, loc.params):
-                    return 'protected_target'
-                locs.append(loc)
+                    bad_items.append({'call_id': cid, 'reason': 'target_not_found'})
+                elif loc.in_inherited_prefix:
+                    bad_items.append({'call_id': cid, 'reason': 'protected_target', 'detail': 'in_inherited_prefix'})
+                elif self._call_is_protected(loc):
+                    bad_items.append({'call_id': cid, 'reason': 'protected_target', 'detail': 'in_protection_zone'})
+                elif not loc.problem_id or (not loc.segment_id and not self._is_problem_terminal(loc.problem_id, problems_by_id)):
+                    bad_items.append({'call_id': cid, 'reason': 'closed_segment_required'})
+                elif loc.tool_name in {'focus', 'resolve'} or is_communication_or_topology_call(loc.tool_name, loc.params):
+                    bad_items.append({'call_id': cid, 'reason': 'protected_target', 'detail': f'protected_tool:{loc.tool_name}'})
+                else:
+                    locs.append(loc)
+            if bad_items:
+                return _OpReject(
+                    reason=bad_items[0]['reason'],
+                    offending_ids=bad_items[:25],
+                    detail='compact_calls failed validation on one or more call_ids',
+                )
 
-            # Must belong to the same known problem/segment (open segments are editable).
             seg_keys = {(l.problem_id, l.segment_id) for l in locs}
             if len(seg_keys) > 1:
-                return 'cross_segment_not_allowed'
+                return _OpReject(
+                    reason='cross_segment_not_allowed',
+                    offending_ids=[
+                        {'call_id': l.call_id, 'segment_id': str(l.segment_id or ''), 'problem_id': str(l.problem_id or '')}
+                        for l in locs[:20]
+                    ],
+                )
 
             selected_cids = set(cids)
             first_assistant = min(l.assistant_index for l in locs)
             last_assistant = max(l.assistant_index for l in locs)
+            gap_cids: list[dict[str, str]] = []
             for cid, other in call_locations.items():
                 if (
                     cid not in selected_cids
                     and first_assistant <= other.assistant_index <= last_assistant
                     and not is_communication_or_topology_call(other.tool_name, other.params)
                 ):
-                    return 'non_contiguous_calls_not_allowed'
+                    gap_cids.append({'call_id': cid, 'reason': 'skipped_call_in_span'})
+            if gap_cids:
+                return _OpReject(
+                    reason='non_contiguous_calls_not_allowed',
+                    offending_ids=gap_cids[:20],
+                    detail='compact_calls must cover all non-communication calls between first and last selected call',
+                )
             for index in range(first_assistant, last_assistant + 1):
                 message = self.staging_messages[index]
                 if type(message) is UserMessage or isinstance(message, (LocalAgentMessage, RemoteAgentMessage)):
@@ -1428,15 +1783,12 @@ class T2StagingEditor:
             snapshot_msgs, snapshot_state = self._rollback_guard()
             try:
                 delta = self._apply_single_comm_op(op_type, raw_op)
-                if isinstance(delta, str):
+                if isinstance(delta, (str, _OpReject)):
                     self.staging_messages, self.state = snapshot_msgs, snapshot_state
                     rejected.append(
-                        {
-                            'op_index': op_index,
-                            'op': op_type,
-                            'target': raw_op.get('message_id') or raw_op.get('call_id'),
-                            'reason': delta,
-                        }
+                        self._format_reject_entry(
+                            op_index=op_index, op_type=op_type, raw_op=raw_op, rejection=delta,
+                        )
                     )
                 else:
                     errors = self._staging_errors()
@@ -1467,14 +1819,21 @@ class T2StagingEditor:
                 )
 
         tokens_after = self.current_tokens()
+        est_total_before = self.estimated_total_tokens(tokens_before)
+        est_total_after = self.estimated_total_tokens(tokens_after)
         return {
             'applied': applied,
             'rejected': rejected,
             'staging_revision': self.revision,
             'tokens_before': tokens_before,
             'tokens_after': tokens_after,
+            'estimated_total_tokens_before': est_total_before,
+            'estimated_total_tokens_after': est_total_after,
+            'delta_to_target': est_total_after - self.target_budget_tokens,
+            'calibration_fixed_tokens': self.calibration_fixed_tokens,
+            'calibration_message_scale': self.calibration_message_scale,
             'target_token_budget': self.target_budget_tokens,
-            'budget_met': tokens_after <= self.target_budget_tokens,
+            'budget_met': est_total_after <= self.target_budget_tokens,
         }
 
     @staticmethod
@@ -1497,7 +1856,7 @@ class T2StagingEditor:
             )
         return replace_message(message, content=tuple(new_parts))
 
-    def _apply_single_comm_op(self, op_type: str, op: dict[str, Any]) -> dict[str, Any] | str:
+    def _apply_single_comm_op(self, op_type: str, op: dict[str, Any]) -> dict[str, Any] | _OpReject | str:
         if op_type not in {'delete', 'replace'}:
             return 'invalid_arguments'
         mid = str(op.get('message_id') or '').strip()
@@ -1512,6 +1871,11 @@ class T2StagingEditor:
 
         if mid:
             if mid not in msg_ownership:
+                if mid in call_locations:
+                    return _OpReject(
+                        reason='id_type_mismatch',
+                        detail=f'{mid} is a call_id, not a message_id; pass call_id={mid!r} instead',
+                    )
                 return 'target_not_found'
             own = msg_ownership[mid]
             if own.in_inherited_prefix or own.is_boundary:
@@ -1566,6 +1930,11 @@ class T2StagingEditor:
         # Target is a call_id
         loc = call_locations.get(cid)
         if loc is None:
+            if cid in msg_ownership:
+                return _OpReject(
+                    reason='id_type_mismatch',
+                    detail=f'{cid} is a message_id, not a call_id; pass message_id={cid!r} instead',
+                )
             return 'target_not_found'
         if loc.in_inherited_prefix:
             return 'protected_target'
@@ -1686,6 +2055,7 @@ class T2StagingEditor:
         inherited = [m for m in self.staging_messages[:max(0, boundary)] if not isinstance(m, AgentDefinitionMessage)]
         if inherited and not any(m.message_id in self.protection.reasons for m in inherited):
             candidates.update(m.message_id for m in inherited)
+        est_total = self.estimated_total_tokens(current)
         return {
             **protected,
             'editable_candidate_tokens': sum(estimate_message_tokens(m) for m in self.staging_messages if m.message_id in candidates),
@@ -1693,10 +2063,15 @@ class T2StagingEditor:
             'tokens_before': self.initial_tokens,
             'tokens_after': current,
             'saved_tokens': self.initial_tokens - current,
+            'estimated_total_tokens_before': self.estimated_total_tokens(self.initial_tokens),
+            'estimated_total_tokens_after': est_total,
+            'delta_to_target': est_total - self.target_budget_tokens,
+            'calibration_fixed_tokens': self.calibration_fixed_tokens,
+            'calibration_message_scale': self.calibration_message_scale,
             'unprotected_tokens': max(0, current - protected['protected_tokens']),
             'target_token_budget': self.target_budget_tokens,
-            'budget_met': current <= self.target_budget_tokens,
-            'token_measurement': 'message_estimate_excluding_prompt_and_tool_schema',
+            'budget_met': est_total <= self.target_budget_tokens,
+            'token_measurement': 'calibrated_full_estimate' if self.calibration_fixed_tokens or self.calibration_message_scale != 1.0 else 'message_estimate_excluding_prompt_and_tool_schema',
         }
 
     def finish_compaction(
@@ -1735,10 +2110,74 @@ def render_t2_compactor_index(
     call_locations, msg_ownership, problems_by_id, seg_pairs = editor._build_index()
     boundary_idx = editor._boundary_index()
 
+    # 预先计算与工具执行同源的合法可编辑集合，保证“索引列出来的 100% 合法可编辑”。
+    editable_msg_ids: set[str] = set()
+    for m in editor.staging_messages:
+        own = msg_ownership.get(m.message_id)
+        if own is None or own.in_inherited_prefix or own.is_boundary or m.message_id in editor.protection.reasons:
+            continue
+        if editor._is_removable_work_message(m):
+            editable_msg_ids.add(m.message_id)
+
+    editable_call_ids: set[str] = set()
+    for cid, loc in call_locations.items():
+        if loc.in_inherited_prefix or editor._call_is_protected(loc):
+            continue
+        if is_communication_or_topology_call(loc.tool_name, loc.params):
+            continue
+        if loc.tool_name in {'focus', 'resolve'} and loc.in_active_segment:
+            continue
+        editable_call_ids.add(cid)
+
+    # 按 problem_id / segment_id 汇总剩余可编辑工作项和保护命中情况，供 §2 与 §3 使用
+    problem_work_counts: dict[str, int] = {}
+    segment_stats: dict[str, dict[str, Any]] = {}
+    for seg in editor.state.segments:
+        segment_stats[seg.segment_id] = {
+            'segment': seg,
+            'editable_calls': 0,
+            'editable_msgs': 0,
+            'tokens': 0,
+            'protected_hit': False,
+            'focus_call_id': seg.focus_call_id,
+            'resolve_call_id': seg.resolve_call_id,
+        }
+    for cid, loc in call_locations.items():
+        if loc.in_inherited_prefix or is_communication_or_topology_call(loc.tool_name, loc.params):
+            continue
+        is_prot = editor._call_is_protected(loc)
+        if cid in editable_call_ids and loc.problem_id and not loc.in_active_segment:
+            problem_work_counts[loc.problem_id] = problem_work_counts.get(loc.problem_id, 0) + 1
+        if loc.segment_id and loc.segment_id in segment_stats and not loc.in_active_segment:
+            st = segment_stats[loc.segment_id]
+            if is_prot:
+                st['protected_hit'] = True
+            elif cid in editable_call_ids:
+                st['editable_calls'] += 1
+                st['tokens'] += estimate_message_tokens(editor.staging_messages[loc.assistant_index])
+                if loc.tool_message_index is not None:
+                    st['tokens'] += estimate_message_tokens(editor.staging_messages[loc.tool_message_index])
+    for m in editor.staging_messages:
+        own = msg_ownership.get(m.message_id)
+        if own is None or own.in_inherited_prefix or own.is_boundary or own.in_active_segment:
+            continue
+        if not editor._is_removable_work_message(m):
+            continue
+        is_prot = m.message_id in editor.protection.reasons
+        if m.message_id in editable_msg_ids and own.problem_id:
+            problem_work_counts[own.problem_id] = problem_work_counts.get(own.problem_id, 0) + 1
+        if own.segment_id and own.segment_id in segment_stats:
+            st = segment_stats[own.segment_id]
+            if is_prot:
+                st['protected_hit'] = True
+            elif m.message_id in editable_msg_ids:
+                st['editable_msgs'] += 1
+                st['tokens'] += estimate_message_tokens(m)
+
     lines = [
-        'T2价值分层审阅索引：删除无用信息，仅需结论则摘要，仍需细节则忠实精简；参考预算不是硬门槛。',
+        'T2价值分层审阅索引：删除无用信息，仅需结论则摘要，仍需细节则忠实精简；参考预算以目标模型真实请求为验收标准。',
         f'- 当前暂存版本: {editor.revision}；最新ID以此索引和编辑结果为准。',
-        f'- 实际消息估算统计: {json.dumps(editor.token_metrics(), ensure_ascii=False)}',
+        f'- 实际消息与完整上下文估算统计: {json.dumps(editor.token_metrics(), ensure_ascii=False)}',
         f'- 当前进行中的焦点问题 (保护区之外可精确编辑): {editor.state.current_problem_id or "(无)"}',
         '',
     ]
@@ -1769,64 +2208,74 @@ def render_t2_compactor_index(
         lines.append('- (暂无已记录的问题)')
     else:
         for p in editor.state.problems:
-            can_delete_whole = p.state == 'closed' and p.outcome in {'solved', 'unsolvable', 'obsolete'}
-            can_compact_whole = p.state in {'closed', 'shelved'}
+            rem = problem_work_counts.get(p.problem_id, 0)
+            can_delete_whole = p.state == 'closed' and p.outcome in {'solved', 'unsolvable', 'obsolete'} and rem > 0
+            can_compact_whole = p.state in {'closed', 'shelved'} and rem > 0
+            empty_note = ' | 已无剩余可压工作' if (p.state != 'open' and rem == 0) else f' | 剩余可编工作项={rem}'
             lines.append(
                 f'- problem_id={p.problem_id} | title="{p.title}" | state={p.state} | outcome={p.outcome} '
-                f'| conclusion="{p.conclusion or ""}" | 整题删除状态资格={can_delete_whole}（仍须无价值且不触及保护）'
-                f' | 整题工作压缩资格={can_compact_whole}（保留穿插沟通及挂起锚点）'
+                f'| conclusion="{p.conclusion or ""}"{empty_note}'
+                f' | 整题删除资格={can_delete_whole} | 整题工作压缩资格={can_compact_whole}'
             )
     lines.append('')
 
-    lines.append('## 3. 工作分段与 focus/resolve 边界 (非终态锚点独立保护)')
+    lines.append('## 3. 工作分段与保护边界（已闭合段可一键 compact_segment_work / delete_segment_work）')
     for segment in editor.state.segments:
         if segment.resolve_message_id is None:
-            lines.append(f'- 当前未闭合段 segment_id={segment.segment_id} | problem_id={segment.problem_id} | focus call_id={segment.focus_call_id}')
-    if not seg_pairs:
+            lines.append(f'- [活跃未闭合段 · 受保护] segment_id={segment.segment_id} | problem_id={segment.problem_id} | focus call_id={segment.focus_call_id}')
+    closed_segs_shown = False
+    for segment in editor.state.segments:
+        if segment.resolve_message_id is None:
+            continue
+        closed_segs_shown = True
+        st = segment_stats.get(segment.segment_id, {})
+        prob = problems_by_id.get(segment.problem_id)
+        state_note = f'state={prob.state} outcome={prob.outcome}' if prob else 'state=未知'
+        total_items = int(st.get('editable_calls', 0)) + int(st.get('editable_msgs', 0))
+        seg_tokens = int(st.get('tokens', 0))
+        if st.get('protected_hit'):
+            eligibility = '触及保护区(不可整段编辑)'
+        elif total_items == 0:
+            eligibility = '已无剩余可压工作'
+        else:
+            eligibility = f'可一键 compact_segment_work/delete_segment_work (含{total_items}项工作, 约{seg_tokens} tokens)'
+        lines.append(
+            f'- segment_id={segment.segment_id} | problem_id={segment.problem_id} ({state_note}) '
+            f'| focus={segment.focus_call_id or "(未知)"} | resolve={segment.resolve_call_id or "(未知)"} | {eligibility}'
+        )
+    if not closed_segs_shown:
         lines.append('- (暂无已闭合分段)')
-    else:
-        for pid, pairs in seg_pairs.items():
-            prob = problems_by_id.get(pid)
-            state_note = f'state={prob.state} outcome={prob.outcome}' if prob else 'state=未知'
-            for f_cid, r_cid in pairs:
-                lines.append(
-                    f'- problem_id={pid} ({state_note}) | focus call_id={f_cid or "(未知)"} | resolve call_id={r_cid or "(未知)"}'
-                )
     lines.append('')
 
-    lines.append('## 4. 保护区之外的工作候选（含当前段与段外孤立工作；需按价值判断）')
+    lines.append('## 4. 保护区之外的工作候选（100% 在保护区外，可直接删/压/改）')
     work_items_shown = False
     for m in editor.staging_messages:
-        own = msg_ownership.get(m.message_id)
-        if (own is None or own.in_inherited_prefix or own.is_boundary
-                or m.message_id in editor.protection.reasons):
+        if m.message_id not in editable_msg_ids:
             continue
+        own = msg_ownership[m.message_id]
         pid_label = own.problem_id or '(段外)'
+        seg_label = own.segment_id or '(段外)'
         if isinstance(m, CompactionMessage):
-            if m.raw is not None:
-                continue
             work_items_shown = True
             tokens = estimate_message_tokens(m)
             lines.append(
-                f'- [user｜@上下文压缩] message_id={m.message_id} | problem_id={pid_label} | tokens≈{tokens}'
+                f'- [user｜@上下文压缩] message_id={m.message_id} | problem_id={pid_label} | segment_id={seg_label} | tokens≈{tokens}'
             )
         elif isinstance(m, SystemMessage):
             work_items_shown = True
             tokens = estimate_message_tokens(m)
             lines.append(
-                f'- [user｜@系统] message_id={m.message_id} | problem_id={pid_label} | tokens≈{tokens}'
+                f'- [user｜@系统] message_id={m.message_id} | problem_id={pid_label} | segment_id={seg_label} | tokens≈{tokens}'
             )
-        elif isinstance(m, AssistantMessage) and not any(isinstance(p, (ToolUsePart, HostedToolPart)) for p in m.content):
+        elif isinstance(m, AssistantMessage):
             work_items_shown = True
-            lines.append(f'- [assistant 纯工作消息] message_id={m.message_id} | problem_id={pid_label}')
+            lines.append(f'- [assistant 纯工作消息] message_id={m.message_id} | problem_id={pid_label} | segment_id={seg_label}')
     for cid, loc in call_locations.items():
-        if loc.in_inherited_prefix or editor._call_is_protected(loc):
-            continue
-        if is_communication_or_topology_call(loc.tool_name, loc.params):
+        if cid not in editable_call_ids:
             continue
         work_items_shown = True
         lines.append(
-            f'- [assistant 工作工具调用 + 配对 tool 结果] call_id={cid} | tool={loc.tool_name} | problem_id={loc.problem_id or "(段外)"}'
+            f'- [assistant 工作工具调用 + 配对 tool 结果] call_id={cid} | tool={loc.tool_name} | problem_id={loc.problem_id or "(段外)"} | segment_id={loc.segment_id or "(段外)"}'
         )
     if not work_items_shown:
         lines.append('- (无保护区之外的工作候选)')
@@ -1866,7 +2315,7 @@ def render_t2_compactor_index(
     definition_ids = [
         m.message_id for m in editor.staging_messages if isinstance(m, AgentDefinitionMessage)
     ]
-    lines.append('## 6. 保护记录 (禁止编辑)')
+    lines.append('## 6. 保护记录 (禁止编辑；含对应 call_ids 防止误触)')
     if developer_supported:
         lines.append(
             '- 所有 Agent 定义（developer 消息，无可用编辑目标）：不可删除、替换或通过整体操作连带移除'
@@ -1879,17 +2328,25 @@ def render_t2_compactor_index(
         lines.append(
             f'- 接力边界【@系统】user 消息: message_id={editor.state.inherited_until_message_id}（继承背景整体操作的锚点，不可单条编辑）'
         )
+    calls_by_msg_id: dict[str, list[str]] = {}
+    for cid, loc in call_locations.items():
+        calls_by_msg_id.setdefault(loc.assistant_message_id, []).append(cid)
+        if loc.tool_message_index is not None:
+            tmid = editor.staging_messages[loc.tool_message_index].message_id
+            calls_by_msg_id.setdefault(tmid, []).append(cid)
     for message in editor.protection.records:
         if not isinstance(message, AgentDefinitionMessage):
-            lines.append(f'- message_id={message.message_id} | reasons={list(editor.protection.reasons[message.message_id])}')
+            msg_cids = calls_by_msg_id.get(message.message_id, [])
+            cid_note = f' | call_ids={msg_cids}' if msg_cids else ''
+            lines.append(f'- message_id={message.message_id} | reasons={list(editor.protection.reasons[message.message_id])}{cid_note}')
     lines.append('- 平台原生密文压缩项：不可按明文工作消息单条编辑；整题删除时保留')
-    lines.append('- 挂起(shelved)问题的 focus/resolve：不可删；未释放子 Agent 的 create_subagent：硬保护')
+    lines.append('- 活跃未闭合段（open segment）focus 锚点与未释放子 Agent 的 create_subagent：硬保护；历史已闭合段全部在保护区外')
 
     lines.append(
         '\n请联合审查工作与沟通依赖，对上述候选按三层价值处理；'
-        '当前、挂起、已终结问题和继承背景均应审阅，完成后提交finish_compaction审核说明。'
-        '工具结果会返回实际删除的 call_id/message_id、成对扩展的 expanded_call_ids、'
-        '新消息的 message_id_map 与 created_messages；后续编辑必须使用工具返回的最新 ID。'
+        '当前、挂起、已终结问题、已闭合分段和继承背景均应审阅，完成后提交finish_compaction审核说明。'
+        '工具结果会返回实际删除的 call_id/message_id、成对扩展的 expanded_call_ids、部分未通过的 rejected_items、'
+        '校准后总 Token 估算与目标差额、新消息的 message_id_map 与 created_messages；后续编辑必须使用工具返回的最新 ID。'
     )
     return '\n'.join(lines)
 
@@ -2167,16 +2624,16 @@ class T2CompactorRunner:
                     resolved_model=resolved_model,
                     cancellation_checker=cancellation_checker,
                     fallback_overhead_tokens=fallback_overhead_tokens,
+                    fallback_fixed_tokens=editor.calibration_fixed_tokens,
+                    fallback_message_scale=editor.calibration_message_scale,
                 )
             )
             real_tokens = int(count_res.input_tokens)
             measurement_source = str(count_res.measurement_source)
             fallback_reason = count_res.fallback_reason
         else:
-            real_tokens = (
-                sum(estimate_message_tokens(m) for m in preview_conv.messages)
-                + max(0, int(fallback_overhead_tokens))
-            )
+            msg_est = sum(estimate_message_tokens(m) for m in preview_conv.messages)
+            real_tokens = editor.estimated_total_tokens(msg_est)
             measurement_source = 'calibrated_local_estimate'
             fallback_reason = None
 
@@ -2201,7 +2658,7 @@ class T2CompactorRunner:
                     f'（可编辑候选估算仍占 {metrics["editable_candidate_tokens"]} tokens；'
                     f'第 {editor.finish_reject_count}/{T2_MAX_FINISH_REJECTS} 次打回）。'
                     '请重点复核原样保留的片段：把“有用但掺杂大量过程噪声/无关源码/重复输出”的内容'
-                    '使用 compact_problem_work / compact_calls / replace_message / edit_communication(replace) '
+                    '使用 compact_segment_work / compact_problem_work / compact_calls / replace_message / edit_communication(replace) '
                     '提纯压缩，并彻底删除已无关内容后，再次调用 finish_compaction。严禁删掉硬约束或精确锚点来凑数。'
                 ),
             }
@@ -2223,12 +2680,46 @@ class T2CompactorRunner:
         editor.finish_summary = deepcopy(summary)
         return True, deepcopy(summary)
 
+    async def _estimate_entry_calibration(
+        self,
+        conversation: Conversation,
+        resolved_model: Any,
+        *,
+        initial_local_tokens: int,
+        fallback_overhead_tokens: int,
+    ) -> tuple[int, float]:
+        """计算比例校准参数 (fixed_tokens, message_scale)，确保删除消息时校准总估算等比例下降。"""
+        est_fixed_fn = getattr(self.llm, 'estimate_fixed_tokens', None)
+        fixed_est: int | None = None
+        if callable(est_fixed_fn) and resolved_model is not None:
+            try:
+                val = await est_fixed_fn(
+                    LlmPromptRequest(
+                        conversation=conversation,
+                        resolved_model=resolved_model,
+                    )
+                )
+                if isinstance(val, int) and val >= 0:
+                    fixed_est = val
+            except Exception:
+                fixed_est = None
+
+        if fixed_est is not None:
+            if fallback_overhead_tokens > 0 and initial_local_tokens > 0:
+                usage_at_entry = initial_local_tokens + fallback_overhead_tokens
+                raw_scale = (usage_at_entry - fixed_est) / initial_local_tokens
+                scale = max(0.75, min(2.50, raw_scale))
+                fixed_tokens = max(0, min(fixed_est, usage_at_entry))
+                return fixed_tokens, round(scale, 4)
+            return fixed_est, 1.0
+        return max(0, int(fallback_overhead_tokens)), 1.0
+
     async def run(
         self,
         conversation: Conversation,
         *,
         resolved_model,
-        target_budget_tokens: int = 150_000,
+        target_budget_tokens: int = 180_000,
         high_water_tokens: int = 350_000,
         task_id: str | None = None,
         agent_instance_id: str | None = None,
@@ -2272,12 +2763,21 @@ class T2CompactorRunner:
                     },
                 )
         else:
+            initial_local = T2StagingEditor._estimate_tokens(conversation.messages)
+            cal_fixed, cal_scale = await self._estimate_entry_calibration(
+                conversation,
+                resolved_model,
+                initial_local_tokens=initial_local,
+                fallback_overhead_tokens=fallback_overhead_tokens,
+            )
             editor = T2StagingEditor(
                 conversation,
                 target_budget_tokens=target_budget_tokens,
                 high_water_tokens=high_water_tokens,
                 collaboration_context=collaboration,
                 require_review=True,
+                calibration_fixed_tokens=cal_fixed,
+                calibration_message_scale=cal_scale,
             )
             if self.repository is not None:
                 # 审计链：T2 启动标记（含初始水位与预算，便于事后追溯触发条件）

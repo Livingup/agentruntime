@@ -136,7 +136,7 @@ def test_problem_id_declared_required_by_request_models_and_retention():
 def _focused(result):
     """从 focus 的成功结果里取出分配的问题 ID（UUID）。"""
     assert result.success and result.output.startswith('已设定焦点 ')
-    pid = result.output.split(' ', 1)[1]
+    pid = result.output.splitlines()[0].split(' ', 1)[1]
     uuid.UUID(pid)
     return pid
 
@@ -393,9 +393,11 @@ def test_shelved_problem_lifecycle_and_turn_exclusivity():
         {'call_id': 'c3', 'problem_id': p1, 'outcome': 'shelved', 'conclusion': 'Paused A to handle B'},
     )
     assert res_shelve.success
+    assert 'Paused A to handle B' not in res_shelve.output
     state = FocusState.from_dict(conv.state.focus_state)
     assert state.current_problem_id is None
     assert state.problems[0].state == 'shelved'
+    assert state.shelved_problems[p1]['last_conclusion'] == 'Paused A to handle B'
     assert len(state.segments) == 1 and state.segments[0].outcome == 'shelved'
 
     # Open P2 and solve it
@@ -407,8 +409,10 @@ def test_shelved_problem_lifecycle_and_turn_exclusivity():
         {'call_id': 'c5', 'problem_id': p2, 'outcome': 'solved', 'conclusion': 'Solved B'},
     ).success
 
-    # Resume P1 from shelved
-    resumed = _focused(lifecycle(service, conv, 'focus', {'call_id': 'c6', 'title': None, 'problem_id': p1}))
+    # Resume P1 from shelved (injects last_conclusion on demand)
+    res_resume = lifecycle(service, conv, 'focus', {'call_id': 'c6', 'title': None, 'problem_id': p1})
+    assert '上次挂起结论：Paused A to handle B' in res_resume.output
+    resumed = _focused(res_resume)
     assert resumed == p1
     state = FocusState.from_dict(conv.state.focus_state)
     assert state.current_problem_id == p1

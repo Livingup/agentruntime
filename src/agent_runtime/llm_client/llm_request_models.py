@@ -130,6 +130,8 @@ class LlmTokenCountRequest:
     request_overrides: dict[str, Any] = field(default_factory=dict)
     cancellation_checker: Callable[[], bool] | None = None
     fallback_overhead_tokens: int = 0
+    fallback_fixed_tokens: int | None = None
+    fallback_message_scale: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

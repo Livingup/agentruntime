@@ -95,7 +95,7 @@ class ResolveRequest(BaseToolRequest):
         "- 系统维护唯一当前焦点（current_problem_id）和挂起未完结问题池（shelved_problems），不设父子问题级联。\n"
         "- 调用 focus 时，当前不能有正在进行的问题（current_problem_id 必须为 null）；若当前正在推进问题 A，中途需切去处理问题 B，必须先调用 resolve(problem_id=A, outcome=\"shelved\", ...) 将问题 A 的当前段闭合挂起，再调用 focus 开启或恢复问题 B，从而保证消息列表中每个 [focus .. resolve] 段严格连续不交错。\n"
         "- 开启新问题：传 title（problem_id 填 null）。\n"
-        "- 恢复已挂起的未完结问题：传 shelved_problems 中已有的 problem_id（title 填 null），将该问题从挂起池移出并设为当前焦点。\n"
+        "- 恢复已挂起的未完结问题：传 shelved_problems 中已有的 problem_id（title 填 null），将该问题从挂起池移出并设为当前焦点，同时在返回值中回灌该问题上次挂起时的完整 conclusion。\n"
         "- focus 不会自动挂起或闭合旧问题；只要 current_problem_id 非空，无论新建还是恢复都必须拦截。\n"
         "- 必须单独调用，同一次回复不得调用其他工具。"
     ),
@@ -113,7 +113,7 @@ def focus(request: FocusRequest) -> BaseToolResult:
         "shelved=暂未完成先阶段性挂起，用于切换问题、异步等待期间处理其他工作或中途减负。\n\n"
         "【核心机制】\n"
         "- problem_id 必须等于 current_problem_id；每种 outcome 都必填 conclusion，不能因终结而省略反馈。\n"
-        "- Runtime 立即闭合该段并更新状态：current_problem_id=null；shelved 进入挂起池，其他 outcome 记录终态。conclusion 仅保存在原 resolve 请求中，结果只返回轻量确认和 shelved_problems，不重复回显结论。\n"
+        "- Runtime 立即闭合该段并更新状态：current_problem_id=null；shelved 进入挂起池，其他 outcome 记录终态。conclusion 保存在后端状态机与原 resolve 请求中，结果只返回轻量确认与挂起池索引（problem_id 与 title），待下次 focus 恢复该问题时再按需回灌。\n"
         "- resolve 不接收 read_summary，不同步删除读过程；冻结本段 file_modify 净 diff 与来源调用，有读记录则异步启动 context_read_extractor。主 Agent 不等待，可于下一轮 focus 继续。\n"
         "- 在下一合法请求边界统一回写：replace 删除读过程，并与可归并的成功 file_modify 调用及结果一起替换；skip 或无读时仅替换写记录。\n"
         "- 必须单独调用，同一次回复不得调用其他工具。"

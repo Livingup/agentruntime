@@ -26,6 +26,18 @@ except Exception:
     _TIKTOKEN_ENCODING = None
 
 
+def estimate_fixed_overhead_tokens(
+    system_prompt: str | None = None,
+    tools: Any = None,
+) -> int:
+    """估算固定请求头（系统提示词 + 工具 Schema）的 Token 开销。"""
+    total = _estimate_text_tokens(str(system_prompt)) if system_prompt is not None else 0
+    for tool in tools or ():
+        schema = getattr(tool, "schema", tool)
+        total += _estimate_value_tokens(schema)
+    return total
+
+
 def estimate_full_context_tokens(
     conversation: Conversation,
     *,
@@ -36,13 +48,7 @@ def estimate_full_context_tokens(
 
     用于替换后重置 usage 基线（K2），以及响应不带 usage 时的基线（R3）。
     """
-    prompt = system_prompt if system_prompt is not None else None
-    tool_schemas = tools if tools is not None else None
-    total = _estimate_text_tokens(str(prompt or ""))
-    for tool in tool_schemas or ():
-        schema = getattr(tool, "schema", tool)
-        total += _estimate_value_tokens(schema)
-    return total + estimate_history_tokens(
+    return estimate_fixed_overhead_tokens(system_prompt=system_prompt, tools=tools) + estimate_history_tokens(
         conversation.messages, conversation.state.audio_duration_seconds, conversation.state.video_duration_seconds,
     )
 
@@ -121,7 +127,9 @@ def _estimate_text_tokens(text: str) -> int:
             return max(1, total)
         except Exception:
             pass
-    return max(1, (len(text) + _CHARS_PER_TOKEN - 1) // _CHARS_PER_TOKEN)
+    ascii_count = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii_count = len(text) - ascii_count
+    return max(1, math.ceil(ascii_count / _CHARS_PER_TOKEN + non_ascii_count / 1.2))
 
 
 def _stable_json_text(value: Any) -> str:

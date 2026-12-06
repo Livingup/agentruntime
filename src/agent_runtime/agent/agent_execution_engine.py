@@ -2276,7 +2276,7 @@ class AgentExecutionEngine:
                 if not is_openai_compact_enabled and self._focus_service is not None and resolved_candidates:
                     first_model = getattr(resolved_candidates[0], "resolved_model", resolved_candidates[0])
                     hw_tokens = getattr(first_model, "compression_threshold", None) or 350_000
-                    target_tokens = min(150_000, max(1, int(hw_tokens * 0.5)))
+                    target_tokens = min(180_000, max(1, int(hw_tokens * 0.65)))
                     try:
                         await self._focus_service.maybe_run_t2_compaction(
                             conversation,

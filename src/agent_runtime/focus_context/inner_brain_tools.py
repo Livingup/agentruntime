@@ -95,6 +95,20 @@ class CompactProblemWorkEdit(BaseToolRequest):
     )
 
 
+class DeleteSegmentWorkEdit(BaseToolRequest):
+    op: Literal["delete_segment_work"]
+    segment_ids: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1)
+
+
+class CompactSegmentWorkEdit(BaseToolRequest):
+    op: Literal["compact_segment_work"]
+    segment_id: str = Field(min_length=1)
+    replacement_content: str = Field(
+        min_length=1,
+        description="将指定已闭合分段（segment_id）内的全部非保护工作过程（含该段 focus/resolve）压缩替换为一条高密度工作压缩消息的完整正文，不含消息头；穿插沟通原地保留。",
+    )
+
+
 class DeleteCallsWorkEdit(BaseToolRequest):
     op: Literal["delete_calls"]
     call_ids: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1)
@@ -138,6 +152,8 @@ class DeleteInheritedBackgroundWorkEdit(BaseToolRequest):
 WorkEditItem = (
     DeleteProblemWorkEdit
     | CompactProblemWorkEdit
+    | DeleteSegmentWorkEdit
+    | CompactSegmentWorkEdit
     | DeleteCallsWorkEdit
     | CompactCallsWorkEdit
     | DeleteMessageWorkEdit
@@ -242,8 +258,10 @@ def submit_read_extraction(request: SubmitReadExtractionRequest) -> Any:
 @tool(
     name="edit_work",
     description=(
-        "对保护区之外的当前／挂起／已终结问题及段外孤立工作按信息价值精确删执行、多对一工作归并（允许跨穿插沟通）、"
-        "整题工作压缩（compact_problem_work，原地保留穿插沟通与挂起锚点）；仅已终结问题可整题删除。"
+        "对保护区之外的当前／挂起／已终结问题、已闭合工作分段及段外孤立工作按信息价值精确删执行、多对一工作归并（允许跨穿插沟通）、"
+        "整段工作删除/压缩（delete_segment_work / compact_segment_work，适用于包括 open 问题在内的所有已闭合分段）、"
+        "整题工作压缩（compact_problem_work，原地保留穿插沟通，后端保留问题/挂起状态机）；仅已终结问题可整题删除。"
+        "delete_calls / delete_segment_work / delete_problem_work 支持逐项部分成功并返回 rejected_items 明细。"
         "支持单条工作消息删除／替换（替换必须比原文更精简）及继承背景整体改写／删除；强制跳过沟通、拓扑及所有 Agent 定义。"
         "同一批中的每个 op 独立校验与回滚。仅限 context_compactor 串行调用。"
     ),
@@ -289,7 +307,7 @@ def edit_communication(request: EditCommunicationRequest) -> Any:
 @tool(
     name="finish_compaction",
     description=(
-        "提交结束原因、全范围审阅与保留理由，校验暂存副本并由 Runtime 调用线上精确 Token 计数验收目标线（默认 150k）。"
+        "提交结束原因、全范围审阅与保留理由，校验暂存副本并由 Runtime 调用线上精确 Token 计数验收目标线（默认 180k）。"
         "若超出目标线且未达打回上限，工具直接返回执行失败与真实 Token 账单，要求继续提纯压缩。"
         "runner 返回暂存 messages/state，由外层 Runtime 校验、保存并原子替换原始会话，保存失败恢复原始状态。仅限 context_compactor 串行调用。"
     ),
