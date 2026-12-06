@@ -646,7 +646,26 @@ def test_dynamic_hardware_terminal_limits_and_rest_limit_chars() -> None:
     assert 8 <= max_live <= 48
     assert 4 <= per_agent <= 16
     assert per_agent <= max_live
-    assert 4 <= max_concurrent <= 16
+    assert 8 <= max_concurrent <= 24
+    assert max_concurrent <= max_live
+
+    from unittest.mock import patch
+
+    try:
+        for ram_gib, cpu_count, expected in [
+            (23.89, 4, (29, 9, 12)),
+            (8.0, 2, (10, 4, 8)),
+            (32.0, 8, (40, 13, 24)),
+            (4.0, 16, (8, 4, 8)),
+        ]:
+            detect_hardware_terminal_limits.cache_clear()
+            with (
+                patch("agent_runtime.terminal.terminal_config._detect_total_physical_ram_gib", return_value=ram_gib),
+                patch("agent_runtime.terminal.terminal_config.os.cpu_count", return_value=cpu_count),
+            ):
+                assert detect_hardware_terminal_limits() == expected
+    finally:
+        detect_hardware_terminal_limits.cache_clear()
 
     built = _build_terminal_config({})
     assert built.max_live_terminals == default_max_live_terminals()

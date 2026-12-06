@@ -56,7 +56,7 @@ def detect_hardware_terminal_limits() -> tuple[int, int, int]:
     cpu_count = os.cpu_count() or 4
     max_live = max(8, min(48, int(ram_gib * 1.25)))
     per_agent = max(4, min(16, max_live // 3))
-    max_concurrent = max(4, min(16, cpu_count))
+    max_concurrent = min(max_live, max(8, min(24, cpu_count * 3)))
     return max_live, per_agent, max_concurrent
 
 
@@ -82,7 +82,7 @@ class TerminalConfig:
     max_live_terminals: int = field(default_factory=default_max_live_terminals)
     # 同一 agent_instance_id 同时 live terminal 上限；默认 clamp(max_live // 3, 4, 16)。
     max_live_terminals_per_agent: int = field(default_factory=default_max_live_terminals_per_agent)
-    # 全局并发执行命令上限；默认 clamp(cpu_count, 4, 16)。
+    # 全局并发执行命令上限；默认 min(max_live, clamp(cpu_count * 3, 8, 24))。
     max_concurrent_commands: int = field(default_factory=default_max_concurrent_commands)
     # 命令并发满槽位时短等待时间（秒）；超时未空出槽位则快速拒绝。
     command_concurrency_wait_seconds: float = 3.0
