@@ -4753,7 +4753,7 @@ class AgentExecutionEngine:
                     owner = conversation.messages[assistant_message_index] if assistant_message_index is not None else conversation.messages[-1]
                     diagnostic = conversation.provider_state.get("normalization_diagnostics", {}).get(owner.message_id, {}).get(tool_use.tool_use_id)
                     if diagnostic:
-                        raise ValueError(f"Invalid tool arguments: {diagnostic}")
+                        raise ValueError(diagnostic)
             except Exception as exc:
                 direct_result = build_tool_error_result(error_code=type(exc).__name__, error_message=str(exc))
             focus_service = getattr(self, '_focus_service', None)

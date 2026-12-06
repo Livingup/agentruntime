@@ -6,6 +6,10 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 from uuid import uuid4
 
+from agent_runtime.infrastructure.json_validation import (
+    validate_json_object,
+    validate_json_text,
+)
 from .json_value import FrozenJsonObject, freeze_json
 
 
@@ -60,10 +64,24 @@ async def normalize_provider_response(provider: str, response: dict, context: No
         original = args
         try:
             if parse:
-                args = json.loads(args, parse_constant=_reject_nonfinite)
-            if not isinstance(args, dict):
-                raise ValueError("Tool arguments must be a JSON object")
-            freeze_json(args)
+                checked = validate_json_text(
+                    args,
+                    subject=f"工具 {name} 的参数",
+                    require_object=True,
+                    reject_nonfinite=True,
+                )
+            else:
+                checked = validate_json_object(
+                    args,
+                    subject=f"工具 {name} 的参数",
+                    require_object=True,
+                )
+            if not checked.ok:
+                invalid[ref] = checked.message
+                args = {"_raw_arguments": original}
+            else:
+                args = checked.value
+                freeze_json(args)
         except (ValueError, TypeError) as exc:
             invalid[ref] = str(exc)
             args = {"_raw_arguments": original}

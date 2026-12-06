@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
+from agent_runtime.infrastructure.json_validation import validate_json_text
 from agent_runtime.tool.tool_execution_models import (
     BaseToolResult,
     LoopControl,
@@ -273,10 +274,15 @@ async def mcp_call_tool(request: McpCallToolRequest) -> str | BaseToolResult:
             "参数错误：type='lacp_send_message' 仅允许用于 service_id='lacp' 且 tool_name='lacp_send_message' 的调用，其他 MCP 工具请使用 'read' 或 'write'。",
             error_code="InvalidMcpCallType",
         )
-    try:
-        args_dict = json.loads(request.arguments)
-    except json.JSONDecodeError as e:
-        return _tool_error(f"参数 JSON 解析失败: {e}")
+    checked = validate_json_text(
+        request.arguments,
+        subject=f"MCP 工具 {request.service_id}.{request.tool_name} 的参数",
+        require_object=True,
+        reject_nonfinite=True,
+    )
+    if not checked.ok:
+        return _tool_error(checked.message, error_code="ValidationError")
+    args_dict = checked.value
 
     try:
         gw = _get_gateway()

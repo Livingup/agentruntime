@@ -23,6 +23,9 @@ from agent_runtime.infrastructure.asyncio_diagnostics import (
     BlockingPoolOverloadedError,
     monitored_to_thread,
 )
+from agent_runtime.infrastructure.json_validation import (
+    format_pydantic_validation_error,
+)
 from agent_runtime.tool.infrastructure._pydantic_model_builder import (
     collect_business_parameters,
     find_runtime_context_parameter_name,
@@ -180,8 +183,11 @@ class LocalToolService:
             tool_def.execution_mode,
             tool_def.blocking_pool,
         )
+        validating_request = False
         try:
+            validating_request = True
             kwargs = _build_tool_call_kwargs(tool_def.fn, params, runtime_context)
+            validating_request = False
             if self._execution_loop_logger is not None and instance_id:
                 self._execution_loop_logger.record_step(
                     instance_id=instance_id,
@@ -243,23 +249,33 @@ class LocalToolService:
                 error_message=error_message,
             )
         except ValidationError as exc:
-            error_message = f"工具 '{tool_name}' 请求参数结构校验失败:\n{exc}"
+            request_model_cls = _resolve_request_model_class(tool_def.fn) if validating_request else None
+            formatted = format_pydantic_validation_error(
+                exc,
+                subject=f"工具 {tool_name} 的参数",
+                model=request_model_cls,
+            )
+            error_message = formatted.message
             logger.warning(
-                "本地工具参数校验失败: tool_name=%s, 耗时=%sms, 错误:\n%s",
+                "本地工具参数校验失败: tool_name=%s, issue_count=%s, issue_kinds=%s, 耗时=%sms",
                 tool_name,
+                len(formatted.issues),
+                [issue.kind.value for issue in formatted.issues],
                 int((time.perf_counter() - started_at) * 1000),
-                error_message,
             )
             if self._execution_loop_logger is not None and instance_id:
                 self._execution_loop_logger.record_step(
                     instance_id=instance_id,
                     stage="local_tool_service.execute",
                     status="failed",
-                    summary=f"本地工具 '{tool_name}' 请求参数结构校验不通过，跳过工具执行。",
+                    summary=f"本地工具 '{tool_name}' 参数校验不通过，跳过工具执行。",
                     details={
                         "request_id": request_id,
                         "tool_name": tool_name,
                         "error_type": "ValidationError",
+                        "issue_count": len(formatted.issues),
+                        "issue_kinds": [issue.kind.value for issue in formatted.issues],
+                        "issue_paths": [issue.path for issue in formatted.issues],
                         "error_message": error_message,
                         "duration_ms": int((time.perf_counter() - started_at) * 1000),
                     },
@@ -450,6 +466,18 @@ async def _invoke_tool_callable(tool_def: LocalToolDefinition, kwargs: dict[str,
     if inspect.isawaitable(result):
         result = await result
     return result
+
+
+def _resolve_request_model_class(fn: Any) -> type[BaseModel] | None:
+    """提取单一 Pydantic BaseModel 业务参数类型；非单模型签名返回 None。"""
+    business_params = collect_business_parameters(fn)
+    if (
+        len(business_params) == 1
+        and isinstance(business_params[0][2], type)
+        and issubclass(business_params[0][2], BaseModel)
+    ):
+        return business_params[0][2]
+    return None
 
 
 def _build_tool_call_kwargs(

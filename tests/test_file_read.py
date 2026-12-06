@@ -134,12 +134,14 @@ async def test_execute_tool_skips_execution_on_invalid_params() -> None:
         # 核心断言：底层文件读取工具绝对不能被调用，直接在校验阶段阻断
         mock_func.assert_not_called()
 
-        # 核心断言：返回校验失败结果给 LLM
+        # 核心断言：返回校验失败结果给 LLM（面向人类可读的中文位置与错误说明）
         assert res.success is False
         assert res.error_code == "ValidationError"
-        assert "请求参数结构校验失败" in res.error_message
-        assert "files.0.ranges" in res.error_message
-        assert "Extra inputs are not permitted" in res.error_message
+        assert "工具 file_read 的参数不合法" in res.error_message
+        assert "不存在的字段" in res.error_message
+        assert "files[0].ranges" in res.error_message
+        assert "Extra inputs are not permitted" not in res.error_message
+        assert "errors.pydantic.dev" not in res.error_message
 
 
 def test_multi_tool_strict_validation_and_extra_forbidden() -> None:

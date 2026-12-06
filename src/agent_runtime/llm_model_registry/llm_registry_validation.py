@@ -6,10 +6,10 @@
 """
 from __future__ import annotations
 
-import json
 import re
 from typing import Iterable
 
+from agent_runtime.infrastructure.json_validation import validate_json_text
 from agent_runtime.input_modality import SUPPORTED_INPUT_MODALITIES
 from agent_runtime.llm_api_protocol import validate_llm_api_format
 
@@ -146,11 +146,11 @@ def validate_json_string(value: str | None, field_name: str) -> None:
     """
     if value is None:
         return
-    if not isinstance(value, str):
-        raise ValueError(f"{field_name} 必须是 JSON 字符串。")
-    if not value.strip():
-        raise ValueError(f"{field_name} 不能是空白字符串。")
-    try:
-        json.loads(value)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"{field_name} 不是合法 JSON 字符串: {exc.msg}") from exc
+    checked = validate_json_text(
+        value,
+        subject=f"配置项 {field_name}",
+        require_object=False,
+        reject_nonfinite=True,
+    )
+    if not checked.ok:
+        raise ValueError(checked.message)
