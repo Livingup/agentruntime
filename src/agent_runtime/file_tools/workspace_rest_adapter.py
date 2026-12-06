@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -22,6 +22,9 @@ from agent_runtime.file_tools.workspace_path_locks import WorkspacePathLease, wo
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage
 from agent_runtime.subprocess_utils import hidden_subprocess_kwargs
+
+if TYPE_CHECKING:
+    from agent_runtime.file_tools.workspace_git_status_service import WorkspaceGitStatusService
 
 
 class WorkspaceTreeRequest(BaseModel):
@@ -123,7 +126,11 @@ _EXCLUDED_NAMES = {
 }
 
 
-def create_workspace_router(*, file_io_service: FileIoGateway) -> APIRouter:
+def create_workspace_router(
+    *,
+    file_io_service: FileIoGateway,
+    workspace_git_status_service: WorkspaceGitStatusService | None = None,
+) -> APIRouter:
     router = APIRouter()
 
     @router.post("/tree", response_model=WorkspaceTreeResponse)
@@ -152,6 +159,8 @@ def create_workspace_router(*, file_io_service: FileIoGateway) -> APIRouter:
             body.workspace_path,
             caller_id="workspace.git_status",
         )
+        if workspace_git_status_service is not None:
+            return await workspace_git_status_service.aget_workspace_git_status(root)
         return await _read_workspace_git_status_with_file_io(file_io_service, root)
 
     @router.post("/memory/list", response_model=WorkspaceMemoryListResponse)
@@ -174,7 +183,10 @@ def create_workspace_router(*, file_io_service: FileIoGateway) -> APIRouter:
 
     @router.post("/memory/save", response_model=WorkspaceMemorySaveResponse)
     async def save_workspace_memory(body: WorkspaceMemorySaveRequest) -> WorkspaceMemorySaveResponse:
-        return await _save_memory_with_file_io(file_io_service, body)
+        saved = await _save_memory_with_file_io(file_io_service, body)
+        if workspace_git_status_service is not None:
+            workspace_git_status_service.notify_workspace_mutated(body.workspace_path)
+        return saved
 
     return router
 
@@ -512,7 +524,7 @@ def _is_path_within(path: Path, parent: Path) -> bool:
 _GIT_COMMAND_TIMEOUT_SECONDS = 3.0
 _GIT_REPOSITORY_SCAN_MAX_DIRECTORIES = 5_000
 _GIT_REPOSITORY_SCAN_MAX_REPOSITORIES = 100
-_GIT_REPOSITORY_DISCOVERY_CACHE_TTL_SECONDS = 45.0
+_GIT_REPOSITORY_DISCOVERY_CACHE_TTL_SECONDS = 300.0
 _GIT_REPOSITORY_DISCOVERY_CACHE_MAX_ENTRIES = 32
 _GIT_SCAN_EXCLUDED_NAMES = {
     name.casefold()
@@ -539,7 +551,7 @@ _GIT_SCAN_EXCLUDED_NAMES = {
 _GitRepositoryDiscoveryCacheEntry = tuple[float, tuple[str, ...], bool]
 _git_repository_discovery_cache: dict[str, _GitRepositoryDiscoveryCacheEntry] = {}
 _git_repository_discovery_cache_lock = threading.Lock()
-_GIT_STATUS_RESPONSE_CACHE_TTL_SECONDS = 3.0
+_GIT_STATUS_RESPONSE_CACHE_TTL_SECONDS = 8.0
 _GIT_STATUS_MAX_CONCURRENT_REPOSITORIES = 4
 _GitStatusResponseCacheEntry = tuple[float, WorkspaceGitStatusResponse]
 _git_status_response_cache: dict[str, _GitStatusResponseCacheEntry] = {}
@@ -553,18 +565,21 @@ _git_status_async_in_flight: dict[tuple[int, str], asyncio.Future[WorkspaceGitSt
 async def _read_workspace_git_status_with_file_io(
     file_io: FileIoGateway,
     root: Path,
+    *,
+    force_refresh: bool = False,
 ) -> WorkspaceGitStatusResponse:
     """Async singleflight git-status collector routing directory scan via FileIoGateway."""
     cache_key = _normalise_path_for_compare(root)
     loop = asyncio.get_running_loop()
     inflight_key = (id(loop), cache_key)
     with _git_status_response_cache_lock:
-        cached_response = _git_status_response_cache.get(cache_key)
-        if cached_response is not None:
-            cached_at, response = cached_response
-            if time.monotonic() - cached_at <= _GIT_STATUS_RESPONSE_CACHE_TTL_SECONDS:
-                return response
-            _git_status_response_cache.pop(cache_key, None)
+        if not force_refresh:
+            cached_response = _git_status_response_cache.get(cache_key)
+            if cached_response is not None:
+                cached_at, response = cached_response
+                if time.monotonic() - cached_at <= _GIT_STATUS_RESPONSE_CACHE_TTL_SECONDS:
+                    return response
+                _git_status_response_cache.pop(cache_key, None)
         pending = _git_status_async_in_flight.get(inflight_key)
         owns_refresh = pending is None
         if pending is None:
@@ -937,19 +952,23 @@ def _read_git_branch_fallback(repository_root: Path) -> tuple[str | None, str, s
     return None, "HEAD", "branch_unavailable"
 
 
+def _has_valid_git_marker(repository_root: Path) -> bool:
+    """Fast local .git validation avoiding an extra `git rev-parse --show-toplevel` subprocess."""
+    git_marker = repository_root / ".git"
+    try:
+        if git_marker.is_dir():
+            return (git_marker / "HEAD").is_file()
+        if git_marker.is_file():
+            header = git_marker.read_text(encoding="utf-8", errors="replace")
+            return header.lstrip().startswith("gitdir:")
+    except OSError:
+        return False
+    return False
+
+
 def _read_git_repository_status(workspace_root: Path, repository_root: Path) -> WorkspaceGitRepositoryStatusResponse:
     relative_path = _relative_path_for_workspace(workspace_root, repository_root)
-    top_level_ok, top_level = _run_git(repository_root, "rev-parse", "--show-toplevel")
-    if not top_level_ok or not top_level:
-        return _git_repository_status_response(
-            repository_root,
-            relative_path=relative_path,
-            display_text="unknown",
-            reason="git_root_unavailable",
-        )
-
-    top_level_path = Path(top_level).expanduser().resolve()
-    if not _is_same_path(repository_root, top_level_path):
+    if not _has_valid_git_marker(repository_root):
         return _git_repository_status_response(
             repository_root,
             relative_path=relative_path,

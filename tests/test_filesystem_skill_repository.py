@@ -513,5 +513,64 @@ async def test_other_skill_root_finishes_while_followers_wait_for_one_index(tmp_
                                      isolated=default.isolated, thread_name_prefix=default.thread_name_prefix)
 
 
+@pytest.mark.asyncio
+async def test_hosted_skill_repository_uses_watchdog_and_skips_idle_polling(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import time
+    from agent_runtime.file_io import FileIoFactory
+
+    root = tmp_path / "skills-watched"
+    _write_skill(root / "initial-skill", name="initial-skill")
+    files = FileIoFactory.create()
+    repo = FilesystemSkillRepository(
+        lambda: str(root),
+        auto_refresh_enabled_accessor=lambda: True,
+        snapshot_check_interval_seconds_accessor=lambda: 0.05,
+        file_io_service=files,
+    )
+    try:
+        initial = await repo.alist_all()
+        assert [item.skill_id for item in initial] == ["initial-skill"]
+        assert repo._watcher.is_watching(root)
+
+        stat_calls: list[str] = []
+        original_stat = files.stat
+        original_iter_dir = files.iter_dir
+
+        async def spy_stat(path, *args, **kwargs):
+            stat_calls.append(f"stat:{path}")
+            return await original_stat(path, *args, **kwargs)
+
+        def spy_iter_dir(path, *args, **kwargs):
+            stat_calls.append(f"iter:{path}")
+            return original_iter_dir(path, *args, **kwargs)
+
+        monkeypatch.setattr(files, "stat", spy_stat)
+        monkeypatch.setattr(files, "iter_dir", spy_iter_dir)
+
+        await asyncio.sleep(0.15)  # Exceed 0.05s interval cleanly while directory is quiet.
+        for _ in range(3):
+            listed = await repo.alist_all()
+            assert [item.skill_id for item in listed] == ["initial-skill"]
+        assert stat_calls == []
+
+        # Create a new SKILL.md -> watchdog bumps generation -> next alist_all refreshes automatically.
+        _write_skill(root / "watched-skill", name="watched-skill")
+        deadline = time.monotonic() + 3.0
+        names: list[str] = []
+        while time.monotonic() < deadline:
+            names = sorted(item.skill_id for item in await repo.alist_all())
+            if "watched-skill" in names:
+                break
+            await asyncio.sleep(0.05)
+        assert names == ["initial-skill", "watched-skill"]
+        assert stat_calls != []
+    finally:
+        repo.close()
+        repo.close()  # Idempotent close.
+        assert not repo._watcher.is_watching(root)
+        await files.aclose()
+
+
 if __name__ == "__main__":
     unittest.main()

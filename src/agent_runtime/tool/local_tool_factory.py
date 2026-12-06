@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -62,6 +63,7 @@ class LocalToolFactory:
         file_io_service: FileIoService | None = None,
         task_orchestration_service: TaskOrchestrationService | None = None,
         file_resource_service_getter: Callable[[], FileResourceService] | None = None,
+        on_workspace_mutated: Callable[[str | Path], None] | None = None,
     ) -> LocalToolGatewayImpl:
         """创建本地工具北向网关实例。
 
@@ -101,14 +103,18 @@ class LocalToolFactory:
                 'file_name_search': reads.name_search,
                 'context_document_discover': reads.discover,
                 'directory_explore': reads.explore,
-                'file_modify': HostFileModifyTool(file_io_service).modify,
-                'file_create': HostFileCreateTool(file_io_service).create,
-                'file_delete': HostFileDeleteTool(file_io_service).delete,
-                'file_move': HostFileMoveTool(file_io_service).move,
+                'file_modify': HostFileModifyTool(file_io_service, on_workspace_mutated=on_workspace_mutated).modify,
+                'file_create': HostFileCreateTool(file_io_service, on_workspace_mutated=on_workspace_mutated).create,
+                'file_delete': HostFileDeleteTool(file_io_service, on_workspace_mutated=on_workspace_mutated).delete,
+                'file_move': HostFileMoveTool(file_io_service, on_workspace_mutated=on_workspace_mutated).move,
                 'image_read': HostImageReadTool(file_io_service).read,
             }
             if file_resource_service_getter is not None:
-                async_handlers['image_save'] = HostImageSaveTool(file_io_service, file_resource_service_getter).save
+                async_handlers['image_save'] = HostImageSaveTool(
+                    file_io_service,
+                    file_resource_service_getter,
+                    on_workspace_mutated=on_workspace_mutated,
+                ).save
         from agent_runtime.task_orchestration.task_orchestration_tool import TaskOrchestrationTools
         async_handlers.update(TaskOrchestrationTools(task_orchestration_service).handlers())
         service = LocalToolService(

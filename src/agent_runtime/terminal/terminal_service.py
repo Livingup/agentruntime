@@ -242,11 +242,13 @@ class TerminalService:
         output_pending_high_water_bytes: int | None = None,
         output_pending_low_water_bytes: int | None = None,
         config_accessor: Callable[[], TerminalConfig] | None = None,
+        on_workspace_mutated: Callable[[str | Path], None] | None = None,
     ) -> None:
         self._repo = repository
         self._process_manager = process_manager
         self._scope_resolver = scope_resolver
         self._communication_gateway = communication_gateway
+        self._on_workspace_mutated = on_workspace_mutated
         if config_accessor is None:
             coalesce_chars = output_coalesce_max_chars if output_coalesce_max_chars is not None else output_coalesce_max_bytes
             config = TerminalConfig(
@@ -1143,9 +1145,19 @@ class TerminalService:
         terminal = await self._repo_get_terminal(terminal_id)
         if command is None or terminal is None:
             self._signal_command_finished(command_id)
+        if self._on_workspace_mutated is not None:
+            workspace_hint = terminal.cwd or scope.default_cwd
+            if workspace_hint:
+                with suppress(Exception):
+                    self._on_workspace_mutated(workspace_hint)
             return
         if command.status in TERMINAL_COMMAND_FINISHED_STATUSES:
             self._signal_command_finished(command_id)
+        if self._on_workspace_mutated is not None:
+            workspace_hint = terminal.cwd or scope.default_cwd
+            if workspace_hint:
+                with suppress(Exception):
+                    self._on_workspace_mutated(workspace_hint)
             return
         stdout_bytes = self._stream_bytes.get((terminal_id, command_id, "stdout"), 0)
         stdout_bytes += self._stream_bytes.get((terminal_id, command_id, "pty"), 0)
@@ -1215,6 +1227,11 @@ class TerminalService:
             correlation_id=scope.tool_call_id,
         )
         self._signal_command_finished(command_id)
+        if self._on_workspace_mutated is not None:
+            workspace_hint = terminal.cwd or scope.default_cwd
+            if workspace_hint:
+                with suppress(Exception):
+                    self._on_workspace_mutated(workspace_hint)
 
     async def _handle_shell_ready(self, scope: TerminalRuntimeScope, terminal_id: str) -> None:
         terminal = await self._repo_get_terminal(terminal_id)
@@ -1946,6 +1963,11 @@ class TerminalService:
     def _finish_registered_wait(self, terminal_id: str, command_id: str) -> None:
         if command_id in self._command_finish_events:
             self._signal_command_finished(command_id)
+        if self._on_workspace_mutated is not None:
+            workspace_hint = terminal.cwd or scope.default_cwd
+            if workspace_hint:
+                with suppress(Exception):
+                    self._on_workspace_mutated(workspace_hint)
         self._cleanup_command_wait_state(terminal_id, command_id)
 
     def _cleanup_command_wait_state(self, terminal_id: str, command_id: str) -> None:
@@ -1962,6 +1984,11 @@ class TerminalService:
         command_ids = list(self._terminal_wait_commands.get(terminal_id, ()))
         for command_id in command_ids:
             self._signal_command_finished(command_id)
+        if self._on_workspace_mutated is not None:
+            workspace_hint = terminal.cwd or scope.default_cwd
+            if workspace_hint:
+                with suppress(Exception):
+                    self._on_workspace_mutated(workspace_hint)
             self._cleanup_command_wait_state(terminal_id, command_id)
         self._terminal_wait_commands.pop(terminal_id, None)
 

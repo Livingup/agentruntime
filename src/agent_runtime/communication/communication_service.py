@@ -7,6 +7,7 @@ import inspect
 import logging
 import time
 import threading
+from collections.abc import Collection
 from contextlib import suppress
 from threading import RLock
 from typing import Any, AsyncIterator
@@ -1094,10 +1095,15 @@ class CommunicationService:
         *,
         event_type: str,
         payload: dict[str, Any] | None = None,
+        stream_ids: Collection[str] | None = None,
     ) -> int:
-        """广播不占业务 seq、不落库的瞬态 SSE 控制帧。"""
+        """广播不占业务 seq、不落库的瞬态 SSE 控制帧（可选限定 stream_ids）。"""
         _require_non_blank(event_type, "event_type")
-        return self._event_hub.broadcast_ephemeral(event_type=event_type, payload=payload)
+        return self._event_hub.broadcast_ephemeral(
+            event_type=event_type,
+            payload=payload,
+            stream_ids=stream_ids,
+        )
 
 
 

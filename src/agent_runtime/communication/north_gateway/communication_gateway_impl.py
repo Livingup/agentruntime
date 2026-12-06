@@ -2,6 +2,7 @@
 """通用通信模块北向网关实现。"""
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import AsyncIterator
 
 from agent_runtime.communication.communication_message import CommunicationMessage
@@ -168,6 +169,11 @@ class CommunicationGatewayImpl(CommunicationGateway):
         *,
         event_type: str,
         payload: dict[str, object] | None = None,
+        stream_ids: Collection[str] | None = None,
     ) -> int:
-        """向所有活跃订阅者广播不占业务 seq 的瞬态通知帧。"""
-        return self._service.broadcast_ephemeral(event_type=event_type, payload=payload)
+        """向活跃订阅者（或指定的 stream_ids）广播不占业务 seq 的瞬态通知帧。"""
+        return self._service.broadcast_ephemeral(
+            event_type=event_type,
+            payload=payload,
+            stream_ids=stream_ids,
+        )

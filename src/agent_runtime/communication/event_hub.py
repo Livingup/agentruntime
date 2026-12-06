@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 from collections import deque
+from collections.abc import Collection
 from contextlib import suppress
 from dataclasses import dataclass, field
 from heapq import merge
@@ -238,13 +239,22 @@ class InMemoryCommunicationEventHub:
         *,
         event_type: str,
         payload: dict[str, Any] | None = None,
+        stream_ids: Collection[str] | None = None,
     ) -> int:
-        """向所有当前有订阅者的通信流广播不占业务 seq、不入 ring 缓冲的瞬态通知帧。"""
+        """向活跃订阅者（默认全部，或指定的 stream_ids）广播不占业务 seq、不入 ring 缓冲的瞬态通知帧。"""
         normalized_type = event_type.strip() if isinstance(event_type, str) else ""
         if not normalized_type:
             return 0
+        target_ids: set[str] | None = None
+        if stream_ids is not None:
+            target_ids = {sid.strip() for sid in stream_ids if isinstance(sid, str) and sid.strip()}
+            if not target_ids:
+                return 0
         with self._states_lock:
-            stream_items = list(self._states.items())
+            if target_ids is None:
+                stream_items = list(self._states.items())
+            else:
+                stream_items = [(sid, state) for sid in target_ids if (state := self._states.get(sid)) is not None]
         delivered = 0
         body = dict(payload or {})
         for stream_id, state in stream_items:

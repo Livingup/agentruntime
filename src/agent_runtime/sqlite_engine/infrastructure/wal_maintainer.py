@@ -19,14 +19,23 @@ from agent_runtime.sqlite_engine.sqlite_engine_models import (
 )
 
 
+_IDLE_TRUNCATE_RETRY_SECONDS = 60.0
+
+
 @dataclass(slots=True)
 class _HotWalTarget:
     profile: DatabaseProfile
     get_last_write_mono: Callable[[], float]
     on_wal_update: Callable[..., None]
+    get_write_epoch: Callable[[], int] | None = None
     io_lock: threading.Lock = field(default_factory=threading.Lock)
     last_optimize_mono: float = 0.0
     last_alert_mono: float = 0.0
+    last_checkpointed_epoch: int = -1
+    last_checkpointed_last_write_mono: float = -1.0
+    last_checkpointed_wal_bytes: int = -1
+    last_truncated_epoch: int = -1
+    last_truncate_attempt_mono: float = -_IDLE_TRUNCATE_RETRY_SECONDS
 
 
 class WalMaintenanceWorker:
@@ -54,12 +63,14 @@ class WalMaintenanceWorker:
         *,
         get_last_write_mono: Callable[[], float],
         on_wal_update: Callable[..., None],
+        get_write_epoch: Callable[[], int] | None = None,
     ) -> None:
         with self._lock:
             self._targets[profile.db_id] = _HotWalTarget(
                 profile=profile,
                 get_last_write_mono=get_last_write_mono,
                 on_wal_update=on_wal_update,
+                get_write_epoch=get_write_epoch,
             )
 
     def unregister_hot_database(self, db_id: str) -> None:
@@ -128,15 +139,48 @@ class WalMaintenanceWorker:
             try:
                 _, wal_b, _ = measure_db_files(target.profile.resolved_path)
                 target.on_wal_update(wal_size_bytes=wal_b)
+                write_epoch = target.get_write_epoch() if target.get_write_epoch is not None else None
                 last_write = target.get_last_write_mono()
                 idle_s = (now_mono - last_write) if last_write > 0 else 0.0
+                has_uncheckpointed_writes = (
+                    (write_epoch is not None and write_epoch != target.last_checkpointed_epoch)
+                    or last_write != target.last_checkpointed_last_write_mono
+                    or wal_b != target.last_checkpointed_wal_bytes
+                )
+                is_idle_truncate_ready = (
+                    idle_s >= self._config.idle_checkpoint_seconds
+                    and wal_b >= self._config.idle_wal_min_bytes
+                    and (write_epoch is None or target.last_truncated_epoch != write_epoch or wal_b > 0)
+                    and (now_mono - target.last_truncate_attempt_mono) >= _IDLE_TRUNCATE_RETRY_SECONDS
+                )
 
-                need_ckpt = (
+                if is_idle_truncate_ready:
+                    target.last_truncate_attempt_mono = now_mono
+                    snapshot = self._run_checkpoint(
+                        target,
+                        mode="TRUNCATE",
+                        busy_timeout_ms=0,
+                        suppress_soft_blocked_alert=True,
+                    )
+                    if snapshot.busy == 0:
+                        target.last_checkpointed_epoch = write_epoch if write_epoch is not None else -1
+                        target.last_checkpointed_last_write_mono = last_write
+                        target.last_checkpointed_wal_bytes = snapshot.wal_size_bytes
+                        if snapshot.wal_size_bytes == 0 and write_epoch is not None:
+                            target.last_truncated_epoch = write_epoch
+                    elif has_uncheckpointed_writes:
+                        passive_snap = self._run_checkpoint(target, mode="PASSIVE")
+                        target.last_checkpointed_epoch = write_epoch if write_epoch is not None else -1
+                        target.last_checkpointed_last_write_mono = last_write
+                        target.last_checkpointed_wal_bytes = passive_snap.wal_size_bytes
+                elif has_uncheckpointed_writes and (
                     wal_b >= self._config.wal_soft_limit_bytes
                     or (idle_s >= self._config.idle_checkpoint_seconds and wal_b >= self._config.idle_wal_min_bytes)
-                )
-                if need_ckpt:
-                    self._run_checkpoint(target, mode="PASSIVE")
+                ):
+                    snapshot = self._run_checkpoint(target, mode="PASSIVE")
+                    target.last_checkpointed_epoch = write_epoch if write_epoch is not None else -1
+                    target.last_checkpointed_last_write_mono = last_write
+                    target.last_checkpointed_wal_bytes = snapshot.wal_size_bytes
 
                 if (now_mono - target.last_optimize_mono) >= self._config.optimize_interval_seconds:
                     if target.profile.resolved_path.exists():
@@ -146,24 +190,44 @@ class WalMaintenanceWorker:
                 # Maintenance failures are non-fatal; alerts are raised only on concrete WAL pressure.
                 pass
 
-    def _run_checkpoint(self, target: _HotWalTarget, *, mode: str) -> WalStatusSnapshot:
+    def _run_checkpoint(
+        self,
+        target: _HotWalTarget,
+        *,
+        mode: str,
+        busy_timeout_ms: int | None = None,
+        suppress_soft_blocked_alert: bool = False,
+    ) -> WalStatusSnapshot:
         with target.io_lock:
             if not self._is_registered(target):
                 raise KeyError(target.profile.db_id)
-            return self._checkpoint_registered(target, mode=mode)
+            return self._checkpoint_registered(
+                target,
+                mode=mode,
+                busy_timeout_ms=busy_timeout_ms,
+                suppress_soft_blocked_alert=suppress_soft_blocked_alert,
+            )
 
-    def _checkpoint_registered(self, target: _HotWalTarget, *, mode: str) -> WalStatusSnapshot:
+    def _checkpoint_registered(
+        self,
+        target: _HotWalTarget,
+        *,
+        mode: str,
+        busy_timeout_ms: int | None = None,
+        suppress_soft_blocked_alert: bool = False,
+    ) -> WalStatusSnapshot:
         profile = target.profile
         _, wal_before_b, _ = measure_db_files(profile.resolved_path)
         t0 = time.perf_counter()
         busy = 0
         log_frames = 0
         ckpt_frames = 0
+        effective_timeout_ms = self._config.maintenance_busy_timeout_ms if busy_timeout_ms is None else busy_timeout_ms
         with self._maintenance_lease.operation_lease(profile.resolved_path):
             if profile.resolved_path.exists():
                 conn = open_maintenance_connection(
                     profile,
-                    busy_timeout_ms=self._config.maintenance_busy_timeout_ms,
+                    busy_timeout_ms=effective_timeout_ms,
                 )
                 try:
                     cur = conn.execute(f"PRAGMA wal_checkpoint({mode})")
@@ -184,14 +248,14 @@ class WalMaintenanceWorker:
         target.on_wal_update(
             wal_size_bytes=wal_b,
             checkpoint_increment=1,
-            blocked_increment=1 if busy > 0 else 0,
+            blocked_increment=0 if suppress_soft_blocked_alert else (1 if busy > 0 else 0),
         )
 
         now_mono = time.perf_counter()
         now_epoch = time.time()
         hard_breached = wal_b >= self._config.wal_hard_limit_bytes or wal_before_b >= self._config.wal_hard_limit_bytes
         observed_wal_b = max(wal_b, wal_before_b) if hard_breached else wal_b
-        blocked_above_soft = busy > 0 and wal_b >= self._config.wal_soft_limit_bytes
+        blocked_above_soft = (not suppress_soft_blocked_alert) and busy > 0 and wal_b >= self._config.wal_soft_limit_bytes
         if (hard_breached or blocked_above_soft) and (now_mono - target.last_alert_mono) >= 1.0:
             target.last_alert_mono = now_mono
             reason = (

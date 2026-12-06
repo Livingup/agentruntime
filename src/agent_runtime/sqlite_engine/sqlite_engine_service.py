@@ -382,6 +382,7 @@ class SqliteEngineService:
             self._wal_maintainer.register_hot_database(
                 profile,
                 get_last_write_mono=lambda w=writer: w.last_write_mono,
+                get_write_epoch=lambda w=writer: w.visibility_barrier.current_epoch,
                 on_wal_update=writer.update_wal_metrics,
             )
             if self._started:

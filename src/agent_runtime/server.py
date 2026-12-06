@@ -241,6 +241,7 @@ def create_app(
     from agent_runtime.machine_network.north_gateway.lan_access_rest_adapter import (
         create_lan_access_router,
     )
+    from agent_runtime.file_tools.workspace_git_status_service import WorkspaceGitStatusService
     from agent_runtime.file_tools.workspace_rest_adapter import create_workspace_router
     from agent_runtime.communication.communication_factory import CommunicationFactory
     from agent_runtime.chat_bubble.chat_bubble_factory import ChatBubbleFactory
@@ -420,9 +421,16 @@ def create_app(
         return TaskOrchestrationFactory.create(sqlite_engine=sqlite_engine, runtime_gateway=agent_runtime_gateway)
 
     orchestration = _SwitchableRuntimeComponent(_new_orchestration_service())
+    scene_session_registry_holder: list[SceneSessionRegistry | None] = [None]
+    workspace_git_status_service = WorkspaceGitStatusService(
+        file_io_service=file_io_service,
+        communication_gateway=communication_gateway,
+        scene_session_registry_getter=lambda: scene_session_registry_holder[0],
+    )
     tool_gateway = LocalToolFactory.create(
         execution_loop_logger=execution_loop_logger, file_io_service=file_io_service,
         file_resource_service_getter=current_resources, task_orchestration_service=orchestration,
+        on_workspace_mutated=workspace_git_status_service.notify_workspace_mutated,
     )
     llm_model_registry_gateway = _SwitchableRuntimeComponent(LlmModelRegistryFactory.create(sqlite_engine=sqlite_engine))
     image_generation_registry_gateway = _SwitchableRuntimeComponent(
@@ -570,6 +578,7 @@ def create_app(
         agent_runtime_gateway=agent_runtime_gateway,
         sqlite_engine=sqlite_engine,
         host_data_dir=str(startup_log_paths.terminal_db.parent),
+        on_workspace_mutated=workspace_git_status_service.notify_workspace_mutated,
     )
     logs_management_service = LogsManagementService(
         paths_accessor=lambda: log_store_paths_from_config(terminal_db=startup_log_paths.terminal_db),
@@ -997,6 +1006,7 @@ def create_app(
         on_expired=_on_scene_session_expired,
         can_expire=_can_scene_expire,
     )
+    scene_session_registry_holder[0] = scene_session_registry
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -1028,6 +1038,7 @@ def create_app(
             await perf_monitor.start()
             runtime_network_monitor.start()
             scene_session_registry.start()
+            workspace_git_status_service.start()
             await codex_oauth_service.open()
             await skill_gateway.aopen()
             from agent_runtime.prompt_template.runtime_templates import install_initial_templates
@@ -1194,6 +1205,8 @@ def create_app(
             with suppress(Exception, asyncio.CancelledError):
                 await terminal_gateway.shutdown()
             with suppress(Exception, asyncio.CancelledError):
+                await skill_gateway.aclose()
+            with suppress(Exception, asyncio.CancelledError):
                 await llm_http_trace_service.aclose()
             with suppress(Exception, asyncio.CancelledError):
                 await conversation_repository.aclose()
@@ -1208,6 +1221,8 @@ def create_app(
             if owns_sqlite_engine:
                 with suppress(Exception, asyncio.CancelledError):
                     await sqlite_engine.aclose()
+            with suppress(Exception, asyncio.CancelledError):
+                await workspace_git_status_service.aclose()
             if owns_file_io_service:
                 with suppress(Exception, asyncio.CancelledError):
                     await file_io_service.aclose()
@@ -1802,7 +1817,10 @@ def create_app(
         tags=["本机网络设置"],
     )
     app.include_router(
-        create_workspace_router(file_io_service=file_io_service),
+        create_workspace_router(
+            file_io_service=file_io_service,
+            workspace_git_status_service=workspace_git_status_service,
+        ),
         prefix="/api/workspaces",
         tags=["工作目录"],
     )

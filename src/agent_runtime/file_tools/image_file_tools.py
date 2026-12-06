@@ -15,7 +15,7 @@ import asyncio
 import base64
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import errno
 from functools import partial
@@ -817,9 +817,16 @@ class HostImageReadTool:
 class HostImageSaveTool:
     """Save with this host's archive, file workers and workspace path reservations."""
 
-    def __init__(self, files: FileIoService, resources: Callable[[], FileResourceService]) -> None:
+    def __init__(
+        self,
+        files: FileIoService,
+        resources: Callable[[], FileResourceService],
+        *,
+        on_workspace_mutated: Callable[[str | Path], None] | None = None,
+    ) -> None:
         self._files = files
         self._resources = resources
+        self._on_workspace_mutated = on_workspace_mutated
 
     async def save(self, request: ImageSaveRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
         context = CallContext(caller_id=ctx.agent_instance_id or 'workspace.image_save', trace_id=ctx.trace_id)
@@ -849,7 +856,11 @@ class HostImageSaveTool:
 
         async with asyncio.TaskGroup() as group:
             tasks = [group.create_task(save_one(i, item)) for i, item in enumerate(request.items)]
-        return _image_save_result(root, [task.result() for task in tasks], ctx)
+        item_results = [task.result() for task in tasks]
+        if self._on_workspace_mutated is not None and any(entry.get("success") for entry in item_results):
+            with suppress(Exception):
+                self._on_workspace_mutated(root)
+        return _image_save_result(root, item_results, ctx)
 
     async def _source(self, url: str, path: Path, resources: FileResourceService, context: CallContext):
         try:

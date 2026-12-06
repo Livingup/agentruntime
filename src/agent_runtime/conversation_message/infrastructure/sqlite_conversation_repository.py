@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -50,8 +51,8 @@ from ...infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thr
 from ...infrastructure.sqlite_maintenance import configure_sqlite_connection
 
 _T = TypeVar("_T")
-_AuditIndex = dict[str, str]
-_INDEX_BUDGET = 16 * 1024 * 1024  # Per projection: audit lines and decoded live facts.
+_AuditIndex = dict[str, bytes]
+_INDEX_BUDGET = 64 * 1024 * 1024  # Per projection: audit digests and decoded live facts.
 
 class _WeightedLRU:
     def __init__(self, budget):
@@ -327,7 +328,7 @@ class _Live:
     @property
     def weight(self):
         # Conservative charge in serialized bytes plus object/container overhead.
-        return 512 + (8 * self.stamp[0] + 512 * self.count if self.decoded is not None else 0)
+        return 512 + (2 * self.stamp[0] + 256 * self.count if self.decoded is not None else 0)
 
 
 @dataclass(slots=True)
@@ -349,7 +350,13 @@ class _FileLog:
     terminated: bool
 
 
-def _index_weight(lines):
+def _canonical_fact_digest(value: object) -> bytes:
+    """Return a compact 32-byte canonical SHA-256 digest for immutable fact verification."""
+    encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).digest()
+
+
+def _index_weight(lines: _AuditIndex) -> int:
     return sum(128 + sys.getsizeof(k) + sys.getsizeof(v) for k, v in lines.items())
 
 
@@ -357,24 +364,27 @@ def _encode_file_log(key, path, audit_stamp, audit, raw_audit, live, live_stamp,
                      suffix, facts, count, token):
     # No published cache is mutated by a cancellable codec worker.
     if audit is None:
-        base = {}
+        base: _AuditIndex = {}
         for line in raw_audit.decode('utf-8').split('\n'):
             if line := line.strip():
                 value = json.loads(line)
                 identity = value['message_id']
-                previous = base.setdefault(identity, line)
-                if previous != line and json.loads(previous) != value:
+                digest = _canonical_fact_digest(value)
+                previous = base.setdefault(identity, digest)
+                if previous != digest:
                     raise ValueError(f'Message identity reused for changed facts: {identity}')
         audit = _Audit(audit_stamp, base, 512 + _index_weight(base), not raw_audit or raw_audit.endswith(b'\n'))
-    updates, lines, additions = {}, [], []
+    updates: _AuditIndex = {}
+    lines, additions = [], []
     for msg in facts:
         line = message_to_json_line(msg)
         lines.append(line)
-        old = updates.get(msg.message_id) or audit.lines.get(msg.message_id)
+        digest = _canonical_fact_digest(json.loads(line))
+        old = updates[msg.message_id] if msg.message_id in updates else audit.lines.get(msg.message_id)
         if old is None:
-            updates[msg.message_id] = line
+            updates[msg.message_id] = digest
             additions.append(line)
-        elif old != line and json.loads(old) != json.loads(line):
+        elif old != digest:
             raise ValueError(f'Message identity reused for changed facts: {msg.message_id}')
     append = suffix
     if not suffix and raw_live is not None:

@@ -205,7 +205,7 @@ async def test_prompt_git_scan_prunes_build_outputs_across_sync_and_file_io(tmp_
     assert found == [str(tmp_path / "repo")]
 
 
-def test_read_git_repository_status_uses_two_calls_for_unborn_committed_and_detached(
+def test_read_git_repository_status_uses_single_call_for_unborn_committed_and_detached(
     tmp_path: Path, monkeypatch
 ) -> None:
     def _git(repo: Path, *args: str) -> str:
@@ -223,9 +223,7 @@ def test_read_git_repository_status_uses_two_calls_for_unborn_committed_and_deta
         monkeypatch.setattr(adapter, "_run_git", spy)
         result = adapter._read_git_repository_status(tmp_path, repo)
         monkeypatch.setattr(adapter, "_run_git", real_run_git)
-        assert len(recorded) == 2
-        assert recorded[0] == ("rev-parse", "--show-toplevel")
-        assert recorded[1] == ("--no-optional-locks", "status", "--porcelain=v2", "--branch")
+        assert recorded == [("--no-optional-locks", "status", "--porcelain=v2", "--branch")]
         return result
 
     repo = tmp_path / "repo"
@@ -267,8 +265,9 @@ def test_read_git_repository_status_uses_two_calls_for_unborn_committed_and_deta
 
 
 def test_read_git_repository_status_fallbacks_when_porcelain_v2_fails(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
     responses = iter([
-        (True, str(tmp_path)),
         (False, ""),
         (True, "main"),
     ])
@@ -286,10 +285,20 @@ def test_read_git_repository_status_fallbacks_when_porcelain_v2_fails(tmp_path: 
     assert result.display_text == "main"
     assert result.reason == "dirty_status_unavailable"
     assert calls == [
-        ("rev-parse", "--show-toplevel"),
         ("--no-optional-locks", "status", "--porcelain=v2", "--branch"),
         ("branch", "--show-current"),
     ]
+
+
+def test_read_git_repository_status_skips_subprocess_on_invalid_git_marker(tmp_path: Path, monkeypatch) -> None:
+    fake_repo = tmp_path / "fake-repo"
+    (fake_repo / ".git").mkdir(parents=True)  # Missing HEAD file -> invalid git marker.
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(adapter, "_run_git", lambda _root, *args: calls.append(args) or (True, ""))
+    result = adapter._read_git_repository_status(tmp_path, fake_repo)
+    assert calls == []
+    assert result.display_text == "unknown"
+    assert result.reason == "not_git_repository_root"
 
 
 def test_git_discovery_skips_windows_directory_junctions_and_deduplicates_canonical_paths(
@@ -328,6 +337,107 @@ def test_git_discovery_skips_windows_directory_junctions_and_deduplicates_canoni
                 os.rmdir(linked_repo)
         elif linked_repo.is_symlink():
             linked_repo.unlink()
+
+
+@pytest.mark.asyncio
+async def test_workspace_git_status_service_debounces_diffs_and_pushes_to_active_scenes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+    from agent_runtime.communication.communication_service import CommunicationService
+    from agent_runtime.communication.event_hub import InMemoryCommunicationEventHub
+    from agent_runtime.communication.infrastructure.sqlite_communication_repository import (
+        SqliteCommunicationRepository,
+    )
+    from agent_runtime.communication.north_gateway.communication_gateway_impl import CommunicationGatewayImpl
+    from agent_runtime.file_io.file_io_factory import FileIoFactory
+    from agent_runtime.file_tools.workspace_git_status_service import (
+        COMMUNICATION_SSE_WORKSPACE_GIT_STATUS_UPDATED_EVENT_TYPE,
+        WorkspaceGitStatusService,
+    )
+    from agent_runtime.scene.scene_session_registry import SceneSessionRegistry
+    from agent_runtime.sqlite_engine import SqliteEngineFactory
+
+    monkeypatch.setattr(adapter, "_git_status_response_cache", {})
+    monkeypatch.setattr(adapter, "_git_repository_discovery_cache", {})
+
+    ws_a = tmp_path / "ws-a"
+    ws_b = tmp_path / "ws-b"
+    _init_repo(ws_a)
+    _init_repo(ws_b)
+
+    sql = SqliteEngineFactory.create()
+    comm_service = CommunicationService(
+        SqliteCommunicationRepository(lambda: tmp_path / "comm-db", sqlite_engine=sql),
+        InMemoryCommunicationEventHub(),
+        storage_mode="memory",
+    )
+    await comm_service.acreate_stream(topic="scene", stream_id="stream-scene-scene-a")
+    await comm_service.acreate_stream(topic="scene", stream_id="stream-scene-scene-b")
+    comm_gateway = CommunicationGatewayImpl(comm_service)
+
+    registry = SceneSessionRegistry(on_expired=lambda _s: None)
+    registry.open_session("scene-a", str(ws_a), client_session_id="client-a")
+    registry.open_session("scene-b", str(ws_b), client_session_id="client-b")
+
+    queue_a: list = []
+    queue_b: list = []
+
+    async def _collect(stream_id: str, sink: list) -> None:
+        async for msg in comm_gateway.subscribe_messages(stream_id, after_seq=0):
+            sink.append(msg)
+
+    sub_a = asyncio.create_task(_collect("stream-scene-scene-a", queue_a))
+    sub_b = asyncio.create_task(_collect("stream-scene-scene-b", queue_b))
+    await asyncio.sleep(0.05)
+
+    files = FileIoFactory.create()
+    service = WorkspaceGitStatusService(
+        file_io_service=files,
+        communication_gateway=comm_gateway,
+        scene_session_registry_getter=lambda: registry,
+        sweep_interval_seconds=60.0,
+        debounce_seconds=0.05,
+    )
+    service.start()
+    try:
+        # Initial REST loads seed fingerprints without emitting duplicate SSE events.
+        initial_a = await service.aget_workspace_git_status(ws_a)
+        initial_b = await service.aget_workspace_git_status(ws_b)
+        assert initial_a.dirty is False
+        assert initial_b.dirty is False
+        await service.sweep_once()
+        await asyncio.sleep(0.05)
+        assert queue_a == []
+        assert queue_b == []
+
+        # Create a file inside ws_a and notify rapidly twice -> coalesced into one diff push to scene-a only.
+        (ws_a / "changed.txt").write_text("hello", encoding="utf-8")
+        service.notify_workspace_mutated(ws_a / "changed.txt")
+        service.notify_workspace_mutated(ws_a / "changed.txt")
+
+        deadline = time.monotonic() + 3.0
+        while not queue_a and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+
+        assert len(queue_a) == 1
+        assert queue_a[0].seq == 0
+        assert queue_a[0].type == COMMUNICATION_SSE_WORKSPACE_GIT_STATUS_UPDATED_EVENT_TYPE
+        assert queue_a[0].payload["dirty"] is True
+        assert queue_b == []
+
+        # Repeat sweep when nothing changed -> zero additional pushes.
+        await service.sweep_once()
+        await asyncio.sleep(0.05)
+        assert len(queue_a) == 1
+        assert queue_b == []
+    finally:
+        sub_a.cancel()
+        sub_b.cancel()
+        await asyncio.gather(sub_a, sub_b, return_exceptions=True)
+        await service.aclose()
+        await files.aclose()
+        await sql.aclose()
 
 
 @pytest.mark.asyncio
@@ -370,3 +480,104 @@ async def test_file_io_iter_dir_does_not_descend_into_windows_directory_junction
                 os.rmdir(linked_repo)
         elif linked_repo.is_symlink():
             linked_repo.unlink()
+
+
+@pytest.mark.asyncio
+async def test_workspace_git_status_service_debounces_diffs_and_pushes_to_active_scenes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+    from agent_runtime.communication.communication_service import CommunicationService
+    from agent_runtime.communication.event_hub import InMemoryCommunicationEventHub
+    from agent_runtime.communication.infrastructure.sqlite_communication_repository import (
+        SqliteCommunicationRepository,
+    )
+    from agent_runtime.communication.north_gateway.communication_gateway_impl import CommunicationGatewayImpl
+    from agent_runtime.file_io.file_io_factory import FileIoFactory
+    from agent_runtime.file_tools.workspace_git_status_service import (
+        COMMUNICATION_SSE_WORKSPACE_GIT_STATUS_UPDATED_EVENT_TYPE,
+        WorkspaceGitStatusService,
+    )
+    from agent_runtime.scene.scene_session_registry import SceneSessionRegistry
+    from agent_runtime.sqlite_engine import SqliteEngineFactory
+
+    monkeypatch.setattr(adapter, "_git_status_response_cache", {})
+    monkeypatch.setattr(adapter, "_git_repository_discovery_cache", {})
+
+    ws_a = tmp_path / "ws-a"
+    ws_b = tmp_path / "ws-b"
+    _init_repo(ws_a)
+    _init_repo(ws_b)
+
+    sql = SqliteEngineFactory.create()
+    comm_service = CommunicationService(
+        SqliteCommunicationRepository(lambda: tmp_path / "comm-db", sqlite_engine=sql),
+        InMemoryCommunicationEventHub(),
+        storage_mode="memory",
+    )
+    await comm_service.acreate_stream(topic="scene", stream_id="stream-scene-scene-a")
+    await comm_service.acreate_stream(topic="scene", stream_id="stream-scene-scene-b")
+    comm_gateway = CommunicationGatewayImpl(comm_service)
+
+    registry = SceneSessionRegistry(on_expired=lambda _s: None)
+    registry.open_session("scene-a", str(ws_a), client_session_id="client-a")
+    registry.open_session("scene-b", str(ws_b), client_session_id="client-b")
+
+    queue_a: list = []
+    queue_b: list = []
+
+    async def _collect(stream_id: str, sink: list) -> None:
+        async for msg in comm_gateway.subscribe_messages(stream_id, after_seq=0):
+            sink.append(msg)
+
+    sub_a = asyncio.create_task(_collect("stream-scene-scene-a", queue_a))
+    sub_b = asyncio.create_task(_collect("stream-scene-scene-b", queue_b))
+    await asyncio.sleep(0.05)
+
+    files = FileIoFactory.create()
+    service = WorkspaceGitStatusService(
+        file_io_service=files,
+        communication_gateway=comm_gateway,
+        scene_session_registry_getter=lambda: registry,
+        sweep_interval_seconds=60.0,
+        debounce_seconds=0.05,
+    )
+    service.start()
+    try:
+        # Initial REST loads seed fingerprints without emitting duplicate SSE events.
+        initial_a = await service.aget_workspace_git_status(ws_a)
+        initial_b = await service.aget_workspace_git_status(ws_b)
+        assert initial_a.dirty is False
+        assert initial_b.dirty is False
+        await service.sweep_once()
+        await asyncio.sleep(0.05)
+        assert queue_a == []
+        assert queue_b == []
+
+        # Create a file inside ws_a and notify rapidly twice -> coalesced into one diff push to scene-a only.
+        (ws_a / "changed.txt").write_text("hello", encoding="utf-8")
+        service.notify_workspace_mutated(ws_a / "changed.txt")
+        service.notify_workspace_mutated(ws_a / "changed.txt")
+
+        deadline = time.monotonic() + 3.0
+        while not queue_a and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+
+        assert len(queue_a) == 1
+        assert queue_a[0].seq == 0
+        assert queue_a[0].type == COMMUNICATION_SSE_WORKSPACE_GIT_STATUS_UPDATED_EVENT_TYPE
+        assert queue_a[0].payload["dirty"] is True
+        assert queue_b == []
+
+        # Repeat sweep when nothing changed -> zero additional pushes.
+        await service.sweep_once()
+        await asyncio.sleep(0.05)
+        assert len(queue_a) == 1
+        assert queue_b == []
+    finally:
+        sub_a.cancel()
+        sub_b.cancel()
+        await asyncio.gather(sub_a, sub_b, return_exceptions=True)
+        await service.aclose()
+        await files.aclose()
+        await sql.aclose()

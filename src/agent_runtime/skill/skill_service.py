@@ -49,6 +49,12 @@ class SkillService:
         self._repo.scan()
         logger.info("Skill 仓库扫描完成，共发现 %d 个 Skill", len(self._repo.list_all()))
 
+    def close(self) -> None:
+        """关闭底层仓储监听资源。"""
+        close_fn = getattr(self._repo, "close", None)
+        if callable(close_fn):
+            close_fn()
+
     @staticmethod
     def _to_dict(skill: Any) -> dict[str, Any]:
         """将 SkillDefinition 转为字典。"""

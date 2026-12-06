@@ -62,15 +62,38 @@ class SkillGatewayImpl:
     def _service_at(self, root: str, *, rescan: bool = False) -> SkillService:
         # A worker gets an index bound to its captured root. A later PUT cannot
         # redirect its in-flight scan. Auto-refresh still applies within that root.
+        stale_service: SkillService | None = None
         with self._index_lock:
             if self._index is None or self._index[0] != root:
+                stale_service = self._index[1] if self._index is not None else None
                 service = self._build_index(root)  # Host construction is memory-only.
                 self._index = (root, service)
-                return service
-            service = self._index[1]
+                if stale_service is None:
+                    return service
+            else:
+                service = self._index[1]
+        if stale_service is not None:
+            stale_service.close()
+            return service
         if rescan:
             service.refresh()
         return service
+
+    def close(self) -> None:
+        """关闭当前激活的 Skill 目录监听器。"""
+        with self._index_lock:
+            current = self._index
+            self._index = None
+        if current is not None:
+            current[1].close()
+
+    async def aclose(self) -> None:
+        """异步释放当前激活的 Skill 目录监听器。"""
+        with self._index_lock:
+            current = self._index
+            self._index = None
+        if current is not None:
+            await asyncio.to_thread(current[1].close)
 
     def get_settings(self) -> SkillRuntimeSettings:
         return self._settings_repository.get_settings(default_skills_dir=self._default_skills_dir_accessor())

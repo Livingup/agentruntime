@@ -18,6 +18,15 @@ from threading import RLock
 from typing import TypeVar
 
 import yaml
+from watchdog.events import (
+    EVENT_TYPE_CREATED,
+    EVENT_TYPE_DELETED,
+    EVENT_TYPE_MODIFIED,
+    EVENT_TYPE_MOVED,
+    FileSystemEvent,
+    FileSystemEventHandler,
+)
+from watchdog.observers import Observer
 
 from agent_runtime.file_io import CallContext, DirEntryInfo, FileIoService, NotRegularFileError, PathPolicyViolationError
 from agent_runtime.skill.skill_definition import SkillDefinition
@@ -55,6 +64,146 @@ class _SkillDirectorySnapshot:
     entries: tuple[_Entry, ...]
 
 
+class _SkillDirectoryEventHandler(FileSystemEventHandler):
+    """Forward mutating filesystem events under the skills root to generation invalidation."""
+
+    _MUTATING_EVENT_TYPES = frozenset({
+        EVENT_TYPE_CREATED,
+        EVENT_TYPE_DELETED,
+        EVENT_TYPE_MODIFIED,
+        EVENT_TYPE_MOVED,
+    })
+
+    def __init__(self, on_change: Callable[[], None], *, root_path: Path) -> None:
+        super().__init__()
+        self._on_change = on_change
+        self._root_path = root_path
+
+    def _is_relevant(self, event: FileSystemEvent) -> bool:
+        event_type = getattr(event, "event_type", None)
+        if event_type not in self._MUTATING_EVENT_TYPES:
+            return False
+        if event.is_directory:
+            return event_type != EVENT_TYPE_MODIFIED
+        for raw_path in (getattr(event, "src_path", ""), getattr(event, "dest_path", "")):
+            if not raw_path:
+                continue
+            path = Path(str(raw_path))
+            # Direct child removal on Windows may lack is_directory=True; SKILL.md anywhere matches too.
+            if path.name == _SKILL_MD or path.parent == self._root_path:
+                return True
+        return False
+
+    def on_any_event(self, event: FileSystemEvent) -> None:  # type: ignore[override]
+        if self._is_relevant(event):
+            self._on_change()
+
+
+class _SkillDirectoryWatcher:
+    """Manage a daemon watchdog Observer for the active skills root without doing I/O on callbacks."""
+
+    def __init__(self) -> None:
+        self._lock = RLock()
+        self._generation = 0
+        self._closed = False
+        self._observer: Observer | None = None
+        self._watched_root: str | None = None
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def mark_dirty(self) -> None:
+        with self._lock:
+            self._generation += 1
+
+    @staticmethod
+    def _resolve_root(skills_dir: Path) -> str:
+        expanded = skills_dir.expanduser()
+        try:
+            return str(expanded.resolve())
+        except OSError:
+            return str(expanded)
+
+    def is_watching(self, skills_dir: Path) -> bool:
+        target = self._resolve_root(skills_dir)
+        with self._lock:
+            return (
+                not self._closed
+                and self._watched_root == target
+                and self._observer is not None
+                and self._observer.is_alive()
+            )
+
+    def ensure_watching(self, skills_dir: Path) -> bool:
+        target = self._resolve_root(skills_dir)
+        old_observer: Observer | None = None
+        with self._lock:
+            if self._closed:
+                return False
+            if (
+                self._watched_root == target
+                and self._observer is not None
+                and self._observer.is_alive()
+            ):
+                return True
+            old_observer = self._observer
+            self._observer = None
+            self._watched_root = None
+
+        if old_observer is not None:
+            self._stop_observer(old_observer)
+
+        root_path = Path(target)
+        if not root_path.is_dir():
+            return False
+
+        observer = Observer()
+        observer.daemon = True
+        try:
+            observer.schedule(
+                _SkillDirectoryEventHandler(self.mark_dirty, root_path=root_path),
+                path=target,
+                recursive=True,
+            )
+            observer.start()
+        except Exception:
+            logger.warning("启动 Skill 目录 watchdog 监听失败，回退周期检查: %s", target, exc_info=True)
+            self._stop_observer(observer)
+            return False
+
+        with self._lock:
+            if self._closed:
+                # Repository closed concurrently while starting observer.
+                self._stop_observer(observer)
+                return False
+            self._observer = observer
+            self._watched_root = target
+            self._generation += 1
+        return True
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            observer = self._observer
+            self._observer = None
+            self._watched_root = None
+        if observer is not None:
+            self._stop_observer(observer)
+
+    @staticmethod
+    def _stop_observer(observer: Observer) -> None:
+        try:
+            observer.stop()
+        except Exception:
+            pass
+        try:
+            observer.join(timeout=2.0)
+        except Exception:
+            pass
+
+
 class FilesystemSkillRepository:
     """基于文件系统的 Skill 仓储实现。
 
@@ -81,6 +230,8 @@ class FilesystemSkillRepository:
         self._skills_by_id: dict[str, SkillDefinition] = {}
         self._snapshot: _SkillDirectorySnapshot | None = None
         self._last_snapshot_checked_at = 0.0
+        self._observed_generation = -1
+        self._watcher = _SkillDirectoryWatcher()
         self._lock = RLock()
         if file_io_service is None:
             self.scan()
@@ -107,11 +258,23 @@ class FilesystemSkillRepository:
     async def ascan(self) -> None:
         await self._refresh_hosted(force=True)
 
+    def close(self) -> None:
+        """Stop filesystem watcher resources safely and idempotently."""
+        self._watcher.close()
+
     def _hosted_snapshot_is_fresh(self) -> bool:
-        return self._snapshot is not None and (
-            not self._auto_refresh_enabled()
-            or time.monotonic() - self._last_snapshot_checked_at < self._snapshot_check_interval_seconds()
-        )
+        if self._snapshot is None:
+            return False
+        if not self._auto_refresh_enabled():
+            return True
+        interval = self._snapshot_check_interval_seconds()
+        if interval <= 0.0:
+            return False
+        root = self._skills_dir
+        generation = self._watcher.generation
+        if self._watcher.is_watching(root):
+            return generation == self._observed_generation
+        return time.monotonic() - self._last_snapshot_checked_at < interval
 
     async def _refresh_hosted(self, *, force: bool) -> None:
         files = self._file_io
@@ -125,7 +288,11 @@ class FilesystemSkillRepository:
                 return
             published = self._active_refresh = asyncio.Event()
             try:
-                snapshot = await self._catalog_snapshot(files, self._skills_dir_accessor())
+                root_str = self._skills_dir_accessor()
+                if self._auto_refresh_enabled() and self._snapshot_check_interval_seconds() > 0.0:
+                    await asyncio.to_thread(self._watcher.ensure_watching, Path(root_str).expanduser())
+                scan_generation = self._watcher.generation
+                snapshot = await self._catalog_snapshot(files, root_str)
                 if force or snapshot != self._snapshot:
                     found: dict[str, SkillDefinition] = {}
                     entries = (Path(directory) for directory, exists, _, _ in snapshot.entries if exists)
@@ -134,6 +301,7 @@ class FilesystemSkillRepository:
                             _add_distinct(found, skill)
                     self._skills, self._skills_by_id = list(found.values()), found
                     self._snapshot = snapshot
+                self._observed_generation = scan_generation
                 self._last_snapshot_checked_at = time.monotonic()
                 self._revision += 1
             finally:
@@ -193,26 +361,36 @@ class FilesystemSkillRepository:
         """
         self._standalone()
         skills_dir = self._skills_dir
+        if self._auto_refresh_enabled() and self._snapshot_check_interval_seconds() > 0.0:
+            self._watcher.ensure_watching(skills_dir)
+        scan_generation = self._watcher.generation
         snapshot = self._build_snapshot(skills_dir)
         with self._lock:
             self._replace_cache_from_scan(skills_dir, snapshot)
+            self._observed_generation = scan_generation
 
     def _ensure_fresh(self) -> None:
-        """在读路径上执行轻量快照检查，必要时刷新 Skill 元数据缓存。"""
+        """在读路径上优先依托 watchdog 事件代数判定新鲜度，必要时刷新 Skill 元数据缓存。"""
         if not self._auto_refresh_enabled():
             return
 
+        skills_dir = self._skills_dir
+        interval = self._snapshot_check_interval_seconds()
         now = time.monotonic()
         with self._lock:
-            if (
-                self._snapshot is not None
-                and now - self._last_snapshot_checked_at < self._snapshot_check_interval_seconds()
-            ):
-                return
+            if self._snapshot is not None and interval > 0.0:
+                if self._watcher.is_watching(skills_dir):
+                    if self._watcher.generation == self._observed_generation:
+                        return
+                elif now - self._last_snapshot_checked_at < interval:
+                    return
 
-        skills_dir = self._skills_dir
+        if interval > 0.0:
+            self._watcher.ensure_watching(skills_dir)
+        scan_generation = self._watcher.generation
         snapshot = self._build_snapshot(skills_dir)
         with self._lock:
+            self._observed_generation = scan_generation
             if self._snapshot is not None and snapshot == self._snapshot:
                 self._last_snapshot_checked_at = time.monotonic()
                 return

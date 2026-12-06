@@ -19,6 +19,7 @@ _SQL_TOKEN_RE = re.compile(
 _IN_LIST_RE = re.compile(r"\bIN\s*\(\s*\?(?:\s*,\s*\?)+\s*\)", re.IGNORECASE)
 _FULL_SCAN_RE = re.compile(r"\bSCAN\b", re.IGNORECASE)
 _INDEXED_SCAN_RE = re.compile(r"\bUSING\s+(?:COVERING\s+)?(?:INDEX|INTEGER\s+PRIMARY\s+KEY)\b", re.IGNORECASE)
+_SUBQUERY_SCAN_RE = re.compile(r"\bSCAN\s+(?:SUBQUERY\b|\(subquery-\d+\)|CONSTANT\s+ROW\b)", re.IGNORECASE)
 
 
 @functools.lru_cache(maxsize=1024)
@@ -229,7 +230,11 @@ def detect_full_table_scan(
     has_scan = False
     for row in plan_rows:
         detail = str(row[-1]) if row else ""
-        if _FULL_SCAN_RE.search(detail) and not _INDEXED_SCAN_RE.search(detail):
+        if (
+            _FULL_SCAN_RE.search(detail)
+            and not _INDEXED_SCAN_RE.search(detail)
+            and not _SUBQUERY_SCAN_RE.search(detail)
+        ):
             has_scan = True
             break
     return has_scan

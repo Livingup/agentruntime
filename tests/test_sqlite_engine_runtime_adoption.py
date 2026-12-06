@@ -1201,6 +1201,14 @@ def test_sqlite_chat_bubble_repository_and_service_hot_tier_adoption(tmp_path: P
             assert len(remaining) == 9
             assert lease.calls > 0
 
+            plan = await engine.get_database("chat_bubbles").query_all(
+                "EXPLAIN QUERY PLAN SELECT * FROM chat_bubble_messages WHERE scene_id=? AND agent_instance_id=? ORDER BY sort_order ASC LIMIT ?",
+                ("scene-bubble", "agent-1", 50),
+            )
+            plan_text = " ".join(str(row[-1]) for row in plan.rows)
+            assert "idx_chat_bubble_scene_agent_sort" in plan_text
+            assert "USE TEMP B-TREE FOR ORDER BY" not in plan_text.upper()
+
             # Sync fallback on engine-backed repo leaves no stray _conn.
             assert len(repo.list_scene_messages("scene-bubble", limit=50)) == 9
             assert getattr(repo, "_conn", None) is None

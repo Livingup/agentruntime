@@ -13,7 +13,7 @@ import os
 import re
 import uuid
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -713,8 +713,14 @@ def _bounded_edit_request(request: FileModifyRequest) -> bool:
 
 
 class HostFileModifyTool:
-    def __init__(self, files: FileIoService) -> None:
+    def __init__(
+        self,
+        files: FileIoService,
+        *,
+        on_workspace_mutated: Callable[[str | Path], None] | None = None,
+    ) -> None:
         self._files = files
+        self._on_workspace_mutated = on_workspace_mutated
 
     async def modify(self, request: FileModifyRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
         context = CallContext(caller_id=ctx.agent_instance_id or 'workspace.modify', trace_id=ctx.trace_id)
@@ -753,7 +759,11 @@ class HostFileModifyTool:
                     bounded_transform=bounded,
                     options=AtomicWriteOptions(mode=0o666, worker_scope=lambda _: claim()), ctx=context)
 
-            return await prepared.lease.run_with_worker_claim(submit, work_stage=ResourceStage.WRITE_WORK)
+            result = await prepared.lease.run_with_worker_claim(submit, work_stage=ResourceStage.WRITE_WORK)
+            if result.success and not request.dry_run and self._on_workspace_mutated is not None:
+                with suppress(Exception):
+                    self._on_workspace_mutated(target.project_root)
+            return result
         except FileEditBusinessError as exc:
             return _build_failure(exc, output)
         except ConcurrencyConflictError as exc:
@@ -852,8 +862,14 @@ def _create_locked(request: FileCreateRequest, ctx: ToolRuntimeContext, prepared
 
 
 class HostFileCreateTool:
-    def __init__(self, files: FileIoService) -> None:
+    def __init__(
+        self,
+        files: FileIoService,
+        *,
+        on_workspace_mutated: Callable[[str | Path], None] | None = None,
+    ) -> None:
         self._files = files
+        self._on_workspace_mutated = on_workspace_mutated
 
     async def create(self, request: FileCreateRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
         context = CallContext(caller_id=ctx.agent_instance_id or 'workspace.create', trace_id=ctx.trace_id)
@@ -913,7 +929,11 @@ class HostFileCreateTool:
                     options=AtomicWriteOptions(mode=0o666, worker_scope=scope, require_absent=expected is None))
                 return _create_result(request, ctx, prepared, expected, receipt.sha256, parent_count)
 
-            return await prepared.lease.run_with_worker_claim(submit, work_stage=ResourceStage.WRITE_WORK)
+            result = await prepared.lease.run_with_worker_claim(submit, work_stage=ResourceStage.WRITE_WORK)
+            if result.success and not request.dry_run and self._on_workspace_mutated is not None:
+                with suppress(Exception):
+                    self._on_workspace_mutated(target.project_root)
+            return result
         except FileEditBusinessError as exc:
             return _build_failure(exc, output)
         except FileExistsError as exc:
@@ -952,8 +972,14 @@ def _delete_result(request: FileDeleteRequest, ctx: ToolRuntimeContext, prepared
 
 
 class HostFileDeleteTool:
-    def __init__(self, files: FileIoService) -> None:
+    def __init__(
+        self,
+        files: FileIoService,
+        *,
+        on_workspace_mutated: Callable[[str | Path], None] | None = None,
+    ) -> None:
         self._files = files
+        self._on_workspace_mutated = on_workspace_mutated
 
     async def delete(self, request: FileDeleteRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
         context = CallContext(caller_id=ctx.agent_instance_id or 'workspace.delete', trace_id=ctx.trace_id)
@@ -995,7 +1021,11 @@ class HostFileDeleteTool:
                 assert receipt.old_sha256 is not None
                 return _delete_result(request, ctx, prepared, receipt.old_sha256)
 
-            return await prepared.lease.run_with_worker_claim(submit, work_stage=ResourceStage.WRITE_WORK)
+            result = await prepared.lease.run_with_worker_claim(submit, work_stage=ResourceStage.WRITE_WORK)
+            if result.success and not request.dry_run and self._on_workspace_mutated is not None:
+                with suppress(Exception):
+                    self._on_workspace_mutated(target.project_root)
+            return result
         except FileEditBusinessError as exc:
             return _build_failure(exc, output)
         except ConcurrencyConflictError as exc:
@@ -1063,8 +1093,14 @@ def _move_result(request: FileMoveRequest, ctx: ToolRuntimeContext, prepared: _P
 
 
 class HostFileMoveTool:
-    def __init__(self, files: FileIoService) -> None:
+    def __init__(
+        self,
+        files: FileIoService,
+        *,
+        on_workspace_mutated: Callable[[str | Path], None] | None = None,
+    ) -> None:
         self._files = files
+        self._on_workspace_mutated = on_workspace_mutated
 
     async def move(self, request: FileMoveRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
         context = CallContext(caller_id=ctx.agent_instance_id or 'workspace.move', trace_id=ctx.trace_id)
@@ -1112,7 +1148,11 @@ class HostFileMoveTool:
                 return _move_result(request, ctx, prepared, receipt.source_sha256, receipt.target_old_sha256,
                                     receipt.parent_directory_count)
 
-            return await prepared.lease.run_with_worker_claim(submit, work_stage=ResourceStage.WRITE_WORK)
+            result = await prepared.lease.run_with_worker_claim(submit, work_stage=ResourceStage.WRITE_WORK)
+            if result.success and not request.dry_run and self._on_workspace_mutated is not None:
+                with suppress(Exception):
+                    self._on_workspace_mutated(target.project_root)
+            return result
         except FileEditBusinessError as exc:
             return _build_failure(exc, output)
         except ConcurrencyConflictError as exc:

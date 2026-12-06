@@ -65,6 +65,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_chat_bubble_scene_sort ON chat_bubble_messages(scene_id, sort_order)",
     "CREATE INDEX IF NOT EXISTS idx_chat_bubble_scene_created ON chat_bubble_messages(scene_id, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_chat_bubble_scene_agent ON chat_bubble_messages(scene_id, agent_instance_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_bubble_scene_agent_sort ON chat_bubble_messages(scene_id, agent_instance_id, sort_order)",
     "CREATE INDEX IF NOT EXISTS idx_chat_bubble_scene_client_message ON chat_bubble_messages(scene_id, client_message_id)",
     "CREATE INDEX IF NOT EXISTS idx_chat_bubble_scene_pending_message ON chat_bubble_messages(scene_id, pending_message_id)",
 )

@@ -194,3 +194,67 @@ def test_full_table_scan_detection_stuck_ops_and_prometheus(tmp_path: Path) -> N
             await task
 
     asyncio.run(run_health_check())
+
+
+def test_wal_idle_truncate_and_epoch_dedup_and_subquery_scan_false_positive(tmp_path: Path) -> None:
+    slow_events: list[SlowSqlRecord] = []
+
+    class _ScanObs(BaseSqliteTelemetryObserver):
+        def on_slow_operation(self, record: SlowSqlRecord) -> None:
+            slow_events.append(record)
+
+    async def run() -> None:
+        cfg = SqliteEngineConfig(
+            wal=WalCheckpointConfig(
+                enabled=True,
+                checkpoint_interval_seconds=0.05,
+                idle_checkpoint_seconds=0.05,
+                idle_wal_min_bytes=1024,
+                wal_soft_limit_bytes=2048,
+                wal_hard_limit_bytes=1024 * 1024,
+            ),
+            telemetry=SqliteTelemetryConfig(slow_sqlite_exec_ms=0.0),
+        )
+        async with SqliteEngineFactory.create(cfg, observers=[_ScanObs()]) as engine:
+            db = engine.register_database(
+                DatabaseProfile(
+                    db_id="idle_db",
+                    path=tmp_path / "idle.db",
+                    tier=DatabaseTier.HOT,
+                    schema_initializer=_init_scan_table,
+                )
+            )
+            payload = "y" * 256
+            for _ in range(30):
+                await db.execute_write(
+                    "INSERT INTO logs(category, payload) VALUES (?, ?)",
+                    ("cat", payload),
+                )
+            wal_file = tmp_path / "idle.db-wal"
+            assert wal_file.exists() and wal_file.stat().st_size >= 1024
+
+            # Wait briefly so idle TRUNCATE runs once and reclaims WAL to 0 bytes.
+            deadline = time.perf_counter() + 2.0
+            while wal_file.exists() and wal_file.stat().st_size > 0 and time.perf_counter() < deadline:
+                await asyncio.sleep(0.05)
+
+            assert (not wal_file.exists()) or wal_file.stat().st_size == 0
+            count_after_idle = engine.telemetry.snapshot().databases["idle_db"].wal_checkpoint_total
+            assert count_after_idle >= 1
+
+            # Wait across multiple 50ms sweep ticks without writes -> checkpoint_total must stay frozen.
+            await asyncio.sleep(0.3)
+            count_after_quiet = engine.telemetry.snapshot().databases["idle_db"].wal_checkpoint_total
+            assert count_after_quiet == count_after_idle
+
+            # Indexed subquery wrapper must NOT be flagged as full table scan.
+            slow_events.clear()
+            rows = await db.query_all(
+                "SELECT COUNT(*) FROM (SELECT id FROM logs WHERE category = ?)",
+                ("cat",),
+                ctx=CallContext(caller_id="subquery-reader"),
+            )
+            assert rows.rows[0][0] == 30
+            assert any(r.caller_id == "subquery-reader" and r.has_full_table_scan is False for r in slow_events)
+
+    asyncio.run(run())
