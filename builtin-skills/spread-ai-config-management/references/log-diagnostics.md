@@ -47,8 +47,8 @@
 | 15 | `runtime_auth.sqlite3` | `~/.spread-ai/agent-runtime/runtime_auth.sqlite3` | 登录会话存储（Bearer 签发/续期/撤销）；**不要碰**——删除或改动会导致全部登录会话失效 | — | — |
 | 16 | `frontend-performance.jsonl` | 桌面日志根（release `spread-ai-web`，dev `spread-ai-web-dev`） | renderer长任务/交互/React/stream/内存及Electron网络阶段；同trace关联后端stderr。monitor含queue/drop与electron.performance_writer.health | 10MB×5；renderer5秒聚合、100条/批、1秒flush；writer复用15秒健康采样 | 查副本与目标session/time；缺失按证据缺口处理，不要求重启或复现 |
 | 17 | `backend-performance.jsonl` | 按 §0 第 5 条解析 | Runtime 进程、loop lag、阻塞池、FileIo/SQLite、EventHub、`resource_stages.summary` 和写入器健康 | 默认约 15 秒一期，10 MiB/文件、最多 5 个轮转副本 | 限定后端会话与 UTC 窗口；磁盘故障/队列满可丢记录，无行不是健康证据 |
-| 18 | `orchestrator-logs\<task_id>.md` | `~/.spread-ai/orchestrator-logs/` | 中枢大脑编排过程日志（含派单与裁决记录；长/特殊任务 ID 走哈希文件名） | 排障自动淘汰：保留 14 天 / 256MB 高水位回落 192MB（活跃任务日志永久保护） | 每日 `04:00` 自动淘汰 |
-| 19 | `task_orchestration.db` | `~/.spread-ai/agent-runtime/task_orchestration.db` | 任务级问题图、派单账本与证据摘要/事件流 | 执行期状态：任务终态 24h 后于每日 `04:00` 延迟队列按外键安全序自动清理 | 查卡住的编排任务；不要直写 |
+| 18 | `orchestrator-logs\<task_id>.md` | `~/.spread-ai/orchestrator-logs/`（不规范或超长 ID 为 `~<sha256>.md`；只读接口 `GET /api/task-orchestration/tasks/{task_id}/process-log`） | **任务中枢大脑规划过程日志**：按时间线记录中枢收到的用户/子 Agent/远程消息，及宪章、规划、派单、裁决、协作与交付调用和结果（已脱敏且过滤循环启停噪声） | 排障自动淘汰：保留 14 天 / 256MB 高水位回落 192MB（活跃任务日志永久保护） | **审查中枢大脑任务规划、拆解与派单是否合理**；每日 `04:00` 自动淘汰 |
+| 19 | `task_orchestration.db` | `~/.spread-ai/agent-runtime/task_orchestration.db` | 任务级问题图、派单账本与证据摘要/事件流（可查只读接口 `/api/task-orchestration/tasks/{task_id}/{digest,events}`） | 执行期状态：任务终态 24h 后于每日 `04:00` 延迟队列按外键安全序自动清理 | 查卡住的编排任务，或在 24h 内配合 18 号日志复盘结构化规划与派单；不要直写 |
 | 20 | `logs_cleanup_queue.db` | `~/.spread-ai/agent-runtime/logs_cleanup_queue.db` | `deferred_cleanup_queue`（待清理队列）与 `cleanup_scheduler_state`（每日 `04:00` 上次运行时间/摘要） | completed 行保留 30 天；排障**仅可只读** | 用于核实某任务数据是被定时清理还是从未落盘 |
 | 21 | `lacp-registry.log` | `~/.spread-ai/lacp/logs/lacp-registry.log` | LACP 注册中心守护进程运行日志 | 运行期实时 10MB 轮转，保留 1 份 `lacp-registry.old.log` | 若缺失 `.old.log` 且单文件 >10MB 说明运行着旧版未修守护进程 |
 
