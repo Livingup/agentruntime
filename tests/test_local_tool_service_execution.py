@@ -256,12 +256,25 @@ def test_actual_file_tools_are_registered_as_explicit_blocking_tools() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ['file_name_search', 'context_document_discover'])
-async def test_recursive_discovery_leaves_short_worker_free(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize(
+    ('kind', 'backend'),
+    [
+        ('file_name_search', 'ripgrep'),
+        ('file_name_search', 'python'),
+        ('context_document_discover', None),
+    ],
+)
+async def test_recursive_discovery_leaves_short_worker_free(tmp_path, monkeypatch, kind, backend):
     from agent_runtime.file_io import FileIoConfig, FileIoFactory, PoolConfig
     from agent_runtime.file_tools import file_tools as tools
     from agent_runtime.infrastructure import asyncio_diagnostics as diag
     from agent_runtime.tool.north_gateway.local_tool_contracts import ToolExecuteRequest
+
+    if kind == 'file_name_search':
+        if backend == 'python':
+            monkeypatch.setattr(tools, '_resolve_ripgrep_path', lambda: None)
+        elif tools._resolve_ripgrep_path() is None:
+            pytest.skip('real rg not installed')
 
     root = tmp_path / 'tree'
     nested = root / 'sub' / 'AGENTS.md'
@@ -272,14 +285,23 @@ async def test_recursive_discovery_leaves_short_worker_free(tmp_path, monkeypatc
     receipt.write_bytes(b'other agent')
     entered, release = asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
-    original = tools._iter_entries
-    def hold_after_discovery(*args, **kwargs):
-        for entry in original(*args, **kwargs):
+    if kind == 'file_name_search':
+        build_match = tools._build_name_search_match
+        def hold_after_match(entry):
             if entry == nested:
                 loop.call_soon_threadsafe(entered.set)
                 assert release.wait(12), 'watchdog: recursive scan still held'
-            yield entry
-    monkeypatch.setattr(tools, '_iter_entries', hold_after_discovery)
+            return build_match(entry)
+        monkeypatch.setattr(tools, '_build_name_search_match', hold_after_match)
+    else:
+        original = tools._iter_entries
+        def hold_after_discovery(*args, **kwargs):
+            for entry in original(*args, **kwargs):
+                if entry == nested:
+                    loop.call_soon_threadsafe(entered.set)
+                    assert release.wait(12), 'watchdog: recursive scan still held'
+                yield entry
+        monkeypatch.setattr(tools, '_iter_entries', hold_after_discovery)
     pool = BlockingPool.FILE_RESOURCE
     old = diag._default_pool_configs()[pool]
     configure_blocking_pool(pool, max_workers=1, max_pending=2, isolated=True, thread_name_prefix='short-file')
@@ -298,7 +320,11 @@ async def test_recursive_discovery_leaves_short_worker_free(tmp_path, monkeypatc
         release.set()
         answer = await asyncio.wait_for(a, 5)
         assert answer.success
-        paths = [m['path'] for m in answer.output['matches']] if kind == 'file_name_search' else answer.output['documents']
+        if kind == 'file_name_search':
+            assert answer.output['backend'] == backend
+            paths = [m['path'] for m in answer.output['matches']]
+        else:
+            paths = answer.output['documents']
         assert paths == [str(nested)]
     finally:
         release.set()

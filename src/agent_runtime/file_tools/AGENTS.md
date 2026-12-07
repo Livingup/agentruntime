@@ -18,8 +18,8 @@
 - `file_read`：批量按文件与行范围读取文本文件内容。
 - `context_document_discover`：发现项目内标准 `AGENTS.md` 上下文文档。
 - `directory_explore`：递进式探索目录结构。
-- `file_name_search`：按文件名、正则、glob、扩展名定位候选文件或目录。
-- `text_search`：在 `search_root` 指定的目录或单个普通文件内执行文本/正则搜索；目录模式递归并应用 extensions/path_globs/exclude_names/include_hidden/respect_gitignore，文件模式只扫描该文件且这些目录候选过滤器全部 no-op。优先 `ripgrep`，无 `rg` 时降级 Python；成功输出含 `search_target_type`（`file`|`directory`）。
+- `file_name_search`：按文件名、正则、glob、扩展名定位候选文件或目录；非受限文件搜索（`entry_type="file"`）优先 `ripgrep --files --null --sort=path` 并下推正向/负向 `--glob`，受限目录、目录/混合模式及无/异常 `rg` 时回退 Python；统一走 `_resolve_ripgrep_path()` 解析内置或系统 `rg`。
+- `text_search`：在 `search_root` 指定的目录或单个普通文件内执行文本/正则搜索；目录模式递归并应用 extensions/path_globs/exclude_names/include_hidden/respect_gitignore，文件模式只扫描该文件且这些目录候选过滤器全部 no-op。优先 `ripgrep --json`（非受限目录下推安全 `--glob` 正向剪枝与负向排除，禁用 `--iglob` 混用），无 `rg` 或目录出错时降级 Python；成功输出含 `search_target_type`（`file`|`directory`）。
 - `image_read`：批量读取远程 `http(s)://` 图片 URL 或本地图片文件绝对路径，直接将轻量引用（`url` 或 `path`）写入 `ToolResultPart.output`，在协议渲染阶段按 `<multimodal_file type="image" url/path="...">` + `input_image` + `</multimodal_file>` 提供给模型；不经过 `FileResourceService` 建档或上传。
 
 ### 受控写入工具

@@ -11,6 +11,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import sysconfig
 import threading
 import time
 from pathlib import Path
@@ -40,6 +42,7 @@ MAX_LINE_SLICE_CHARS = 50000
 MAX_TEXT_SEARCH_LINE_FRAGMENT_CHARS = 500
 MAX_TEXT_SEARCH_CONTEXT_LINES = 5
 TEXT_SEARCH_RIPGREP_TIMEOUT_SECONDS = 15.0
+FILE_NAME_SEARCH_RIPGREP_TIMEOUT_SECONDS = 15.0
 TEXT_SEARCH_LINE_NOTICE = "该行为超大行，仅展示行内匹配的片段。"
 ALWAYS_EXCLUDED_NAMES = {".git"}
 CONTEXT_DOCUMENT_NAME = "AGENTS.md"
@@ -51,6 +54,8 @@ _GIT_IGNORE_MAX_PROBES_PER_BATCH = 32
 # Leave room for the executable, flags, query and Windows argv quoting.
 _RG_BATCH_PATH_BYTES = 16_000
 _RG_BATCH_FILES = 256
+_RG_FILES_READ_CHUNK_BYTES = 65_536
+_RG_GLOB_META_CHARS = frozenset("*?[]{}!\\/")
 
 _T = TypeVar("_T")
 
@@ -464,9 +469,150 @@ def _run_rg_batch(command: list[str], cwd: Path, consume: Callable[[dict[str, An
             watchdog.cancel()
 
 
+def _is_usable_executable(path: Path) -> bool:
+    return path.is_file() and (os.name == "nt" or os.access(path, os.X_OK))
+
+
+def _resolve_ripgrep_path() -> str | None:
+    """Resolve ripgrep binary across env override, bundled PyInstaller runtime, Python env, and PATH."""
+    rg_name = "rg.exe" if os.name == "nt" else "rg"
+    candidates: list[Path] = []
+    env_override = os.environ.get("SPREAD_AI_RIPGREP_PATH", "").strip()
+    if env_override:
+        candidates.append(Path(env_override).expanduser())
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        meipass_dir = Path(meipass)
+        candidates.append(meipass_dir / "bin" / rg_name)
+        candidates.append(meipass_dir / rg_name)
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "bin" / rg_name)
+        candidates.append(exe_dir / rg_name)
+    scripts_dir = sysconfig.get_path("scripts")
+    if scripts_dir:
+        candidates.append(Path(scripts_dir) / rg_name)
+    candidates.append(Path(sys.executable).resolve().parent / rg_name)
+    candidates.append(Path(sys.prefix) / ("Scripts" if os.name == "nt" else "bin") / rg_name)
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve(strict=False)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if _is_usable_executable(resolved):
+            return str(resolved)
+    return shutil.which("rg")
+
+
+def _escape_case_insensitive_ascii(text: str) -> str:
+    return "".join(f"[{ch.lower()}{ch.upper()}]" if "a" <= ch.lower() <= "z" else ch for ch in text)
+
+
+def _build_rg_exclude_globs(excluded_names: Iterable[str]) -> list[str]:
+    globs: list[str] = []
+    for name in sorted(set(excluded_names)):
+        if not name or any(ch in _RG_GLOB_META_CHARS for ch in name):
+            continue
+        globs.append(f"!{name}")
+        globs.append(f"!**/{name}/**")
+    return globs
+
+
+def _build_rg_extension_globs(extensions: set[str]) -> list[str] | None:
+    if not extensions:
+        return None
+    globs: list[str] = []
+    for ext in sorted(extensions):
+        if not ext or not ext.isascii() or any(ch in _RG_GLOB_META_CHARS for ch in ext):
+            return None
+        globs.append(f"*.{_escape_case_insensitive_ascii(ext)}")
+    return globs
+
+
+def _fnmatch_pattern_to_rg_superset_glob(pattern: str, *, case_sensitive: bool) -> str | None:
+    """Translate a Python fnmatch relative-path pattern to a provably sound rg --glob superset."""
+    if not pattern or pattern.startswith(("!", "/")) or "//" in pattern or any(ch in "{}[]\\" for ch in pattern):
+        return None
+    if not case_sensitive and not pattern.isascii():
+        return None
+    fmt = (lambda value: value) if case_sensitive else _escape_case_insensitive_ascii
+    if pattern.startswith("*.") or pattern.startswith("**/*."):
+        ext_part = pattern[2:] if pattern.startswith("*.") else pattern[5:]
+        if ext_part and not any(ch in "/*?" for ch in ext_part):
+            return f"*.{fmt(ext_part)}"
+        return None
+    if "/" not in pattern:
+        return None
+    wild_indices = [idx for idx in (pattern.find("*"), pattern.find("?")) if idx != -1]
+    first_wild = min(wild_indices) if wild_indices else len(pattern)
+    last_slash = pattern.rfind("/", 0, first_wild)
+    if last_slash <= 0:
+        return None
+    dir_prefix = pattern[:last_slash]
+    if not dir_prefix or any(ch in "*?" for ch in dir_prefix):
+        return None
+    rest = pattern[last_slash + 1 :]
+    if rest.startswith("*.") or rest.startswith("**/*."):
+        ext = rest[2:] if rest.startswith("*.") else rest[5:]
+        if ext and not any(ch in "/*?." for ch in ext):
+            return f"{fmt(dir_prefix)}/**/*.{fmt(ext)}"
+    return f"{fmt(dir_prefix)}/**"
+
+
+def _build_rg_positive_globs(
+    extensions: set[str],
+    path_globs: list[str],
+    *,
+    case_sensitive: bool,
+    name_query: str | None = None,
+) -> list[str]:
+    glob_candidates: list[str] | None = None
+    if path_globs:
+        translated = [_fnmatch_pattern_to_rg_superset_glob(p, case_sensitive=case_sensitive) for p in path_globs]
+        if all(item is not None for item in translated):
+            glob_candidates = [item for item in translated if item is not None]
+    ext_candidates = _build_rg_extension_globs(extensions)
+    if glob_candidates and ext_candidates:
+        if all(g.endswith("/**") for g in glob_candidates):
+            return list(dict.fromkeys(f"{g}/*.{ext_pat[2:]}" for g in glob_candidates for ext_pat in ext_candidates))
+        if all("/" in g for g in glob_candidates):
+            return list(dict.fromkeys(glob_candidates))
+        return list(dict.fromkeys(ext_candidates))
+    if glob_candidates:
+        return list(dict.fromkeys(glob_candidates))
+    if ext_candidates:
+        return list(dict.fromkeys(ext_candidates))
+    if (
+        name_query
+        and not any(ch in _RG_GLOB_META_CHARS for ch in name_query)
+        and (case_sensitive or name_query.isascii())
+    ):
+        escaped = name_query if case_sensitive else _escape_case_insensitive_ascii(name_query)
+        return [f"*{escaped}*"]
+    return []
+
+
+def _append_rg_filter_globs(
+    command: list[str],
+    *,
+    excluded_names: Iterable[str],
+    extensions: set[str],
+    path_globs: list[str],
+    case_sensitive: bool,
+    name_query: str | None = None,
+) -> None:
+    # Always use --glob (never --iglob) and place positive globs before negative excludes
+    # so ripgrep's evaluation order guarantees exclusions always win.
+    for glob_pat in _build_rg_positive_globs(extensions, path_globs, case_sensitive=case_sensitive, name_query=name_query):
+        command.extend(["--glob", glob_pat])
+    for exclude_pat in _build_rg_exclude_globs(excluded_names):
+        command.extend(["--glob", exclude_pat])
+
+
 def _ripgrep_text_search(target: Path, request: TextSearchRequest, *, search_target_type: Literal['file', 'directory'],
                          check_child: Callable[[Path], Path] | None = None) -> BaseToolResult | None:
-    rg_path = shutil.which('rg')
+    rg_path = _resolve_ripgrep_path()
     if rg_path is None:
         return None
     directory = search_target_type == 'directory'
@@ -480,7 +626,13 @@ def _ripgrep_text_search(target: Path, request: TextSearchRequest, *, search_tar
         command.append('--ignore-case')
     batches: Iterable[list[Path] | None]
     if directory and check_child is None:
-        command.extend(['--glob', '!**/.git/**'])
+        _append_rg_filter_globs(
+            command,
+            excluded_names=excluded,
+            extensions=extensions,
+            path_globs=request.path_globs,
+            case_sensitive=request.case_sensitive,
+        )
         if request.include_hidden:
             command.append('--hidden')
         if not request.respect_gitignore:
@@ -1105,6 +1257,222 @@ def file_name_search(request: FileNameSearchRequest) -> BaseToolResult:
     return _search_names(request, Path(request.search_root).expanduser().resolve())
 
 
+def _build_name_search_match(entry: Path) -> dict[str, Any] | None:
+    try:
+        is_dir = entry.is_dir()
+        item: dict[str, Any] = {"path": str(entry), "type": "directory" if is_dir else "file"}
+        if not is_dir:
+            item["size_bytes"] = entry.stat().st_size
+        return item
+    except OSError:
+        return None
+
+
+def _matches_name_search_entry(
+    entry: Path,
+    root: Path,
+    *,
+    request: FileNameSearchRequest,
+    query: str | None,
+    regex: re.Pattern[str] | None,
+    extensions: set[str],
+    excluded_names: set[str],
+    glob_pattern: str | None,
+    is_file: bool,
+) -> bool:
+    if request.entry_type == "file" and not is_file:
+        return False
+    if extensions and (not is_file or entry.suffix.lower().lstrip(".") not in extensions):
+        return False
+    try:
+        relative_path_obj = entry.relative_to(root)
+    except ValueError:
+        return False
+    relative_parts = relative_path_obj.parts
+    if not relative_parts:
+        return False
+    if any(part in excluded_names for part in relative_parts):
+        return False
+    if not request.include_hidden and any(part.startswith(".") for part in relative_parts):
+        return False
+    basename = entry.name if request.case_sensitive else entry.name.lower()
+    if query and query not in basename:
+        return False
+    if regex is not None and regex.search(entry.name) is None:
+        return False
+    if glob_pattern:
+        relative_path = relative_path_obj.as_posix()
+        comparable_relative_path = relative_path if request.case_sensitive else relative_path.lower()
+        if not fnmatch.fnmatchcase(comparable_relative_path, glob_pattern):
+            return False
+    return True
+
+
+def _run_rg_files_stream(
+    command: list[str],
+    cwd: Path,
+    consume: Callable[[str], bool],
+    *,
+    timeout: float,
+) -> tuple[int, str, bool] | None:
+    """Stream NUL-delimited relative paths from `rg --files`; False from consume stops early."""
+    timed_out = threading.Event()
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **hidden_subprocess_kwargs(),
+        )
+    except (OSError, ValueError):
+        return None
+
+    def _kill_on_timeout() -> None:
+        timed_out.set()
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+    watchdog = threading.Timer(timeout, _kill_on_timeout)
+    watchdog.daemon = True
+    watchdog.start()
+    stopped_early = False
+    buffer = b""
+    try:
+        assert process.stdout is not None
+        while True:
+            chunk = process.stdout.read(_RG_FILES_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            if timed_out.is_set():
+                break
+            buffer += chunk
+            parts = buffer.split(b"\x00")
+            buffer = parts.pop()
+            for raw in parts:
+                if not raw:
+                    continue
+                if not consume(os.fsdecode(raw)):
+                    stopped_early = True
+                    process.terminate()
+                    break
+            if stopped_early or timed_out.is_set():
+                break
+        if not stopped_early and not timed_out.is_set() and buffer:
+            consume(os.fsdecode(buffer))
+        stderr_bytes = process.stderr.read() if process.stderr is not None else b""
+        stderr = stderr_bytes.decode("utf-8", errors="replace").strip()
+        return process.wait(timeout=2.0), stderr, timed_out.is_set()
+    except subprocess.TimeoutExpired:
+        process.kill()
+        return process.wait(), "", True
+    finally:
+        if process.poll() is None:
+            process.kill()
+        watchdog.cancel()
+
+
+def _ripgrep_name_search(
+    root: Path,
+    request: FileNameSearchRequest,
+    *,
+    query: str | None,
+    regex: re.Pattern[str] | None,
+    extensions: set[str],
+    excluded_names: set[str],
+    glob_pattern: str | None,
+) -> BaseToolResult | None:
+    rg_path = _resolve_ripgrep_path()
+    if rg_path is None:
+        return None
+    command = [rg_path, "--no-config", "--no-follow", "--files", "--null", "--sort=path"]
+    if request.include_hidden:
+        command.append("--hidden")
+    if not request.respect_gitignore:
+        command.append("--no-ignore")
+    _append_rg_filter_globs(
+        command,
+        excluded_names=excluded_names,
+        extensions=extensions,
+        path_globs=[request.glob_pattern] if request.glob_pattern else [],
+        case_sensitive=request.case_sensitive,
+        name_query=request.name_query,
+    )
+    command.append(".")
+
+    matches: list[dict[str, Any]] = []
+    seen_count = 0
+    has_more = False
+    warnings: list[str] = []
+
+    def accept(rel_str: str) -> bool:
+        nonlocal seen_count, has_more
+        if rel_str.startswith("./") or rel_str.startswith(".\\"):
+            rel_str = rel_str[2:]
+        if not rel_str or rel_str == ".":
+            return True
+        entry = root / Path(rel_str)
+        if not _matches_name_search_entry(
+            entry,
+            root,
+            request=request,
+            query=query,
+            regex=regex,
+            extensions=extensions,
+            excluded_names=excluded_names,
+            glob_pattern=glob_pattern,
+            is_file=True,
+        ):
+            return True
+        if seen_count < request.offset:
+            seen_count += 1
+            return True
+        if len(matches) >= request.max_results:
+            has_more = True
+            return False
+        item = _build_name_search_match(entry)
+        if item is None:
+            return True
+        matches.append(item)
+        seen_count += 1
+        return True
+
+    outcome = _run_rg_files_stream(command, root, accept, timeout=FILE_NAME_SEARCH_RIPGREP_TIMEOUT_SECONDS)
+    if outcome is None:
+        return None
+    code, stderr, timed_out = outcome
+    if timed_out:
+        return BaseToolResult(
+            success=False,
+            execution_status="failed",
+            error_code="RipgrepSearchTimeout",
+            error_message=(
+                f"ripgrep 文件名搜索超时（超过 {FILE_NAME_SEARCH_RIPGREP_TIMEOUT_SECONDS} 秒），请缩小搜索范围。"
+            ),
+            output={"search_root": str(root), "backend": "ripgrep", "partial_returned_count": len(matches)},
+        )
+    if code not in (0, 1) and not has_more:
+        return None
+    if stderr:
+        warnings.append(stderr)
+    return BaseToolResult(
+        output={
+            "search_root": str(root),
+            "matches": matches,
+            "offset": request.offset,
+            "max_results": request.max_results,
+            "returned_count": len(matches),
+            "has_more": has_more,
+            "next_offset": request.offset + request.max_results if has_more else None,
+            "backend": "ripgrep",
+            "warnings": warnings,
+        }
+    )
+
+
 def _search_names(request: FileNameSearchRequest, root: Path,
                   check_child: Callable[[Path], Path] | None = None) -> BaseToolResult:
     output_base = {"search_root": str(root)}
@@ -1124,27 +1492,36 @@ def _search_names(request: FileNameSearchRequest, root: Path,
     query = request.name_query if request.case_sensitive else request.name_query.lower() if request.name_query else None
     extensions = _normalize_extensions(request.extensions)
     excluded_names = ALWAYS_EXCLUDED_NAMES | set(request.exclude_names)
+    glob_pattern = request.glob_pattern if request.case_sensitive or not request.glob_pattern else request.glob_pattern.lower()
+    if check_child is None and request.entry_type == "file":
+        ripgrep_result = _ripgrep_name_search(
+            root,
+            request,
+            query=query,
+            regex=regex,
+            extensions=extensions,
+            excluded_names=excluded_names,
+            glob_pattern=glob_pattern,
+        )
+        if ripgrep_result is not None:
+            return ripgrep_result
     matches: list[dict[str, Any]] = []
     seen_count = 0
     has_more = False
     for entry in _iter_entries(root, include_hidden=request.include_hidden, exclude_names=excluded_names,
                                respect_gitignore=request.respect_gitignore, check_child=check_child):
-        if request.entry_type == "file" and not entry.is_file():
-            continue
-        if extensions and (not entry.is_file() or entry.suffix.lower().lstrip(".") not in extensions):
-            continue
-        basename = entry.name if request.case_sensitive else entry.name.lower()
-        relative_path = entry.relative_to(root).as_posix()
-        comparable_relative_path = relative_path if request.case_sensitive else relative_path.lower()
-        glob_pattern = request.glob_pattern if request.case_sensitive or not request.glob_pattern else request.glob_pattern.lower()
-        matched = True
-        if query and query not in basename:
-            matched = False
-        if matched and regex is not None and regex.search(entry.name) is None:
-            matched = False
-        if matched and glob_pattern and not fnmatch.fnmatchcase(comparable_relative_path, glob_pattern):
-            matched = False
-        if not matched:
+        is_file = entry.is_file()
+        if not _matches_name_search_entry(
+            entry,
+            root,
+            request=request,
+            query=query,
+            regex=regex,
+            extensions=extensions,
+            excluded_names=excluded_names,
+            glob_pattern=glob_pattern,
+            is_file=is_file,
+        ):
             continue
         if seen_count < request.offset:
             seen_count += 1
@@ -1152,12 +1529,12 @@ def _search_names(request: FileNameSearchRequest, root: Path,
         if len(matches) >= request.max_results:
             has_more = True
             break
-        item: dict[str, Any] = {"path": str(entry), "type": "directory" if entry.is_dir() else "file"}
-        if entry.is_file():
-            item["size_bytes"] = entry.stat().st_size
+        item = _build_name_search_match(entry)
+        if item is None:
+            continue
         matches.append(item)
         seen_count += 1
-    return BaseToolResult(output={"search_root": str(root), "matches": matches, "offset": request.offset, "max_results": request.max_results, "returned_count": len(matches), "has_more": has_more, "next_offset": request.offset + request.max_results if has_more else None, "warnings": []})
+    return BaseToolResult(output={"search_root": str(root), "matches": matches, "offset": request.offset, "max_results": request.max_results, "returned_count": len(matches), "has_more": has_more, "next_offset": request.offset + request.max_results if has_more else None, "backend": "python", "warnings": []})
 
 def _python_text_search_file(path: Path, request: TextSearchRequest, compiled_regex: re.Pattern[str] | None,
                              check_child: Callable[[Path], Path] | None = None) -> BaseToolResult:
