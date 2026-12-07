@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -91,6 +92,8 @@ CATEGORY_TERMINAL_HISTORY = "terminal_history"
 CATEGORY_AGENT_TRACE_MARKDOWN = "agent_trace_markdown"
 CATEGORY_AGENT_EXECUTION_LOOP_LOG = "agent_execution_loop_log"
 CATEGORY_CONVERSATIONS = "conversations"
+CATEGORY_TASK_ORCHESTRATION = "task_orchestration"
+CATEGORY_ORCHESTRATOR_LOGS = "orchestrator_logs"
 
 GOVERNANCE_MANUAL_USER_HISTORY = "manual_user_history"
 GOVERNANCE_AUTO_EXECUTION_STATE = "auto_execution_state"
@@ -101,6 +104,8 @@ MANUAL_CLEANUP_CATEGORIES: frozenset[str] = frozenset({
 })
 
 EXECUTION_LOOP_LOG_SUBDIR = "agent-execution-loop"
+ORCHESTRATOR_LOGS_SUBDIR = "orchestrator-logs"
+_ORCHESTRATOR_DEVICE_NAME = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.I)
 ORPHAN_LOOP_LOG_GRACE_SECONDS = 24 * 60 * 60
 ORPHAN_TRACE_DIR_GRACE_SECONDS = 24 * 60 * 60
 _SCHEDULED_TASK_BATCH_SIZE = 100
@@ -117,9 +122,11 @@ CATEGORY_LABELS: dict[str, str] = {
     CATEGORY_LLM_HTTP_TRACE: "LLM HTTP Trace",
     CATEGORY_CONTEXT_COMPRESSION_ARCHIVE: "Context Compression archive",
     CATEGORY_FOCUS_CONTEXT: "Focus context (T1/T2 snapshots & edit audit)",
+    CATEGORY_TASK_ORCHESTRATION: "Task orchestration",
     CATEGORY_TERMINAL_HISTORY: "Terminal history",
     CATEGORY_AGENT_TRACE_MARKDOWN: "Agent Trace Markdown",
     CATEGORY_AGENT_EXECUTION_LOOP_LOG: "Agent execution-loop log",
+    CATEGORY_ORCHESTRATOR_LOGS: "Orchestrator process logs",
 }
 
 MAINTENANCE_CATEGORY_ORDER: tuple[str, ...] = (
@@ -129,17 +136,30 @@ MAINTENANCE_CATEGORY_ORDER: tuple[str, ...] = (
     CATEGORY_LLM_HTTP_TRACE,
     CATEGORY_CONTEXT_COMPRESSION_ARCHIVE,
     CATEGORY_FOCUS_CONTEXT,
+    CATEGORY_TASK_ORCHESTRATION,
     CATEGORY_TERMINAL_HISTORY,
     CATEGORY_AGENT_TRACE_MARKDOWN,
     CATEGORY_AGENT_EXECUTION_LOOP_LOG,
+    CATEGORY_ORCHESTRATOR_LOGS,
 )
 
 FILE_ONLY_CATEGORIES: frozenset[str] = frozenset({
     CATEGORY_AGENT_TRACE_MARKDOWN,
     CATEGORY_AGENT_EXECUTION_LOOP_LOG,
+    CATEGORY_ORCHESTRATOR_LOGS,
 })
 
 _UNSET = object()
+
+
+def _orchestrator_log_filename(task_id: str) -> str:
+    if (
+        re.fullmatch(r"[a-z0-9_-][a-z0-9_.-]{0,119}", task_id)
+        and not task_id.endswith(".")
+        and not _ORCHESTRATOR_DEVICE_NAME.match(task_id)
+    ):
+        return task_id + ".md"
+    return "~" + hashlib.sha256(task_id.encode("utf-8")).hexdigest() + ".md"
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +177,8 @@ class LogsStorePaths:
     conversations_dir: Path | None = None
     conversations_db: Path | None = None
     deferred_cleanup_db: Path | None = None
+    task_orchestration_db: Path | None = None
+    orchestrator_logs_dir: Path | None = None
 
     @property
     def resolved_conversations_dir(self) -> Path:
@@ -176,6 +198,22 @@ class LogsStorePaths:
             self.deferred_cleanup_db
             if self.deferred_cleanup_db is not None
             else self.agent_runtime_db.parent / "logs_cleanup_queue.db"
+        )
+
+    @property
+    def resolved_task_orchestration_db(self) -> Path:
+        return (
+            self.task_orchestration_db
+            if self.task_orchestration_db is not None
+            else self.agent_runtime_db.parent / "task_orchestration.db"
+        )
+
+    @property
+    def resolved_orchestrator_logs_dir(self) -> Path:
+        return (
+            self.orchestrator_logs_dir
+            if self.orchestrator_logs_dir is not None
+            else self.agent_traces_dir.parent / ORCHESTRATOR_LOGS_SUBDIR
         )
 
 
@@ -535,10 +573,10 @@ class LogsManagementService:
         result.sort()
         return result
 
-    async def _alist_loop_log_files(self, loop_dir: Path) -> list[Path]:
+    async def _alist_dir_files_with_suffix(self, directory: Path, suffix: str) -> list[Path]:
         self._ensure_open_engines()
         try:
-            st = await self._file_io.stat(loop_dir, ctx=_LOGS_FILE_CTX)
+            st = await self._file_io.stat(directory, ctx=_LOGS_FILE_CTX)
         except FileIoClosedError:
             raise
         except (FileNotFoundError, NotADirectoryError, OSError, FileIoError):
@@ -550,10 +588,41 @@ class LogsManagementService:
         async for batch in self._file_io.iter_dir(
             root,
             max_depth=0,
-            predicate=lambda entry: entry.is_file and not entry.is_symlink and entry.name.endswith(".log"),
+            predicate=lambda entry: entry.is_file and not entry.is_symlink and entry.name.endswith(suffix),
             ctx=_LOGS_FILE_CTX,
         ):
             for entry in batch:
+                candidate = Path(entry.path)
+                try:
+                    candidate.resolve().relative_to(root)
+                except (OSError, ValueError):
+                    continue
+                result.append(candidate)
+        result.sort()
+        return result
+
+    async def _alist_loop_log_files(self, loop_dir: Path) -> list[Path]:
+        return await self._alist_dir_files_with_suffix(loop_dir, ".log")
+
+    async def _alist_orchestrator_log_files(self, orch_dir: Path) -> list[Path]:
+        return await self._alist_dir_files_with_suffix(orch_dir, ".md")
+
+    async def _alist_immediate_subdirs(self, root_dir: Path) -> list[Path]:
+        self._ensure_open_engines()
+        try:
+            st = await self._file_io.stat(root_dir, ctx=_LOGS_FILE_CTX)
+        except FileIoClosedError:
+            raise
+        except (FileNotFoundError, NotADirectoryError, OSError, FileIoError):
+            return []
+        if not st.is_dir:
+            return []
+        root = Path(st.path)
+        result: list[Path] = []
+        async for batch in self._file_io.iter_dir(root, max_depth=0, ctx=_LOGS_FILE_CTX):
+            for entry in batch:
+                if entry.is_symlink or not entry.is_dir:
+                    continue
                 candidate = Path(entry.path)
                 try:
                     candidate.resolve().relative_to(root)
@@ -766,6 +835,59 @@ class LogsManagementService:
         deleted, _receipt = await handle.write_transaction(_tx, ctx=_LOGS_SQLITE_CTX)
         return int(deleted)
 
+    async def _adelete_task_orchestration(self, db_path: Path, scope: CleanupScope) -> int:
+        if not scope.task_ids:
+            return 0
+        handle = await self._resolve_db_handle(db_path)
+        if handle is None:
+            return 0
+        task_values = sorted(scope.task_ids)
+        placeholders = _placeholders(task_values)
+        child_tables = (
+            "orchestration_search_docs",
+            "orchestration_digests",
+            "orchestration_events",
+            "orchestration_id_counters",
+            "worker_instance_profiles",
+            "problem_assignments",
+            "knowledge_artifacts",
+            "knowledge_claims",
+            "dependency_edges",
+            "problem_approaches",
+            "problem_nodes",
+        )
+
+        def _tx(conn: sqlite3.Connection) -> int:
+            conn.execute("PRAGMA foreign_keys=ON")
+            existing = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            if "orchestration_fts" in existing and "orchestration_search_docs" in existing:
+                conn.execute(
+                    "DELETE FROM orchestration_fts WHERE rowid IN ("
+                    "SELECT rowid FROM orchestration_search_docs WHERE task_id IN (" + placeholders + "))",
+                    tuple(task_values),
+                )
+            child_deleted = 0
+            for tbl in child_tables:
+                if tbl in existing:
+                    res = conn.execute(
+                        f"DELETE FROM {tbl} WHERE task_id IN ({placeholders})",
+                        tuple(task_values),
+                    )
+                    child_deleted += int(res.rowcount or 0)
+            if "task_charters" in existing:
+                res = conn.execute(
+                    f"DELETE FROM task_charters WHERE task_id IN ({placeholders})",
+                    tuple(task_values),
+                )
+                return int(res.rowcount or 0) or (1 if child_deleted > 0 else 0)
+            return 1 if child_deleted > 0 else 0
+
+        deleted, _receipt = await handle.write_transaction(_tx, ctx=_LOGS_SQLITE_CTX)
+        return int(deleted)
+
     # ------------------------------------------------------------------
     # Manual cleanup jobs & public capabilities/overview
     # ------------------------------------------------------------------
@@ -800,7 +922,7 @@ class LogsManagementService:
         grace_text = _format_duration_hours(retention.execution_state_grace_seconds)
         sched_text = f"{retention.schedule_hour:02d}:{retention.schedule_minute:02d}"
 
-        llm_overview, conv_overview, trace_md_overview, loop_overview, cc_overview = await asyncio.gather(
+        llm_overview, conv_overview, trace_md_overview, loop_overview, orch_log_overview, cc_overview = await asyncio.gather(
             monitored_to_thread(
                 trace_storage_overview,
                 paths.llm_http_trace_db.parent,
@@ -811,9 +933,10 @@ class LogsManagementService:
             self._aconversations_overview(paths),
             self._aagent_trace_markdown_overview(paths.agent_traces_dir),
             self._aagent_execution_loop_overview(paths.agent_traces_dir),
+            self._aorchestrator_logs_overview(paths.resolved_orchestrator_logs_dir),
             self._acontext_compression_overview(paths.context_compression_dir, paths.context_compression_db),
         )
-        comm_item, bubble_item, focus_item, term_item = await asyncio.gather(
+        comm_item, bubble_item, focus_item, orch_db_item, term_item = await asyncio.gather(
             self._asqlite_store_overview(
                 store_id=CATEGORY_COMMUNICATION_MESSAGES,
                 title=CATEGORY_LABELS[CATEGORY_COMMUNICATION_MESSAGES],
@@ -835,6 +958,14 @@ class LogsManagementService:
                 title=CATEGORY_LABELS[CATEGORY_FOCUS_CONTEXT],
                 db_path=paths.focus_context_db,
                 table_name="focus_jobs",
+                governance_group=GOVERNANCE_AUTO_EXECUTION_STATE,
+                cleanup_policy=f"任务终态后缓冲 {grace_text}，每日 {sched_text} 延迟队列自动清理",
+            ),
+            self._asqlite_store_overview(
+                store_id=CATEGORY_TASK_ORCHESTRATION,
+                title=CATEGORY_LABELS[CATEGORY_TASK_ORCHESTRATION],
+                db_path=paths.resolved_task_orchestration_db,
+                table_name="task_charters",
                 governance_group=GOVERNANCE_AUTO_EXECUTION_STATE,
                 cleanup_policy=f"任务终态后缓冲 {grace_text}，每日 {sched_text} 延迟队列自动清理",
             ),
@@ -877,17 +1008,24 @@ class LogsManagementService:
             f"自动兜底：保留 {retention.loop_log_retention_days} 天 / "
             f"高水位 {_format_bytes_policy(retention.loop_log_high_watermark_bytes)}"
         )
+        orch_log_overview["governance_group"] = GOVERNANCE_AUTO_DIAGNOSTIC_LOG
+        orch_log_overview["cleanup_policy"] = (
+            f"自动兜底：保留 {retention.orchestrator_log_retention_days} 天 / "
+            f"高水位 {_format_bytes_policy(retention.orchestrator_log_high_watermark_bytes)}"
+        )
 
         items = [
             bubble_item,
             conv_overview,
             focus_item,
+            orch_db_item,
             comm_item,
             term_item,
             cc_overview,
             llm_item,
             trace_md_overview,
             loop_overview,
+            orch_log_overview,
         ]
         pending_count, sched_state = await asyncio.gather(
             self._deferred_store.acount_pending(),
@@ -1388,14 +1526,20 @@ class LogsManagementService:
                 "due_task_count": 0,
                 "conversations_deleted": 0,
                 "conversation_files_deleted": 0,
+                "conversation_orphan_files_deleted": 0,
                 "focus_context_deleted": 0,
+                "task_orchestration_deleted": 0,
                 "communication_messages_deleted": 0,
                 "terminal_rows_deleted": 0,
                 "context_compression_deleted": 0,
                 "context_compression_files_deleted": 0,
+                "completed_queue_purged": 0,
                 "llm_http_trace_shards_remaining_over_budget": False,
                 "agent_trace_files_deleted": 0,
                 "loop_log_files_deleted": 0,
+                "orchestrator_logs_deleted": 0,
+                "auto_compacted_stores": [],
+                "auto_compacted_reclaimed_bytes": 0,
             }
             try:
                 ended_records = await self._aended_task_records(paths.agent_runtime_db)
@@ -1444,6 +1588,9 @@ class LogsManagementService:
                         )
                         conv_rows, conv_files = await self._adelete_conversations(paths, batch_scope)
                         focus_rows = await self._adelete_focus_context(paths.focus_context_db, batch_scope)
+                        orch_rows = await self._adelete_task_orchestration(
+                            paths.resolved_task_orchestration_db, batch_scope
+                        )
                         comm_rows = await self._adelete_communication_messages(paths.communication_db, batch_scope)
                         term_rows = await self._adelete_terminal_history(paths.terminal_db, batch_scope)
                         cc_rows, cc_files = await self._adelete_context_compression_archive(
@@ -1454,6 +1601,7 @@ class LogsManagementService:
                         summary["conversations_deleted"] += conv_rows
                         summary["conversation_files_deleted"] += conv_files
                         summary["focus_context_deleted"] += focus_rows
+                        summary["task_orchestration_deleted"] += orch_rows
                         summary["communication_messages_deleted"] += comm_rows
                         summary["terminal_rows_deleted"] += term_rows
                         summary["context_compression_deleted"] += cc_rows
@@ -1475,6 +1623,15 @@ class LogsManagementService:
                 if terminal_entry_keys:
                     await self._deferred_store.amark_completed(terminal_entry_keys, now_ts=now_ts)
 
+                known_task_ids = await self._aall_task_ids(paths.agent_runtime_db)
+                summary["conversation_orphan_files_deleted"] = await self._asweep_orphan_conversation_dirs(
+                    paths, known_task_ids, now_ts=now_ts
+                )
+                completed_cutoff = now_ts - retention.completed_queue_retention_days * 86400
+                summary["completed_queue_purged"] = await self._deferred_store.apurge_completed_before(
+                    completed_cutoff
+                )
+
                 # Phase 2: diagnostic logs automatic age + capacity dual-watermark retention.
                 over_budget = await monitored_to_thread(
                     TraceShardCatalog(paths.llm_http_trace_db.parent).prune,
@@ -1485,11 +1642,19 @@ class LogsManagementService:
                 )
                 summary["llm_http_trace_shards_remaining_over_budget"] = bool(over_budget)
                 summary["agent_trace_files_deleted"] = await self._aprune_agent_trace_markdown(
-                    paths, ended_task_ids, retention, now_ts=now_ts
+                    paths, ended_task_ids, retention, known_task_ids=known_task_ids, now_ts=now_ts
                 )
                 summary["loop_log_files_deleted"] = await self._aprune_execution_loop_logs(
                     paths, ended_task_ids, retention, now_ts=now_ts
                 )
+                summary["orchestrator_logs_deleted"] = await self._aprune_orchestrator_logs(
+                    paths, ended_task_ids, retention, known_task_ids=known_task_ids, now_ts=now_ts
+                )
+
+                # Phase 3: safe physical compaction for auto-managed SQLite DBs above freelist threshold.
+                compacted_stores, reclaimed_bytes = await self._aauto_compact_sqlite_stores(paths, retention)
+                summary["auto_compacted_stores"] = compacted_stores
+                summary["auto_compacted_reclaimed_bytes"] = reclaimed_bytes
                 return summary
             except Exception:
                 status = "failed"
@@ -1508,18 +1673,44 @@ class LogsManagementService:
                     except Exception:
                         logger.exception("记录定时清理调度状态失败。")
 
+    @staticmethod
+    def _select_prunable_entries(
+        eligible: list[tuple[float, Path, int]],
+        *,
+        total_size: int,
+        retention_days: int,
+        high_watermark: int,
+        low_watermark: int,
+        now_ts: float,
+    ) -> list[Path]:
+        if not eligible:
+            return []
+        ordered = sorted(eligible, key=lambda entry: entry[0])
+        cutoff = now_ts - retention_days * 86400
+        over_budget = total_size >= high_watermark
+        running_size = total_size
+        selected: list[Path] = []
+        for mtime, target_path, size_bytes in ordered:
+            if not (mtime <= cutoff or (over_budget and running_size > low_watermark)):
+                break
+            selected.append(target_path)
+            running_size = max(0, running_size - size_bytes)
+        return selected
+
     async def _aprune_agent_trace_markdown(
         self,
         paths: LogsStorePaths,
         ended_task_ids: frozenset[str],
         retention: LogsRetentionConfig,
         *,
+        known_task_ids: set[str] | None = None,
         now_ts: float,
     ) -> int:
         dirs = await self._alist_agent_trace_task_dirs(paths.agent_traces_dir)
         if not dirs:
             return 0
-        known_task_ids = await self._aall_task_ids(paths.agent_runtime_db)
+        if known_task_ids is None:
+            known_task_ids = await self._aall_task_ids(paths.agent_runtime_db)
         eligible: list[tuple[float, Path, int]] = []
         total_size = 0
         for d in dirs:
@@ -1534,19 +1725,63 @@ class LogsManagementService:
             )
             if is_ended or is_aged_orphan:
                 eligible.append((mtime, d, size_bytes))
-        eligible.sort(key=lambda item: item[0])
-        cutoff = now_ts - retention.agent_trace_retention_days * 86400
-        high = retention.agent_trace_high_watermark_bytes
-        low = retention.agent_trace_low_watermark_bytes
-        over_budget = total_size >= high
+        to_delete = self._select_prunable_entries(
+            eligible,
+            total_size=total_size,
+            retention_days=retention.agent_trace_retention_days,
+            high_watermark=retention.agent_trace_high_watermark_bytes,
+            low_watermark=retention.agent_trace_low_watermark_bytes,
+            now_ts=now_ts,
+        )
         deleted_files = 0
         trace_root = paths.agent_traces_dir
-        for mtime, directory, size_bytes in eligible:
-            if not (mtime <= cutoff or (over_budget and total_size > low)):
-                break
+        for directory in to_delete:
             deleted_files += await self._adelete_dir_tree(directory, root_boundary=trace_root)
-            total_size = max(0, total_size - size_bytes)
         return deleted_files
+
+    async def _aprune_file_entries(
+        self,
+        files: list[Path],
+        is_eligible_fn: Callable[[Path, float], bool],
+        *,
+        retention_days: int,
+        high_watermark: int,
+        low_watermark: int,
+        now_ts: float,
+    ) -> int:
+        if not files:
+            return 0
+        eligible: list[tuple[float, Path, int]] = []
+        total_size = 0
+        for item in files:
+            try:
+                st = await self._file_io.stat(item, ctx=_LOGS_FILE_CTX)
+                size_bytes = int(st.size) if st.is_file else 0
+                mtime = st.mtime_ns / 1_000_000_000.0
+            except (FileNotFoundError, NotADirectoryError, OSError, FileIoError):
+                continue
+            total_size += size_bytes
+            if is_eligible_fn(item, mtime):
+                eligible.append((mtime, item, size_bytes))
+        to_delete = self._select_prunable_entries(
+            eligible,
+            total_size=total_size,
+            retention_days=retention_days,
+            high_watermark=high_watermark,
+            low_watermark=low_watermark,
+            now_ts=now_ts,
+        )
+        deleted_count = 0
+        for item in to_delete:
+            try:
+                res = await self._file_io.atomic_delete(item, ctx=_LOGS_FILE_CTX)
+                if res.deleted:
+                    deleted_count += 1
+            except FileIoClosedError:
+                raise
+            except (OSError, FileIoError):
+                continue
+        return deleted_count
 
     async def _aprune_execution_loop_logs(
         self,
@@ -1562,44 +1797,149 @@ class LogsManagementService:
             return 0
         ended_instance_ids = await self._ainstance_ids_for_tasks(paths.agent_runtime_db, ended_task_ids)
         known_instance_ids = await self._aall_instance_ids(paths.agent_runtime_db)
-        eligible: list[tuple[float, Path, int]] = []
-        total_size = 0
-        for item in files:
-            try:
-                st = await self._file_io.stat(item, ctx=_LOGS_FILE_CTX)
-                size_bytes = int(st.size) if st.is_file else 0
-                mtime = st.mtime_ns / 1_000_000_000.0
-            except (FileNotFoundError, NotADirectoryError, OSError, FileIoError):
-                continue
-            total_size += size_bytes
+
+        def _eligible(item: Path, mtime: float) -> bool:
             instance_id = item.name[: -len(".log")]
-            in_ended = instance_id in ended_instance_ids
-            is_aged_orphan = (
+            if instance_id in ended_instance_ids:
+                return True
+            return (
                 known_instance_ids is not None
                 and instance_id not in known_instance_ids
                 and (now_ts - mtime) >= ORPHAN_LOOP_LOG_GRACE_SECONDS
             )
-            if in_ended or is_aged_orphan:
-                eligible.append((mtime, item, size_bytes))
-        eligible.sort(key=lambda entry: entry[0])
-        cutoff = now_ts - retention.loop_log_retention_days * 86400
-        high = retention.loop_log_high_watermark_bytes
-        low = retention.loop_log_low_watermark_bytes
-        over_budget = total_size >= high
-        deleted_count = 0
-        for mtime, item, size_bytes in eligible:
-            if not (mtime <= cutoff or (over_budget and total_size > low)):
-                break
-            try:
-                res = await self._file_io.atomic_delete(item, ctx=_LOGS_FILE_CTX)
-                if res.deleted:
-                    deleted_count += 1
-                    total_size = max(0, total_size - size_bytes)
-            except FileIoClosedError:
-                raise
-            except (OSError, FileIoError):
+
+        return await self._aprune_file_entries(
+            files,
+            _eligible,
+            retention_days=retention.loop_log_retention_days,
+            high_watermark=retention.loop_log_high_watermark_bytes,
+            low_watermark=retention.loop_log_low_watermark_bytes,
+            now_ts=now_ts,
+        )
+
+    async def _aprune_orchestrator_logs(
+        self,
+        paths: LogsStorePaths,
+        ended_task_ids: frozenset[str],
+        retention: LogsRetentionConfig,
+        *,
+        known_task_ids: set[str] | None = None,
+        now_ts: float,
+    ) -> int:
+        files = await self._alist_orchestrator_log_files(paths.resolved_orchestrator_logs_dir)
+        if not files:
+            return 0
+        if known_task_ids is None:
+            known_task_ids = await self._aall_task_ids(paths.agent_runtime_db)
+        ended_names = {_orchestrator_log_filename(tid) for tid in ended_task_ids}
+        known_names = (
+            {_orchestrator_log_filename(tid) for tid in known_task_ids}
+            if known_task_ids is not None
+            else None
+        )
+
+        def _eligible(item: Path, mtime: float) -> bool:
+            if item.name in ended_names:
+                return True
+            return (
+                known_names is not None
+                and item.name not in known_names
+                and (now_ts - mtime) >= ORPHAN_TRACE_DIR_GRACE_SECONDS
+            )
+
+        return await self._aprune_file_entries(
+            files,
+            _eligible,
+            retention_days=retention.orchestrator_log_retention_days,
+            high_watermark=retention.orchestrator_log_high_watermark_bytes,
+            low_watermark=retention.orchestrator_log_low_watermark_bytes,
+            now_ts=now_ts,
+        )
+
+    async def _asweep_orphan_conversation_dirs(
+        self,
+        paths: LogsStorePaths,
+        known_task_ids: set[str] | None,
+        *,
+        now_ts: float,
+    ) -> int:
+        if known_task_ids is None:
+            return 0
+        conv_dir = paths.resolved_conversations_dir
+        deleted_files = 0
+        for sub in ("messages", "messages_log"):
+            sub_root = conv_dir / sub
+            for subdir in await self._alist_immediate_subdirs(sub_root):
+                if subdir.name in known_task_ids:
+                    continue
+                mtime = await self._afile_mtime(subdir)
+                if (now_ts - mtime) < ORPHAN_TRACE_DIR_GRACE_SECONDS:
+                    continue
+                deleted_files += await self._adelete_dir_tree(subdir, root_boundary=sub_root)
+        return deleted_files
+
+    async def _aauto_compact_sqlite_stores(
+        self,
+        paths: LogsStorePaths,
+        retention: LogsRetentionConfig,
+    ) -> tuple[list[str], int]:
+        if not retention.auto_compact_enabled:
+            return [], 0
+        candidates = (
+            (CATEGORY_CONVERSATIONS, paths.resolved_conversations_db),
+            (CATEGORY_FOCUS_CONTEXT, paths.focus_context_db),
+            (CATEGORY_TASK_ORCHESTRATION, paths.resolved_task_orchestration_db),
+            (CATEGORY_COMMUNICATION_MESSAGES, paths.communication_db),
+            (CATEGORY_TERMINAL_HISTORY, paths.terminal_db),
+        )
+        compacted_ids: list[str] = []
+        total_reclaimed = 0
+        for store_id, db_path in candidates:
+            if not await self._apath_exists(db_path):
                 continue
-        return deleted_count
+            handle = await self._resolve_db_handle(db_path)
+            if handle is None:
+                continue
+            try:
+                page_size_res, page_count_res, freelist_res = await asyncio.gather(
+                    handle.query_one("PRAGMA page_size", (), lane=ReadLane.HEAVY, ctx=_LOGS_SQLITE_CTX),
+                    handle.query_one("PRAGMA page_count", (), lane=ReadLane.HEAVY, ctx=_LOGS_SQLITE_CTX),
+                    handle.query_one("PRAGMA freelist_count", (), lane=ReadLane.HEAVY, ctx=_LOGS_SQLITE_CTX),
+                )
+                page_size = int(page_size_res.rows[0][0]) if page_size_res.rows else 0
+                page_count = int(page_count_res.rows[0][0]) if page_count_res.rows else 0
+                freelist_count = int(freelist_res.rows[0][0]) if freelist_res.rows else 0
+            except sqlite3.Error:
+                continue
+            if page_size <= 0 or page_count <= 0:
+                continue
+            freelist_bytes = page_size * freelist_count
+            freelist_ratio = freelist_count / page_count
+            if (
+                freelist_bytes < retention.auto_compact_min_freelist_bytes
+                or freelist_ratio < retention.auto_compact_min_freelist_ratio
+            ):
+                continue
+            resolved = db_path.expanduser().resolve(strict=False)
+            owned_db_id = self._owned_db_ids.pop(resolved, None)
+            if owned_db_id is not None and not self._sqlite_engine.is_closed:
+                try:
+                    await self._sqlite_engine.unregister_database(owned_db_id)
+                except Exception:
+                    pass
+            try:
+                outcome = await monitored_to_thread(
+                    lambda s=store_id, p=db_path: self._maintenance_gateway.maintain_store(store_id=s, db_path=p),
+                    pool=BlockingPool.DIAGNOSTIC,
+                    caller="logs_management.scheduler",
+                    operation="logs.auto_compact_store",
+                )
+                if outcome.get("status") in {"released", "completed"}:
+                    compacted_ids.append(store_id)
+                    total_reclaimed += max(0, int(outcome.get("reclaimed_size_bytes") or 0))
+            except Exception:
+                logger.warning("定时日志清理自动物理压缩失败: store_id=%s", store_id, exc_info=True)
+        return compacted_ids, total_reclaimed
 
     # ------------------------------------------------------------------
     # Lifecycle shutdown
@@ -1928,6 +2268,15 @@ class LogsManagementService:
         elif category == CATEGORY_FOCUS_CONTEXT:
             matched = await self._acount_focus_context(paths.focus_context_db, scope)
             deleted = await self._adelete_focus_context(paths.focus_context_db, scope) if execute else 0
+        elif category == CATEGORY_TASK_ORCHESTRATION:
+            matched = await self._acount_task_table(
+                paths.resolved_task_orchestration_db, "task_charters", "task_id", scope
+            )
+            deleted = (
+                await self._adelete_task_orchestration(paths.resolved_task_orchestration_db, scope)
+                if execute
+                else 0
+            )
         elif category == CATEGORY_TERMINAL_HISTORY:
             matched = await self._acount_terminal_history(paths.terminal_db, scope)
             deleted = await self._adelete_terminal_history(paths.terminal_db, scope) if execute else 0
@@ -1945,6 +2294,14 @@ class LogsManagementService:
         elif category == CATEGORY_AGENT_EXECUTION_LOOP_LOG:
             matched_files = await self._amatch_execution_loop_logs(
                 paths.agent_traces_dir,
+                paths.agent_runtime_db,
+                scope,
+            )
+            matched = len(matched_files)
+            deleted = await self._adelete_execution_loop_logs(matched_files) if execute else 0
+        elif category == CATEGORY_ORCHESTRATOR_LOGS:
+            matched_files = await self._amatch_orchestrator_logs(
+                paths.resolved_orchestrator_logs_dir,
                 paths.agent_runtime_db,
                 scope,
             )
@@ -2032,6 +2389,17 @@ class LogsManagementService:
             "record_count": record_count,
             "path": str(loop_dir),
             "available": await self._apath_exists(loop_dir),
+        }
+
+    async def _aorchestrator_logs_overview(self, orch_dir: Path) -> dict[str, Any]:
+        size_bytes, record_count = await self._adirectory_metrics(orch_dir)
+        return {
+            "store_id": CATEGORY_ORCHESTRATOR_LOGS,
+            "title": CATEGORY_LABELS[CATEGORY_ORCHESTRATOR_LOGS],
+            "size_bytes": size_bytes,
+            "record_count": record_count,
+            "path": str(orch_dir),
+            "available": await self._apath_exists(orch_dir),
         }
 
     async def _acontext_compression_overview(self, archive_dir: Path, db_path: Path) -> dict[str, Any]:
@@ -2214,6 +2582,59 @@ class LogsManagementService:
         deleted, _receipt = await handle.write_transaction(_tx, ctx=_LOGS_SQLITE_CTX)
         return int(deleted)
 
+    async def _adelete_task_orchestration(self, db_path: Path, scope: CleanupScope) -> int:
+        if not scope.task_ids:
+            return 0
+        handle = await self._resolve_db_handle(db_path)
+        if handle is None:
+            return 0
+        task_values = sorted(scope.task_ids)
+        placeholders = _placeholders(task_values)
+        child_tables = (
+            "orchestration_search_docs",
+            "orchestration_digests",
+            "orchestration_events",
+            "orchestration_id_counters",
+            "worker_instance_profiles",
+            "problem_assignments",
+            "knowledge_artifacts",
+            "knowledge_claims",
+            "dependency_edges",
+            "problem_approaches",
+            "problem_nodes",
+        )
+
+        def _tx(conn: sqlite3.Connection) -> int:
+            conn.execute("PRAGMA foreign_keys=ON")
+            existing = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            if "orchestration_fts" in existing and "orchestration_search_docs" in existing:
+                conn.execute(
+                    "DELETE FROM orchestration_fts WHERE rowid IN ("
+                    "SELECT rowid FROM orchestration_search_docs WHERE task_id IN (" + placeholders + "))",
+                    tuple(task_values),
+                )
+            child_deleted = 0
+            for tbl in child_tables:
+                if tbl in existing:
+                    res = conn.execute(
+                        f"DELETE FROM {tbl} WHERE task_id IN ({placeholders})",
+                        tuple(task_values),
+                    )
+                    child_deleted += int(res.rowcount or 0)
+            if "task_charters" in existing:
+                res = conn.execute(
+                    f"DELETE FROM task_charters WHERE task_id IN ({placeholders})",
+                    tuple(task_values),
+                )
+                return int(res.rowcount or 0) or (1 if child_deleted > 0 else 0)
+            return 1 if child_deleted > 0 else 0
+
+        deleted, _receipt = await handle.write_transaction(_tx, ctx=_LOGS_SQLITE_CTX)
+        return int(deleted)
+
     async def _adelete_context_compression_archive(
         self,
         archive_dir: Path,
@@ -2290,6 +2711,18 @@ class LogsManagementService:
             if now - await self._afile_mtime(item) >= ORPHAN_LOOP_LOG_GRACE_SECONDS:
                 matched.append(item)
         return matched
+
+    async def _amatch_orchestrator_logs(
+        self,
+        orch_dir: Path,
+        agent_runtime_db: Path,
+        scope: CleanupScope,
+    ) -> list[Path]:
+        files = await self._alist_orchestrator_log_files(orch_dir)
+        if not files or not scope.task_ids:
+            return []
+        target_names = {_orchestrator_log_filename(tid) for tid in scope.task_ids}
+        return [item for item in files if item.name in target_names]
 
     async def _adelete_execution_loop_logs(self, matched: Iterable[Path]) -> int:
         self._ensure_open_engines()
@@ -2426,6 +2859,7 @@ def _category_db_path(paths: LogsStorePaths, category: str) -> Path | None:
         CATEGORY_CONVERSATIONS: paths.resolved_conversations_db,
         CATEGORY_CONTEXT_COMPRESSION_ARCHIVE: paths.context_compression_db,
         CATEGORY_FOCUS_CONTEXT: paths.focus_context_db,
+        CATEGORY_TASK_ORCHESTRATION: paths.resolved_task_orchestration_db,
         CATEGORY_TERMINAL_HISTORY: paths.terminal_db,
     }
     try:
@@ -2532,6 +2966,8 @@ def log_store_paths_from_config(*, terminal_db: Path | None = None) -> LogsStore
         conversations_dir=conversation_dir,
         conversations_db=conversation_dir / "conversations.db",
         deferred_cleanup_db=agent_runtime_dir / "logs_cleanup_queue.db",
+        task_orchestration_db=agent_runtime_dir / "task_orchestration.db",
+        orchestrator_logs_dir=Path(config.agent_runtime.orchestrator_log_dir).expanduser(),
     )
 
 
@@ -2544,6 +2980,7 @@ def controlled_log_database_paths(paths: LogsStorePaths | None = None) -> tuple[
         paths.resolved_conversations_db,
         paths.context_compression_db,
         paths.focus_context_db,
+        paths.resolved_task_orchestration_db,
         paths.terminal_db,
     )
 

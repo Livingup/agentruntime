@@ -850,6 +850,25 @@ def _build_logs_retention_config(data: dict[str, Any]) -> LogsRetentionConfig:
         loop_log_low_watermark_bytes=data.get(
             "loop_log_low_watermark_bytes", defaults.loop_log_low_watermark_bytes
         ),
+        orchestrator_log_retention_days=data.get(
+            "orchestrator_log_retention_days", defaults.orchestrator_log_retention_days
+        ),
+        orchestrator_log_high_watermark_bytes=data.get(
+            "orchestrator_log_high_watermark_bytes", defaults.orchestrator_log_high_watermark_bytes
+        ),
+        orchestrator_log_low_watermark_bytes=data.get(
+            "orchestrator_log_low_watermark_bytes", defaults.orchestrator_log_low_watermark_bytes
+        ),
+        completed_queue_retention_days=data.get(
+            "completed_queue_retention_days", defaults.completed_queue_retention_days
+        ),
+        auto_compact_enabled=bool(data.get("auto_compact_enabled", defaults.auto_compact_enabled)),
+        auto_compact_min_freelist_bytes=data.get(
+            "auto_compact_min_freelist_bytes", defaults.auto_compact_min_freelist_bytes
+        ),
+        auto_compact_min_freelist_ratio=float(
+            data.get("auto_compact_min_freelist_ratio", defaults.auto_compact_min_freelist_ratio)
+        ),
     )
 
 

@@ -29,6 +29,8 @@ from agent_runtime.logs_management.service import (
     CATEGORY_CONVERSATIONS,
     CATEGORY_FOCUS_CONTEXT,
     CATEGORY_LLM_HTTP_TRACE,
+    CATEGORY_ORCHESTRATOR_LOGS,
+    CATEGORY_TASK_ORCHESTRATION,
     CATEGORY_TERMINAL_HISTORY,
     GOVERNANCE_AUTO_DIAGNOSTIC_LOG,
     GOVERNANCE_AUTO_EXECUTION_STATE,
@@ -40,6 +42,7 @@ from agent_runtime.logs_management.service import (
     ORPHAN_LOOP_LOG_GRACE_SECONDS,
     ORPHAN_TRACE_DIR_GRACE_SECONDS,
     _next_scheduled_local_datetime,
+    _orchestrator_log_filename,
     _should_run_misfire_catchup,
  )
 
@@ -390,14 +393,18 @@ def test_logs_workspace_rest_contracts_preserve_trace_lookup_and_cleanup_flow(tm
                 CATEGORY_LLM_HTTP_TRACE,
                 CATEGORY_CONTEXT_COMPRESSION_ARCHIVE,
                 CATEGORY_FOCUS_CONTEXT,
+                CATEGORY_TASK_ORCHESTRATION,
                 CATEGORY_TERMINAL_HISTORY,
                 CATEGORY_AGENT_TRACE_MARKDOWN,
                 CATEGORY_AGENT_EXECUTION_LOOP_LOG,
+                CATEGORY_ORCHESTRATOR_LOGS,
             }
             by_id = {item["store_id"]: item for item in overview_json["items"]}
             assert by_id[CATEGORY_CHAT_BUBBLES]["governance_group"] == GOVERNANCE_MANUAL_USER_HISTORY
             assert by_id[CATEGORY_CONVERSATIONS]["governance_group"] == GOVERNANCE_AUTO_EXECUTION_STATE
+            assert by_id[CATEGORY_TASK_ORCHESTRATION]["governance_group"] == GOVERNANCE_AUTO_EXECUTION_STATE
             assert by_id[CATEGORY_AGENT_TRACE_MARKDOWN]["governance_group"] == GOVERNANCE_AUTO_DIAGNOSTIC_LOG
+            assert by_id[CATEGORY_ORCHESTRATOR_LOGS]["governance_group"] == GOVERNANCE_AUTO_DIAGNOSTIC_LOG
             assert overview_json["automation"]["schedule_time"] == "04:00"
             assert overview_json["total_size_bytes"] > 0
 
@@ -413,9 +420,11 @@ def test_logs_workspace_rest_contracts_preserve_trace_lookup_and_cleanup_flow(tm
                 CATEGORY_COMMUNICATION_MESSAGES,
                 CATEGORY_CONVERSATIONS,
                 CATEGORY_FOCUS_CONTEXT,
+                CATEGORY_TASK_ORCHESTRATION,
                 CATEGORY_TERMINAL_HISTORY,
                 CATEGORY_AGENT_TRACE_MARKDOWN,
                 CATEGORY_AGENT_EXECUTION_LOOP_LOG,
+                CATEGORY_ORCHESTRATOR_LOGS,
             ):
                 rejected = client.post(
                     "/api/logs/cleanup/jobs",
@@ -1047,3 +1056,217 @@ def test_diagnostic_dual_watermark_and_age_pruning(tmp_path: Path) -> None:
     assert not (loop_dir / "inst-end-1.log").exists()
     assert (loop_dir / "inst-end-2.log").exists()
     assert (loop_dir / "inst-active.log").exists()
+
+
+def test_task_orchestration_and_orchestrator_logs_cleanup_and_dual_watermark(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    now_dt = datetime(2026, 12, 7, 4, 0, tzinfo=timezone.utc)
+    now_ts = now_dt.timestamp()
+    old_iso = datetime.fromtimestamp(now_ts - 48 * 3600, tz=timezone.utc).isoformat()
+    recent_iso = datetime.fromtimestamp(now_ts - 2 * 3600, tz=timezone.utc).isoformat()
+    long_ended_id = "TaskWithUpperAndSpecial:" + ("x" * 130)
+
+    with _connect(paths.agent_runtime_db) as conn:
+        conn.execute(
+            "CREATE TABLE agent_tasks (task_id TEXT PRIMARY KEY, status TEXT NOT NULL, scene_id TEXT, updated_at TEXT, completed_at TEXT)"
+        )
+        conn.execute("CREATE TABLE agent_instances (instance_id TEXT PRIMARY KEY, task_id TEXT)")
+        conn.executemany(
+            "INSERT INTO agent_tasks (task_id, status, scene_id, updated_at, completed_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("task-completed", "completed", "scene-1", old_iso, old_iso),
+                ("task-cancelled", "cancelled", "scene-1", recent_iso, recent_iso),
+                (long_ended_id, "completed", "scene-1", old_iso, old_iso),
+                ("task-active", "unfinished", "scene-1", old_iso, None),
+            ],
+        )
+
+    orch_db = paths.resolved_task_orchestration_db
+    with _connect(orch_db) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("CREATE TABLE task_charters (task_id TEXT PRIMARY KEY, goal TEXT NOT NULL)")
+        conn.execute("CREATE TABLE problem_nodes (task_id TEXT NOT NULL REFERENCES task_charters(task_id), node_id TEXT NOT NULL, PRIMARY KEY(task_id, node_id))")
+        conn.execute("CREATE TABLE orchestration_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL)")
+        conn.execute("CREATE TABLE orchestration_digests (task_id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+        conn.execute("CREATE TABLE orchestration_search_docs (task_id TEXT NOT NULL, entity_kind TEXT, entity_id TEXT)")
+        has_fts = True
+        try:
+            conn.execute("CREATE VIRTUAL TABLE orchestration_fts USING fts5(task_id UNINDEXED, entity_kind UNINDEXED, entity_id UNINDEXED, body_text)")
+        except sqlite3.OperationalError:
+            has_fts = False
+
+        for tid in ("task-completed", "task-cancelled", "task-active"):
+            conn.execute("INSERT INTO task_charters VALUES (?, ?)", (tid, "goal"))
+            conn.execute("INSERT INTO problem_nodes VALUES (?, ?)", (tid, f"node-{tid}"))
+            conn.execute("INSERT INTO orchestration_events (task_id) VALUES (?)", (tid,))
+            conn.execute("INSERT INTO orchestration_digests VALUES (?, '{}')", (tid,))
+            conn.execute("INSERT INTO orchestration_search_docs VALUES (?, 'NODE', ?)", (tid, f"node-{tid}"))
+            if has_fts:
+                rowid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                conn.execute("INSERT INTO orchestration_fts(rowid, task_id, entity_kind, entity_id, body_text) VALUES (?, ?, 'NODE', ?, ?)", (rowid, tid, f"node-{tid}", f"body-{tid}"))
+
+    orch_dir = paths.resolved_orchestrator_logs_dir
+    orch_dir.mkdir(parents=True, exist_ok=True)
+    f_ended_old = orch_dir / "task-completed.md"
+    f_ended_hash = orch_dir / _orchestrator_log_filename(long_ended_id)
+    f_ended_recent = orch_dir / "task-cancelled.md"
+    f_orphan_old = orch_dir / "orphan-gone.md"
+    f_active = orch_dir / "task-active.md"
+
+    for fp, age_s, size in (
+        (f_ended_old, 2 * 3600, 120),
+        (f_ended_hash, 3 * 3600, 120),
+        (f_ended_recent, 60, 80),
+        (f_orphan_old, ORPHAN_TRACE_DIR_GRACE_SECONDS + 3600, 120),
+        (f_active, 30 * 86400, 300),
+    ):
+        fp.write_bytes(b"m" * size)
+        ts = now_ts - age_s
+        os.utime(fp, (ts, ts))
+
+    retention_cfg = LogsRetentionConfig(
+        orchestrator_log_retention_days=14,
+        orchestrator_log_high_watermark_bytes=500,
+        orchestrator_log_low_watermark_bytes=350,
+    )
+    service = LogsManagementService(
+        paths_accessor=lambda: paths,
+        retention_config_accessor=lambda: retention_cfg,
+    )
+
+    async def _run() -> dict[str, object]:
+        try:
+            overview = await service.aget_overview()
+            summary = await service.arun_scheduled_cleanup_pass(now=now_dt, record_run=False)
+            return {"overview": overview, "summary": summary}
+        finally:
+            await service.aclose()
+
+    out = asyncio.run(_run())
+    assert {item["store_id"] for item in out["overview"]["items"]} >= {
+        CATEGORY_TASK_ORCHESTRATION,
+        CATEGORY_ORCHESTRATOR_LOGS,
+    }
+    summary = out["summary"]
+    assert summary["task_orchestration_deleted"] == 1
+    assert summary["orchestrator_logs_deleted"] >= 3  # orphan-old + hashed/completed oldest trimmed below 350B
+    assert f_active.exists()
+    assert not f_orphan_old.exists()
+    assert not f_ended_old.exists() or not f_ended_hash.exists()
+
+    with _connect(orch_db) as conn:
+        rem_charters = {r[0] for r in conn.execute("SELECT task_id FROM task_charters").fetchall()}
+        assert rem_charters == {"task-cancelled", "task-active"}
+        rem_nodes = {r[0] for r in conn.execute("SELECT task_id FROM problem_nodes").fetchall()}
+        assert rem_nodes == {"task-cancelled", "task-active"}
+        rem_events = {r[0] for r in conn.execute("SELECT task_id FROM orchestration_events").fetchall()}
+        assert rem_events == {"task-cancelled", "task-active"}
+
+
+def test_conversation_orphan_dir_sweep_and_completed_queue_purge(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    now_dt = datetime(2026, 12, 7, 4, 0, tzinfo=timezone.utc)
+    now_ts = now_dt.timestamp()
+    recent_iso = datetime.fromtimestamp(now_ts - 300, tz=timezone.utc).isoformat()
+
+    with _connect(paths.agent_runtime_db) as conn:
+        conn.execute(
+            "CREATE TABLE agent_tasks (task_id TEXT PRIMARY KEY, status TEXT NOT NULL, scene_id TEXT, updated_at TEXT)"
+        )
+        conn.execute("INSERT INTO agent_tasks VALUES ('task-known-active', 'unfinished', 'scene-1', ?)", (recent_iso,))
+
+    conv_dir = paths.resolved_conversations_dir
+    for sub in ("messages", "messages_log"):
+        orphan_old = conv_dir / sub / "task-orphan-old"
+        orphan_new = conv_dir / sub / "task-orphan-fresh"
+        known = conv_dir / sub / "task-known-active"
+        for d in (orphan_old, orphan_new, known):
+            d.mkdir(parents=True, exist_ok=True)
+            f = d / "c.jsonl"
+            f.write_text("{}\n", encoding="utf-8")
+        old_ts = now_ts - ORPHAN_TRACE_DIR_GRACE_SECONDS - 1800
+        os.utime(orphan_old / "c.jsonl", (old_ts, old_ts))
+        os.utime(orphan_old, (old_ts, old_ts))
+        os.utime(known / "c.jsonl", (old_ts, old_ts))
+        os.utime(known, (old_ts, old_ts))
+
+    retention_cfg = LogsRetentionConfig(completed_queue_retention_days=30)
+    service = LogsManagementService(
+        paths_accessor=lambda: paths,
+        retention_config_accessor=lambda: retention_cfg,
+    )
+
+    async def _run() -> tuple[dict[str, object], int]:
+        try:
+            old_ts = now_ts - 45 * 86400
+            await service._deferred_store.aenqueue("task", "t-old-done", "task:completed", delete_after_at=old_ts, now_ts=old_ts)
+            await service._deferred_store.amark_completed(["task:t-old-done"], now_ts=old_ts)
+            await service._deferred_store.aenqueue("task", "t-recent-done", "task:completed", delete_after_at=now_ts - 60, now_ts=now_ts - 60)
+            await service._deferred_store.amark_completed(["task:t-recent-done"], now_ts=now_ts - 60)
+
+            summary = await service.arun_scheduled_cleanup_pass(now=now_dt, record_run=False)
+            with _connect(paths.resolved_deferred_cleanup_db) as conn:
+                rem = conn.execute("SELECT COUNT(*) FROM deferred_cleanup_queue").fetchone()[0]
+            return summary, int(rem)
+        finally:
+            await service.aclose()
+
+    summary, remaining_queue_rows = asyncio.run(_run())
+    assert summary["conversation_orphan_files_deleted"] == 2
+    assert summary["completed_queue_purged"] == 1
+    assert remaining_queue_rows == 1
+    assert not (conv_dir / "messages" / "task-orphan-old").exists()
+    assert not (conv_dir / "messages_log" / "task-orphan-old").exists()
+    assert (conv_dir / "messages" / "task-orphan-fresh" / "c.jsonl").exists()
+    assert (conv_dir / "messages" / "task-known-active" / "c.jsonl").exists()
+
+
+def test_auto_compaction_freelist_threshold_gate(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    now_dt = datetime(2026, 12, 7, 4, 0, tzinfo=timezone.utc)
+    now_ts = now_dt.timestamp()
+    old_iso = datetime.fromtimestamp(now_ts - 48 * 3600, tz=timezone.utc).isoformat()
+
+    with _connect(paths.agent_runtime_db) as conn:
+        conn.execute(
+            "CREATE TABLE agent_tasks (task_id TEXT PRIMARY KEY, status TEXT NOT NULL, scene_id TEXT, updated_at TEXT)"
+        )
+        conn.execute("INSERT INTO agent_tasks VALUES ('task-completed', 'completed', 'scene-1', ?)", (old_iso,))
+
+    # Build focus_context.db with large freelist (>50KB and >50% pages), and tiny communication.db (<threshold)
+    with _connect(paths.focus_context_db) as conn:
+        conn.execute("CREATE TABLE scratch (id INTEGER PRIMARY KEY, body TEXT)")
+        conn.executemany("INSERT INTO scratch(body) VALUES (?)", [(("X" * 1024),) for _ in range(180)])
+        conn.execute("DELETE FROM scratch WHERE id <= 150")
+    with _connect(paths.communication_db) as conn:
+        conn.execute("CREATE TABLE communication_messages (message_id TEXT PRIMARY KEY, stream_id TEXT, metadata TEXT)")
+        conn.execute("INSERT INTO communication_messages VALUES ('m1', 's1', '{\"task_id\":\"task-completed\"}')")
+
+    compacted_calls: list[str] = []
+
+    class _FakeGateway:
+        def maintain_store(self, *, store_id: str, db_path: Path) -> dict[str, object]:
+            compacted_calls.append(store_id)
+            return {"store_id": store_id, "status": "released", "reclaimed_size_bytes": 4096}
+
+    retention_cfg = LogsRetentionConfig(
+        auto_compact_enabled=True,
+        auto_compact_min_freelist_bytes=32 * 1024,
+        auto_compact_min_freelist_ratio=0.30,
+    )
+    service = LogsManagementService(
+        paths_accessor=lambda: paths,
+        maintenance_gateway=_FakeGateway(),
+        retention_config_accessor=lambda: retention_cfg,
+    )
+
+    async def _run() -> dict[str, object]:
+        try:
+            return await service.arun_scheduled_cleanup_pass(now=now_dt, record_run=False)
+        finally:
+            await service.aclose()
+
+    summary = asyncio.run(_run())
+    assert compacted_calls == [CATEGORY_FOCUS_CONTEXT]
+    assert summary["auto_compacted_stores"] == [CATEGORY_FOCUS_CONTEXT]
+    assert summary["auto_compacted_reclaimed_bytes"] == 4096

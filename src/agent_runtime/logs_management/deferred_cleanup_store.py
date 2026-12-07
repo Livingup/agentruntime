@@ -246,6 +246,18 @@ class DeferredCleanupStore:
         )
         return int(res.rows[0][0]) if res.rows else 0
 
+    async def apurge_completed_before(self, cutoff_ts: float) -> int:
+        """Purge aged completed records from the deferred cleanup queue."""
+        handle = await self._get_handle(create_if_missing=False)
+        if handle is None:
+            return 0
+        receipt = await handle.execute_write(
+            "DELETE FROM deferred_cleanup_queue WHERE status = 'completed' AND updated_at <= ?",
+            (float(cutoff_ts),),
+            ctx=_DEFERRED_CTX,
+        )
+        return int(getattr(receipt, "rowcount", 0) or 0)
+
     async def aget_scheduler_state(
         self, scheduler_key: str = _DEFAULT_SCHEDULER_KEY,
     ) -> SchedulerStateSnapshot | None:
