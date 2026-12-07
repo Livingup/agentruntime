@@ -11,7 +11,7 @@ from agent_runtime.llm_client.llm_protocol_clients import (
 )
 
 
-def map_sdk_error_to_runtime_error(exc: Exception, *, retry_after_seconds: float | None = None) -> Exception:
+def map_sdk_error_to_runtime_error(exc: Exception) -> Exception:
     """将 pythonsdk 抛出的 LLMClientError 映射为 agentruntime 体系的标准异常。"""
     if isinstance(exc, LLMClientError):
         # 1. 主动取消
@@ -26,7 +26,6 @@ def map_sdk_error_to_runtime_error(exc: Exception, *, retry_after_seconds: float
             runtime_exc = LlmHttpRequestError(
                 status_code=exc.status_code,
                 response_text=error_body,
-                retry_after_seconds=retry_after_seconds,
             )
             runtime_exc.__cause__ = exc
             return runtime_exc

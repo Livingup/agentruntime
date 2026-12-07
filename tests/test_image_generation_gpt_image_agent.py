@@ -423,7 +423,7 @@ class GptImageAgentGenerationTests(unittest.TestCase):
         self.assertIn("http_status=502", warning_text)
         self.assertIn("upstream unavailable", warning_text)
 
-    def test_image_rounds_use_selected_slot_while_first_slot_cools(self) -> None:
+    def test_image_rounds_use_selected_slot_while_first_slot_is_busy(self) -> None:
         from types import SimpleNamespace
         from agent_runtime.llm_client.llm_request_service import LlmRequestService
         from agent_runtime.llm_client.provider_admission import ProviderAdmissionController, ProviderAdmissionScope
@@ -431,7 +431,7 @@ class GptImageAgentGenerationTests(unittest.TestCase):
         async def run_case():
             resolved = replace(_resolved_responses_model(), api_keys=(LlmApiKey('fixture-first'), LlmApiKey('fixture-second')))
             controller = ProviderAdmissionController(max_inflight=1, max_waiters=0)
-            await controller.report_retry_after(ProviderAdmissionScope(resolved.provider_id, resolved.binding_id, '0'), 120)
+            first_slot_lease = await controller.acquire(ProviderAdmissionScope(resolved.provider_id, resolved.binding_id, '0'))
             slots = []
 
             async def wire(*, api_key, **kwargs):
@@ -448,9 +448,10 @@ class GptImageAgentGenerationTests(unittest.TestCase):
             result = await service.generate_image(ImageGenerationRequest(prompt='offline test', output_format='png'))
             self.assertEqual((result.api_key_index, result.images[0].resource_id), (1, 'resource-gpt-image-agent'))
             self.assertEqual([(key, sorted(scopes)) for key, scopes in slots],
-                             [('fixture-second', [('0', 0), ('1', 1)])] * 2)
+                             [('fixture-second', [('0', 1), ('1', 1)])] * 2)
             state = controller.snapshot()
-            self.assertEqual((state['inflight'], state['waiting'], state['scope_count']), (0, 0, 1))
-            self.assertGreater(state['scopes'][0]['cooldown_remaining_ms'], 0)
+            self.assertEqual((state['inflight'], state['waiting'], state['scope_count']), (1, 0, 1))
+            await first_slot_lease.release()
+            self.assertEqual(controller.snapshot()['scope_count'], 0)
 
         asyncio.run(run_case())

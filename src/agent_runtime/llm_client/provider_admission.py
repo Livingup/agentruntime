@@ -1,41 +1,22 @@
 # -*- coding: utf-8 -*-
-"""Provider 级在途与退避协调；不包含任何真实 API Key。"""
+"""Provider 级在途与等待者协调；不包含任何真实 API Key。
+
+不记录也不遵循服务端返回的 Retry-After / 配额重置时间：服务商限流时请求照常发出，由服务端直接返回 429 快速失败。
+"""
 from __future__ import annotations
 
 import asyncio
-import math
 import os
 import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import timezone
-from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 
 from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage
 
 _RegisterCanceller = Callable[[Callable[[], None]], Callable[[], None] | None]
 _FLAG_RECHECK_SECONDS = 0.25
-
-
-def parse_retry_after_seconds(value: str | None, *, now: Callable[[], float] = time.time) -> float | None:
-    """解析 Retry-After 秒数或 HTTP 日期；无效值返回 None。"""
-    if value is None or not value.strip():
-        return None
-    normalized = value.strip()
-    try:
-        seconds = float(normalized)
-        return max(0.0, seconds) if math.isfinite(seconds) and seconds >= 0 else None
-    except ValueError:
-        pass
-    try:
-        parsed = parsedate_to_datetime(normalized)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return max(0.0, parsed.timestamp() - now())
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +43,6 @@ class _ProviderScopeState:
     condition: asyncio.Condition = field(default_factory=asyncio.Condition)
     inflight: int = 0
     waiting: int = 0
-    cooldown_until: float = 0.0
     max_inflight: int | None = None
     max_waiters: int | None = None
 
@@ -85,7 +65,7 @@ class ProviderAdmissionLease:
 class ProviderAdmissionController:
     """单 Runtime 主事件循环内共享的 Provider 协调器。
 
-    默认不限制在途与等待者，只协调显式 Retry-After；配置非负上限后才启用背压。
+    默认不限制在途与等待者；配置非负上限后才启用背压。
     """
 
     def __init__(self, *, max_inflight: int | None = None, max_waiters: int | None = None) -> None:
@@ -125,14 +105,11 @@ class ProviderAdmissionController:
                 while True:
                     if cancellation_checker is not None and cancellation_checker():
                         raise asyncio.CancelledError
-                    now_mono = time.monotonic()
                     now_epoch = time.time()
                     if deadline_at_epoch is not None and deadline_at_epoch <= now_epoch:
                         raise ProviderAdmissionTimeoutError(max(0.0, now_epoch - started_at_epoch))
                     with self._state_lock:
-                        can_acquire = state.cooldown_until <= now_mono and (
-                            state.max_inflight is None or state.inflight < state.max_inflight
-                        )
+                        can_acquire = state.max_inflight is None or state.inflight < state.max_inflight
                         if can_acquire:
                             state.inflight += 1
                             if registered:
@@ -148,11 +125,8 @@ class ProviderAdmissionController:
                             state.waiting += 1
                             registered = True
                         timeout: float | None = None
-                        if state.cooldown_until > now_mono:
-                            timeout = state.cooldown_until - now_mono
                         if deadline_at_epoch is not None:
-                            deadline_timeout = max(0.0, deadline_at_epoch - now_epoch)
-                            timeout = deadline_timeout if timeout is None else min(timeout, deadline_timeout)
+                            timeout = max(0.0, deadline_at_epoch - now_epoch)
                     if register_canceller is None and cancellation_checker is not None:
                         timeout = _FLAG_RECHECK_SECONDS if timeout is None else min(timeout, _FLAG_RECHECK_SECONDS)
                     timer = asyncio.timeout(timeout)
@@ -162,23 +136,14 @@ class ProviderAdmissionController:
                     except TimeoutError:
                         if not timer.expired():
                             raise
-                        # Recheck cancellation, deadline, cooldown and capacity in order.
+                        # Recheck cancellation, deadline and capacity in order.
             except BaseException:
                 if registered and not granted:
                     with self._state_lock:
                         state.waiting = max(0, state.waiting - 1)
-                    # Waiter admission is fail-fast. No inflight slot or cooldown changed.
+                    # Waiter admission is fail-fast. No inflight slot changed.
                 self._prune_if_idle(scope, state)
                 raise
-
-    async def report_retry_after(self, scope: ProviderAdmissionScope, retry_after_seconds: float) -> None:
-        if retry_after_seconds < 0:
-            return
-        state = self._state_for(scope)
-        async with state.condition:
-            with self._state_lock:
-                state.cooldown_until = max(state.cooldown_until, time.monotonic() + retry_after_seconds)
-            state.condition.notify_all()
 
     async def _release(self, scope: ProviderAdmissionScope) -> None:
         state = self._state_for(scope)
@@ -189,7 +154,6 @@ class ProviderAdmissionController:
             self._prune_if_idle(scope, state)
 
     def snapshot(self, *, limit: int = 20) -> dict[str, Any]:
-        now = time.monotonic()
         with self._state_lock:
             scopes = []
             for scope, state in self._states.items():
@@ -200,12 +164,11 @@ class ProviderAdmissionController:
                         "key_slot": scope.key_slot,
                         "inflight": state.inflight,
                         "waiting": state.waiting,
-                        "cooldown_remaining_ms": max(0, int((state.cooldown_until - now) * 1000)),
                         "max_inflight": state.max_inflight,
                         "max_waiters": state.max_waiters,
                     }
                 )
-            scopes.sort(key=lambda item: (item["waiting"], item["inflight"], item["cooldown_remaining_ms"]), reverse=True)
+            scopes.sort(key=lambda item: (item["waiting"], item["inflight"]), reverse=True)
             return {
                 "default_max_inflight": self._default_max_inflight,
                 "default_max_waiters": self._default_max_waiters,
@@ -228,7 +191,7 @@ class ProviderAdmissionController:
 
     def _prune_if_idle(self, scope: ProviderAdmissionScope, state: _ProviderScopeState) -> None:
         with self._state_lock:
-            if state.inflight == 0 and state.waiting == 0 and state.cooldown_until <= time.monotonic():
+            if state.inflight == 0 and state.waiting == 0:
                 if self._states.get(scope) is state:
                     self._states.pop(scope, None)
 

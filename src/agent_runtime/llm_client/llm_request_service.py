@@ -67,7 +67,6 @@ from agent_runtime.llm_client.provider_admission import (
     ProviderAdmissionController,
     ProviderAdmissionOverloadedError,
     ProviderAdmissionScope,
-    parse_retry_after_seconds,
 )
 from agent_runtime.llm_http_trace.models import LlmHttpTraceContext
 from agent_runtime.llm_http_trace.service import LlmHttpTraceService
@@ -175,11 +174,6 @@ class LlmRequestService:
             raise
         try:
             return await call_factory()
-        except Exception as exc:
-            retry_after_seconds = _extract_retry_after_seconds(exc)
-            if retry_after_seconds is not None:
-                await self._provider_admission.report_retry_after(scope, retry_after_seconds)
-            raise
         finally:
             # lease 只覆盖真实上游流式请求；响应归一化和消息采纳不占在途名额。
             await asyncio.shield(lease.release())
@@ -1365,19 +1359,6 @@ def _should_retry(exc: Exception, retryable_status_codes: tuple[int, ...]) -> bo
     if status_code is None:
         return True
     return status_code in tuple(retryable_status_codes or ())
-
-
-def _extract_retry_after_seconds(exc: Exception) -> float | None:
-    value = getattr(exc, "retry_after_seconds", None)
-    if isinstance(value, (int, float)) and value >= 0:
-        return float(value)
-    response = getattr(exc, "response", None)
-    headers = getattr(response, "headers", None)
-    if headers is None:
-        headers = getattr(exc, "headers", None)
-    if headers is not None and hasattr(headers, "get"):
-        return parse_retry_after_seconds(headers.get("retry-after"))
-    return None
 
 
 def _extract_http_status_code(exc: Exception) -> int | None:

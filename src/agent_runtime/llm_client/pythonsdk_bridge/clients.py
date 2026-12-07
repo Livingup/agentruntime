@@ -24,7 +24,6 @@ from pythonsdk import (
     OpenAIResponsesClient,
     OpenAIResponsesRequest,
     RequestOptions,
-    ResponseHeadersWireContext,
     RetryPolicy,
     TransportTimeouts,
 )
@@ -51,7 +50,6 @@ from agent_runtime.llm_client.llm_protocol_clients import (
     _count_gemini_tokens,
     _count_openai_responses_tokens,
 )
-from agent_runtime.llm_client.provider_admission import parse_retry_after_seconds
 from agent_runtime.llm_client.settings_repository import aresolve_llm_response_header_timeout_seconds
 from agent_runtime.llm_http_trace.models import LlmHttpTraceContext
 from agent_runtime.llm_http_trace.service import LlmHttpTraceService
@@ -88,18 +86,6 @@ async def _emit_stream_event(
         await res
 
 
-class _RetryAfterInspector(HttpInspector):
-    """Keep only the explicit Retry-After. SDK error hints can also originate from unrelated reset headers."""
-
-    def __init__(self) -> None:
-        self.seconds: float | None = None
-
-    def on_response_headers(self, ctx: ResponseHeadersWireContext) -> None:
-        if ctx.status >= 400:
-            header = next((value for name, value in ctx.headers.items() if name.lower() == "retry-after"), None)
-            self.seconds = parse_retry_after_seconds(header)
-
-
 async def _consume_sdk_stream(
     sdk_client: BaseProtocolClient[Any, Any, Any],
     sdk_request: Any,
@@ -111,8 +97,7 @@ async def _consume_sdk_stream(
     response_metadata: dict[str, Any] | None = None,
 ) -> tuple[Any, Any]:
     """统一消费 pythonsdk 流式生命周期事件，并映射为 agentruntime 内部语义流。"""
-    retry_after = _RetryAfterInspector()
-    inspectors: list[HttpInspector] = [retry_after]
+    inspectors: list[HttpInspector] = []
     if trace_inspector.enabled:
         inspectors.append(trace_inspector)
     options = RequestOptions(
@@ -256,7 +241,7 @@ async def _consume_sdk_stream(
                     logger.warning("Failed to close cancelled LLM stream", exc_info=True)
         raise
     except Exception as exc:
-        mapped = map_sdk_error_to_runtime_error(exc, retry_after_seconds=retry_after.seconds)
+        mapped = map_sdk_error_to_runtime_error(exc)
         await _emit_stream_event(
             stream_event_handler,
             "llm.response.stream.failed",
