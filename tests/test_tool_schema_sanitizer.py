@@ -507,3 +507,20 @@ async def test_create_subagent_schema_excludes_internal_llm_policy_fields():
     assert rejected.success is False
     assert rejected.error_code == "ValidationError"
     assert "llm_policy_group_id" in (rejected.error_message or "")
+
+
+def test_message_user_schema_explains_html_image_and_file_uris():
+    gateway = LocalToolFactory.create()
+    tool = gateway.get_tool("message_user")
+    schemas = tool.schemas
+
+    assert set(schemas) == EXPECTED_TOOL_SCHEMA_PLATFORMS
+    for platform, schema in schemas.items():
+        parameters = _parameters_for_platform(platform, schema)
+        text_format_desc = parameters["properties"]["text_format"]["description"]
+        assert "<img src=\"...\"" in text_format_desc, platform
+        assert "file:///" in text_format_desc, platform
+        assert "figure" in text_format_desc, platform
+        assert "暂不支持 video" in text_format_desc, platform
+    assert "<img src=\"...\"" in tool.description
+    assert "file:///" in tool.description
