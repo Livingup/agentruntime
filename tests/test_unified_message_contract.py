@@ -383,3 +383,137 @@ async def test_developer_system_message_projection_across_all_providers(target):
         assert len(blocks) == 2
         assert blocks[0]["text"] == "<developer>\n## 环境快照\n- client: spread-ai\n</developer>"
         assert "请帮我建新会话" in blocks[1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_gemini_media_uses_inline_data_for_public_urls_and_keeps_file_data_for_native_uris():
+    oss_base = "https://agent-runtime-resources.oss-cn-hongkong.aliyuncs.com/agent-runtime/file-resource"
+
+    class GeminiMediaResolver:
+        async def resolve_resource(self, resource_id):
+            if resource_id == "img-oss":
+                return ResolvedResource(
+                    resource_id, "image/png", "image",
+                    f"{oss_base}/img-oss", "SU1HX0I2NA==", "/tmp/img.png",
+                )
+            if resource_id == "pdf-oss-lazy-b64":
+                return ResolvedResource(
+                    resource_id, "application/pdf", "pdf",
+                    f"{oss_base}/pdf-oss", None, "/tmp/doc.pdf",
+                )
+            if resource_id == "audio-oss":
+                return ResolvedResource(
+                    resource_id, "audio/wav", "audio",
+                    f"{oss_base}/audio-oss", "QVVESU9fQjY0", None,
+                )
+            if resource_id == "video-oss":
+                return ResolvedResource(
+                    resource_id, "video/mp4", "video",
+                    f"{oss_base}/video-oss", "VklERU9fQjY0", None,
+                )
+            if resource_id == "pdf-gemini-files":
+                return ResolvedResource(
+                    resource_id, "application/pdf", "pdf",
+                    "https://generativelanguage.googleapis.com/v1beta/files/abc123", None, None,
+                )
+            if resource_id == "pdf-gcs":
+                return ResolvedResource(
+                    resource_id, "application/pdf", "pdf",
+                    "gs://my-bucket/spec.pdf", None, None,
+                )
+            if resource_id == "video-youtube":
+                return ResolvedResource(
+                    resource_id, "video/*", "video",
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ", None, None,
+                )
+            raise KeyError(resource_id)
+
+        async def get_base64(self, resource_id):
+            if resource_id == "pdf-oss-lazy-b64":
+                return "UERTX0I2NA=="
+            return ""
+
+    resolver = GeminiMediaResolver()
+    conv = Conversation(
+        id="gemini-media-inline",
+        general_system_prompt_template_id="general",
+        messages=[
+            UserMessage(content=(
+                TextPart("check files"),
+                ImagePart("img-oss"),
+                PdfPart("pdf-oss-lazy-b64"),
+                AudioPart("audio-oss"),
+                VideoPart("video-oss"),
+            )),
+            AssistantMessage(
+                source_provider="openai_responses",
+                content=(
+                    ImagePart("img-oss"),
+                    ToolUsePart("call_1", "read", {}),
+                ),
+            ),
+            ToolMessage(results=(
+                ToolResultPart("call_1", False, (ImagePart("img-oss"), PdfPart("pdf-oss-lazy-b64"))),
+            )),
+        ],
+    )
+
+    gemini_rendered = await project_messages(
+        conv,
+        "gemini_generate_content",
+        resolver,
+        options={"supported_input_modalities": ("text", "image", "pdf", "audio", "video")},
+    )
+    gemini_json = json.dumps(gemini_rendered, ensure_ascii=False)
+    assert "fileData" not in gemini_json
+    assert f'<multimodal_file type=\\"image\\" url=\\"{oss_base}/img-oss\\">' in gemini_json
+    assert f'<multimodal_file type=\\"pdf\\" url=\\"{oss_base}/pdf-oss\\">' in gemini_json
+
+    user_parts = gemini_rendered[0]["parts"]
+    assert {"inlineData": {"mimeType": "image/png", "data": "SU1HX0I2NA=="}} in user_parts
+    assert {"inlineData": {"mimeType": "application/pdf", "data": "UERTX0I2NA=="}} in user_parts
+    assert {"inlineData": {"mimeType": "audio/wav", "data": "QVVESU9fQjY0"}} in user_parts
+    assert {"inlineData": {"mimeType": "video/mp4", "data": "VklERU9fQjY0"}} in user_parts
+
+    model_parts = gemini_rendered[1]["parts"]
+    assert {"inlineData": {"mimeType": "image/png", "data": "SU1HX0I2NA=="}} in model_parts
+
+    tool_resp_parts = gemini_rendered[2]["parts"][0]["functionResponse"]["parts"]
+    assert tool_resp_parts == [
+        {"inlineData": {"mimeType": "image/png", "data": "SU1HX0I2NA=="}},
+        {"inlineData": {"mimeType": "application/pdf", "data": "UERTX0I2NA=="}},
+    ]
+
+    # Native Gemini URIs still use fileData
+    native_uri_conv = conversation(UserMessage(content=(
+        PdfPart("pdf-gemini-files"),
+        PdfPart("pdf-gcs"),
+        VideoPart("video-youtube"),
+    )))
+    native_rendered = await project_messages(
+        native_uri_conv,
+        "gemini_generate_content",
+        resolver,
+        options={"supported_input_modalities": ("text", "image", "pdf", "audio", "video")},
+    )
+    native_parts = native_rendered[0]["parts"]
+    assert {"fileData": {"mimeType": "application/pdf", "fileUri": "https://generativelanguage.googleapis.com/v1beta/files/abc123"}} in native_parts
+    assert {"fileData": {"mimeType": "application/pdf", "fileUri": "gs://my-bucket/spec.pdf"}} in native_parts
+    assert {"fileData": {"mimeType": "video/*", "fileUri": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}} in native_parts
+
+    # Other protocols keep URL-first behavior
+    openai_conv = conversation(UserMessage(content=(ImagePart("img-oss"), PdfPart("pdf-oss-lazy-b64"))))
+    openai_rendered = await project_messages(openai_conv, "openai_responses", resolver)
+    assert {"type": "input_image", "image_url": f"{oss_base}/img-oss"} in openai_rendered[0]["content"]
+    assert {"type": "input_file", "file_url": f"{oss_base}/pdf-oss"} in openai_rendered[0]["content"]
+    claude_rendered = await project_messages(openai_conv, "anthropic_messages", resolver)
+    assert {"type": "image", "source": {"type": "url", "url": f"{oss_base}/img-oss"}} in claude_rendered[0]["content"]
+    assert {"type": "document", "source": {"type": "url", "url": f"{oss_base}/pdf-oss"}} in claude_rendered[0]["content"]
+
+    # Missing base64 for a non-native URL raises a clear ValueError
+    class UrlOnlyResolver:
+        async def resolve_resource(self, resource_id):
+            return ResolvedResource(resource_id, "image/png", "image", f"{oss_base}/{resource_id}", None, None)
+
+    with pytest.raises(ValueError, match="inline base64"):
+        await project_messages(conversation(UserMessage(content=(ImagePart("img-only-url"),))), "gemini_generate_content", UrlOnlyResolver())

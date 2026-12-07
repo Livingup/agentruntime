@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import urlparse
 
 from .json_value import thaw_json
 from .models import (
@@ -80,6 +81,25 @@ def native_input_modalities(conversation, target: str) -> set[str]:
     return required
 
 
+def _is_gemini_native_file_uri(url: str | None) -> bool:
+    """Return True only for URIs natively accepted by Gemini generateContent fileData."""
+    if not isinstance(url, str):
+        return False
+    raw = url.strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "gs" and bool(parsed.netloc):
+        return True
+    if scheme == "https" and host == "generativelanguage.googleapis.com" and "/files/" in parsed.path:
+        return True
+    if scheme in {"http", "https"} and host in {"youtu.be", "youtube.com", "www.youtube.com", "m.youtube.com"} and bool(parsed.path.strip("/")):
+        return True
+    return False
+
+
 async def _native_media_block(part, resource, target: str, resolver) -> dict | None:
     """Build the provider-native payload block for a media part, or None when text fallback is needed."""
     url, data, mime = resource.object_storage_url, resource.base64_content, resource.mime_type
@@ -93,7 +113,16 @@ async def _native_media_block(part, resource, target: str, resolver) -> dict | N
         source = {"type": "url", "url": url} if url else {"type": "base64", "media_type": mime, "data": data}
         return {"type": "image" if part.kind == "image" else "document", "source": source}
     if target == "gemini_generate_content":
-        return {"fileData": {"mimeType": mime, "fileUri": url}} if url else {"inlineData": {"mimeType": mime, "data": data}}
+        if _is_gemini_native_file_uri(url):
+            return {"fileData": {"mimeType": mime, "fileUri": url.strip()}}
+        inline_data = data
+        if not inline_data:
+            get_base64 = getattr(resolver, "get_base64", None)
+            if get_base64 is not None:
+                inline_data = await get_base64(part.resource_id)
+        if not inline_data:
+            raise ValueError(f"Resource has no inline base64 content for Gemini: {part.resource_id}")
+        return {"inlineData": {"mimeType": mime, "data": inline_data}}
     if part.kind == "image":
         return {"type": "image_url", "image_url": {"url": url or f"data:{mime};base64,{data}"}}
     if part.kind == "pdf":

@@ -122,7 +122,7 @@ class ImageFileToolsTests(unittest.TestCase):
             async def resolve(resource_id):
                 return ResolvedResource(resource_id, 'image/png', 'image',
                     'https://example.test/assets/remote.png' if resource_id=='remote' else None,
-                    expected_b64 if resource_id=='local' else None,
+                    expected_b64,
                     resolved_local_path if resource_id=='local' else None)
             resolver = SimpleNamespace(resolve_resource=resolve)
             openai_items = asyncio.run(tool_result_output_to_openai_responses_output(parts, resolver))
@@ -143,7 +143,10 @@ class ImageFileToolsTests(unittest.TestCase):
                 '<multimodal_file type="image" url="https://example.test/assets/remote.png">\n</multimodal_file>\n'
                 f'<multimodal_file type="image" path="{resolved_local_path}">\n</multimodal_file>',
             )
-            self.assertIn('fileData', media[0]); self.assertIn('inlineData', media[1])
+            self.assertEqual(media, [
+                {'inlineData': {'mimeType': 'image/png', 'data': expected_b64}},
+                {'inlineData': {'mimeType': 'image/png', 'data': expected_b64}},
+            ])
             fallback = asyncio.run(tool_result_output_to_text(parts, resolver))
             self.assertIn('resource_id=remote', fallback); self.assertIn('resource_id=local', fallback)
 

@@ -130,7 +130,7 @@ class ImageGenerationToolResultTests(unittest.TestCase):
                     mime_type="image/png",
                     resource_category="image",
                     object_storage_url="https://example.test/image.png",
-                    base64_content=None,
+                    base64_content="YQ==",
                     local_storage_path="D:/tmp/image.png",
                 ),
             }
@@ -169,7 +169,7 @@ class ImageGenerationToolResultTests(unittest.TestCase):
         )
         self.assertEqual(
             gemini_parts,
-            [{"fileData": {"mimeType": "image/png", "fileUri": "https://example.test/image.png"}}],
+            [{"inlineData": {"mimeType": "image/png", "data": "YQ=="}}],
         )
 
     def test_tool_result_media_falls_back_to_local_path_marker_and_prefers_url(self) -> None:
