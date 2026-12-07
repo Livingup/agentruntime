@@ -304,8 +304,8 @@ LLM 接入体系遵循三层架构：
 | :--- | :--- | :--- |
 | AI 不回复 / 模型调用失败（401/429/404/5xx） | ① `llm_http_traces-*.db`（滚动分片，兼容遗留 `llm_http_traces.db`，或 `/api/llm-http-traces/{id}`） ② `backend-stderr.log` ③ `llm-policy resolved` | **401 ≠ Key全失效**：先看候选/Key/重试索引；LLM留痕不经过Runtime认证日志采样；滚动分片受 14 天 / 5GB→4GB 自动淘汰，仍须确认目标时段分片存在 |
 | 任务卡住或失败 | ① `agent_tasks.failure_message`（命令 ④）② 进行中任务停滞扫描（命令 ⑧） | 卡住 = `running/paused/unfinished` 且 `updated_at` 长时间停滞（命令 ⑧ 按 `updated_at` 升序直接暴露陈旧任务）；终态只有 `completed/failed/cancelled`（**没有 `ended` 状态**） |
-| 工具调用报错 | ① `messages_log\<task_id>\*.jsonl` 的 `is_error` ② `agent-traces\<task_id>\*.md` ③ `agent-execution-loop\<instance_id>.log`（收敛/暂停帧，命令 ⑩）④ `orchestrator-logs\<task_id>.md`（编排任务过程） | **主证据是 jsonl 的 `is_error`**；loop log **不记录工具失败的错误文案**。若任务终态已超过 **24 小时** 缓冲窗，执行期状态（`messages_log` / `focus_context` / `task_orchestration`）可能已被 `04:00` 延迟队列清理；排障文件受 **14 天** 与双水位自动淘汰 |
-| 评估任务规划 / 拆解与派单合理性 | ① `~/.spread-ai/orchestrator-logs/<task_id>.md`（不规范或超长 ID 为 `~<sha256>.md`，亦可只读调 `GET /api/task-orchestration/tasks/{task_id}/process-log`）② 24h 内可辅查 `task_orchestration.db`（或 `/api/task-orchestration/tasks/{task_id}/{digest,events}`） | **用于帮用户审查中枢大脑的任务规划是否合理**：按时间线记录中枢收到的用户/子 Agent/远程消息，以及宪章、规划、派单、裁决、协作、交付等核心决策调用与结果（自动脱敏并过滤循环启停噪声）；可据此分析拆解粒度、派单对象与决策依据是否自洽 |
+| 工具调用报错 | ① `messages_log\<task_id>\*.jsonl` 的 `is_error` ② `agent-traces\<task_id>\*.md` ③ `agent-execution-loop\<instance_id>.log`（收敛/暂停帧，命令 ⑩）④ `orchestrator-logs\<task_id>.md`（`task-orchestrator` 规划过程） | **主证据是 jsonl 的 `is_error`**；loop log **不记录工具失败的错误文案**。若任务终态已超过 **24 小时** 缓冲窗，执行期状态（`messages_log` / `focus_context` / `task_orchestration`）可能已被 `04:00` 延迟队列清理；排障文件受 **14 天** 与双水位自动淘汰 |
+| 评估 `task-orchestrator` 任务规划 / 拆解与派单合理性 | ① `~/.spread-ai/orchestrator-logs/<task_id>.md`（不规范或超长 ID 为 `~<sha256>.md`，亦可只读调 `GET /api/task-orchestration/tasks/{task_id}/process-log`）② 24h 内可辅查 `task_orchestration.db`（或 `/api/task-orchestration/tasks/{task_id}/{digest,events}`） | **专门记录 `task-orchestrator` Agent（任务中枢大脑，或启用 `orchestration_*` 工具 / `runtime.task_orchestrator` 模板的编排 Agent）的规划过程日志**（不记录 `problem-worker`、`Scout` 与普通子 Agent）：按时间线记录收到的用户/子 Agent/远程消息，以及宪章、规划、派单、裁决、协作、交付等核心决策调用与结果（自动脱敏并过滤循环启停噪声），用于审查任务规划、拆解与派单是否合理 |
 | 前端卡顿 / UI掉帧 / 高频SSE渲染慢 | ① `frontend-performance.jsonl`（⑬）② health与认证并发诊断（⑪） | 同时间窗/会话/scene/agent对齐long_task、React、span、stream、memory；renderer、网络与后端事件循环是不同层，不能互相代替（SOP7） |
 | 流式卡顿 / SSE断裂 | ① 性能日志的Electron network与renderer stream ② `llm_http_traces-*.db`（命令 ②/⑨）③ 后端stderr/EventHub快照 | 区分握手、连接存活与parse/flush/replay；上游SSE事件数可能为空，且上游/下游并非同粒度，不能直接拿计数差推断丢包（SOP4） |
 | Runtime 变慢 / 文件并发 / 终端启动慢 | 历史：`backend-performance.jsonl`（⑭）；当前：health 与认证并发详情（⑪） | 对齐时间窗，区分资源等待、池内排队、实际工作和满额拒绝；不要用前端掉帧或当前存活反推过去的瓶颈（SOP8） |
@@ -362,7 +362,7 @@ LLM 接入体系遵循三层架构：
    ```powershell
    Select-String -Path "$env:USERPROFILE\.spread-ai\conversations\messages_log\<task_id>\*.jsonl" -Pattern '"is_error":\s*true'
    ```
-   > 该目录**可能不存在**（任务无会话记录、或任务终态已超过 **24 小时**宽限窗并经过 `04:00` 自动延迟清理）：此时退到下面的 Markdown trace、loop log 或中枢过程日志 `orchestrator-logs\<task_id>.md`（上述排障日志均受 **14 天** 与双水位自动淘汰；必要时只读 `logs_cleanup_queue.db` 确认是否已清理，区分“已清理”与“未落盘”）。
+   > 该目录**可能不存在**（任务无会话记录、或任务终态已超过 **24 小时**宽限窗并经过 `04:00` 自动延迟清理）：此时退到下面的 Markdown trace、loop log 或 `task-orchestrator` 规划过程日志 `orchestrator-logs\<task_id>.md`（上述排障日志均受 **14 天** 与双水位自动淘汰；必要时只读 `logs_cleanup_queue.db` 确认是否已清理，区分“已清理”与“未落盘”）。
 3. 辅助：打开 `~/.spread-ai/agent-traces\<task_id>\` 下的 Markdown trace（编排任务兼查 `~/.spread-ai/orchestrator-logs\<task_id>.md`），查看该步骤完整工具参数与结果；
 4. loop log（经命令 ⑤ 定位 `agent-execution-loop\<instance_id>.log`，用命令 ⑩ 过滤）用于观察**执行收敛、暂停帧（`status`/`loop_decision`）与英文 `is_error` 字段**；⚠️ **勿用关键词检索在 loop log 里定位工具失败**——它不记录工具失败的错误文案，失败事实只在 `messages_log` 的 `is_error`；
 5. 调用 `agent get --id <agent_id>` 核对 `tool_ids` / `mcp_tools` 声明的工具权限是否匹配。
