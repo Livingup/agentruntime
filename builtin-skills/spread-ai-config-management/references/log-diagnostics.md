@@ -9,7 +9,7 @@
 
 | 根 | 决定方 | 解析规则 |
 | :--- | :--- | :--- |
-| **数据根**（`llm_http_traces.db`、`agent_runtime.db`、`agent-traces\`、`messages_log\` 等所有业务/留痕库的父目录） | 环境变量 `SPREAD_AI_DATA_ROOT` | 未设置时默认 `~/.spread-ai`；源码 dev 由 `config/.env.dev` 注入 `~/.spread-ai-dev`。后端全部配置路径都是 `${SPREAD_AI_DATA_ROOT:-~/.spread-ai}/<子目录>` 的派生 |
+| **数据根**（`llm_http_traces-*.db`、`agent_runtime.db`、`agent-traces\`、`orchestrator-logs\`、`messages_log\` 等所有业务/留痕库的父目录） | 环境变量 `SPREAD_AI_DATA_ROOT` | 未设置时默认 `~/.spread-ai`；源码 dev 由 `config/.env.dev` 注入 `~/.spread-ai-dev`。后端全部配置路径都是 `${SPREAD_AI_DATA_ROOT:-~/.spread-ai}/<子目录>` 的派生 |
 | **桌面日志根**（后端 stdout/stderr/error、`electron-*`、`frontend-performance.jsonl`） | Electron `userData`，**不受数据根影响** | 打包版 = `%APPDATA%\spread-ai-web\logs\`；`electron:dev` = `%APPDATA%\spread-ai-web-dev\logs\`。前端性能日志在该根，后端性能日志可单独指定，见下文。 |
 
 **闭环作业顺序**——先读系统配置拿真实路径，再定位文件；默认值只作最后兜底：
@@ -36,23 +36,27 @@
 | 4 | `electron-main.log` / `electron-error.log` | 同上 | 主进程崩溃、窗口生命周期、渲染进程崩溃、本地资源加载失败 | 10MB×5（代码配置） | 看 `.1`~`.5` 副本 |
 | 5 | Runtime网络聚合 | `GET /api/health` 的 `network.http` | 先于完整记录采样统计所有已观察HTTP结果；累计/近60秒直方图、错误/慢/取消分开；阶段为response.headers | 有界内存，非文件 | 不轮转；进程重启清零，字段缺失按版本缺口记录 |
 | 6 | 认证并发细节 | `GET /api/runtime-diagnostics/concurrency?detail=true`，需Bearer | 命名阻塞池排队与操作、独立AnyIO线程容量、近期lag、event_hub、路由HTTP聚合；`resource_stages` 给出当前资源阶段与终端容量（⑭） | 有界内存，非文件 | 复用一次登录，仅取所需字段；不代表历史窗口 |
-| 7 | `llm_http_traces.db` | `~/.spread-ai/llm-http-traces/llm_http_traces.db` | **排查大模型调用的黄金证据库**（表 `llm_http_traces`）：状态码、耗时、错误、候选/Key/重试索引、完整请求响应报文；证据完整无采样 | 无轮转；随行数增长，用户可经 `/logs/cleanup` 清理 | —（SQLite 无轮转概念，看文件大小增长） |
-| 8 | `agent_runtime.db` | `~/.spread-ai/agent-runtime/agent_runtime.db` | 表 `agent_tasks` / `agent_instances`：任务状态机、`failure_message`、实例归属 | 无轮转；随行数增长 | — |
-| 9 | `agent-traces\<task_id>\*.md` | `~/.spread-ai/agent-traces\` | 每任务一个 Markdown：工具调用参数与结果全文 | 无自动上限；受控清理类别（用户手动） | — |
-| 10 | `agent-execution-loop\<instance_id>.log` | `~/.spread-ai/agent-traces\agent-execution-loop\` | 执行循环逐帧日志：观察**执行收敛、暂停帧（`status`/`loop_decision`）与英文 `is_error` 字段**；⚠️ **loop log 不记录工具失败的错误文案**——它只记执行帧，工具失败事实统一落在 `messages_log` 的 `is_error` 字段，在 loop log 里搜失败关键词会一无所获 | 无自动上限；受控清理类别（用户手动） | — |
-| 11 | `messages_log\task-<task_id>\<conversation_id>.jsonl` | `~/.spread-ai/conversations\messages_log\task-<task_id>\` | 会话逐消息 JSONL，含工具结果错误标记（`is_error`）；**工具调用失败的主证据源** | 业务数据（受保护） | — |
-| 12 | 存储盘点入口 | 产品 `/logs/overview`（REST `GET /api/logs/overview`，需Bearer） | 8类受控存储，含focus_context；仅用户通过清理页面治理 | — | — |
-| 13 | `chat_bubbles.db` | `~/.spread-ai/agent-runtime/chat_bubbles.db` | 前端聊天气泡持久化（受控清理类别 `chat_bubbles` 的库）；排错一般用不到，气泡渲染异常时可查 | 无轮转；随行数增长，用户可经 `/logs/cleanup` 清理 | — |
+| 7 | `llm_http_traces-*.db` | `~/.spread-ai/llm-http-traces/llm_http_traces-*.db`（兼容遗留只读单库 `llm_http_traces.db`） | **排查大模型调用的黄金证据库**（表 `llm_http_traces`）：状态码、耗时、错误、候选/Key/重试索引、完整请求响应报文；证据完整无采样 | 滚动分片自动淘汰：保留 14 天 / 5GB 高水位回落 4GB 低水位（旧单库若存在仅只读） | 看分片数量、总大小与目录 mtime（或 `/logs/overview` 的 `llm_http_trace` 项） |
+| 8 | `agent_runtime.db` | `~/.spread-ai/agent-runtime/agent_runtime.db` | 表 `agent_tasks` / `agent_instances`：任务状态机、`failure_message`、实例归属 | 单行极小，作为活跃/孤儿判断权威事实表 | — |
+| 9 | `agent-traces\<task_id>\*.md` | `~/.spread-ai/agent-traces\` | 每任务一个 Markdown：工具调用参数与结果全文 | 排障自动淘汰：保留 14 天 / 512MB 高水位回落 384MB（活跃任务目录永久保护） | 每日 `04:00` 自动淘汰，查前先确认未超过保留期 |
+| 10 | `agent-execution-loop\<instance_id>.log` | `~/.spread-ai/agent-traces\agent-execution-loop\` | 执行循环逐帧日志：观察**执行收敛、暂停帧（`status`/`loop_decision`）与英文 `is_error` 字段**；⚠️ **loop log 不记录工具失败的错误文案**——它只记执行帧，工具失败事实统一落在 `messages_log` 的 `is_error` 字段，在 loop log 里搜失败关键词会一无所获 | 排障自动淘汰：保留 14 天 / 256MB 高水位回落 192MB（活跃实例日志永久保护） | 每日 `04:00` 自动淘汰 |
+| 11 | `messages_log\<task_id>\<conversation_id>.jsonl` | `~/.spread-ai/conversations\messages_log\<task_id>\` | 会话逐消息 JSONL，含工具结果错误标记（`is_error`）；**工具调用失败的主证据源** | 执行期状态：任务终态 24h 后于每日 `04:00` 延迟队列自动清理（含 >24h 孤儿目录清扫与 freelist 超阈值物理压缩） | 超过 24h 宽限窗的已结束任务可能已清理；缺文件时先查 `logs_cleanup_queue.db` |
+| 12 | 存储盘点与治理入口 | 产品 `/logs/overview`（REST `GET /api/logs/overview`，需Bearer） | **11 类受控存储**三层治理盘点与 `automation` 每日 `04:00` 调度摘要；`/logs/cleanup` 手动清理**仅限 `Chat Bubbles`** | 策略阈值见 `logs_retention` 配置 | 看页面顶部 `automation` 横幅或命令 ⑦ |
+| 13 | `chat_bubbles.db` | `~/.spread-ai/agent-runtime/chat_bubbles.db` | 前端聊天气泡持久化（用户可见历史，唯一支持 `/logs/cleanup` 手动清理与安全物理释放的存储） | **绝不自动删除或设 TTL**，仅用户手动清理 | — |
 | 14 | LLM Registry配置 | 运行实例的配置API；同名本地文件不自动等于当前权威存储 | 走 `manage-config.mjs llm-provider / llm-model / llm-policy`，不直接读库；resolved输出可能含Key，只提取非敏感字段 | — | — |
 | 15 | `runtime_auth.sqlite3` | `~/.spread-ai/agent-runtime/runtime_auth.sqlite3` | 登录会话存储（Bearer 签发/续期/撤销）；**不要碰**——删除或改动会导致全部登录会话失效 | — | — |
 | 16 | `frontend-performance.jsonl` | 桌面日志根（release `spread-ai-web`，dev `spread-ai-web-dev`） | renderer长任务/交互/React/stream/内存及Electron网络阶段；同trace关联后端stderr。monitor含queue/drop与electron.performance_writer.health | 10MB×5；renderer5秒聚合、100条/批、1秒flush；writer复用15秒健康采样 | 查副本与目标session/time；缺失按证据缺口处理，不要求重启或复现 |
 | 17 | `backend-performance.jsonl` | 按 §0 第 5 条解析 | Runtime 进程、loop lag、阻塞池、FileIo/SQLite、EventHub、`resource_stages.summary` 和写入器健康 | 默认约 15 秒一期，10 MiB/文件、最多 5 个轮转副本 | 限定后端会话与 UTC 窗口；磁盘故障/队列满可丢记录，无行不是健康证据 |
+| 18 | `orchestrator-logs\<task_id>.md` | `~/.spread-ai/orchestrator-logs/` | 中枢大脑编排过程日志（含派单与裁决记录；长/特殊任务 ID 走哈希文件名） | 排障自动淘汰：保留 14 天 / 256MB 高水位回落 192MB（活跃任务日志永久保护） | 每日 `04:00` 自动淘汰 |
+| 19 | `task_orchestration.db` | `~/.spread-ai/agent-runtime/task_orchestration.db` | 任务级问题图、派单账本与证据摘要/事件流 | 执行期状态：任务终态 24h 后于每日 `04:00` 延迟队列按外键安全序自动清理 | 查卡住的编排任务；不要直写 |
+| 20 | `logs_cleanup_queue.db` | `~/.spread-ai/agent-runtime/logs_cleanup_queue.db` | `deferred_cleanup_queue`（待清理队列）与 `cleanup_scheduler_state`（每日 `04:00` 上次运行时间/摘要） | completed 行保留 30 天；排障**仅可只读** | 用于核实某任务数据是被定时清理还是从未落盘 |
+| 21 | `lacp-registry.log` | `~/.spread-ai/lacp/logs/lacp-registry.log` | LACP 注册中心守护进程运行日志 | 运行期实时 10MB 轮转，保留 1 份 `lacp-registry.old.log` | 若缺失 `.old.log` 且单文件 >10MB 说明运行着旧版未修守护进程 |
 
 **不在排查链路里的通道（取舍理由）**：
 
-- `focus_context.db`：只在压缩相关问题有明确证据需求时按只读方式查询；禁止直接删改。已纳入8类受控清理，job为applied/failed/aborted且task属于终态范围才可清理，活跃job/审计链受保护；
+- `focus_context.db`：只在压缩相关问题有明确证据需求时按只读方式查询；禁止直接删改。已纳入11类受控存储的执行期状态组，job为 `applied/failed/aborted` 且 task 属于终态 24h 后由 `04:00` 队列自动清理并在 freelist 超阈值时压缩，活跃 job/未终态 task 受保护；
 - `_backup_pre_upgrade_*`：升级前静态回滚资产，无诊断价值；
-- Conversation history 正文（`conversations.db` 主体）：业务内容，排系统错误只需要 `messages_log` 的 `is_error`；
+- Conversation history 正文（`conversations.db` 主体）：业务过程状态，任务终态 24h 后随 `04:00` 队列自动清理；排系统错误只需要 `messages_log` 的 `is_error`；
 - dev 数据根（`~/.spread-ai-dev`）：源码自测态，排查用户日常问题用 release 根。
 
 ## 2. 数据库表结构口径
@@ -74,9 +78,9 @@
 Get-Content "$env:APPDATA\spread-ai-web\logs\backend-error.log" -Tail 50
 ```
 
-### ② LLM 最近 5 次失败请求（无响应或状态码 ≥ 400）
+### ② LLM 最近 5 次失败请求（无响应或状态码 ≥ 400，按最新滚动分片优先并兼容旧单库）
 ```bash
-python -c "import sqlite3, os, json; p = os.path.expanduser('~/.spread-ai/llm-http-traces/llm_http_traces.db'); exit('trace db missing') if not os.path.exists(p) else None; conn = sqlite3.connect('file:' + p + '?mode=ro', uri=True); cur = conn.cursor(); cur.execute('SELECT llm_request_id, provider_id, model_id, url, status_code, error_type, error_message, duration_ms, candidate_index, api_key_index, attempt_count, started_at FROM llm_http_traces WHERE status_code IS NULL OR status_code >= 400 ORDER BY started_at DESC LIMIT 5'); rows = cur.fetchall(); print(json.dumps(rows, ensure_ascii=False, indent=2)) if rows else print('无失败模型请求')"
+python -c "import glob, sqlite3, os, json; d = os.path.expanduser('~/.spread-ai/llm-http-traces'); files = sorted(glob.glob(os.path.join(d, 'llm_http_traces-*.db')), reverse=True) + ([os.path.join(d, 'llm_http_traces.db')] if os.path.exists(os.path.join(d, 'llm_http_traces.db')) else []); exit('trace db missing') if not files else None; rows = []; sql = 'SELECT llm_request_id, provider_id, model_id, url, status_code, error_type, error_message, duration_ms, candidate_index, api_key_index, attempt_count, started_at FROM llm_http_traces WHERE status_code IS NULL OR status_code >= 400 ORDER BY started_at DESC LIMIT ?'; [rows.extend(sqlite3.connect('file:' + p + '?mode=ro', uri=True).execute(sql, (5 - len(rows),)).fetchall()) for p in files if len(rows) < 5]; print(json.dumps(rows, ensure_ascii=False, indent=2)) if rows else print('无失败模型请求')"
 ```
 
 ### ③ 桌面主进程最新报错
@@ -112,7 +116,7 @@ Get-Content (Join-Path $logs 'frontend-performance.jsonl') -Tail 500 | ForEach-O
 
 ### ⑦ 存储大小盘点（文件系统兜底）
 ```powershell
-"$env:USERPROFILE\.spread-ai\llm-http-traces", "$env:USERPROFILE\.spread-ai\agent-runtime", "$env:USERPROFILE\.spread-ai\agent-traces", "$env:APPDATA\spread-ai-web\logs" | ForEach-Object { $s = (Get-ChildItem $_ -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum; "{0}  {1:N0} MB" -f $_, ($s/1MB) }
+"$env:USERPROFILE\.spread-ai\llm-http-traces", "$env:USERPROFILE\.spread-ai\agent-runtime", "$env:USERPROFILE\.spread-ai\conversations", "$env:USERPROFILE\.spread-ai\agent-traces", "$env:USERPROFILE\.spread-ai\orchestrator-logs", "$env:USERPROFILE\.spread-ai\lacp\logs", "$env:APPDATA\spread-ai-web\logs" | ForEach-Object { $s = (Get-ChildItem $_ -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum; "{0}  {1:N0} MB" -f $_, ($s/1MB) }
 ```
 
 ### ⑧ 疑似卡住的任务（进行中 + 按 `updated_at` 升序，停滞一目了然）
@@ -120,9 +124,9 @@ Get-Content (Join-Path $logs 'frontend-performance.jsonl') -Tail 500 | ForEach-O
 python -c "import sqlite3, os, json; p = os.path.expanduser('~/.spread-ai/agent-runtime/agent_runtime.db'); exit('runtime db missing') if not os.path.exists(p) else None; conn = sqlite3.connect('file:' + p + '?mode=ro', uri=True); cur = conn.cursor(); cur.execute('SELECT task_id, status, started_at, updated_at FROM agent_tasks WHERE status IN (?,?,?,?) ORDER BY updated_at ASC LIMIT 10', ('created','paused','running','unfinished')); rows = cur.fetchall(); print(json.dumps(rows, ensure_ascii=False, indent=2)) if rows else print('无进行中任务')"
 ```
 
-### ⑨ 按 `llm_request_id` 深查请求/响应报文（截断 2000 字符防爆屏）
+### ⑨ 按 `llm_request_id` 深查请求/响应报文（遍历滚动分片与旧库，截断 2000 字符防爆屏）
 ```bash
-python -c "import sqlite3, os, json; p = os.path.expanduser('~/.spread-ai/llm-http-traces/llm_http_traces.db'); exit('trace db missing') if not os.path.exists(p) else None; conn = sqlite3.connect('file:' + p + '?mode=ro', uri=True); row = conn.execute('SELECT status_code, error_type, duration_ms, request_body_text, response_body_text FROM llm_http_traces WHERE llm_request_id = ?', ('<llm_request_id>',)).fetchone(); print(json.dumps({'status_code': row[0], 'error_type': row[1], 'duration_ms': row[2], 'request_body': str(row[3])[:2000], 'response_body': str(row[4])[:2000]}, ensure_ascii=False, indent=2)) if row else print('未找到该请求')"
+python -c "import glob, sqlite3, os, json; d = os.path.expanduser('~/.spread-ai/llm-http-traces'); files = sorted(glob.glob(os.path.join(d, 'llm_http_traces-*.db')), reverse=True) + ([os.path.join(d, 'llm_http_traces.db')] if os.path.exists(os.path.join(d, 'llm_http_traces.db')) else []); exit('trace db missing') if not files else None; row = next((r for p in files if (r := sqlite3.connect('file:' + p + '?mode=ro', uri=True).execute('SELECT status_code, error_type, duration_ms, request_body_text, response_body_text FROM llm_http_traces WHERE llm_request_id = ?', ('<llm_request_id>',)).fetchone()) is not None), None); print(json.dumps({'status_code': row[0], 'error_type': row[1], 'duration_ms': row[2], 'request_body': str(row[3])[:2000], 'response_body': str(row[4])[:2000]}, ensure_ascii=False, indent=2)) if row else print('未找到该请求')"
 ```
 （按时间窗深查：把 WHERE 改为 `started_at >= ?` 并传入 ISO 起始时间即可。）
 
@@ -262,4 +266,5 @@ foreach ($suffix in @('.5','.4','.3','.2','.1','')) {
 - **renderer 日志覆盖边界**：新版 `frontend-performance.jsonl` 记录 `window.error` / `unhandledrejection` 和性能指标，但不完整持久化普通 `console.log/debug`；旧进程/旧时段无数据，普通浏览器 snapshot/download 也只是最近快照，不是完整历史。历史证据不足时如实报告，不要求用户复现。
 - **性能指标语义边界**：renderer p95为有界样本估计，backend HTTP p95为桶上界；慢/错误日志不能推出全量P95。response.headers、response.complete、sse.handshake、sse.lifetime和像素上屏是不同阶段。
 - **监控自身可能失去覆盖**：查看queue/drop与electron.performance_writer.health的累计丢弃、失败、最后成功时间；同一writer坏掉时自观测也可能无法写盘，日志静默不是健康证据。
-- **无清理入口**：Conversation history与File resources/archive；focus_context已有受控双终态门禁，不能再列作缺口。
+- **自动清理时间窗边界**：执行期状态（`conversations` / `messages_log` / `focus_context` / `task_orchestration` / `communication` / `terminal`）在任务终态 24h 后可能已被 `04:00` 队列自动清理；排障日志（`llm_http_traces-*.db`、`agent-traces`、`agent-execution-loop`、`orchestrator-logs`）按 14 天及容量水位自动淘汰。排查陈旧历史时应先只读核对 `logs_cleanup_queue.db` 或 `/logs/overview` 确认是否已被清理，再报告缺失证据。
+- **无自动/手动清理入口的业务资产**：仅剩 `File resources/archive`（`Chat Bubbles` 开放用户手动清理；`Conversation history` 与 `focus_context` 均已纳入自动治理，不再列作缺口）。

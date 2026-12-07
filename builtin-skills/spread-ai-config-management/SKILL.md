@@ -4,7 +4,7 @@ description: Manage Spread AI configuration, author local Skill packages, and di
 compatibility: Cross-platform through Node.js 18+, shell commands, and native file manipulation tools.
 metadata:
   display-name: Spread AI 系统管理与运维排错
-  version: "1.6.0"
+  version: "1.7.0"
   managed-by: spread-ai-runtime
   entrypoint.node: scripts/manage-config.mjs
 allowed-tools: terminal_execute_command terminal_read_output file_read file_create file_modify directory_explore text_search
@@ -33,7 +33,7 @@ flowchart TD
     LocalSkills -->|直接本地文件读写| SkillDir["skills_dir/skill-name/SKILL.md"]
     SkillDir -->|Runtime 自动扫描热发现| RuntimeSkillScan[Runtime Skill 仓库]
 
-    Diagnostics -->|只读取证| LogFiles["backend-error.log / llm_http_traces.db / backend-performance.jsonl / frontend-performance.jsonl"]
+    Diagnostics -->|只读取证| LogFiles["backend-error.log / llm_http_traces-*.db / backend-performance.jsonl / frontend-performance.jsonl"]
     LogFiles -->|Agent 终端命令 / Python / sqlite3| RootCauseReport["定位根因并汇报用户"]
 ```
 
@@ -302,14 +302,14 @@ LLM 接入体系遵循三层架构：
 
 | 症状 | 证据源（按优先级） | 判定要点 |
 | :--- | :--- | :--- |
-| AI 不回复 / 模型调用失败（401/429/404/5xx） | ① `llm_http_traces.db` ② `backend-stderr.log` ③ `llm-policy resolved` | **401 ≠ Key全失效**：先看候选/Key/重试索引；LLM留痕不经过Runtime认证日志采样，但仍须确认目标时段留痕完整 |
+| AI 不回复 / 模型调用失败（401/429/404/5xx） | ① `llm_http_traces-*.db`（滚动分片，兼容遗留 `llm_http_traces.db`，或 `/api/llm-http-traces/{id}`） ② `backend-stderr.log` ③ `llm-policy resolved` | **401 ≠ Key全失效**：先看候选/Key/重试索引；LLM留痕不经过Runtime认证日志采样；滚动分片受 14 天 / 5GB→4GB 自动淘汰，仍须确认目标时段分片存在 |
 | 任务卡住或失败 | ① `agent_tasks.failure_message`（命令 ④）② 进行中任务停滞扫描（命令 ⑧） | 卡住 = `running/paused/unfinished` 且 `updated_at` 长时间停滞（命令 ⑧ 按 `updated_at` 升序直接暴露陈旧任务）；终态只有 `completed/failed/cancelled`（**没有 `ended` 状态**） |
-| 工具调用报错 | ① `messages_log\task-<task_id>\*.jsonl` 的 `is_error` ② `agent-traces\<task_id>\*.md` ③ `agent-execution-loop\<instance_id>.log`（收敛/暂停帧，命令 ⑩） | **主证据是 jsonl 的 `is_error`**；loop log **不记录工具失败的错误文案**，关键词检索会落空，只用于看执行收敛与暂停帧 |
+| 工具调用报错 | ① `messages_log\<task_id>\*.jsonl` 的 `is_error` ② `agent-traces\<task_id>\*.md` ③ `agent-execution-loop\<instance_id>.log`（收敛/暂停帧，命令 ⑩）④ `orchestrator-logs\<task_id>.md`（编排任务过程） | **主证据是 jsonl 的 `is_error`**；loop log **不记录工具失败的错误文案**。若任务终态已超过 **24 小时** 缓冲窗，执行期状态（`messages_log` / `focus_context` / `task_orchestration`）可能已被 `04:00` 延迟队列清理；排障文件受 **14 天** 与双水位自动淘汰 |
 | 前端卡顿 / UI掉帧 / 高频SSE渲染慢 | ① `frontend-performance.jsonl`（⑬）② health与认证并发诊断（⑪） | 同时间窗/会话/scene/agent对齐long_task、React、span、stream、memory；renderer、网络与后端事件循环是不同层，不能互相代替（SOP7） |
-| 流式卡顿 / SSE断裂 | ① 性能日志的Electron network与renderer stream ② `llm_http_traces.db` ③ 后端stderr/EventHub快照 | 区分握手、连接存活与parse/flush/replay；上游SSE事件数可能为空，且上游/下游并非同粒度，不能直接拿计数差推断丢包（SOP4） |
+| 流式卡顿 / SSE断裂 | ① 性能日志的Electron network与renderer stream ② `llm_http_traces-*.db`（命令 ②/⑨）③ 后端stderr/EventHub快照 | 区分握手、连接存活与parse/flush/replay；上游SSE事件数可能为空，且上游/下游并非同粒度，不能直接拿计数差推断丢包（SOP4） |
 | Runtime 变慢 / 文件并发 / 终端启动慢 | 历史：`backend-performance.jsonl`（⑭）；当前：health 与认证并发详情（⑪） | 对齐时间窗，区分资源等待、池内排队、实际工作和满额拒绝；不要用前端掉帧或当前存活反推过去的瓶颈（SOP8） |
 | 网络 / HTTP异常 | ① `backend-stderr.log` 的Runtime HTTP诊断② 性能JSONL的network③ health的HTTP分布 | 依据status/真实error判失败，不把error_slow当失败；401完整日志每方法+路径60秒采样，完整记录少不代表错误少；全结果指标先于采样 |
-| 数据库膨胀 / 磁盘占用 | ① 产品 `/logs/overview` 页面 ② 文件大小探测（命令 ⑦） | 治理**只能由用户**在 `/logs/cleanup` 页面手动触发，管家不得代删 |
+| 数据库膨胀 / 磁盘占用 | ① 产品 `/logs/overview` 页面（11 类三层治理 + `automation` 状态）② 文件大小探测（命令 ⑦） | 执行期状态由 `04:00` 延迟队列自动清理并按 freelist 阈值压缩，排障日志按天数+双水位自动淘汰；`/logs/cleanup` 手动清理**仅限 `Chat Bubbles`**（管家不得代删） |
 | 启动失败 / 白屏 | ① `electron-error.log`② backend-stderr/error③ health与进程/端口 | 当前关闭uvicorn access_log；没有access行不是启动失败，横幅也不能单独证明路由与依赖正常 |
 | 后端500 / 页面弹红字 | ① `backend-error.log`② 同trace的stderr③ 任务/工具证据链 | Traceback末帧先定位抛错点，再核对调用链与依赖，不直接宣称唯一根因 |
 
@@ -317,7 +317,7 @@ LLM 接入体系遵循三层架构：
 
 ### 2. 安全读取规范（硬约束）
 
-1. **一律只读**：禁止删除 / 清空 / 移动 / 压缩任何日志文件与数据库；禁止对任何 DB 执行 `VACUUM` / `DELETE` / `UPDATE`。清理动作**只能由用户**在产品 `/logs/cleanup` 页面手动触发。
+1. **一律只读**：禁止删除 / 清空 / 移动 / 压缩任何日志文件与数据库；禁止对任何 DB 执行 `VACUUM` / `DELETE` / `UPDATE`。执行期状态与排障日志由后台三层治理自动清理；`/logs/cleanup` 手动清理**仅限用户可见历史 `Chat Bubbles`**，且只能由用户在页面主动触发。
 2. **先量大小，再选读法**（`Get-Item <路径> | Select-Object Name, Length`）：<50MB 的文件允许**按关键词/时间做全文件过滤**（`Select-String` 等）作为排查主手段；≥50MB 只允许 `-Tail` / `-TotalCount` 限量读。**Tail 只用于快速看一眼尾部，不作为排查主手段**——失败可能发生在文件任意位置，Tail 只覆盖尾部。旧版 `backend-stdout.log` 不含轮转，遗留文件可能极大——先量再读。
 3. **SQLite 一律只读 URI 打开**：`sqlite3.connect('file:' + p + '?mode=ro', uri=True)`，且连接前必须 `os.path.exists(p)` 检查——`sqlite3.connect` 对不存在的文件会**静默新建空库**，既污染磁盘又误导排查。
 4. 复杂查询建议先写入 `%TEMP%` 下的临时 `.py` 文件再执行，规避 PowerShell 对 `python -c` 的引号转义陷阱。
@@ -328,7 +328,8 @@ LLM 接入体系遵循三层架构：
 
 | 对象 | 原因 |
 | :--- | :--- |
-| `focus_context.db`（`~/.spread-ai/conversations/`） | 禁止直接删改；已纳入受控8类，只能由用户经产品清理：job为applied/failed/aborted且task属于终态范围，活跃压缩任务与审计链受保护 |
+| `focus_context.db`（`~/.spread-ai/conversations/`） | 禁止直接删改；已纳入受控11类执行期状态组，由 `04:00` 延迟队列按 job 为 `applied/failed/aborted` 且 task 属于终态双门禁自动清理并触发超阈值物理压缩，活跃压缩任务与未终态 task 受保护 |
+| `logs_cleanup_queue.db`（`~/.spread-ai/agent-runtime/`） | 延迟删除队列与每日 `04:00` 调度状态库；排障可只读查调度状态，禁止直接删改或清表 |
 | `_backup_pre_upgrade_*`（数据根） | 升级前回滚资产；删与不删是**用户决策**，不是排错动作 |
 | 所有 `*.db-wal` / `*.db-shm` 伴生文件 | SQLite WAL 机制内部文件，删除 = 损坏数据库 |
 | 运行中的日志文件本体 | 进程句柄持有；删除/清空既可能失败又毁灭证据；容量由轮转机制自管 |
@@ -340,14 +341,14 @@ LLM 接入体系遵循三层架构：
 > 命令编号 ①~⑭ 对应 [`references/log-diagnostics.md`](references/log-diagnostics.md) 的命令库；执行前先过一遍第 2 条《安全读取规范》。
 
 #### SOP 1: “AI 突然不说话了 / 提示模型调用失败 / 报 401 或 429”
-1. **查模型 Trace**：运行命令 ② 查 `llm_http_traces.db` 最近失败请求，关注 `status_code`、`error_type`、`candidate_index`、`api_key_index`、`attempt_count`；
+1. **查模型 Trace**：运行命令 ② 查滚动分片 `llm_http_traces-*.db`（兼容旧环境 `llm_http_traces.db`）最近失败请求，关注 `status_code`、`error_type`、`candidate_index`、`api_key_index`、`attempt_count`；
 2. **正确判定（勿单因归因）**：
    - `401 Unauthorized`：**不必然是Key全部失效**。结合候选/Key索引和同链成功记录判断哪些候选可用；观察到全部尝试失败才进一步核对配置与服务商。LLM留痕不经Runtime认证日志采样；后端stderr的Runtime自身401完整诊断才受采样限制。
    - `429 Too Many Requests`：服务商频控、并发超限或账户欠费；
    - `404 Not Found`：Base URL 配置错误或模型名在服务商端不存在；
    - `500/502/503/504`：服务商上游故障或网络代理问题。
 3. **查策略组**：`node scripts/manage-config.mjs llm-policy resolved --id <policy_id> --login-file <auth>` 核对候选顺序，协助用户调整候选或更新 Key。⚠️ **该命令输出明文回显 API Key**：只提取候选索引、provider/model、状态三要素向用户汇报，**禁止整段回贴输出、禁止打印任何 key 字段**；
-4. **看报文**：完整请求/响应在 `llm_http_traces.db` 的 `request_body_text` / `response_body_text`，或引导用户打开产品 `/logs/llm-http` 页面按 `llm_request_id` 检索。
+4. **看报文**：完整请求/响应在 `llm_http_traces-*.db` 的 `request_body_text` / `response_body_text`（命令 ⑨），或引导用户打开产品 `/logs/llm-http` 页面按 `llm_request_id` 检索。
 
 #### SOP 2: “点击某功能报 500 / 页面弹红字错误”
 1. 运行命令①读取backend-error目标时段的Traceback；末帧用于定位抛错点，再结合调用链、请求trace与依赖证据确认根因，不以末帧直接替代归因；
@@ -356,12 +357,12 @@ LLM 接入体系遵循三层架构：
 
 #### SOP 3: “某个 Agent 执行工具报错 / 卡在某一步”
 1. 运行命令 ④ 拿到 `task_id`、`status` 与 `failure_message`；疑似卡住用命令 ⑧（进行中任务按 `updated_at` 升序，停滞一目了然）；
-2. **主证据——`messages_log` 的 `is_error`**：对 `~/.spread-ai/conversations\messages_log\task-<task_id>\*.jsonl` 做全文件过滤（jsonl 单文件通常 <50MB，按第 2 条《安全读取规范》允许全文件过滤；工具失败事实统一记录在此）：
+2. **主证据——`messages_log` 的 `is_error`**：对 `~/.spread-ai/conversations\messages_log\<task_id>\*.jsonl` 做全文件过滤（jsonl 单文件通常 <50MB，按第 2 条《安全读取规范》允许全文件过滤；工具失败事实统一记录在此）：
    ```powershell
-   Select-String -Path "$env:USERPROFILE\.spread-ai\conversations\messages_log\task-<task_id>\*.jsonl" -Pattern '"is_error":\s*true'
+   Select-String -Path "$env:USERPROFILE\.spread-ai\conversations\messages_log\<task_id>\*.jsonl" -Pattern '"is_error":\s*true'
    ```
-   > 该目录**可能不存在**（任务无会话记录或已被清理）：此时退到下面的 Markdown trace 与 loop log，**证据强度随之下降**（工具参数与结果的完整度低于 jsonl）。
-3. 辅助：打开 `~/.spread-ai/agent-traces\<task_id>\` 下的 Markdown trace，查看该步骤完整工具参数与结果；
+   > 该目录**可能不存在**（任务无会话记录、或任务终态已超过 **24 小时**宽限窗并经过 `04:00` 自动延迟清理）：此时退到下面的 Markdown trace、loop log 或中枢过程日志 `orchestrator-logs\<task_id>.md`（上述排障日志均受 **14 天** 与双水位自动淘汰；必要时只读 `logs_cleanup_queue.db` 确认是否已清理，区分“已清理”与“未落盘”）。
+3. 辅助：打开 `~/.spread-ai/agent-traces\<task_id>\` 下的 Markdown trace（编排任务兼查 `~/.spread-ai/orchestrator-logs\<task_id>.md`），查看该步骤完整工具参数与结果；
 4. loop log（经命令 ⑤ 定位 `agent-execution-loop\<instance_id>.log`，用命令 ⑩ 过滤）用于观察**执行收敛、暂停帧（`status`/`loop_decision`）与英文 `is_error` 字段**；⚠️ **勿用关键词检索在 loop log 里定位工具失败**——它不记录工具失败的错误文案，失败事实只在 `messages_log` 的 `is_error`；
 5. 调用 `agent get --id <agent_id>` 核对 `tool_ids` / `mcp_tools` 声明的工具权限是否匹配。
 
@@ -380,10 +381,10 @@ LLM 接入体系遵循三层架构：
 > **覆盖边界**：支持性能监控的运行版本会记录window.error/unhandledrejection及长任务、React、网络和内存，但不完整持久化普通console。缺文件时只读核对进程版本、路径与时间窗并报告缺口，不要求重启/复现；当前DevTools输出也不能补成历史现场。
 
 #### SOP 6: “磁盘占用暴涨 / 数据库膨胀”
-1. 引导用户打开产品 `/logs/overview` 页面（8类受控存储）；
-2. 或运行命令⑦做只读文件大小盘点；
-3. **只能由用户**在 `/logs/cleanup` 选择类别和生命周期后预览/执行，管家不得代删；focus_context遵守job+task双终态门禁，活跃审计数据受保护；
-4. 真正仍无清理入口的是Conversation history与File resources/archive，不再把focus_context列为缺口。
+1. 引导用户打开产品 `/logs/overview` 页面：共展示 **11 类受控存储**（按三层分组）及顶部 `automation` 自动治理摘要（开关、每日 `04:00` 调度时刻、终态宽限窗、待清理延迟队列项数、上次运行状态与下次计划时间）；
+2. 或运行命令 ⑦ 做只读文件大小盘点；若怀疑后台自动清理未生效，可只读查 `logs_cleanup_queue.db` 的 `cleanup_scheduler_state` / `deferred_cleanup_queue`，核对近期运行摘要与待清任务；
+3. `/logs/cleanup` 手动清理页**仅限 `Chat Bubbles`**（用户可见聊天历史绝不自动删），且**只能由用户**主动预览/执行（支持安全物理释放），管家不得代删；
+4. 其余执行期状态（`conversations`、`focus_context`、`task_orchestration`、`communication_messages`、`terminal_history`、`context_compression_archive`）在任务终态 24h 后由每日 `04:00` 队列自动清理并在 freelist 超过阈值（≥50MB 且 ≥30%）时自动安全压缩；排障日志（`llm_http_trace`、`agent_trace_markdown`、`agent_execution_loop_log`、`orchestrator_logs`）按 14 天与双水位自动淘汰；唯一仍属业务资产且无自动清理入口的是 `File resources/archive`（不再将 `Conversation history` 或 `focus_context` 列为缺口）。
 
 #### SOP 7: “前端卡顿 / 多 Agent 高频 SSE 背压 / Timeline 或终端卡顿”
 1. **直接分析既有日志**：release 默认 `%APPDATA%\spread-ai-web\logs\frontend-performance.jsonl`，`electron:dev` 为 `%APPDATA%\spread-ai-web-dev\logs\frontend-performance.jsonl`；当前文件覆盖不到目标时段时继续查 `.1`～`.5` 轮转。不得要求用户重启或复现；用户时间不明确时，先从既有 alert、严重 long_task、gap replay 和内存尖峰中找候选窗口，再按 `session_id` 区分启动会话。
