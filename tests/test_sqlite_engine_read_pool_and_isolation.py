@@ -159,3 +159,26 @@ def test_conn_interrupt_aborts_slow_read_on_timeout_and_releases_windows_handles
         # Reaching here confirms TemporaryDirectory rmtree succeeded on Windows with zero open handle leaks.
 
     asyncio.run(run())
+
+
+def test_find_database_by_path_normalized_lookup(tmp_path: Path) -> None:
+    async def run() -> None:
+        target = tmp_path / "sub" / "lookup.db"
+        unregistered = tmp_path / "sub" / "other.db"
+        async with SqliteEngineFactory.create() as engine:
+            assert engine.find_database_by_path(target) is None
+            handle = engine.register_database(
+                DatabaseProfile(
+                    db_id="lookup_db",
+                    path=target,
+                    tier=DatabaseTier.COLD,
+                    schema_initializer=_init_kv,
+                )
+            )
+            found = engine.find_database_by_path(tmp_path / "sub" / "." / "lookup.db")
+            assert found is not None and found.db_id == handle.db_id
+            assert engine.find_database_by_path(unregistered) is None
+            await engine.unregister_database("lookup_db")
+            assert engine.find_database_by_path(target) is None
+
+    asyncio.run(run())

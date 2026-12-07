@@ -198,6 +198,14 @@ class FileIoGatewayImpl:
             ctx=ctx,
         )
 
+    async def remove_empty_dir(
+        self,
+        path: str | Path,
+        *,
+        ctx: CallContext | None = None,
+    ) -> bool:
+        return await self._service.remove_empty_dir(path, ctx=ctx)
+
     async def scan_path(
         self, path: str | Path, consume: Callable[[Path, Callable[[Path], Path] | None], _T],
         *, ctx: CallContext | None = None,

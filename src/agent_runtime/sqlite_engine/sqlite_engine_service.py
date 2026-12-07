@@ -534,6 +534,18 @@ class SqliteEngineService:
         self.get_profile(db_id)
         return DatabaseHandle(db_id=db_id, engine=self)
 
+    def find_database_by_path(self, path: str | Path) -> DatabaseHandle | None:
+        """Return a writable DatabaseHandle whose resolved path matches ``path``, if registered."""
+        self._ensure_open()
+        target = Path(path).expanduser().resolve(strict=False)
+        with self._registry:
+            for db_id, profile in self._profiles.items():
+                if db_id in self._retiring:
+                    continue
+                if profile.resolved_path == target:
+                    return DatabaseHandle(db_id=db_id, engine=self)
+        return None
+
     def get_profile(self, db_id: str) -> DatabaseProfile:
         profile = self._profiles.get(db_id)
         if profile is None or db_id in self._retiring:

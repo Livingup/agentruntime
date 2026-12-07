@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import io
 import os
@@ -22,6 +23,7 @@ from agent_runtime.file_io.file_io_errors import (
     ConcurrencyConflictError,
     DiskSpaceInsufficientError,
     NotRegularFileError,
+    PathPolicyViolationError,
     PlatformSharingViolationError,
 )
 from agent_runtime.file_io.file_io_models import (
@@ -1405,6 +1407,95 @@ class PointStore:
                 )
             finally:
                 self._visibility_barrier.end_write(epoch)
+
+    async def remove_empty_dir(
+        self,
+        path: str | Path,
+        *,
+        ctx: CallContext | None = None,
+    ) -> bool:
+        """Remove an empty non-symlink directory under PathPolicy and FairScheduler."""
+        context = ctx or CallContext()
+        op_id = self._telemetry.inflight.start(
+            track="point_write",
+            operation="point.remove_empty_dir",
+            caller_id=context.caller_id,
+            path_hint=sanitize_path_hint(path),
+            phase="fair_wait",
+            trace_id=context.trace_id,
+        )
+        t0 = time.perf_counter()
+        fair_wait_ms = 0.0
+        pool_wait_ms = 0.0
+        exec_ms = 0.0
+        status = "ok"
+        err_code: str | None = None
+        try:
+            async with self._scheduler.acquire(context.caller_id, deadline_ms=context.deadline_ms) as fw:
+                fair_wait_ms = fw
+                self._telemetry.inflight.update(op_id, phase="pool_wait")
+                driver_res = await self._driver.submit(
+                    "fast",
+                    self._remove_empty_dir_sync,
+                    path,
+                    op_id,
+                    on_started=lambda thr: self._telemetry.inflight.update(
+                        op_id, phase="executing", worker_thread=thr
+                    ),
+                )
+                pool_wait_ms = driver_res.pool_queue_wait_ms
+                removed, syscall_ms = driver_res.value
+                exec_ms = syscall_ms
+                return removed
+        except BaseException as exc:
+            status = "error"
+            err_code = exc.__class__.__name__
+            raise
+        finally:
+            self._telemetry.inflight.finish(op_id)
+            self._telemetry.record_operation(
+                op_id=op_id,
+                track="point_write",
+                operation="point.remove_empty_dir",
+                caller_id=context.caller_id,
+                trace_id=context.trace_id,
+                parent_span_id=context.span_id,
+                path=str(path),
+                size_bytes=0,
+                fair_queue_wait_ms=fair_wait_ms,
+                pool_queue_wait_ms=pool_wait_ms,
+                path_lock_wait_ms=0.0,
+                os_syscall_exec_ms=exec_ms,
+                total_ms=(time.perf_counter() - t0) * 1000.0,
+                status=status,
+                error_code=err_code,
+                pool_name="file-fast",
+            )
+
+    def _remove_empty_dir_sync(self, path: str | Path, op_id: str) -> tuple[bool, float]:
+        self._telemetry.inflight.update(op_id, phase="executing")
+        raw = Path(path)
+        resolved = resolve_path(raw)
+        self._path_policy.validate_path(raw, resolved, "delete")
+        expanded = raw.expanduser()
+        if os.path.islink(os.fspath(expanded)):
+            raise PathPolicyViolationError(str(raw), "Refusing to remove symlink directory")
+        t0 = time.perf_counter()
+        if not os.path.lexists(os.fspath(resolved)):
+            return False, (time.perf_counter() - t0) * 1000.0
+        if not os.path.isdir(os.fspath(resolved)):
+            raise NotADirectoryError(f"Target path is not a directory: {resolved}")
+        try:
+            os.rmdir(os.fspath(resolved))
+            removed = True
+        except FileNotFoundError:
+            removed = False
+        except OSError as exc:
+            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST) or getattr(exc, "winerror", None) == 145:
+                removed = False
+            else:
+                raise
+        return removed, (time.perf_counter() - t0) * 1000.0
 
     async def append_bytes(
         self,

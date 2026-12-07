@@ -269,12 +269,14 @@ class TerminalService:
         output_pending_low_water_bytes: int | None = None,
         config_accessor: Callable[[], TerminalConfig] | None = None,
         on_workspace_mutated: Callable[[str | Path], None] | None = None,
+        on_terminal_deleted: Callable[[str], None] | None = None,
     ) -> None:
         self._repo = repository
         self._process_manager = process_manager
         self._scope_resolver = scope_resolver
         self._communication_gateway = communication_gateway
         self._on_workspace_mutated = on_workspace_mutated
+        self._on_terminal_deleted = on_terminal_deleted
         if config_accessor is None:
             coalesce_chars = output_coalesce_max_chars if output_coalesce_max_chars is not None else output_coalesce_max_bytes
             resolved_max_live = max(
@@ -1022,6 +1024,7 @@ class TerminalService:
         deleted = terminal.delete()
         await self._repo_save_terminal(deleted)
         await self._repo_delete_terminal_data(terminal_id)
+        self._notify_terminal_deleted(terminal_id)
         await self._publish(
             scope,
             "terminal.deleted",
@@ -1049,6 +1052,7 @@ class TerminalService:
             deleted = terminal.delete()
             await self._repo_save_terminal(deleted)
             await self._repo_delete_terminal_data(terminal.terminal_id)
+            self._notify_terminal_deleted(terminal.terminal_id)
             deleted_terminals.append(deleted)
             scope = self._scope_for_existing_terminal(deleted)
             await self._publish(
@@ -1061,6 +1065,15 @@ class TerminalService:
                 correlation_id=scope.tool_call_id,
             )
         return deleted_terminals
+
+    def _notify_terminal_deleted(self, terminal_id: str) -> None:
+        callback = self._on_terminal_deleted
+        if callback is None:
+            return
+        try:
+            callback(terminal_id)
+        except Exception:
+            logger.exception("终端删除回调处理失败: terminal_id=%s", terminal_id)
 
     async def shutdown(self) -> None:
         if self._idle_reaper_task is not None and not self._idle_reaper_task.done():

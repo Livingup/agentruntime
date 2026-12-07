@@ -26,6 +26,7 @@ from agent_runtime.agent.agent_task import (
     AGENT_TASK_STATUS_COMPLETED,
     AGENT_TASK_STATUS_FAILED,
     AGENT_TASK_STATUS_UNFINISHED,
+    _TERMINAL_AGENT_TASK_STATUSES,
     AgentParentChildRelation,
     AgentTask,
     AgentTaskStatus,
@@ -93,6 +94,7 @@ class AgentRuntimeService:
         # Agent 实例生命周期观察者。仅以非阻塞方式在提交后被调用，默认无观察者。
         self._lifecycle_observer: AgentInstanceLifecycleObserver | None = lifecycle_observer
         self._extra_lifecycle_observers: list[AgentInstanceLifecycleObserver] = []
+        self._task_terminal_listeners: list[Callable[[str, str], None]] = []
 
     def set_lifecycle_observer(self, observer: AgentInstanceLifecycleObserver | None) -> None:
         """设置或替换 Agent 实例生命周期观察者（组合根在装配外部联动时调用）。"""
@@ -141,6 +143,37 @@ class AgentRuntimeService:
                 observer.on_agent_instance_released(instance_ids)
             except Exception:
                 logger.exception("Agent 实例释放观察者处理失败: instance_ids=%s", list(instance_ids))
+
+    def add_task_terminal_listener(
+        self,
+        listener: Callable[[str, str], None],
+    ) -> Callable[[], None]:
+        """追加任务进入终态后的非阻塞通知监听器，返回取消注册函数。"""
+        with self._lock:
+            if listener not in self._task_terminal_listeners:
+                self._task_terminal_listeners.append(listener)
+
+        def _remove() -> None:
+            with self._lock:
+                if listener in self._task_terminal_listeners:
+                    self._task_terminal_listeners.remove(listener)
+
+        return _remove
+
+    def _notify_task_terminal(self, task_id: str, status: str) -> None:
+        if status not in _TERMINAL_AGENT_TASK_STATUSES:
+            return
+        with self._lock:
+            listeners = tuple(self._task_terminal_listeners)
+        for listener in listeners:
+            try:
+                listener(task_id, status)
+            except Exception:
+                logger.exception(
+                    "Agent 任务终态监听器处理失败: task_id=%s status=%s",
+                    task_id,
+                    status,
+                )
 
     # ── 仓储调度原语（同步 tx + 异步 HotDatabaseWriter tx） ────────────────
 
@@ -809,6 +842,7 @@ class AgentRuntimeService:
             ),
         )
         self._notify_instances_released([instance.instance_id for instance in released_instances])
+        self._notify_task_terminal(updated_task.task_id, updated_task.status)
         return updated_task, updated_instance
 
     def reset_scene_root_agent_instance_for_next_task(
@@ -1303,6 +1337,7 @@ class AgentRuntimeService:
             ),
         )
         self._notify_instances_released([instance.instance_id for instance in released_instances])
+        self._notify_task_terminal(updated_task.task_id, updated_task.status)
         return updated_task, updated_instance
 
     async def areset_scene_root_agent_instance_for_next_task(
@@ -1517,6 +1552,7 @@ class AgentRuntimeService:
             ),
         )
         self._notify_instances_released([instance.instance_id for instance in released_instances])
+        self._notify_task_terminal(updated.task_id, updated.status)
         return updated
 
     async def _atransition_task(
@@ -1536,6 +1572,7 @@ class AgentRuntimeService:
             ),
         )
         self._notify_instances_released([instance.instance_id for instance in released_instances])
+        self._notify_task_terminal(updated.task_id, updated.status)
         return updated
 
     def _transition_instance(

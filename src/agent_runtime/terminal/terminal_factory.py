@@ -29,6 +29,7 @@ class TerminalFactory:
         sqlite_engine: Any | None = None,
         host_data_dir: str | None = None,
         on_workspace_mutated: Callable[[str | Path], None] | None = None,
+        on_terminal_deleted: Callable[[str], None] | None = None,
     ) -> TerminalGatewayImpl:
         with cls._lock:
             if cls._gateway is not None and cls._sqlite_engine is not None:
@@ -82,6 +83,7 @@ class TerminalFactory:
                     communication_gateway=communication_gateway,
                     config_accessor=cls._read_config if sqlite_engine is not None else lambda: config,
                     on_workspace_mutated=on_workspace_mutated,
+                    on_terminal_deleted=on_terminal_deleted,
                 )
                 cls._gateway = TerminalGatewayImpl(service)
                 cls._config_signature = config

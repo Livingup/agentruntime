@@ -109,6 +109,13 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
 
         return _remove
 
+    def add_task_terminal_listener(
+        self,
+        listener: Callable[[str, str], None],
+    ) -> Callable[[], None]:
+        """追加任务进入终态后的非阻塞监听器，返回取消注册函数。"""
+        return self._service.add_task_terminal_listener(listener)
+
     def _notify_instance_activated(self, instance: AgentInstance) -> None:
         """仅在用户 attach Scene、实际取得既有实例后发布激活事件。"""
         observers: list[AgentInstanceLifecycleObserver] = []

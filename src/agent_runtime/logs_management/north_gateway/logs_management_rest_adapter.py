@@ -15,11 +15,26 @@ class LogsOverviewItemResponse(BaseModel):
     record_count: int
     path: str
     available: bool = False
+    governance_group: str = "auto_execution_state"
+    cleanup_policy: str = ""
+
+
+class LogsAutomationStatusResponse(BaseModel):
+    enabled: bool = True
+    schedule_time: str = "04:00"
+    grace_window_hours: float = 24.0
+    pending_queue_count: int = 0
+    last_run_local_date: str | None = None
+    last_run_completed_at: str | None = None
+    last_run_status: str | None = None
+    next_run_at: str | None = None
+    last_run_summary: dict[str, Any] | None = None
 
 
 class LogsOverviewResponse(BaseModel):
     items: list[LogsOverviewItemResponse] = Field(default_factory=list)
     total_size_bytes: int
+    automation: LogsAutomationStatusResponse | None = None
 
 
 class LogsCapabilitiesResponse(BaseModel):
@@ -27,6 +42,7 @@ class LogsCapabilitiesResponse(BaseModel):
     release_only_retry_supported: bool = False
     pending_compaction_count: int = 0
     pending_compactions: list[dict[str, Any]] = Field(default_factory=list)
+    manual_cleanup_categories: list[str] = Field(default_factory=list)
 
 
 class LogsCleanupJobCreateRequest(BaseModel):
@@ -144,17 +160,17 @@ def create_logs_management_router(service: LogsManagementService) -> APIRouter:
     router = APIRouter()
 
     @router.get("/overview", response_model=LogsOverviewResponse)
-    def get_logs_overview() -> dict[str, Any]:
-        return service.get_overview()
+    async def get_logs_overview() -> dict[str, Any]:
+        return await service.aget_overview()
 
     @router.get("/capabilities", response_model=LogsCapabilitiesResponse)
-    def get_logs_capabilities() -> dict[str, Any]:
-        return service.get_capabilities()
+    async def get_logs_capabilities() -> dict[str, Any]:
+        return await service.aget_capabilities()
 
     @router.post("/cleanup/jobs", response_model=LogsCleanupJobResponse, status_code=202)
-    def create_logs_cleanup_job(body: LogsCleanupJobCreateRequest) -> dict[str, Any]:
+    async def create_logs_cleanup_job(body: LogsCleanupJobCreateRequest) -> dict[str, Any]:
         try:
-            return service.create_cleanup_job(
+            return await service.acreate_cleanup_job(
                 mode=body.mode,
                 lifecycle_filters=body.lifecycle_filters,
                 categories=body.categories,
@@ -165,14 +181,14 @@ def create_logs_management_router(service: LogsManagementService) -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/cleanup/jobs", response_model=LogsCleanupJobsResponse)
-    def list_logs_cleanup_jobs(
+    async def list_logs_cleanup_jobs(
         limit: int = Query(default=10, ge=1, le=50),
         active_only: bool = Query(default=False),
     ) -> dict[str, Any]:
         return service.list_cleanup_jobs(limit=limit, active_only=active_only)
 
     @router.get("/cleanup/jobs/{job_id}", response_model=LogsCleanupJobResponse)
-    def get_logs_cleanup_job(job_id: str) -> dict[str, Any]:
+    async def get_logs_cleanup_job(job_id: str) -> dict[str, Any]:
         job = service.get_cleanup_job(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="日志清理任务不存在。")

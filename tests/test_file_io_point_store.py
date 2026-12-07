@@ -760,3 +760,36 @@ def test_point_config_defaults_append_bytes_fstat_and_large_write_scan_routing(t
             assert submitted_pools[-1][0] == "scan"
 
     asyncio.run(run())
+
+
+def test_remove_empty_dir_semantics_and_symlink_rejection(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+    non_empty_dir = tmp_path / "non_empty_dir"
+    non_empty_dir.mkdir()
+    (non_empty_dir / "keep.txt").write_text("keep", encoding="utf-8")
+    missing_dir = tmp_path / "missing_dir"
+    symlink_target = tmp_path / "real_target"
+    symlink_target.mkdir()
+    symlink_dir = tmp_path / "sym_dir"
+    symlink_created = False
+    try:
+        os.symlink(symlink_target, symlink_dir, target_is_directory=True)
+        symlink_created = True
+    except OSError:
+        symlink_created = False
+
+    async def run() -> None:
+        async with FileIoFactory.create() as fio:
+            assert await fio.remove_empty_dir(empty_dir) is True
+            assert not empty_dir.exists()
+            assert await fio.remove_empty_dir(non_empty_dir) is False
+            assert non_empty_dir.exists()
+            assert (non_empty_dir / "keep.txt").exists()
+            assert await fio.remove_empty_dir(missing_dir) is False
+            if symlink_created:
+                with pytest.raises(PathPolicyViolationError):
+                    await fio.remove_empty_dir(symlink_dir)
+                assert symlink_target.exists()
+
+    asyncio.run(run())

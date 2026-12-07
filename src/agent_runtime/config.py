@@ -43,6 +43,7 @@ from agent_runtime.scene.scene_config import SceneConfig
 from agent_runtime.conversation_message.config import ConversationRepositoryConfig
 from agent_runtime.llm_model_registry.llm_model_registry_config import LlmModelRegistryConfig
 from agent_runtime.llm_http_trace.config import LlmHttpTraceConfig
+from agent_runtime.logs_management.config import LogsRetentionConfig
 from agent_runtime.agent.agent_runtime_config import AgentRuntimeStateConfig
 from agent_runtime.communication.communication_config import CommunicationConfig
 from agent_runtime.terminal.terminal_config import TerminalConfig
@@ -139,6 +140,10 @@ class AgentRuntimeConfig:
 
     llm_http_trace: LlmHttpTraceConfig = field(
         default_factory=LlmHttpTraceConfig,
+    )
+
+    logs_retention: LogsRetentionConfig = field(
+        default_factory=LogsRetentionConfig,
     )
 
 
@@ -391,6 +396,16 @@ class ConfigRegistry:
             return _build_llm_http_trace_config({})
         return self._get_section_config(
             "llm_http_trace", _build_llm_http_trace_config,
+        )
+
+    @property
+    def logs_retention(self) -> LogsRetentionConfig:
+        if self._config is not None:
+            return self._config.logs_retention
+        if self._raw_config_data is not None and "logs_retention" not in self._raw_config_data:
+            return _build_logs_retention_config({})
+        return self._get_section_config(
+            "logs_retention", _build_logs_retention_config,
         )
 
     @property
@@ -802,6 +817,39 @@ def _build_llm_http_trace_config(data: dict[str, Any]) -> LlmHttpTraceConfig:
         high_watermark_bytes=data.get("high_watermark_bytes", defaults.high_watermark_bytes),
         low_watermark_bytes=data.get("low_watermark_bytes", defaults.low_watermark_bytes),
         retention_days=data.get("retention_days", defaults.retention_days),
+    )
+
+
+def _build_logs_retention_config(data: dict[str, Any]) -> LogsRetentionConfig:
+    defaults = LogsRetentionConfig()
+    return LogsRetentionConfig(
+        enabled=bool(data.get("enabled", defaults.enabled)),
+        schedule_hour=data.get("schedule_hour", defaults.schedule_hour),
+        schedule_minute=data.get("schedule_minute", defaults.schedule_minute),
+        misfire_startup_delay_seconds=data.get(
+            "misfire_startup_delay_seconds", defaults.misfire_startup_delay_seconds
+        ),
+        execution_state_grace_seconds=data.get(
+            "execution_state_grace_seconds", defaults.execution_state_grace_seconds
+        ),
+        agent_trace_retention_days=data.get(
+            "agent_trace_retention_days", defaults.agent_trace_retention_days
+        ),
+        agent_trace_high_watermark_bytes=data.get(
+            "agent_trace_high_watermark_bytes", defaults.agent_trace_high_watermark_bytes
+        ),
+        agent_trace_low_watermark_bytes=data.get(
+            "agent_trace_low_watermark_bytes", defaults.agent_trace_low_watermark_bytes
+        ),
+        loop_log_retention_days=data.get(
+            "loop_log_retention_days", defaults.loop_log_retention_days
+        ),
+        loop_log_high_watermark_bytes=data.get(
+            "loop_log_high_watermark_bytes", defaults.loop_log_high_watermark_bytes
+        ),
+        loop_log_low_watermark_bytes=data.get(
+            "loop_log_low_watermark_bytes", defaults.loop_log_low_watermark_bytes
+        ),
     )
 
 

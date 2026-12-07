@@ -319,6 +319,12 @@ class AgentRuntimeGateway(Protocol):
     def cancel_task(self, task_id: str) -> AgentTask:
         """取消任务。"""
 
+    def add_task_terminal_listener(
+        self,
+        listener: Callable[[str, str], None],
+    ) -> Callable[[], None]:
+        """注册任务进入终态后的非阻塞监听器，返回取消注册函数。"""
+
     def start_agent_instance(self, instance_id: str) -> AgentInstance:
         """将 Agent 实例执行载体标记为 running。"""
 

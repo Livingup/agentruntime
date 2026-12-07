@@ -36,6 +36,9 @@ class SqliteEngineGatewayImpl:
     def get_database(self, db_id: str) -> DatabaseContract:
         return self._service.get_database(db_id)
 
+    def find_database_by_path(self, path: Path | str) -> DatabaseContract | None:
+        return self._service.find_database_by_path(path)
+
     def list_databases(self) -> tuple[str, ...]:
         return self._service.list_databases()
 

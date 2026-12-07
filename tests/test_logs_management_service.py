@@ -1,20 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
+from agent_runtime.agent.agent_runtime_service import AgentRuntimeService
+from agent_runtime.agent.infrastructure.in_memory_agent_runtime_repository import InMemoryAgentRuntimeRepository
 from agent_runtime.llm_http_trace.config import LlmHttpTraceConfig
 from agent_runtime.llm_http_trace.infrastructure.sqlite_llm_http_trace_repository import SqliteLlmHttpTraceRepository
 from agent_runtime.llm_http_trace.models import LlmHttpTraceRecord
 from agent_runtime.llm_http_trace.north_gateway.llm_http_trace_rest_adapter import create_llm_http_trace_router
 from agent_runtime.llm_http_trace.service import LlmHttpTraceService
+from agent_runtime.logs_management.config import LogsRetentionConfig
 from agent_runtime.logs_management.north_gateway.logs_management_rest_adapter import create_logs_management_router
 from agent_runtime.logs_management.service import (
     CATEGORY_AGENT_EXECUTION_LOOP_LOG,
@@ -22,14 +26,21 @@ from agent_runtime.logs_management.service import (
     CATEGORY_CHAT_BUBBLES,
     CATEGORY_COMMUNICATION_MESSAGES,
     CATEGORY_CONTEXT_COMPRESSION_ARCHIVE,
+    CATEGORY_CONVERSATIONS,
     CATEGORY_FOCUS_CONTEXT,
     CATEGORY_LLM_HTTP_TRACE,
     CATEGORY_TERMINAL_HISTORY,
+    GOVERNANCE_AUTO_DIAGNOSTIC_LOG,
+    GOVERNANCE_AUTO_EXECUTION_STATE,
+    GOVERNANCE_MANUAL_USER_HISTORY,
     LIFECYCLE_ARCHIVED_SCENES,
     LIFECYCLE_ENDED_TASKS,
     LogsManagementService,
     LogsStorePaths,
     ORPHAN_LOOP_LOG_GRACE_SECONDS,
+    ORPHAN_TRACE_DIR_GRACE_SECONDS,
+    _next_scheduled_local_datetime,
+    _should_run_misfire_catchup,
  )
 
 
@@ -355,8 +366,9 @@ def test_logs_workspace_rest_contracts_preserve_trace_lookup_and_cleanup_flow(tm
     )
     trace_repository.close()
 
+    logs_service = _service(paths)
     app = FastAPI()
-    app.include_router(create_logs_management_router(_service(paths)), prefix="/api/logs")
+    app.include_router(create_logs_management_router(logs_service), prefix="/api/logs")
     app.include_router(
         create_llm_http_trace_router(
             LlmHttpTraceService(
@@ -366,54 +378,86 @@ def test_logs_workspace_rest_contracts_preserve_trace_lookup_and_cleanup_flow(tm
         ),
         prefix="/api/llm-http-traces",
     )
-    client = TestClient(app)
+    try:
+        with TestClient(app) as client:
+            overview = client.get("/api/logs/overview")
+            assert overview.status_code == 200
+            overview_json = overview.json()
+            assert {item["store_id"] for item in overview_json["items"]} == {
+                CATEGORY_COMMUNICATION_MESSAGES,
+                CATEGORY_CHAT_BUBBLES,
+                CATEGORY_CONVERSATIONS,
+                CATEGORY_LLM_HTTP_TRACE,
+                CATEGORY_CONTEXT_COMPRESSION_ARCHIVE,
+                CATEGORY_FOCUS_CONTEXT,
+                CATEGORY_TERMINAL_HISTORY,
+                CATEGORY_AGENT_TRACE_MARKDOWN,
+                CATEGORY_AGENT_EXECUTION_LOOP_LOG,
+            }
+            by_id = {item["store_id"]: item for item in overview_json["items"]}
+            assert by_id[CATEGORY_CHAT_BUBBLES]["governance_group"] == GOVERNANCE_MANUAL_USER_HISTORY
+            assert by_id[CATEGORY_CONVERSATIONS]["governance_group"] == GOVERNANCE_AUTO_EXECUTION_STATE
+            assert by_id[CATEGORY_AGENT_TRACE_MARKDOWN]["governance_group"] == GOVERNANCE_AUTO_DIAGNOSTIC_LOG
+            assert overview_json["automation"]["schedule_time"] == "04:00"
+            assert overview_json["total_size_bytes"] > 0
 
-    overview = client.get("/api/logs/overview")
-    assert overview.status_code == 200
-    assert {item["store_id"] for item in overview.json()["items"]} == {
-        CATEGORY_COMMUNICATION_MESSAGES,
-        CATEGORY_CHAT_BUBBLES,
-        CATEGORY_LLM_HTTP_TRACE,
-        CATEGORY_CONTEXT_COMPRESSION_ARCHIVE,
-        CATEGORY_FOCUS_CONTEXT,
-        CATEGORY_TERMINAL_HISTORY,
-        CATEGORY_AGENT_TRACE_MARKDOWN,
-        CATEGORY_AGENT_EXECUTION_LOOP_LOG,
-    }
-    assert overview.json()["total_size_bytes"] > 0
-    trace = client.get("/api/llm-http-traces/trace-contract")
-    assert trace.status_code == 200
-    assert trace.json()["llm_request_id"] == "trace-contract"
+            caps = client.get("/api/logs/capabilities")
+            assert caps.status_code == 200
+            assert caps.json()["manual_cleanup_categories"] == [CATEGORY_CHAT_BUBBLES]
 
-    request = {
-        "lifecycle_filters": [LIFECYCLE_ENDED_TASKS],
-        "categories": [CATEGORY_COMMUNICATION_MESSAGES, CATEGORY_CHAT_BUBBLES],
-    }
-    preview_job = client.post("/api/logs/cleanup/jobs", json={"mode": "preview", **request})
-    assert preview_job.status_code == 202
-    preview_jobs = client.get("/api/logs/cleanup/jobs?active_only=true")
-    assert preview_jobs.status_code == 200
-    assert preview_jobs.json()["items"] == []
-    preview = _wait_for_cleanup_job(client, preview_job.json()["job_id"])
-    assert preview["status"] == "succeeded"
-    assert preview["result"]["total_matched_count"] == 4
-    execute_job = client.post("/api/logs/cleanup/jobs", json={"mode": "execute", **request})
-    assert execute_job.status_code == 202
-    execute_jobs = client.get("/api/logs/cleanup/jobs?active_only=true")
-    assert execute_jobs.status_code == 200
-    assert execute_jobs.json()["active_count"] == 1
-    assert execute_jobs.json()["items"][0]["job_id"] == execute_job.json()["job_id"]
-    assert execute_jobs.json()["items"][0]["mode"] == "execute"
-    execute = _wait_for_cleanup_job(client, execute_job.json()["job_id"])
-    assert execute["status"] == "succeeded"
-    assert execute["result"]["total_deleted_count"] == preview["result"]["total_matched_count"]
-    completed_execute_jobs = client.get("/api/logs/cleanup/jobs?active_only=true")
-    assert completed_execute_jobs.status_code == 200
-    assert completed_execute_jobs.json()["items"] == []
-    assert "未完成" in completed_execute_jobs.json()["retention_note"]
-    kept_trace = client.get("/api/llm-http-traces/trace-contract")
-    assert kept_trace.status_code == 200
-    assert kept_trace.json() == trace.json()
+            trace = client.get("/api/llm-http-traces/trace-contract")
+            assert trace.status_code == 200
+            assert trace.json()["llm_request_id"] == "trace-contract"
+
+            for auto_cat in (
+                CATEGORY_COMMUNICATION_MESSAGES,
+                CATEGORY_CONVERSATIONS,
+                CATEGORY_FOCUS_CONTEXT,
+                CATEGORY_TERMINAL_HISTORY,
+                CATEGORY_AGENT_TRACE_MARKDOWN,
+                CATEGORY_AGENT_EXECUTION_LOOP_LOG,
+            ):
+                rejected = client.post(
+                    "/api/logs/cleanup/jobs",
+                    json={
+                        "mode": "preview",
+                        "lifecycle_filters": [LIFECYCLE_ENDED_TASKS],
+                        "categories": [auto_cat],
+                    },
+                )
+                assert rejected.status_code == 400
+
+            request = {
+                "lifecycle_filters": [LIFECYCLE_ENDED_TASKS],
+                "categories": [CATEGORY_CHAT_BUBBLES],
+            }
+            preview_job = client.post("/api/logs/cleanup/jobs", json={"mode": "preview", **request})
+            assert preview_job.status_code == 202
+            preview_jobs = client.get("/api/logs/cleanup/jobs?active_only=true")
+            assert preview_jobs.status_code == 200
+            assert preview_jobs.json()["items"] == []
+            preview = _wait_for_cleanup_job(client, preview_job.json()["job_id"])
+            assert preview["status"] == "succeeded"
+            assert preview["result"]["total_matched_count"] == 2
+            execute_job = client.post("/api/logs/cleanup/jobs", json={"mode": "execute", **request})
+            assert execute_job.status_code == 202
+            execute_jobs = client.get("/api/logs/cleanup/jobs?active_only=true")
+            assert execute_jobs.status_code == 200
+            assert execute_jobs.json()["active_count"] == 1
+            assert execute_jobs.json()["items"][0]["job_id"] == execute_job.json()["job_id"]
+            assert execute_jobs.json()["items"][0]["mode"] == "execute"
+            execute = _wait_for_cleanup_job(client, execute_job.json()["job_id"])
+            assert execute["status"] == "succeeded"
+            assert execute["result"]["total_deleted_count"] == 2
+            completed_execute_jobs = client.get("/api/logs/cleanup/jobs?active_only=true")
+            assert completed_execute_jobs.status_code == 200
+            assert completed_execute_jobs.json()["items"] == []
+            assert "未完成" in completed_execute_jobs.json()["retention_note"]
+            kept_trace = client.get("/api/llm-http-traces/trace-contract")
+            assert kept_trace.status_code == 200
+            assert kept_trace.json() == trace.json()
+    finally:
+        logs_service.close(wait=True)
 
 
 def _seed_agent_traces(paths: LogsStorePaths) -> None:
@@ -683,3 +727,323 @@ def test_focus_context_in_overview_and_space_release(tmp_path: Path) -> None:
         item for item in preview_release["space_release"]["stores"] if item["store_id"] == CATEGORY_FOCUS_CONTEXT
     )
     assert focus_store["status"] == "preview_only"
+
+
+def test_deferred_queue_grace_backfill_active_gate_and_conversations_cleanup(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    now_dt = datetime(2026, 12, 7, 4, 0, tzinfo=timezone.utc)
+    now_ts = now_dt.timestamp()
+    old_iso = datetime.fromtimestamp(now_ts - 48 * 3600, tz=timezone.utc).isoformat()
+    recent_iso = datetime.fromtimestamp(now_ts - 2 * 3600, tz=timezone.utc).isoformat()
+
+    with _connect(paths.agent_runtime_db) as conn:
+        conn.execute(
+            "CREATE TABLE agent_tasks (task_id TEXT PRIMARY KEY, status TEXT NOT NULL, scene_id TEXT, updated_at TEXT, completed_at TEXT)"
+        )
+        conn.execute("CREATE TABLE agent_instances (instance_id TEXT PRIMARY KEY, task_id TEXT)")
+        conn.executemany(
+            "INSERT INTO agent_tasks (task_id, status, scene_id, updated_at, completed_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("task-enqueued-due", "completed", "scene-active", recent_iso, recent_iso),
+                ("task-enqueued-grace", "completed", "scene-active", recent_iso, recent_iso),
+                ("task-backfill-due", "completed", "scene-active", old_iso, old_iso),
+                ("task-resumed-active", "unfinished", "scene-active", old_iso, None),
+            ],
+        )
+    with _connect(paths.scene_db) as conn:
+        conn.execute("CREATE TABLE scenes (scene_id TEXT PRIMARY KEY, status TEXT NOT NULL)")
+        conn.execute("INSERT INTO scenes (scene_id, status) VALUES ('scene-active', 'active')")
+
+    _seed_logs(paths)
+    with _connect(paths.chat_bubbles_db) as conn:
+        conn.execute(
+            "INSERT INTO chat_bubble_messages (bubble_id, task_id, scene_id) VALUES (?, ?, ?)",
+            ("bubble-must-stay", "task-enqueued-due", "scene-active"),
+        )
+    with _connect(paths.communication_db) as conn:
+        conn.executemany(
+            "INSERT INTO communication_messages (message_id, stream_id, metadata) VALUES (?, ?, ?)",
+            [
+                ("msg-due", "stream-scene-active", '{"task_id":"task-enqueued-due"}'),
+                ("msg-grace", "stream-scene-active", '{"task_id":"task-enqueued-grace"}'),
+                ("msg-resumed", "stream-scene-active", '{"task_id":"task-resumed-active"}'),
+            ],
+        )
+    conv_dir = paths.resolved_conversations_dir
+    msg_dir = conv_dir / "messages"
+    log_dir = conv_dir / "messages_log"
+    task_convs = [
+        ("task-enqueued-due", "conv-due"),
+        ("task-enqueued-grace", "conv-grace"),
+        ("task-backfill-due", "conv-backfill"),
+        ("task-resumed-active", "conv-resumed"),
+    ]
+    for tid, cid in task_convs:
+        (msg_dir / tid).mkdir(parents=True, exist_ok=True)
+        (log_dir / tid).mkdir(parents=True, exist_ok=True)
+        (msg_dir / tid / f"{cid}.jsonl").write_text("{}\n", encoding="utf-8")
+        (log_dir / tid / f"{cid}.jsonl").write_text("{}\n", encoding="utf-8")
+    with _connect(paths.resolved_conversations_db) as conn:
+        conn.execute("CREATE TABLE conversations (conversation_id TEXT PRIMARY KEY, task_id TEXT, scene_id TEXT)")
+        conn.executemany(
+            "INSERT INTO conversations (conversation_id, task_id, scene_id) VALUES (?, ?, ?)",
+            [(cid, tid, "scene-active") for tid, cid in task_convs],
+        )
+    with _connect(paths.terminal_db) as conn:
+        conn.execute("DROP TABLE IF EXISTS terminals")
+        conn.execute("CREATE TABLE terminals (terminal_id TEXT PRIMARY KEY, owner_type TEXT NOT NULL, owner_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', metadata_json TEXT NOT NULL)")
+        conn.executemany(
+            "INSERT INTO terminals (terminal_id, owner_type, owner_id, status, metadata_json) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("term-due", "task", "task-enqueued-due", "active", "{}"),
+                ("term-tombstone", "task", "task-resumed-active", "deleted", "{}"),
+                ("term-resumed-active", "task", "task-resumed-active", "active", "{}"),
+            ],
+        )
+
+    async def run() -> None:
+        retention_cfg = LogsRetentionConfig(
+            enabled=True,
+            schedule_hour=4,
+            schedule_minute=0,
+            execution_state_grace_seconds=24 * 3600,
+        )
+        service = LogsManagementService(
+            paths_accessor=lambda: paths,
+            retention_config_accessor=lambda: retention_cfg,
+        )
+        try:
+            await service._deferred_store.aenqueue(
+                "task", "task-enqueued-due", "task:completed", delete_after_at=now_ts - 60, now_ts=now_ts - 90000
+            )
+            await service._deferred_store.aenqueue(
+                "task", "task-enqueued-grace", "task:completed", delete_after_at=now_ts + 3600, now_ts=now_ts - 3600
+            )
+            # Even if previously enqueued as completed, an unfinished/resumed task must NEVER be deleted.
+            await service._deferred_store.aenqueue(
+                "task", "task-resumed-active", "task:completed", delete_after_at=now_ts - 60, now_ts=now_ts - 90000
+            )
+
+            summary = await service.arun_scheduled_cleanup_pass(now=now_dt, record_run=True)
+            assert summary["conversations_deleted"] == 2
+            assert summary["conversation_files_deleted"] == 4
+            assert summary["communication_messages_deleted"] >= 1
+            assert summary["terminal_rows_deleted"] == 2  # term-due + term-tombstone
+
+            overview = await service.aget_overview()
+            assert overview["automation"]["last_run_status"] == "succeeded"
+            # Only task-enqueued-grace stays pending in deferred queue
+            assert overview["automation"]["pending_queue_count"] == 1
+        finally:
+            await service.aclose()
+
+    asyncio.run(run())
+
+    assert not (msg_dir / "task-enqueued-due").exists()
+    assert not (log_dir / "task-enqueued-due").exists()
+    assert not (msg_dir / "task-backfill-due").exists()
+    assert (msg_dir / "task-enqueued-grace" / "conv-grace.jsonl").exists()
+    assert (msg_dir / "task-resumed-active" / "conv-resumed.jsonl").exists()
+    with _connect(paths.terminal_db) as conn:
+        remaining_terms = {r[0] for r in conn.execute("SELECT terminal_id FROM terminals").fetchall()}
+        assert remaining_terms == {"term-resumed-active"}
+    with _connect(paths.chat_bubbles_db) as conn:
+        remaining_bubbles = {r[0] for r in conn.execute("SELECT bubble_id FROM chat_bubble_messages").fetchall()}
+        assert "bubble-must-stay" in remaining_bubbles
+
+
+def test_agent_runtime_service_task_terminal_listener() -> None:
+    events: list[tuple[str, str]] = []
+    service = AgentRuntimeService(InMemoryAgentRuntimeRepository())
+    remove = service.add_task_terminal_listener(lambda tid, st: events.append((tid, st)))
+
+    task1, _ = service.create_task_with_root_agent_instance(
+        task_id="t-sync-complete",
+        thread_id="th-1",
+        current_working_directory="D:/ws",
+        agent_definition_id="def-1",
+        llm_provider_id="prov-1",
+        llm_model_binding_id="mod-1",
+    )
+    service.complete_task(task1.task_id)
+
+    task2, _ = service.create_task_with_root_agent_instance(
+        task_id="t-sync-fail",
+        thread_id="th-2",
+        current_working_directory="D:/ws",
+        agent_definition_id="def-1",
+        llm_provider_id="prov-1",
+        llm_model_binding_id="mod-1",
+    )
+    service.fail_task(task2.task_id, "boom")
+
+    task3, root3 = service.create_task_with_root_agent_instance(
+        task_id="t-scene-async",
+        thread_id="th-3",
+        current_working_directory="D:/ws",
+        agent_definition_id="def-1",
+        llm_provider_id="prov-1",
+        llm_model_binding_id="mod-1",
+        scene_id="scene-1",
+    )
+
+    async def _run_async() -> None:
+        await service.acomplete_scene_task_and_reset_root_agent_instance(task3.task_id, root3.instance_id)
+
+    asyncio.run(_run_async())
+
+    assert ("t-sync-complete", "completed") in events
+    assert ("t-sync-fail", "failed") in events
+    assert ("t-scene-async", "completed") in events
+
+    remove()
+    events.clear()
+    task4, _ = service.create_task_with_root_agent_instance(
+        task_id="t-after-remove",
+        thread_id="th-4",
+        current_working_directory="D:/ws",
+        agent_definition_id="def-1",
+        llm_provider_id="prov-1",
+        llm_model_binding_id="mod-1",
+    )
+    service.complete_task(task4.task_id)
+    assert events == []
+
+
+def test_terminal_service_delete_notifies_callback() -> None:
+    from agent_runtime.terminal.terminal import TerminalInstance
+    from agent_runtime.terminal.terminal_service import TerminalRuntimeScope, TerminalRuntimeScopeResolver, TerminalService
+
+    class _StubRepo:
+        def __init__(self) -> None:
+            self.terms: dict[str, TerminalInstance] = {}
+        def save_terminal(self, t: TerminalInstance) -> TerminalInstance:
+            self.terms[t.terminal_id] = t
+            return t
+        def delete_terminal_data(self, terminal_id: str) -> int:
+            return 0
+        def get_terminal(self, terminal_id: str) -> TerminalInstance | None:
+            return self.terms.get(terminal_id)
+        def list_terminals_by_task_id(self, task_id: str, *, include_deleted: bool = False):
+            return [t for t in self.terms.values() if t.metadata.get("task_id") == task_id]
+
+    class _StubProc:
+        async def terminate_terminal(self, terminal_id: str) -> None:
+            return None
+        async def shutdown(self) -> None:
+            return None
+
+    repo = _StubRepo()
+    repo.save_terminal(
+        TerminalInstance(
+            terminal_id="term-del-1",
+            owner_type="scene",
+            owner_id="scene-1",
+            cwd="D:/ws",
+            shell="powershell",
+            metadata={"task_id": "task-1"},
+        )
+    )
+    deleted_ids: list[str] = []
+    service = TerminalService(
+        repository=repo,
+        process_manager=_StubProc(),
+        scope_resolver=TerminalRuntimeScopeResolver(),
+        on_terminal_deleted=deleted_ids.append,
+    )
+    scope = TerminalRuntimeScope(owner_type="scene", owner_id="scene-1", default_cwd="D:/ws", task_id="task-1")
+
+    async def _run() -> None:
+        await service.delete_terminal(scope, "term-del-1")
+        await service.shutdown()
+
+    asyncio.run(_run())
+    assert deleted_ids == ["term-del-1"]
+
+
+def test_scheduler_next_run_and_misfire_catchup_math() -> None:
+    tz = timezone.utc
+    before_four = datetime(2026, 12, 7, 3, 30, tzinfo=tz)
+    after_four = datetime(2026, 12, 7, 4, 15, tzinfo=tz)
+
+    assert _next_scheduled_local_datetime(before_four, 4, 0) == datetime(2026, 12, 7, 4, 0, tzinfo=tz)
+    assert _next_scheduled_local_datetime(after_four, 4, 0) == datetime(2026, 12, 8, 4, 0, tzinfo=tz)
+
+    assert _should_run_misfire_catchup(before_four, None, 4, 0) is False
+    assert _should_run_misfire_catchup(after_four, None, 4, 0) is True
+    assert _should_run_misfire_catchup(after_four, "2026-12-07", 4, 0) is False
+    assert _should_run_misfire_catchup(after_four, "2026-12-06", 4, 0) is True
+    # Before 04:00 today, but missed yesterday's run: catch up!
+    assert _should_run_misfire_catchup(before_four, "2026-12-05", 4, 0) is True
+
+
+def test_diagnostic_dual_watermark_and_age_pruning(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _seed_lifecycle(paths)
+    with _connect(paths.agent_runtime_db) as conn:
+        conn.execute("CREATE TABLE agent_instances (instance_id TEXT PRIMARY KEY, task_id TEXT)")
+        conn.executemany(
+            "INSERT INTO agent_instances (instance_id, task_id) VALUES (?, ?)",
+            [
+                ("inst-end-1", "task-completed"),
+                ("inst-end-2", "task-cancelled"),
+                ("inst-active", "task-active"),
+            ],
+        )
+
+    now_ts = time.time()
+    # Two ended trace dirs (100B each) and one active trace dir (500B).
+    # High watermark=150, low=80 -> oldest ended dir must be pruned, active dir protected!
+    traces = paths.agent_traces_dir
+    for name, age_s, size in (
+        ("task-completed", 3600, 100),
+        ("task-cancelled", 60, 100),
+        ("task-active", 30 * 86400, 500),
+    ):
+        d = traces / name
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "trace.md"
+        f.write_bytes(b"x" * size)
+        ts = now_ts - age_s
+        os.utime(f, (ts, ts))
+        os.utime(d, (ts, ts))
+
+    loop_dir = traces / "agent-execution-loop"
+    loop_dir.mkdir(parents=True, exist_ok=True)
+    for name, age_s, size in (
+        ("inst-end-1.log", 20 * 86400, 50),  # over 14d age limit -> pruned
+        ("inst-end-2.log", 60, 50),
+        ("inst-active.log", 20 * 86400, 500),  # active -> protected even over 14d
+    ):
+        lf = loop_dir / name
+        lf.write_bytes(b"y" * size)
+        ts = now_ts - age_s
+        os.utime(lf, (ts, ts))
+
+    retention_cfg = LogsRetentionConfig(
+        agent_trace_retention_days=14,
+        agent_trace_high_watermark_bytes=150,
+        agent_trace_low_watermark_bytes=80,
+        loop_log_retention_days=14,
+        loop_log_high_watermark_bytes=10_000,
+        loop_log_low_watermark_bytes=5_000,
+    )
+    service = LogsManagementService(
+        paths_accessor=lambda: paths,
+        retention_config_accessor=lambda: retention_cfg,
+    )
+
+    async def _run() -> dict[str, int]:
+        try:
+            summary = await service.arun_scheduled_cleanup_pass(record_run=False)
+            return summary
+        finally:
+            await service.aclose()
+
+    summary = asyncio.run(_run())
+    assert summary["agent_trace_files_deleted"] >= 1
+    assert summary["loop_log_files_deleted"] == 1
+    assert (traces / "task-active" / "trace.md").exists()
+    assert not (loop_dir / "inst-end-1.log").exists()
+    assert (loop_dir / "inst-end-2.log").exists()
+    assert (loop_dir / "inst-active.log").exists()

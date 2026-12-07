@@ -197,6 +197,13 @@ class FileIoGateway(Protocol):
         ctx: CallContext | None = None,
     ) -> DeleteResult: ...
 
+    async def remove_empty_dir(
+        self,
+        path: str | Path,
+        *,
+        ctx: CallContext | None = None,
+    ) -> bool: ...
+
     async def scan_path(
         self, path: str | Path, consume: Callable[[Path, Callable[[Path], Path] | None], _T],
         *, ctx: CallContext | None = None,

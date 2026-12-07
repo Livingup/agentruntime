@@ -574,15 +574,22 @@ def create_app(
             else None
         )
     )
+    logs_management_service = LogsManagementService(
+        paths_accessor=lambda: log_store_paths_from_config(terminal_db=startup_log_paths.terminal_db),
+        file_io_service=file_io_service,
+        sqlite_engine=sqlite_engine,
+        retention_config_accessor=lambda: ConfigRegistry.instance().logs_retention,
+        llm_trace_config_accessor=lambda: ConfigRegistry.instance().llm_http_trace,
+    )
+    agent_runtime_gateway.add_task_terminal_listener(
+        logs_management_service.enqueue_task_terminal_nowait
+    )
     terminal_gateway = TerminalFactory.create(
         agent_runtime_gateway=agent_runtime_gateway,
         sqlite_engine=sqlite_engine,
         host_data_dir=str(startup_log_paths.terminal_db.parent),
         on_workspace_mutated=workspace_git_status_service.notify_workspace_mutated,
-    )
-    logs_management_service = LogsManagementService(
-        paths_accessor=lambda: log_store_paths_from_config(terminal_db=startup_log_paths.terminal_db),
-        file_io_service=file_io_service,
+        on_terminal_deleted=logs_management_service.enqueue_terminal_deleted_nowait,
     )
     system_settings_gateway = SystemSettingsFactory.create()
     event_loop_monitor = EventLoopLagMonitor()
@@ -1055,6 +1062,8 @@ def create_app(
             runtime_network_monitor.start()
             scene_session_registry.start()
             workspace_git_status_service.start()
+            logs_management_service.bind_loop(runtime_loop)
+            logs_management_service.start_scheduler()
             await codex_oauth_service.open()
             await skill_gateway.aopen()
             from agent_runtime.prompt_template.runtime_templates import install_initial_templates
@@ -1227,13 +1236,7 @@ def create_app(
             with suppress(Exception, asyncio.CancelledError):
                 await conversation_repository.aclose()
             with suppress(Exception, asyncio.CancelledError):
-                await monitored_to_thread(
-                    logs_management_service.close,
-                    wait=True,
-                    pool=BlockingPool.DIAGNOSTIC,
-                    caller="runtime_lifespan",
-                    operation="logs_management.close",
-                )
+                await logs_management_service.aclose()
             if owns_sqlite_engine:
                 with suppress(Exception, asyncio.CancelledError):
                     await sqlite_engine.aclose()

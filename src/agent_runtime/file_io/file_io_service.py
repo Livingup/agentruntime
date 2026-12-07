@@ -169,6 +169,13 @@ class _PointStorePort(Protocol):
         ctx: CallContext | None = None,
     ) -> DeleteResult: ...
 
+    async def remove_empty_dir(
+        self,
+        path: str | Path,
+        *,
+        ctx: CallContext | None = None,
+    ) -> bool: ...
+
 
 class _BulkScannerPort(Protocol):
     async def read_decoded(self, path: str | Path, decode: Callable[[bytes], _T], *, ctx: CallContext | None = None) -> _T: ...
@@ -653,6 +660,16 @@ class FileIoService:
             options=options,
             ctx=ctx,
         )
+
+    async def remove_empty_dir(
+        self,
+        path: str | Path,
+        *,
+        ctx: CallContext | None = None,
+    ) -> bool:
+        self._ensure_open()
+        self._capture_running_loop()
+        return await self._point_store.remove_empty_dir(path, ctx=ctx)
 
     async def scan_file(
         self, path: str | Path, consume: Callable[[Path, IO[bytes]], _T], *, ctx: CallContext | None = None,
