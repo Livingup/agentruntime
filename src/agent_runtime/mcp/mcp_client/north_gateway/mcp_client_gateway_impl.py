@@ -169,7 +169,15 @@ class McpClientGatewayImpl:
     def get_service(self, service_id: str) -> McpServiceInfo:
         """获取服务配置详情。"""
         d = self._service.get_service(service_id)
-        status = self._service.get_connection_status(service_id)
+        return self._service_info(d)
+
+    async def aget_service(self, service_id: str) -> McpServiceInfo:
+        """异步获取服务配置详情。"""
+        d = await self._aget_service_definition(service_id)
+        return self._service_info(d)
+
+    def _service_info(self, d: McpServiceDefinition) -> McpServiceInfo:
+        status = self._session_manager.get_connection_status(d.service_id)
         return McpServiceInfo(
             service_id=d.service_id,
             name=d.name,
@@ -190,11 +198,10 @@ class McpClientGatewayImpl:
             call_queue_timeout_seconds=d.call_queue_timeout_seconds,
         )
 
-    def add_service(self, config: McpServiceAddRequest) -> None:
-        """添加 MCP 服务配置。"""
+    def _build_add_definition(self, config: McpServiceAddRequest) -> McpServiceDefinition:
         _reject_masked_transport_secrets(config.transport)
         transport = self._build_transport_config(config.transport)
-        definition = McpServiceDefinition(
+        return McpServiceDefinition(
             service_id=config.service_id,
             name=config.name,
             transport=transport,
@@ -207,7 +214,26 @@ class McpClientGatewayImpl:
             max_concurrent_calls=config.max_concurrent_calls,
             call_queue_timeout_seconds=config.call_queue_timeout_seconds,
         )
+
+    def add_service(self, config: McpServiceAddRequest) -> None:
+        """添加 MCP 服务配置。"""
+        definition = self._build_add_definition(config)
         self._service.add_service(definition)
+
+    async def aadd_service(self, config: McpServiceAddRequest) -> None:
+        """异步添加 MCP 服务配置。"""
+        definition = self._build_add_definition(config)
+        aadd = getattr(self._service, "aadd_service", None)
+        if callable(aadd):
+            await aadd(definition)
+            return
+        await monitored_to_thread(
+            self._service.add_service,
+            definition,
+            operation="mcp.add_service",
+            caller="mcp.gateway",
+            pool=BlockingPool.DB_CORE,
+        )
 
     def update_service(self, service_id: str, update: McpServiceUpdateRequest) -> None:
         """更新 MCP 服务配置（部分更新）。
@@ -215,15 +241,50 @@ class McpClientGatewayImpl:
         提交的 transport 中等于掩码字面量的敏感值会被还原为已存储的真实值，
         防止「GET 默认脱敏 → 编辑回填 → PATCH 落盘」链路把掩码写回配置。
         """
+        current_transport = (
+            self._service.get_service(service_id).transport
+            if update.transport is not None
+            else None
+        )
+        kwargs = self._build_update_kwargs(update, current_transport=current_transport)
+        self._service.update_service(service_id, **kwargs)
+        self._remove_metadata_snapshot(service_id)
+
+    async def aupdate_service(self, service_id: str, update: McpServiceUpdateRequest) -> None:
+        """异步部分更新 MCP 服务配置。"""
+        current_transport = (
+            (await self._aget_service_definition(service_id)).transport
+            if update.transport is not None
+            else None
+        )
+        kwargs = self._build_update_kwargs(update, current_transport=current_transport)
+        aupdate = getattr(self._service, "aupdate_service", None)
+        if callable(aupdate):
+            await aupdate(service_id, **kwargs)
+        else:
+            await monitored_to_thread(
+                lambda: self._service.update_service(service_id, **kwargs),
+                operation="mcp.update_service",
+                caller="mcp.gateway",
+                pool=BlockingPool.DB_CORE,
+            )
+        await self._aremove_metadata_snapshot(service_id)
+
+    def _build_update_kwargs(
+        self,
+        update: McpServiceUpdateRequest,
+        *,
+        current_transport: TransportConfig | None,
+    ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
         if update.name is not None:
             kwargs["name"] = update.name
         if update.description is not None:
             kwargs["description"] = update.description
         if update.transport is not None:
-            current_definition = self._service.get_service(service_id)
+            assert current_transport is not None
             kwargs["transport"] = self._build_transport_config(
-                _merge_masked_transport_secrets(update.transport, current_definition.transport)
+                _merge_masked_transport_secrets(update.transport, current_transport)
             )
         if update.group is not None:
             kwargs["group"] = update.group
@@ -237,8 +298,7 @@ class McpClientGatewayImpl:
             kwargs["max_concurrent_calls"] = update.max_concurrent_calls
         if update.call_queue_timeout_seconds is not None:
             kwargs["call_queue_timeout_seconds"] = update.call_queue_timeout_seconds
-        self._service.update_service(service_id, **kwargs)
-        self._remove_metadata_snapshot(service_id)
+        return kwargs
 
     @staticmethod
     def _build_transport_config(transport_dict: dict) -> TransportConfig:
@@ -256,19 +316,63 @@ class McpClientGatewayImpl:
         self._metadata_registry.remove(service_id)
         self._snapshot_repository.delete(service_id)
 
+    async def _aremove_metadata_snapshot(self, service_id: str) -> None:
+        """异步清理本地缓存中的指定服务元数据快照。"""
+        self._metadata_registry.remove(service_id)
+        adelete = getattr(self._snapshot_repository, "adelete", None)
+        if callable(adelete):
+            await adelete(service_id)
+        else:
+            await monitored_to_thread(
+                self._snapshot_repository.delete,
+                service_id,
+                operation="mcp.delete_metadata_snapshot",
+                caller="mcp.gateway",
+                pool=BlockingPool.DIAGNOSTIC,
+            )
+
     async def remove_service(self, service_id: str) -> None:
         """删除 MCP 服务配置并断开连接。"""
         await self._service.remove_service(service_id)
-        self._remove_metadata_snapshot(service_id)
+        await self._aremove_metadata_snapshot(service_id)
 
     def enable_service(self, service_id: str) -> None:
         """启用 MCP 服务。"""
         self._service.enable_service(service_id)
 
+    async def aenable_service(self, service_id: str) -> None:
+        """异步启用 MCP 服务。"""
+        aenable = getattr(self._service, "aenable_service", None)
+        if callable(aenable):
+            await aenable(service_id)
+            return
+        await monitored_to_thread(
+            self._service.enable_service,
+            service_id,
+            operation="mcp.enable_service",
+            caller="mcp.gateway",
+            pool=BlockingPool.DB_CORE,
+        )
+
     def disable_service(self, service_id: str) -> None:
         """禁用 MCP 服务。"""
         self._service.disable_service(service_id)
         self._remove_metadata_snapshot(service_id)
+
+    async def adisable_service(self, service_id: str) -> None:
+        """异步禁用 MCP 服务。"""
+        adisable = getattr(self._service, "adisable_service", None)
+        if callable(adisable):
+            await adisable(service_id)
+        else:
+            await monitored_to_thread(
+                self._service.disable_service,
+                service_id,
+                operation="mcp.disable_service",
+                caller="mcp.gateway",
+                pool=BlockingPool.DB_CORE,
+            )
+        await self._aremove_metadata_snapshot(service_id)
 
     async def test_connection(self, service_id: str) -> McpTestResult:
         """测试连接。"""

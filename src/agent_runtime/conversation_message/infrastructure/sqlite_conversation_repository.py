@@ -11,6 +11,7 @@ import sys
 import threading
 import uuid
 import weakref
+import zlib
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
@@ -53,6 +54,7 @@ from ...infrastructure.sqlite_maintenance import configure_sqlite_connection
 _T = TypeVar("_T")
 _AuditIndex = dict[str, bytes]
 _INDEX_BUDGET = 64 * 1024 * 1024  # Per projection: audit digests and decoded live facts.
+_FILE_IO_CALLER_BUCKETS = 16
 
 class _WeightedLRU:
     def __init__(self, budget):
@@ -585,7 +587,10 @@ class SqliteConversationRepository:
         return SqliteCallContext(caller_id="conversation_repository", operation_name=operation)
 
     @staticmethod
-    def _fio_ctx() -> FileIoCallContext:
+    def _fio_ctx(conversation_id: str | None = None) -> FileIoCallContext:
+        if conversation_id:
+            bucket = zlib.crc32(conversation_id.encode("utf-8")) % _FILE_IO_CALLER_BUCKETS
+            return FileIoCallContext(caller_id=f"conversation_repository:{bucket}")
         return FileIoCallContext(caller_id="conversation_repository")
 
     def _record_write_receipt(self, receipt: WriteReceipt) -> None:
@@ -701,9 +706,9 @@ class SqliteConversationRepository:
     def _msg_log_path(self, task_id: str, conversation_id: str) -> Path:
         return self._data_dir / "messages_log" / task_id / f"{conversation_id}.jsonl"
 
-    async def _file_stamp(self, path):
+    async def _file_stamp(self, path, *, conversation_id: str | None = None):
         try:
-            return _stamp(await self._file_io_service.stat(path, ctx=self._fio_ctx()))
+            return _stamp(await self._file_io_service.stat(path, ctx=self._fio_ctx(conversation_id)))
         except FileNotFoundError:
             return None
 
@@ -727,10 +732,11 @@ class SqliteConversationRepository:
         if self._file_io_service is not None:
             key = task_id, conversation_id
             path = self._msg_path(*key)
-            live = self._live_at(key, await self._file_stamp(path))
+            ctx = self._fio_ctx(conversation_id)
+            live = self._live_at(key, await self._file_stamp(path, conversation_id=conversation_id))
             if live is not None and live.decoded is not None:
                 return live.decoded, live.version
-            res = await self._file_io_service.read(path, use_cache=False, ctx=self._fio_ctx())
+            res = await self._file_io_service.read(path, use_cache=False, ctx=ctx)
             facts = await _history_codec('decode_live_file', _decode_live_file, res.data)
             return self._remember_read(key, _stamp(res.stat), facts, not res.data or res.data.endswith(b'\n'))
         return await monitored_to_thread(
@@ -803,16 +809,20 @@ class SqliteConversationRepository:
 
         key = task_id, conversation_id
         path, active = self._msg_log_path(*key), self._msg_path(*key)
-        a, b = await asyncio.gather(self._file_stamp(path), self._file_stamp(active))
+        ctx = self._fio_ctx(conversation_id)
+        a, b = await asyncio.gather(
+            self._file_stamp(path, conversation_id=conversation_id),
+            self._file_stamp(active, conversation_id=conversation_id),
+        )
         audit, live, suffix, facts, count, token = self._select_history(key, messages, a, b)
         if suffix and not facts:
             return None
         raw, old = b'', None
         if a is not None and audit is None:
-            res = await self._file_io_service.read(path, use_cache=False, ctx=self._fio_ctx())
+            res = await self._file_io_service.read(path, use_cache=False, ctx=ctx)
             raw = res.data
         if b is not None and not suffix:
-            old = (await self._file_io_service.read(active, use_cache=False, ctx=self._fio_ctx())).data
+            old = (await self._file_io_service.read(active, use_cache=False, ctx=ctx)).data
         return await _history_codec('encode_file_log', _encode_file_log, key, path, a, audit, raw,
                                     live, b, old, suffix, facts, count, token)
 
@@ -833,7 +843,7 @@ class SqliteConversationRepository:
         if prepared.additions or stamp is None:
             receipt = await self._file_io_service.append_bytes(
                 prepared.path, prepared.additions, durability=Durability.BUFFERED,
-                create_parents=True, ctx=self._fio_ctx(),
+                create_parents=True, compute_hash=False, ctx=self._fio_ctx(prepared.key[1]),
             )
             stamp = _stamp(receipt.stat)
         self._publish_audit(prepared, stamp)
@@ -869,21 +879,23 @@ class SqliteConversationRepository:
             return
 
         path = self._msg_path(task_id, conversation_id)
+        ctx = self._fio_ctx(conversation_id)
         stamp = prepared.live_stamp
         if prepared.data is not None:
             if prepared.append:
                 receipt = await self._file_io_service.append_bytes(
-                    path, prepared.data, durability=Durability.BUFFERED, create_parents=True, ctx=self._fio_ctx())
+                    path, prepared.data, durability=Durability.BUFFERED,
+                    create_parents=True, compute_hash=False, ctx=ctx)
             else:
                 receipt = await self._file_io_service.atomic_write(
-                    path, prepared.data, durability=Durability.STRICT_ATOMIC, create_parents=True, ctx=self._fio_ctx())
+                    path, prepared.data, durability=Durability.STRICT_ATOMIC, create_parents=True, ctx=ctx)
             stamp = _stamp(receipt.stat)
         self._publish_live(prepared, messages, stamp)
 
     async def _delete_messages_file_async(self, task_id: str, conversation_id: str) -> None:
         path = self._msg_path(task_id, conversation_id)
         if self._file_io_service is not None:
-            await self._file_io_service.atomic_delete(path, ctx=self._fio_ctx())
+            await self._file_io_service.atomic_delete(path, ctx=self._fio_ctx(conversation_id))
             return
         await monitored_to_thread(
             path.unlink,

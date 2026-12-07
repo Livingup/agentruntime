@@ -235,13 +235,19 @@ class AgentToolDispatcher:
                 source,
                 tool_call_id,
             )
-            # started 发布期间可能撤权；同步网关也可能访问本机快照或 YAML。
-            agent_definition = await monitored_to_thread(
-                self._current_definition, agent_definition.agent_id,
-                operation="tool_dispatch.current_agent_definition",
-                caller="AgentToolDispatcher.dispatch_tool_call", pool=BlockingPool.DB_CORE,
-                diagnostic_context={"tool_call_id": tool_call_id, "agent_instance_id": instance_id},
-            )
+            # started 发布期间可能撤权；若网关支持原生异步则直连 file_io，否则卸载到 DB_CORE。
+            aget_def = getattr(self._agent_definition_gateway, "aget_agent_definition", None)
+            if callable(aget_def):
+                agent_definition = await aget_def(agent_definition.agent_id)
+                if agent_definition.disabled:
+                    raise PermissionError(f"Agent definition disabled: {agent_definition.agent_id}")
+            else:
+                agent_definition = await monitored_to_thread(
+                    self._current_definition, agent_definition.agent_id,
+                    operation="tool_dispatch.current_agent_definition",
+                    caller="AgentToolDispatcher.dispatch_tool_call", pool=BlockingPool.DB_CORE,
+                    diagnostic_context={"tool_call_id": tool_call_id, "agent_instance_id": instance_id},
+                )
             if source == "mcp":
                 result = await self._dispatch_mcp_tool(agent_definition, tool_use, communication_context, params)
             else:

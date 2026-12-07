@@ -14,6 +14,7 @@ import yaml
 
 from agent_runtime.agent_definition.agent_definition import AgentDefinition
 from agent_runtime.file_io import CallContext, Durability, FileIoClosedError, FileIoService
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 
 _CTX = CallContext(caller_id="agent_definition.yaml_repo")
 
@@ -55,6 +56,140 @@ class YamlAgentDefinitionRepository:
             raise FileIoClosedError("FileIoService is closed.")
         return bool(self._file_io.has_running_loop)
 
+    def _ensure_file_io_open(self) -> FileIoService | None:
+        if self._file_io is None:
+            return None
+        if self._file_io.is_closed:
+            raise FileIoClosedError("FileIoService is closed.")
+        return self._file_io
+
+    async def afind_all(self) -> list[AgentDefinition]:
+        """异步列出所有 Agent 定义；宿主模式直接 await file_io 零线程中转。"""
+        file_io = self._ensure_file_io_open()
+        if file_io is None:
+            return await monitored_to_thread(
+                self.find_all,
+                operation="agent_definition.yaml_repo.find_all",
+                caller="YamlAgentDefinitionRepository.afind_all",
+                pool=BlockingPool.DB_CORE,
+            )
+        definitions_dir = self._definitions_dir
+        try:
+            st = await file_io.stat(definitions_dir, ctx=_CTX)
+        except FileNotFoundError:
+            return []
+        if not st.is_dir:
+            return []
+        entries = []
+        async for batch in file_io.iter_dir(
+            definitions_dir,
+            max_depth=0,
+            predicate=lambda entry: entry.is_file and entry.name.endswith(".yaml"),
+            ctx=_CTX,
+        ):
+            entries.extend(batch)
+        entries.sort(key=lambda entry: entry.name)
+        if not entries:
+            return []
+
+        async def _read_one(entry) -> AgentDefinition | None:
+            try:
+                result = await file_io.read(entry.path, use_cache=False, ctx=_CTX)
+            except FileIoClosedError:
+                raise
+            except Exception:
+                return None
+            return self._parse_bytes(Path(entry.path).stem, result.data)
+
+        parsed = await asyncio.gather(*(_read_one(entry) for entry in entries))
+        return [item for item in parsed if item is not None]
+
+    async def afind_by_id(self, agent_id: str) -> AgentDefinition | None:
+        """异步按 agent_id 查找 Agent 定义。"""
+        file_io = self._ensure_file_io_open()
+        if file_io is None:
+            return await monitored_to_thread(
+                self.find_by_id,
+                agent_id,
+                operation="agent_definition.yaml_repo.find_by_id",
+                caller="YamlAgentDefinitionRepository.afind_by_id",
+                pool=BlockingPool.DB_CORE,
+                diagnostic_context={"agent_id": agent_id},
+            )
+        yaml_file = self._get_file_path(agent_id)
+        try:
+            result = await file_io.read(yaml_file, use_cache=False, ctx=_CTX)
+        except FileNotFoundError:
+            return None
+        except FileIoClosedError:
+            raise
+        except Exception:
+            return None
+        return self._parse_bytes(agent_id, result.data)
+
+    async def asave(self, definition: AgentDefinition) -> None:
+        """异步保存 Agent 定义到 YAML 文件。"""
+        file_io = self._ensure_file_io_open()
+        if file_io is None:
+            await monitored_to_thread(
+                self.save,
+                definition,
+                operation="agent_definition.yaml_repo.save",
+                caller="YamlAgentDefinitionRepository.asave",
+                pool=BlockingPool.DB_CORE,
+                diagnostic_context={"agent_id": definition.agent_id},
+            )
+            return
+        yaml_file = self._get_file_path(definition.agent_id)
+        payload = yaml.dump(
+            definition.to_dict(),
+            default_flow_style=False,
+            allow_unicode=True,
+            sort_keys=False,
+        ).encode("utf-8")
+        await file_io.atomic_write(
+            yaml_file,
+            payload,
+            durability=Durability.STRICT_ATOMIC,
+            create_parents=True,
+            ctx=_CTX,
+        )
+
+    async def adelete(self, agent_id: str) -> bool:
+        """异步删除 Agent 定义文件。"""
+        file_io = self._ensure_file_io_open()
+        if file_io is None:
+            return await monitored_to_thread(
+                self.delete,
+                agent_id,
+                operation="agent_definition.yaml_repo.delete",
+                caller="YamlAgentDefinitionRepository.adelete",
+                pool=BlockingPool.DB_CORE,
+                diagnostic_context={"agent_id": agent_id},
+            )
+        yaml_file = self._get_file_path(agent_id)
+        result = await file_io.atomic_delete(yaml_file, ctx=_CTX)
+        return bool(result.deleted)
+
+    async def acontains(self, agent_id: str) -> bool:
+        """异步判断 Agent 定义文件是否存在。"""
+        file_io = self._ensure_file_io_open()
+        if file_io is None:
+            return await monitored_to_thread(
+                self.contains,
+                agent_id,
+                operation="agent_definition.yaml_repo.contains",
+                caller="YamlAgentDefinitionRepository.acontains",
+                pool=BlockingPool.DB_CORE,
+                diagnostic_context={"agent_id": agent_id},
+            )
+        yaml_file = self._get_file_path(agent_id)
+        try:
+            st = await file_io.stat(yaml_file, ctx=_CTX)
+        except FileNotFoundError:
+            return False
+        return bool(st.is_file)
+
     def find_all(self) -> list[AgentDefinition]:
         """列出所有 Agent 定义。
 
@@ -65,39 +200,7 @@ class YamlAgentDefinitionRepository:
         if self._should_use_file_io():
             file_io = self._file_io
             assert file_io is not None
-
-            async def _find_all() -> list[AgentDefinition]:
-                try:
-                    st = await file_io.stat(definitions_dir, ctx=_CTX)
-                except FileNotFoundError:
-                    return []
-                if not st.is_dir:
-                    return []
-                entries = []
-                async for batch in file_io.iter_dir(
-                    definitions_dir,
-                    max_depth=0,
-                    predicate=lambda entry: entry.is_file and entry.name.endswith(".yaml"),
-                    ctx=_CTX,
-                ):
-                    entries.extend(batch)
-                entries.sort(key=lambda entry: entry.name)
-                if not entries:
-                    return []
-
-                async def _read_one(entry) -> AgentDefinition | None:
-                    try:
-                        result = await file_io.read(entry.path, use_cache=False, ctx=_CTX)
-                    except FileIoClosedError:
-                        raise
-                    except Exception:
-                        return None
-                    return self._parse_bytes(Path(entry.path).stem, result.data)
-
-                parsed = await asyncio.gather(*(_read_one(entry) for entry in entries))
-                return [item for item in parsed if item is not None]
-
-            return file_io.run_on_loop_sync(_find_all)
+            return file_io.run_on_loop_sync(self.afind_all)
 
         definitions: list[AgentDefinition] = []
         if not definitions_dir.exists():
@@ -115,19 +218,7 @@ class YamlAgentDefinitionRepository:
         if self._should_use_file_io():
             file_io = self._file_io
             assert file_io is not None
-
-            async def _find_one() -> AgentDefinition | None:
-                try:
-                    result = await file_io.read(yaml_file, use_cache=False, ctx=_CTX)
-                except FileNotFoundError:
-                    return None
-                except FileIoClosedError:
-                    raise
-                except Exception:
-                    return None
-                return self._parse_bytes(agent_id, result.data)
-
-            return file_io.run_on_loop_sync(_find_one)
+            return file_io.run_on_loop_sync(lambda: self.afind_by_id(agent_id))
 
         if not yaml_file.exists():
             return None
@@ -139,21 +230,7 @@ class YamlAgentDefinitionRepository:
         if self._should_use_file_io():
             file_io = self._file_io
             assert file_io is not None
-            payload = yaml.dump(
-                definition.to_dict(),
-                default_flow_style=False,
-                allow_unicode=True,
-                sort_keys=False,
-            ).encode("utf-8")
-            file_io.run_on_loop_sync(
-                lambda: file_io.atomic_write(
-                    yaml_file,
-                    payload,
-                    durability=Durability.STRICT_ATOMIC,
-                    create_parents=True,
-                    ctx=_CTX,
-                )
-            )
+            file_io.run_on_loop_sync(lambda: self.asave(definition))
             return
 
         self._definitions_dir.mkdir(parents=True, exist_ok=True)
@@ -172,8 +249,7 @@ class YamlAgentDefinitionRepository:
         if self._should_use_file_io():
             file_io = self._file_io
             assert file_io is not None
-            result = file_io.run_on_loop_sync(lambda: file_io.atomic_delete(yaml_file, ctx=_CTX))
-            return bool(result.deleted)
+            return file_io.run_on_loop_sync(lambda: self.adelete(agent_id))
 
         if yaml_file.exists():
             yaml_file.unlink()
@@ -186,15 +262,7 @@ class YamlAgentDefinitionRepository:
         if self._should_use_file_io():
             file_io = self._file_io
             assert file_io is not None
-
-            async def _exists() -> bool:
-                try:
-                    st = await file_io.stat(yaml_file, ctx=_CTX)
-                except FileNotFoundError:
-                    return False
-                return bool(st.is_file)
-
-            return file_io.run_on_loop_sync(_exists)
+            return file_io.run_on_loop_sync(lambda: self.acontains(agent_id))
 
         return yaml_file.exists()
 

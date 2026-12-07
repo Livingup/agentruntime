@@ -60,6 +60,9 @@ class McpClientService:
         self._last_config_mtime = self._repository.config_dir_mtime()
 
     async def _config_mtime(self) -> float:
+        aconfig = getattr(self._repository, "aconfig_dir_mtime", None)
+        if callable(aconfig):
+            return await aconfig()
         return await monitored_to_thread(
             self._repository.config_dir_mtime, operation='mcp.config_mtime',
             caller='mcp.service', pool=BlockingPool.DB_CORE,
@@ -97,15 +100,103 @@ class McpClientService:
 
     async def aget_service(self, service_id: str) -> McpServiceDefinition:
         """Fresh definition, not a cached capability; never move the session manager off-loop."""
+        afind = getattr(self._repository, "afind_by_id", None)
+        if callable(afind):
+            definition = await afind(service_id)
+            if definition is None:
+                raise KeyError(f"MCP 服务 '{service_id}' 不存在")
+            return definition
         return await monitored_to_thread(
             self.get_service, service_id, operation='mcp.read_service_definition',
             caller='mcp.service', pool=BlockingPool.DB_CORE,
         )
 
     async def alist_services(self) -> list[McpServiceDefinition]:
+        afind_all = getattr(self._repository, "afind_all", None)
+        if callable(afind_all):
+            return await afind_all()
         return await monitored_to_thread(
             self.list_services, operation='mcp.list_service_definitions',
             caller='mcp.service', pool=BlockingPool.DB_CORE,
+        )
+
+    async def aadd_service(self, definition: McpServiceDefinition) -> None:
+        """异步添加 MCP 服务配置；若底层仓储支持原生异步则直连。"""
+        acontains = getattr(self._repository, "acontains", None)
+        asave = getattr(self._repository, "asave", None)
+        if callable(acontains) and callable(asave):
+            definition.validate()
+            if await acontains(definition.service_id):
+                raise ValueError(
+                    f"MCP 服务 '{definition.service_id}' 已存在，"
+                    "请使用其他 service_id 或先删除已有配置"
+                )
+            await asave(definition)
+            self._last_config_mtime = await self._config_mtime()
+            return
+        await monitored_to_thread(
+            self.add_service,
+            definition,
+            operation="mcp_client.add_service",
+            caller="McpClientService.aadd_service",
+            pool=BlockingPool.DB_CORE,
+            diagnostic_context={"service_id": definition.service_id},
+        )
+
+    async def aupdate_service(self, service_id: str, **kwargs: Any) -> None:
+        """异步部分更新 MCP 服务配置；若底层仓储支持原生异步则直连。"""
+        asave = getattr(self._repository, "asave", None)
+        if callable(getattr(self._repository, "afind_by_id", None)) and callable(asave):
+            definition = await self.aget_service(service_id)
+            for field_name, value in kwargs.items():
+                if value is not None and hasattr(definition, field_name):
+                    setattr(definition, field_name, value)
+            definition.validate()
+            await asave(definition)
+            self._last_config_mtime = await self._config_mtime()
+            return
+        await monitored_to_thread(
+            lambda: self.update_service(service_id, **kwargs),
+            operation="mcp_client.update_service",
+            caller="McpClientService.aupdate_service",
+            pool=BlockingPool.DB_CORE,
+            diagnostic_context={"service_id": service_id},
+        )
+
+    async def aenable_service(self, service_id: str) -> None:
+        """异步启用 MCP 服务。"""
+        asave = getattr(self._repository, "asave", None)
+        if callable(getattr(self._repository, "afind_by_id", None)) and callable(asave):
+            definition = await self.aget_service(service_id)
+            definition.enabled = True
+            await asave(definition)
+            self._last_config_mtime = await self._config_mtime()
+            return
+        await monitored_to_thread(
+            self.enable_service,
+            service_id,
+            operation="mcp_client.enable_service",
+            caller="McpClientService.aenable_service",
+            pool=BlockingPool.DB_CORE,
+            diagnostic_context={"service_id": service_id},
+        )
+
+    async def adisable_service(self, service_id: str) -> None:
+        """异步禁用 MCP 服务。"""
+        asave = getattr(self._repository, "asave", None)
+        if callable(getattr(self._repository, "afind_by_id", None)) and callable(asave):
+            definition = await self.aget_service(service_id)
+            definition.enabled = False
+            await asave(definition)
+            self._last_config_mtime = await self._config_mtime()
+            return
+        await monitored_to_thread(
+            self.disable_service,
+            service_id,
+            operation="mcp_client.disable_service",
+            caller="McpClientService.adisable_service",
+            pool=BlockingPool.DB_CORE,
+            diagnostic_context={"service_id": service_id},
         )
 
     def add_service(self, definition: McpServiceDefinition) -> None:
@@ -174,26 +265,34 @@ class McpClientService:
         Raises:
             KeyError: 服务不存在。
         """
-        exists = await monitored_to_thread(
-            self._repository.contains,
-            service_id,
-            operation="mcp_client.remove_service.contains",
-            caller="McpClientService.remove_service",
-            pool=BlockingPool.DB_CORE,
-            diagnostic_context={"service_id": service_id},
-        )
+        acontains = getattr(self._repository, "acontains", None)
+        if callable(acontains):
+            exists = await acontains(service_id)
+        else:
+            exists = await monitored_to_thread(
+                self._repository.contains,
+                service_id,
+                operation="mcp_client.remove_service.contains",
+                caller="McpClientService.remove_service",
+                pool=BlockingPool.DB_CORE,
+                diagnostic_context={"service_id": service_id},
+            )
         if not exists:
             raise KeyError(f"MCP 服务 '{service_id}' 不存在")
 
         await self._session_manager.mark_disabled(service_id)
-        await monitored_to_thread(
-            self._repository.delete,
-            service_id,
-            operation="mcp_client.remove_service.delete",
-            caller="McpClientService.remove_service",
-            pool=BlockingPool.DB_CORE,
-            diagnostic_context={"service_id": service_id},
-        )
+        adelete = getattr(self._repository, "adelete", None)
+        if callable(adelete):
+            await adelete(service_id)
+        else:
+            await monitored_to_thread(
+                self._repository.delete,
+                service_id,
+                operation="mcp_client.remove_service.delete",
+                caller="McpClientService.remove_service",
+                pool=BlockingPool.DB_CORE,
+                diagnostic_context={"service_id": service_id},
+            )
         self._last_config_mtime = await self._config_mtime()
 
     # ══════════════════════════════════════════

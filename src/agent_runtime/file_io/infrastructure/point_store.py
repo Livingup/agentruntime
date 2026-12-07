@@ -614,6 +614,8 @@ class PointStore:
 
             return await self._guarded_mutation(path, 'point.atomic_write', context, commit, pool,
                                                 payload_bytes=len(raw_bytes))
+        pool = "scan" if len(raw_bytes) > self._config.large_write_route_threshold_bytes else "fast"
+        scheduler = self._scheduler if pool == "fast" else self._scan_scheduler
         op_id = self._telemetry.inflight.start(
             track="point_write",
             operation="point.atomic_write",
@@ -638,11 +640,11 @@ class PointStore:
             ) as async_lock_info:
                 async_lock_wait_ms = async_lock_info.lock_wait_ms
                 self._telemetry.inflight.update(op_id, phase="fair_wait")
-                async with self._scheduler.acquire(context.caller_id, deadline_ms=context.deadline_ms) as fw:
+                async with scheduler.acquire(context.caller_id, deadline_ms=context.deadline_ms) as fw:
                     fair_wait_ms = fw
                     self._telemetry.inflight.update(op_id, phase="pool_wait")
                     driver_res = await self._driver.submit(
-                        "fast",
+                        pool,
                         self._atomic_write_sync,
                         path,
                         raw_bytes,
@@ -686,7 +688,7 @@ class PointStore:
                 total_ms=(time.perf_counter() - t0) * 1000.0,
                 status=status,
                 error_code=err_code,
-                pool_name="file-fast",
+                pool_name=f"file-{pool}",
             )
 
     def _ensure_min_free_disk_bytes(self, resolved: Path, payload_len: int) -> None:
@@ -890,80 +892,19 @@ class PointStore:
         *,
         overwrite: bool = False,
         create_parents: bool = True,
+        compute_hash: bool = True,
         ctx: CallContext | None = None,
     ) -> WriteResult:
         context = ctx or CallContext()
-        op_id = self._telemetry.inflight.start(
-            track="point_write",
-            operation="point.atomic_move",
-            caller_id=context.caller_id,
-            path_hint=sanitize_path_hint(dst),
-            phase="path_lock_wait",
-            trace_id=context.trace_id,
+        work = partial(self._atomic_move_sync, src, dst, overwrite, create_parents, compute_hash)
+        return await self._routed_mutation(
+            dst,
+            "point.atomic_move",
+            context,
+            work,
+            "fast",
+            other_paths=(src,),
         )
-        t0 = time.perf_counter()
-        fair_wait_ms = 0.0
-        pool_wait_ms = 0.0
-        lock_wait_ms = 0.0
-        async_lock_wait_ms = 0.0
-        exec_ms = 0.0
-        retries = 0
-        status = "ok"
-        err_code: str | None = None
-        try:
-            async with self._path_locks.async_lease(
-                src,
-                dst,
-                timeout_ms=self._config.path_lock_timeout_ms,
-            ) as async_lock_info:
-                async_lock_wait_ms = async_lock_info.lock_wait_ms
-                self._telemetry.inflight.update(op_id, phase="fair_wait")
-                async with self._scheduler.acquire(context.caller_id, deadline_ms=context.deadline_ms) as fw:
-                    fair_wait_ms = fw
-                    self._telemetry.inflight.update(op_id, phase="pool_wait")
-                    driver_res = await self._driver.submit(
-                        "fast",
-                        self._atomic_move_sync,
-                        src,
-                        dst,
-                        overwrite,
-                        create_parents,
-                        op_id,
-                        on_started=lambda thr: self._telemetry.inflight.update(
-                            op_id, phase="path_lock_wait", worker_thread=thr
-                        ),
-                    )
-                    pool_wait_ms = driver_res.pool_queue_wait_ms
-                    write_res, sync_lock_wait_ms, retries, exec_ms = driver_res.value
-                    lock_wait_ms = async_lock_wait_ms + sync_lock_wait_ms
-                    return write_res
-        except BaseException as exc:
-            status = "error"
-            err_code = exc.__class__.__name__
-            if lock_wait_ms == 0.0:
-                lock_wait_ms = async_lock_wait_ms
-            raise
-        finally:
-            self._telemetry.inflight.finish(op_id)
-            self._telemetry.record_operation(
-                op_id=op_id,
-                track="point_write",
-                operation="point.atomic_move",
-                caller_id=context.caller_id,
-                trace_id=context.trace_id,
-                parent_span_id=context.span_id,
-                path=str(dst),
-                size_bytes=0,
-                fair_queue_wait_ms=fair_wait_ms,
-                pool_queue_wait_ms=pool_wait_ms,
-                path_lock_wait_ms=lock_wait_ms,
-                os_syscall_exec_ms=exec_ms,
-                win_retry_count=retries,
-                total_ms=(time.perf_counter() - t0) * 1000.0,
-                status=status,
-                error_code=err_code,
-                pool_name="file-fast",
-            )
 
     def _atomic_move_sync(
         self,
@@ -971,8 +912,10 @@ class PointStore:
         dst: str | Path,
         overwrite: bool,
         create_parents: bool,
+        compute_hash: bool,
         op_id: str,
-    ) -> tuple[WriteResult, float, int, float]:
+        pool: PoolKind,
+    ) -> tuple[WriteResult, float, int, float] | None:
         raw_src = Path(src)
         raw_dst = Path(dst)
         res_src = resolve_path(raw_src)
@@ -985,16 +928,20 @@ class PointStore:
         with self._path_locks.lease(src_key, dst_key, timeout_ms=self._config.path_lock_timeout_ms) as lock_info:
             self._telemetry.inflight.update(op_id, phase="executing")
             syscall_t0 = time.perf_counter()
+            if not res_src.exists():
+                raise FileNotFoundError(f"Source file does not exist: {res_src}")
+            if not overwrite and res_dst.exists() and src_key != dst_key:
+                self._telemetry.record_cas_conflict()
+                raise ConcurrencyConflictError(
+                    str(res_dst),
+                    message=f"Destination already exists and overwrite=False: {res_dst}",
+                )
+            if compute_hash and pool == "fast":
+                src_size = int(os.stat(os.fspath(res_src)).st_size)
+                if src_size > self._config.large_write_route_threshold_bytes:
+                    return None
             epoch = self._visibility_barrier.begin_write()
             try:
-                if not res_src.exists():
-                    raise FileNotFoundError(f"Source file does not exist: {res_src}")
-                if not overwrite and res_dst.exists() and src_key != dst_key:
-                    self._telemetry.record_cas_conflict()
-                    raise ConcurrencyConflictError(
-                        str(res_dst),
-                        message=f"Destination already exists and overwrite=False: {res_dst}",
-                    )
                 if create_parents:
                     res_dst.parent.mkdir(parents=True, exist_ok=True)
                 retries = _replace_with_windows_retry(
@@ -1008,7 +955,11 @@ class PointStore:
                 self._read_cache.invalidate(dst_key)
                 st = os.stat(os.fspath(res_dst))
                 file_stat = _stat_from_os(res_dst, st)
-                digest = _compute_file_sha256(res_dst, file_stat.size, self._buffer_pool)
+                digest = (
+                    _compute_file_sha256(res_dst, file_stat.size, self._buffer_pool)
+                    if compute_hash
+                    else ""
+                )
                 syscall_ms = (time.perf_counter() - syscall_t0) * 1000.0
                 return (
                     WriteResult(
@@ -1462,6 +1413,7 @@ class PointStore:
         *,
         durability: Durability = Durability.BUFFERED,
         create_parents: bool = True,
+        compute_hash: bool = True,
         ctx: CallContext | None = None,
     ) -> WriteResult:
         """Append raw bytes to a file under canonical path lock and visibility barrier."""
@@ -1501,6 +1453,7 @@ class PointStore:
                         raw_bytes,
                         durability,
                         create_parents,
+                        compute_hash,
                         op_id,
                         on_started=lambda thr: self._telemetry.inflight.update(
                             op_id, phase="path_lock_wait", worker_thread=thr
@@ -1545,6 +1498,7 @@ class PointStore:
         data: bytes,
         durability: Durability,
         create_parents: bool,
+        compute_hash: bool,
         op_id: str,
     ) -> tuple[WriteResult, float, int, float]:
         raw = Path(path)
@@ -1559,14 +1513,22 @@ class PointStore:
             syscall_t0 = time.perf_counter()
             epoch = self._visibility_barrier.begin_write()
             try:
-                if create_parents:
-                    resolved.parent.mkdir(parents=True, exist_ok=True)
                 flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
-                fd, retries = _open_append_with_windows_retry(
-                    resolved,
-                    flags,
-                    self._config.windows_replace_retry_delays_ms,
-                )
+                try:
+                    fd, retries = _open_append_with_windows_retry(
+                        resolved,
+                        flags,
+                        self._config.windows_replace_retry_delays_ms,
+                    )
+                except FileNotFoundError:
+                    if not create_parents:
+                        raise
+                    resolved.parent.mkdir(parents=True, exist_ok=True)
+                    fd, retries = _open_append_with_windows_retry(
+                        resolved,
+                        flags,
+                        self._config.windows_replace_retry_delays_ms,
+                    )
                 if retries > 0:
                     self._telemetry.record_win_retry(retries)
                 try:
@@ -1580,6 +1542,7 @@ class PointStore:
                             pos += written
                     if durability in (Durability.STRICT_ATOMIC, Durability.GROUP_SYNC):
                         _sync_fd(fd)
+                    st = os.fstat(fd)
                 finally:
                     os.close(fd)
 
@@ -1595,9 +1558,8 @@ class PointStore:
                         os.close(dir_fd)
 
                 self._read_cache.invalidate(canon_key)
-                st = os.stat(os.fspath(resolved))
                 file_stat = _stat_from_os(resolved, st)
-                digest = hashlib.sha256(data).hexdigest()
+                digest = hashlib.sha256(data).hexdigest() if compute_hash else ""
                 syscall_ms = (time.perf_counter() - syscall_t0) * 1000.0
                 return (
                     WriteResult(

@@ -85,6 +85,9 @@ class SubagentRuntime:
                                          pool=BlockingPool.DB_CORE)
 
     async def _definition(self, definition_id: str):
+        aget = getattr(self._agent_definition_gateway, "aget_agent_definition", None)
+        if callable(aget):
+            return await aget(definition_id)
         return await self._read_catalog(self._agent_definition_gateway.get_agent_definition, definition_id)
 
     async def _file_resources(self):

@@ -112,9 +112,9 @@ class PoolConfig:
     """Bulkhead pool sizing and per-caller fair-scheduler limits."""
 
     fast_max_workers: int = field(default_factory=default_fast_max_workers)
-    fast_max_pending: int = 256
+    fast_max_pending: int = 1024
     scan_max_workers: int = field(default_factory=default_scan_max_workers)
-    scan_max_pending: int = 64
+    scan_max_pending: int = 256
     per_caller_fast_soft_cap: int | None = None
     per_caller_scan_soft_cap: int | None = None
 
@@ -186,6 +186,7 @@ class FileIoConfig:
     fsync_parent_dir: bool = False
     path_lock_timeout_ms: int | None = 30_000
     buffer_pool_max_per_tier: int = 32
+    large_write_route_threshold_bytes: int = 256 * 1024
 
     def __post_init__(self) -> None:
         if self.min_free_disk_bytes < 0:
@@ -194,3 +195,5 @@ class FileIoConfig:
             raise ValueError("FileIoConfig.path_lock_timeout_ms must be > 0.")
         if self.buffer_pool_max_per_tier <= 0:
             raise ValueError("FileIoConfig.buffer_pool_max_per_tier must be > 0.")
+        if self.large_write_route_threshold_bytes <= 0:
+            raise ValueError("FileIoConfig.large_write_route_threshold_bytes must be > 0.")

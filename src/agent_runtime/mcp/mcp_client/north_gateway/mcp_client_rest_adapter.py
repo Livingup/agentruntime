@@ -214,12 +214,16 @@ def create_mcp_config_router(gateway: McpClientGateway) -> APIRouter:
     async def list_services() -> list[dict]:
         """列出所有已配置的 MCP 服务。"""
         await gateway.reconcile_if_config_changed()
-        services = await monitored_to_thread(
-            gateway.list_services,
-            operation="mcp_rest.list_services",
-            caller="mcp_client_rest_adapter.list_services",
-            pool=BlockingPool.DB_CORE,
-        )
+        alist = getattr(gateway, "alist_services", None)
+        if callable(alist):
+            services = await alist()
+        else:
+            services = await monitored_to_thread(
+                gateway.list_services,
+                operation="mcp_rest.list_services",
+                caller="mcp_client_rest_adapter.list_services",
+                pool=BlockingPool.DB_CORE,
+            )
         return [
             {
                 "service_id": s.service_id,
@@ -247,13 +251,17 @@ def create_mcp_config_router(gateway: McpClientGateway) -> APIRouter:
         """获取指定 MCP 服务的定义配置；默认脱敏 env/header 中的敏感值。"""
         await gateway.reconcile_if_config_changed()
         try:
-            info = await monitored_to_thread(
-                gateway.get_service,
-                service_id,
-                operation="mcp_rest.get_service",
-                caller="mcp_client_rest_adapter.get_service",
-                pool=BlockingPool.DB_CORE,
-            )
+            aget = getattr(gateway, "aget_service", None)
+            if callable(aget):
+                info = await aget(service_id)
+            else:
+                info = await monitored_to_thread(
+                    gateway.get_service,
+                    service_id,
+                    operation="mcp_rest.get_service",
+                    caller="mcp_client_rest_adapter.get_service",
+                    pool=BlockingPool.DB_CORE,
+                )
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
         return {
@@ -293,13 +301,17 @@ def create_mcp_config_router(gateway: McpClientGateway) -> APIRouter:
                 max_concurrent_calls=body.max_concurrent_calls,
                 call_queue_timeout_seconds=body.call_queue_timeout_seconds,
             )
-            await monitored_to_thread(
-                gateway.add_service,
-                config,
-                operation="mcp_rest.add_service",
-                caller="mcp_client_rest_adapter.add_service",
-                pool=BlockingPool.DB_CORE,
-            )
+            aadd = getattr(gateway, "aadd_service", None)
+            if callable(aadd):
+                await aadd(config)
+            else:
+                await monitored_to_thread(
+                    gateway.add_service,
+                    config,
+                    operation="mcp_rest.add_service",
+                    caller="mcp_client_rest_adapter.add_service",
+                    pool=BlockingPool.DB_CORE,
+                )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         await gateway.reconcile_connections()
@@ -320,14 +332,18 @@ def create_mcp_config_router(gateway: McpClientGateway) -> APIRouter:
                 max_concurrent_calls=body.max_concurrent_calls,
                 call_queue_timeout_seconds=body.call_queue_timeout_seconds,
             )
-            await monitored_to_thread(
-                gateway.update_service,
-                service_id,
-                update,
-                operation="mcp_rest.update_service",
-                caller="mcp_client_rest_adapter.update_service",
-                pool=BlockingPool.DB_CORE,
-            )
+            aupdate = getattr(gateway, "aupdate_service", None)
+            if callable(aupdate):
+                await aupdate(service_id, update)
+            else:
+                await monitored_to_thread(
+                    gateway.update_service,
+                    service_id,
+                    update,
+                    operation="mcp_rest.update_service",
+                    caller="mcp_client_rest_adapter.update_service",
+                    pool=BlockingPool.DB_CORE,
+                )
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
         except ValueError as e:
@@ -348,13 +364,17 @@ def create_mcp_config_router(gateway: McpClientGateway) -> APIRouter:
     async def enable_service(service_id: str) -> dict:
         """启用 MCP 服务。"""
         try:
-            await monitored_to_thread(
-                gateway.enable_service,
-                service_id,
-                operation="mcp_rest.enable_service",
-                caller="mcp_client_rest_adapter.enable_service",
-                pool=BlockingPool.DB_CORE,
-            )
+            aenable = getattr(gateway, "aenable_service", None)
+            if callable(aenable):
+                await aenable(service_id)
+            else:
+                await monitored_to_thread(
+                    gateway.enable_service,
+                    service_id,
+                    operation="mcp_rest.enable_service",
+                    caller="mcp_client_rest_adapter.enable_service",
+                    pool=BlockingPool.DB_CORE,
+                )
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
         await gateway.reconcile_connections()
@@ -364,13 +384,17 @@ def create_mcp_config_router(gateway: McpClientGateway) -> APIRouter:
     async def disable_service(service_id: str) -> dict:
         """禁用 MCP 服务。"""
         try:
-            await monitored_to_thread(
-                gateway.disable_service,
-                service_id,
-                operation="mcp_rest.disable_service",
-                caller="mcp_client_rest_adapter.disable_service",
-                pool=BlockingPool.DB_CORE,
-            )
+            adisable = getattr(gateway, "adisable_service", None)
+            if callable(adisable):
+                await adisable(service_id)
+            else:
+                await monitored_to_thread(
+                    gateway.disable_service,
+                    service_id,
+                    operation="mcp_rest.disable_service",
+                    caller="mcp_client_rest_adapter.disable_service",
+                    pool=BlockingPool.DB_CORE,
+                )
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
         await gateway.reconcile_connections()

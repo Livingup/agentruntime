@@ -22,6 +22,7 @@ from agent_runtime.agent_definition.north_gateway.agent_definition_contracts imp
     AgentDefinitionNorthGateway,
     AgentDefinitionUpdateRequest,
 )
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 
 
 # ── 请求 / 响应 Pydantic 模型 ───────────────────────────────────
@@ -156,13 +157,14 @@ def create_agent_definition_router(
     router = APIRouter()
 
     @router.get("", response_model=list[dict[str, Any]])
-    def list_agent_definitions(
+    async def list_agent_definitions(
         group: str | None = None,
         include_disabled: bool = True,
         summary: bool = False,
     ) -> list[dict[str, Any]]:
         """列出 Agent 定义；summary=true 时仅返回低噪声摘要。"""
-        definitions = gateway.list_agent_definitions(
+        definitions = await _alist_agent_definitions(
+            gateway,
             group=group,
             include_disabled=include_disabled,
         )
@@ -183,215 +185,203 @@ def create_agent_definition_router(
         return [_definition_to_response(item).model_dump() for item in definitions]
 
     @router.get("/{agent_id}", response_model=AgentDefinitionResponse)
-    def get_agent_definition(agent_id: str) -> AgentDefinitionResponse:
+    async def get_agent_definition(agent_id: str) -> AgentDefinitionResponse:
         """根据 agent_id 获取 Agent 定义。"""
-        try:
-            definition = gateway.get_agent_definition(agent_id)
-        except KeyError:
-            raise HTTPException(status_code=404, detail=f"Agent 定义不存在: {agent_id}")
+        definition = await _aget_definition_or_404(gateway, agent_id)
         return _definition_to_response(definition)
 
     @router.post("", response_model=AgentDefinitionResponse, status_code=201)
-    def create_agent_definition(
+    async def create_agent_definition(
         body: AgentDefinitionCreateBody,
     ) -> AgentDefinitionResponse:
         """创建 Agent 定义。"""
         try:
-            definition = gateway.create_agent_definition(_body_to_create_request(body))
+            definition = await _acreate_definition(gateway, _body_to_create_request(body))
         except ValueError as e:
             raise HTTPException(status_code=409, detail=str(e))
         return _definition_to_response(definition)
 
     @router.put("/{agent_id}", response_model=AgentDefinitionResponse)
-    def update_agent_definition(
+    async def update_agent_definition(
         agent_id: str,
         body: AgentDefinitionUpdateBody,
     ) -> AgentDefinitionResponse:
         """部分更新 Agent 定义。"""
-        try:
-            definition = gateway.update_agent_definition(
-                agent_id,
-                _body_to_update_request(body),
-            )
-        except KeyError:
-            raise HTTPException(status_code=404, detail=f"Agent 定义不存在: {agent_id}")
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        return _definition_to_response(definition)
+        return await _aupdate_definition_or_400(gateway, agent_id, _body_to_update_request(body))
 
     @router.patch("/{agent_id}", response_model=AgentDefinitionResponse)
-    def patch_agent_definition(
+    async def patch_agent_definition(
         agent_id: str,
         body: AgentDefinitionUpdateBody,
     ) -> AgentDefinitionResponse:
         """部分更新 Agent 定义；语义与 PUT 保持一致。"""
-        return update_agent_definition(agent_id, body)
+        return await update_agent_definition(agent_id, body)
 
     @router.get("/{agent_id}/general-system-prompt", response_model=dict[str, str])
-    def get_general_system_prompt(agent_id: str) -> dict[str, str]:
+    async def get_general_system_prompt(agent_id: str) -> dict[str, str]:
         """读取 Agent 顶层通用系统提示词配置。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         return (definition.general_system_prompt or default_general_system_prompt()).to_dict()
 
     @router.put("/{agent_id}/general-system-prompt", response_model=AgentDefinitionResponse)
-    def set_general_system_prompt(
+    async def set_general_system_prompt(
         agent_id: str,
         body: SystemPromptSegmentBody,
     ) -> AgentDefinitionResponse:
         """更新 Agent 顶层通用系统提示词配置。"""
-        return _update_definition_or_400(
+        return await _aupdate_definition_or_400(
             gateway,
             agent_id,
             AgentDefinitionUpdateRequest(general_system_prompt=_body_to_prompt_segment(body)),
         )
 
     @router.get("/{agent_id}/system-prompt", response_model=list[dict[str, str]])
-    def list_system_prompt_segments(agent_id: str) -> list[dict[str, str]]:
+    async def list_system_prompt_segments(agent_id: str) -> list[dict[str, str]]:
         """列出 Agent 系统提示词片段。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         return [item.to_dict() for item in definition.system_prompt]
 
     @router.post("/{agent_id}/system-prompt", response_model=AgentDefinitionResponse, status_code=201)
-    def append_system_prompt_segment(
+    async def append_system_prompt_segment(
         agent_id: str,
         body: SystemPromptSegmentBody,
     ) -> AgentDefinitionResponse:
         """追加 Agent 系统提示词片段。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         prompt = definition.system_prompt + (_body_to_prompt_segment(body),)
-        return _update_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(system_prompt=prompt))
+        return await _aupdate_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(system_prompt=prompt))
 
     @router.put("/{agent_id}/system-prompt/{index}", response_model=AgentDefinitionResponse)
-    def replace_system_prompt_segment(
+    async def replace_system_prompt_segment(
         agent_id: str,
         index: int,
         body: SystemPromptSegmentBody,
     ) -> AgentDefinitionResponse:
         """按下标替换 Agent 系统提示词片段。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         prompt = list(definition.system_prompt)
         _ensure_index(index, len(prompt), "system_prompt")
         prompt[index] = _body_to_prompt_segment(body)
-        return _update_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(system_prompt=tuple(prompt)))
+        return await _aupdate_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(system_prompt=tuple(prompt)))
 
     @router.delete("/{agent_id}/system-prompt/{index}", response_model=AgentDefinitionResponse)
-    def delete_system_prompt_segment(agent_id: str, index: int) -> AgentDefinitionResponse:
+    async def delete_system_prompt_segment(agent_id: str, index: int) -> AgentDefinitionResponse:
         """按下标删除 Agent 系统提示词片段。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         prompt = list(definition.system_prompt)
         _ensure_index(index, len(prompt), "system_prompt")
         del prompt[index]
-        return _update_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(system_prompt=tuple(prompt)))
+        return await _aupdate_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(system_prompt=tuple(prompt)))
 
     @router.post("/{agent_id}/system-prompt/reorder", response_model=AgentDefinitionResponse)
-    def reorder_system_prompt_segments(
+    async def reorder_system_prompt_segments(
         agent_id: str,
         body: IndexListBody,
     ) -> AgentDefinitionResponse:
         """按完整下标列表重排 Agent 系统提示词片段。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         prompt = _reorder_by_indices(definition.system_prompt, body.indices, "system_prompt")
-        return _update_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(system_prompt=prompt))
+        return await _aupdate_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(system_prompt=prompt))
 
     @router.get("/{agent_id}/mcp-tools", response_model=list[dict[str, Any]])
-    def list_agent_mcp_tools(agent_id: str) -> list[dict[str, Any]]:
+    async def list_agent_mcp_tools(agent_id: str) -> list[dict[str, Any]]:
         """列出 Agent MCP 工具绑定关系。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         return [item.to_dict() for item in definition.mcp_tools]
 
     @router.post("/{agent_id}/mcp-tools", response_model=AgentDefinitionResponse, status_code=201)
-    def add_agent_mcp_tool_binding(
+    async def add_agent_mcp_tool_binding(
         agent_id: str,
         body: McpToolBindingBody,
     ) -> AgentDefinitionResponse:
         """新增 Agent MCP 工具绑定关系。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         if any(item.service_id == body.service_id for item in definition.mcp_tools):
             raise HTTPException(status_code=409, detail=f"MCP 服务绑定已存在: {body.service_id}")
         bindings = definition.mcp_tools + (_body_to_mcp_binding(body),)
-        return _update_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(mcp_tools=bindings))
+        return await _aupdate_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(mcp_tools=bindings))
 
     @router.put("/{agent_id}/mcp-tools/{service_id}", response_model=AgentDefinitionResponse)
-    def set_agent_mcp_tool_binding(
+    async def set_agent_mcp_tool_binding(
         agent_id: str,
         service_id: str,
         body: McpToolIdsBody,
     ) -> AgentDefinitionResponse:
         """新增或替换指定 MCP 服务的工具绑定。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         replacement = McpToolBinding(service_id=service_id, tool_ids=tuple(body.tool_ids))
         bindings = tuple(item for item in definition.mcp_tools if item.service_id != service_id) + (replacement,)
-        return _update_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(mcp_tools=bindings))
+        return await _aupdate_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(mcp_tools=bindings))
 
     @router.delete("/{agent_id}/mcp-tools/{service_id}", response_model=AgentDefinitionResponse)
-    def delete_agent_mcp_tool_binding(agent_id: str, service_id: str) -> AgentDefinitionResponse:
+    async def delete_agent_mcp_tool_binding(agent_id: str, service_id: str) -> AgentDefinitionResponse:
         """删除指定 MCP 服务的工具绑定关系。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         bindings = tuple(item for item in definition.mcp_tools if item.service_id != service_id)
         if len(bindings) == len(definition.mcp_tools):
             raise HTTPException(status_code=404, detail=f"MCP 服务绑定不存在: {service_id}")
-        return _update_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(mcp_tools=bindings))
+        return await _aupdate_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(mcp_tools=bindings))
 
     @router.post("/{agent_id}/mcp-tools/reorder", response_model=AgentDefinitionResponse)
-    def reorder_agent_mcp_tool_bindings(
+    async def reorder_agent_mcp_tool_bindings(
         agent_id: str,
         body: IdListBody,
     ) -> AgentDefinitionResponse:
         """按完整 service_id 列表重排 Agent MCP 工具绑定关系。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         bindings = _reorder_by_ids(definition.mcp_tools, body.ids, "mcp_tools.service_id", "service_id")
-        return _update_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(mcp_tools=bindings))
+        return await _aupdate_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(mcp_tools=bindings))
 
     @router.get("/{agent_id}/skills", response_model=list[str])
-    def list_agent_skills(agent_id: str) -> list[str]:
+    async def list_agent_skills(agent_id: str) -> list[str]:
         """列出 Agent Skill 关系。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         return list(definition.skill_ids)
 
     @router.post("/{agent_id}/skills", response_model=AgentDefinitionResponse, status_code=201)
-    def add_agent_skill(agent_id: str, body: RelationIdBody) -> AgentDefinitionResponse:
+    async def add_agent_skill(agent_id: str, body: RelationIdBody) -> AgentDefinitionResponse:
         """新增 Agent Skill 关系。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         if body.id in definition.skill_ids:
             raise HTTPException(status_code=409, detail=f"Skill 关系已存在: {body.id}")
         skill_ids = definition.skill_ids + (body.id,)
-        return _update_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(skill_ids=skill_ids))
+        return await _aupdate_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(skill_ids=skill_ids))
 
     @router.delete("/{agent_id}/skills/{skill_id}", response_model=AgentDefinitionResponse)
-    def delete_agent_skill(agent_id: str, skill_id: str) -> AgentDefinitionResponse:
+    async def delete_agent_skill(agent_id: str, skill_id: str) -> AgentDefinitionResponse:
         """删除 Agent Skill 关系。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         skill_ids = tuple(item for item in definition.skill_ids if item != skill_id)
         if len(skill_ids) == len(definition.skill_ids):
             raise HTTPException(status_code=404, detail=f"Skill 关系不存在: {skill_id}")
-        return _update_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(skill_ids=skill_ids))
+        return await _aupdate_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(skill_ids=skill_ids))
 
     @router.post("/{agent_id}/skills/reorder", response_model=AgentDefinitionResponse)
-    def reorder_agent_skills(agent_id: str, body: IdListBody) -> AgentDefinitionResponse:
+    async def reorder_agent_skills(agent_id: str, body: IdListBody) -> AgentDefinitionResponse:
         """按完整 Skill ID 列表重排 Agent Skill 关系。"""
-        definition = _get_definition_or_404(gateway, agent_id)
+        definition = await _aget_definition_or_404(gateway, agent_id)
         skill_ids = _reorder_plain_ids(definition.skill_ids, body.ids, "skill_ids")
-        return _update_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(skill_ids=skill_ids))
+        return await _aupdate_definition_or_400(gateway, agent_id, AgentDefinitionUpdateRequest(skill_ids=skill_ids))
 
     @router.delete("/{agent_id}", status_code=204)
-    def delete_agent_definition(agent_id: str) -> None:
+    async def delete_agent_definition(agent_id: str) -> None:
         """删除 Agent 定义。不存在时静默返回 204。"""
-        gateway.delete_agent_definition(agent_id)
+        await _adelete_definition(gateway, agent_id)
 
     @router.post("/{agent_id}/enable", response_model=AgentDefinitionResponse)
-    def enable_agent_definition(agent_id: str) -> AgentDefinitionResponse:
+    async def enable_agent_definition(agent_id: str) -> AgentDefinitionResponse:
         """启用 Agent 定义。"""
         try:
-            definition = gateway.enable_agent_definition(agent_id)
+            definition = await _aenable_definition(gateway, agent_id)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Agent 定义不存在: {agent_id}")
         return _definition_to_response(definition)
 
     @router.post("/{agent_id}/disable", response_model=AgentDefinitionResponse)
-    def disable_agent_definition(agent_id: str) -> AgentDefinitionResponse:
+    async def disable_agent_definition(agent_id: str) -> AgentDefinitionResponse:
         """禁用 Agent 定义。"""
         try:
-            definition = gateway.disable_agent_definition(agent_id)
+            definition = await _adisable_definition(gateway, agent_id)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Agent 定义不存在: {agent_id}")
         return _definition_to_response(definition)
@@ -399,33 +389,135 @@ def create_agent_definition_router(
     return router
 
 
-def _definition_to_response(definition: AgentDefinition) -> AgentDefinitionResponse:
-    """将领域实体转换为 REST 响应模型。"""
-    return AgentDefinitionResponse(**definition.to_dict())
+async def _alist_agent_definitions(
+    gateway: AgentDefinitionNorthGateway,
+    *,
+    group: str | None,
+    include_disabled: bool,
+) -> list[AgentDefinition]:
+    alist = getattr(gateway, "alist_agent_definitions", None)
+    if callable(alist):
+        return await alist(group=group, include_disabled=include_disabled)
+    return await monitored_to_thread(
+        lambda: gateway.list_agent_definitions(group=group, include_disabled=include_disabled),
+        operation="agent_definition_rest.list",
+        caller="agent_definition_rest_adapter.list_agent_definitions",
+        pool=BlockingPool.DB_CORE,
+    )
 
 
-def _get_definition_or_404(
+async def _aget_definition_or_404(
     gateway: AgentDefinitionNorthGateway,
     agent_id: str,
 ) -> AgentDefinition:
     try:
-        return gateway.get_agent_definition(agent_id)
+        aget = getattr(gateway, "aget_agent_definition", None)
+        if callable(aget):
+            return await aget(agent_id)
+        return await monitored_to_thread(
+            gateway.get_agent_definition,
+            agent_id,
+            operation="agent_definition_rest.get",
+            caller="agent_definition_rest_adapter.get_agent_definition",
+            pool=BlockingPool.DB_CORE,
+        )
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Agent 定义不存在: {agent_id}")
 
 
-def _update_definition_or_400(
+async def _acreate_definition(
+    gateway: AgentDefinitionNorthGateway,
+    request: AgentDefinitionCreateRequest,
+) -> AgentDefinition:
+    acreate = getattr(gateway, "acreate_agent_definition", None)
+    if callable(acreate):
+        return await acreate(request)
+    return await monitored_to_thread(
+        gateway.create_agent_definition,
+        request,
+        operation="agent_definition_rest.create",
+        caller="agent_definition_rest_adapter.create_agent_definition",
+        pool=BlockingPool.DB_CORE,
+    )
+
+
+async def _aupdate_definition_or_400(
     gateway: AgentDefinitionNorthGateway,
     agent_id: str,
     request: AgentDefinitionUpdateRequest,
 ) -> AgentDefinitionResponse:
     try:
-        definition = gateway.update_agent_definition(agent_id, request)
+        aupdate = getattr(gateway, "aupdate_agent_definition", None)
+        if callable(aupdate):
+            definition = await aupdate(agent_id, request)
+        else:
+            definition = await monitored_to_thread(
+                gateway.update_agent_definition,
+                agent_id,
+                request,
+                operation="agent_definition_rest.update",
+                caller="agent_definition_rest_adapter.update_agent_definition",
+                pool=BlockingPool.DB_CORE,
+            )
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Agent 定义不存在: {agent_id}")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return _definition_to_response(definition)
+
+
+async def _adelete_definition(
+    gateway: AgentDefinitionNorthGateway,
+    agent_id: str,
+) -> None:
+    adelete = getattr(gateway, "adelete_agent_definition", None)
+    if callable(adelete):
+        await adelete(agent_id)
+        return
+    await monitored_to_thread(
+        gateway.delete_agent_definition,
+        agent_id,
+        operation="agent_definition_rest.delete",
+        caller="agent_definition_rest_adapter.delete_agent_definition",
+        pool=BlockingPool.DB_CORE,
+    )
+
+
+async def _aenable_definition(
+    gateway: AgentDefinitionNorthGateway,
+    agent_id: str,
+) -> AgentDefinition:
+    aenable = getattr(gateway, "aenable_agent_definition", None)
+    if callable(aenable):
+        return await aenable(agent_id)
+    return await monitored_to_thread(
+        gateway.enable_agent_definition,
+        agent_id,
+        operation="agent_definition_rest.enable",
+        caller="agent_definition_rest_adapter.enable_agent_definition",
+        pool=BlockingPool.DB_CORE,
+    )
+
+
+async def _adisable_definition(
+    gateway: AgentDefinitionNorthGateway,
+    agent_id: str,
+) -> AgentDefinition:
+    adisable = getattr(gateway, "adisable_agent_definition", None)
+    if callable(adisable):
+        return await adisable(agent_id)
+    return await monitored_to_thread(
+        gateway.disable_agent_definition,
+        agent_id,
+        operation="agent_definition_rest.disable",
+        caller="agent_definition_rest_adapter.disable_agent_definition",
+        pool=BlockingPool.DB_CORE,
+    )
+
+
+def _definition_to_response(definition: AgentDefinition) -> AgentDefinitionResponse:
+    """将领域实体转换为 REST 响应模型。"""
+    return AgentDefinitionResponse(**definition.to_dict())
 
 
 def _body_to_prompt_segment(body: SystemPromptSegmentBody) -> SystemPromptSegment:

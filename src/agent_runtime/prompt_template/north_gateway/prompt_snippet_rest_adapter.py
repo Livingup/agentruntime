@@ -8,6 +8,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.prompt_template.north_gateway.prompt_snippet_contracts import (
     PromptSnippetCreateRequest,
     PromptSnippetEditRequest,
@@ -84,9 +85,18 @@ def create_prompt_snippet_router(gateway: PromptSnippetGateway) -> APIRouter:
     router = APIRouter()
 
     @router.get("/", response_model=list[dict])
-    def list_snippets(summary: bool = False) -> list[dict]:
+    async def list_snippets(summary: bool = False) -> list[dict]:
         """列出所有提示词片段；summary=true 时不返回正文。"""
-        snippets = gateway.list_snippets()
+        alist = getattr(gateway, "alist_snippets", None)
+        if callable(alist):
+            snippets = await alist()
+        else:
+            snippets = await monitored_to_thread(
+                gateway.list_snippets,
+                operation="prompt_snippet_rest.list",
+                caller="prompt_snippet_rest_adapter.list_snippets",
+                pool=BlockingPool.DB_CORE,
+            )
         if summary:
             return [
                 SnippetSummaryResponse(name=s.name, category=s.category).model_dump()
@@ -104,31 +114,49 @@ def create_prompt_snippet_router(gateway: PromptSnippetGateway) -> APIRouter:
 
         return list_builtin_prompt_variables()
 
-    @router.get("/{name}", response_model=SnippetResponse)
-    def get_snippet(name: str) -> SnippetResponse:
-        """根据唯一描述名获取提示词片段。"""
+    async def _aget_snippet_or_404(name: str):
         try:
-            snippet = gateway.get_snippet(name)
+            aget = getattr(gateway, "aget_snippet", None)
+            if callable(aget):
+                return await aget(name)
+            return await monitored_to_thread(
+                gateway.get_snippet,
+                name,
+                operation="prompt_snippet_rest.get",
+                caller="prompt_snippet_rest_adapter.get_snippet",
+                pool=BlockingPool.DB_CORE,
+            )
         except KeyError:
             raise HTTPException(status_code=404, detail=f"提示词片段不存在: {name}")
+
+    @router.get("/{name}", response_model=SnippetResponse)
+    async def get_snippet(name: str) -> SnippetResponse:
+        """根据唯一描述名获取提示词片段。"""
+        snippet = await _aget_snippet_or_404(name)
         return SnippetResponse(name=snippet.name, text=snippet.text, category=snippet.category)
 
     @router.get("/{name}/content", response_model=dict[str, str])
-    def get_snippet_content(name: str) -> dict[str, str]:
+    async def get_snippet_content(name: str) -> dict[str, str]:
         """获取提示词片段正文，供管理脚本按 ID 拉取长文本。"""
-        try:
-            snippet = gateway.get_snippet(name)
-        except KeyError:
-            raise HTTPException(status_code=404, detail=f"提示词片段不存在: {name}")
+        snippet = await _aget_snippet_or_404(name)
         return {"name": snippet.name, "text": snippet.text}
 
     @router.put("/{name}/content", response_model=SnippetResponse)
-    def set_snippet_content(name: str, body: SnippetContentBody) -> SnippetResponse:
+    async def set_snippet_content(name: str, body: SnippetContentBody) -> SnippetResponse:
         """仅替换提示词片段正文，不修改名称和分类。"""
+        req = PromptSnippetUpdateRequest(current_name=name, new_text=body.text)
         try:
-            snippet = gateway.update_snippet(
-                PromptSnippetUpdateRequest(current_name=name, new_text=body.text),
-            )
+            aupdate = getattr(gateway, "aupdate_snippet", None)
+            if callable(aupdate):
+                snippet = await aupdate(req)
+            else:
+                snippet = await monitored_to_thread(
+                    gateway.update_snippet,
+                    req,
+                    operation="prompt_snippet_rest.set_content",
+                    caller="prompt_snippet_rest_adapter.set_snippet_content",
+                    pool=BlockingPool.DB_CORE,
+                )
         except KeyError:
             raise HTTPException(status_code=404, detail=f"提示词片段不存在: {name}")
         except ValueError as e:
@@ -136,12 +164,12 @@ def create_prompt_snippet_router(gateway: PromptSnippetGateway) -> APIRouter:
         return SnippetResponse(name=snippet.name, text=snippet.text, category=snippet.category)
 
     @router.patch("/{name}/content", response_model=SnippetResponse)
-    def patch_snippet_content(name: str, body: SnippetContentBody) -> SnippetResponse:
+    async def patch_snippet_content(name: str, body: SnippetContentBody) -> SnippetResponse:
         """仅替换提示词片段正文；PATCH 作为内容子资源的部分写入口。"""
-        return set_snippet_content(name, body)
+        return await set_snippet_content(name, body)
 
     @router.post("/{name}/content/edits", response_model=SnippetResponse)
-    def edit_snippet_content(name: str, body: PromptSnippetEditContentBody) -> SnippetResponse:
+    async def edit_snippet_content(name: str, body: PromptSnippetEditContentBody) -> SnippetResponse:
         """按连续行唯一匹配局部编辑提示词正文。"""
         if not body.edits:
             raise HTTPException(status_code=400, detail="edits 列表不能为空。")
@@ -161,7 +189,17 @@ def create_prompt_snippet_router(gateway: PromptSnippetGateway) -> APIRouter:
                 ],
                 expected_text_sha256=body.expected_text_sha256,
             )
-            snippet = gateway.edit_snippet_content(request)
+            aedit = getattr(gateway, "aedit_snippet_content", None)
+            if callable(aedit):
+                snippet = await aedit(request)
+            else:
+                snippet = await monitored_to_thread(
+                    gateway.edit_snippet_content,
+                    request,
+                    operation="prompt_snippet_rest.edit_content",
+                    caller="prompt_snippet_rest_adapter.edit_snippet_content",
+                    pool=BlockingPool.DB_CORE,
+                )
         except KeyError:
             raise HTTPException(status_code=404, detail=f"提示词片段不存在: {name}")
         except PromptSnippetValidationError as e:
@@ -170,36 +208,53 @@ def create_prompt_snippet_router(gateway: PromptSnippetGateway) -> APIRouter:
             raise HTTPException(status_code=409, detail=str(e))
         return SnippetResponse(name=snippet.name, text=snippet.text, category=snippet.category)
 
-
     @router.post("/", response_model=SnippetResponse, status_code=201)
-    def create_snippet(body: SnippetCreateBody) -> SnippetResponse:
+    async def create_snippet(body: SnippetCreateBody) -> SnippetResponse:
         """创建提示词片段。"""
+        req = PromptSnippetCreateRequest(
+            name=body.name, text=body.text, category=body.category,
+        )
         try:
-            snippet = gateway.create_snippet(
-                PromptSnippetCreateRequest(
-                    name=body.name, text=body.text, category=body.category,
-                ),
-            )
+            acreate = getattr(gateway, "acreate_snippet", None)
+            if callable(acreate):
+                snippet = await acreate(req)
+            else:
+                snippet = await monitored_to_thread(
+                    gateway.create_snippet,
+                    req,
+                    operation="prompt_snippet_rest.create",
+                    caller="prompt_snippet_rest_adapter.create_snippet",
+                    pool=BlockingPool.DB_CORE,
+                )
         except ValueError as e:
             raise HTTPException(status_code=409, detail=str(e))
         return SnippetResponse(name=snippet.name, text=snippet.text, category=snippet.category)
 
     @router.put("/{current_name}", response_model=SnippetResponse)
-    def update_snippet(current_name: str, body: SnippetUpdateBody) -> SnippetResponse:
+    async def update_snippet(current_name: str, body: SnippetUpdateBody) -> SnippetResponse:
         """更新提示词片段。"""
         if body.new_name is None and body.new_text is None and body.new_category is None:
             raise HTTPException(
                 status_code=400, detail="至少指定 new_name、new_text 或 new_category 之一。",
             )
+        req = PromptSnippetUpdateRequest(
+            current_name=current_name,
+            new_name=body.new_name,
+            new_text=body.new_text,
+            new_category=body.new_category,
+        )
         try:
-            snippet = gateway.update_snippet(
-                PromptSnippetUpdateRequest(
-                    current_name=current_name,
-                    new_name=body.new_name,
-                    new_text=body.new_text,
-                    new_category=body.new_category,
-                ),
-            )
+            aupdate = getattr(gateway, "aupdate_snippet", None)
+            if callable(aupdate):
+                snippet = await aupdate(req)
+            else:
+                snippet = await monitored_to_thread(
+                    gateway.update_snippet,
+                    req,
+                    operation="prompt_snippet_rest.update",
+                    caller="prompt_snippet_rest_adapter.update_snippet",
+                    pool=BlockingPool.DB_CORE,
+                )
         except KeyError:
             raise HTTPException(
                 status_code=404, detail=f"提示词片段不存在: {current_name}",
@@ -209,13 +264,23 @@ def create_prompt_snippet_router(gateway: PromptSnippetGateway) -> APIRouter:
         return SnippetResponse(name=snippet.name, text=snippet.text, category=snippet.category)
 
     @router.patch("/{current_name}", response_model=SnippetResponse)
-    def patch_snippet(current_name: str, body: SnippetUpdateBody) -> SnippetResponse:
+    async def patch_snippet(current_name: str, body: SnippetUpdateBody) -> SnippetResponse:
         """部分更新提示词片段元数据或正文，语义与 PUT 保持一致。"""
-        return update_snippet(current_name, body)
+        return await update_snippet(current_name, body)
 
     @router.delete("/{name}", status_code=204)
-    def delete_snippet(name: str) -> None:
+    async def delete_snippet(name: str) -> None:
         """删除提示词片段。"""
-        gateway.delete_snippet(name)
+        adelete = getattr(gateway, "adelete_snippet", None)
+        if callable(adelete):
+            await adelete(name)
+            return
+        await monitored_to_thread(
+            gateway.delete_snippet,
+            name,
+            operation="prompt_snippet_rest.delete",
+            caller="prompt_snippet_rest_adapter.delete_snippet",
+            pool=BlockingPool.DB_CORE,
+        )
 
     return router

@@ -137,6 +137,7 @@ class FileIoGatewayImpl:
         *,
         durability: Durability = Durability.BUFFERED,
         create_parents: bool = True,
+        compute_hash: bool = True,
         ctx: CallContext | None = None,
     ) -> WriteResult:
         return await self._service.append_bytes(
@@ -144,6 +145,7 @@ class FileIoGatewayImpl:
             data,
             durability=durability,
             create_parents=create_parents,
+            compute_hash=compute_hash,
             ctx=ctx,
         )
 
@@ -154,6 +156,7 @@ class FileIoGatewayImpl:
         *,
         overwrite: bool = False,
         create_parents: bool = True,
+        compute_hash: bool = True,
         ctx: CallContext | None = None,
     ) -> WriteResult:
         return await self._service.atomic_move(
@@ -161,6 +164,7 @@ class FileIoGatewayImpl:
             dst,
             overwrite=overwrite,
             create_parents=create_parents,
+            compute_hash=compute_hash,
             ctx=ctx,
         )
 

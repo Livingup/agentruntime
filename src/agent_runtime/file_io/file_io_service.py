@@ -138,6 +138,7 @@ class _PointStorePort(Protocol):
         *,
         durability: Durability = Durability.BUFFERED,
         create_parents: bool = True,
+        compute_hash: bool = True,
         ctx: CallContext | None = None,
     ) -> WriteResult: ...
 
@@ -148,6 +149,7 @@ class _PointStorePort(Protocol):
         *,
         overwrite: bool = False,
         create_parents: bool = True,
+        compute_hash: bool = True,
         ctx: CallContext | None = None,
     ) -> WriteResult: ...
 
@@ -570,6 +572,7 @@ class FileIoService:
         *,
         durability: Durability = Durability.BUFFERED,
         create_parents: bool = True,
+        compute_hash: bool = True,
         ctx: CallContext | None = None,
     ) -> WriteResult:
         self._ensure_open()
@@ -578,6 +581,7 @@ class FileIoService:
             data,
             durability=durability,
             create_parents=create_parents,
+            compute_hash=compute_hash,
             ctx=ctx,
         )
 
@@ -588,6 +592,7 @@ class FileIoService:
         *,
         overwrite: bool = False,
         create_parents: bool = True,
+        compute_hash: bool = True,
         ctx: CallContext | None = None,
     ) -> WriteResult:
         self._ensure_open()
@@ -596,6 +601,7 @@ class FileIoService:
             dst,
             overwrite=overwrite,
             create_parents=create_parents,
+            compute_hash=compute_hash,
             ctx=ctx,
         )
 

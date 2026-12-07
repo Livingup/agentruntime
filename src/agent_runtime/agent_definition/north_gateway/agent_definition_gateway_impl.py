@@ -34,9 +34,25 @@ class AgentDefinitionGatewayImpl:
             include_disabled=include_disabled,
         )
 
+    async def alist_agent_definitions(
+        self,
+        *,
+        group: str | None = None,
+        include_disabled: bool = True,
+    ) -> list[AgentDefinition]:
+        """异步列出 Agent 定义。"""
+        return await self._service.alist_definitions(
+            group=group,
+            include_disabled=include_disabled,
+        )
+
     def get_agent_definition(self, agent_id: str) -> AgentDefinition:
         """根据 agent_id 获取 Agent 定义。未找到时抛出 KeyError。"""
         return self._service.get_definition(agent_id)
+
+    async def aget_agent_definition(self, agent_id: str) -> AgentDefinition:
+        """异步根据 agent_id 获取 Agent 定义。"""
+        return await self._service.aget_definition(agent_id)
 
     def create_agent_definition(
         self,
@@ -44,6 +60,13 @@ class AgentDefinitionGatewayImpl:
     ) -> AgentDefinition:
         """创建 Agent 定义。agent_id 已存在时抛出 ValueError。"""
         return self._service.create_definition(request)
+
+    async def acreate_agent_definition(
+        self,
+        request: AgentDefinitionCreateRequest,
+    ) -> AgentDefinition:
+        """异步创建 Agent 定义。"""
+        return await self._service.acreate_definition(request)
 
     def update_agent_definition(
         self,
@@ -53,17 +76,37 @@ class AgentDefinitionGatewayImpl:
         """更新 Agent 定义。目标定义不存在时抛出 KeyError。"""
         return self._service.update_definition(agent_id, request)
 
+    async def aupdate_agent_definition(
+        self,
+        agent_id: str,
+        request: AgentDefinitionUpdateRequest,
+    ) -> AgentDefinition:
+        """异步更新 Agent 定义。"""
+        return await self._service.aupdate_definition(agent_id, request)
+
     def delete_agent_definition(self, agent_id: str) -> None:
         """删除 Agent 定义。不存在时静默跳过。"""
         self._service.delete_definition(agent_id)
+
+    async def adelete_agent_definition(self, agent_id: str) -> None:
+        """异步删除 Agent 定义。"""
+        await self._service.adelete_definition(agent_id)
 
     def enable_agent_definition(self, agent_id: str) -> AgentDefinition:
         """启用 Agent 定义。"""
         return self._service.enable_definition(agent_id)
 
+    async def aenable_agent_definition(self, agent_id: str) -> AgentDefinition:
+        """异步启用 Agent 定义。"""
+        return await self._service.aenable_definition(agent_id)
+
     def disable_agent_definition(self, agent_id: str) -> AgentDefinition:
         """禁用 Agent 定义。"""
         return self._service.disable_definition(agent_id)
+
+    async def adisable_agent_definition(self, agent_id: str) -> AgentDefinition:
+        """异步禁用 Agent 定义。"""
+        return await self._service.adisable_definition(agent_id)
 
     def add_change_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
         """订阅 Agent 定义变更通知。"""

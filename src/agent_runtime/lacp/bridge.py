@@ -70,13 +70,17 @@ class AgentRuntimeLacpBridge:
             "get_agent_instance",
             instance_id,
         )
-        definition = await monitored_to_thread(
-            self._agent_definition_gateway.get_agent_definition,
-            instance.agent_definition_id,
-            operation="lacp.bridge.get_agent_definition",
-            caller="AgentRuntimeLacpBridge.enable_instance",
-            pool=BlockingPool.DB_CORE,
-        )
+        aget_def = getattr(self._agent_definition_gateway, "aget_agent_definition", None)
+        if callable(aget_def):
+            definition = await aget_def(instance.agent_definition_id)
+        else:
+            definition = await monitored_to_thread(
+                self._agent_definition_gateway.get_agent_definition,
+                instance.agent_definition_id,
+                operation="lacp.bridge.get_agent_definition",
+                caller="AgentRuntimeLacpBridge.enable_instance",
+                pool=BlockingPool.DB_CORE,
+            )
         registration = LacpInstanceRegistration(
             instance_id=instance.instance_id,
             role_name=definition.name or definition.agent_id,
@@ -125,13 +129,17 @@ class AgentRuntimeLacpBridge:
             "get_agent_instance",
             instance_id,
         )
-        definition = await monitored_to_thread(
-            self._agent_definition_gateway.get_agent_definition,
-            instance.agent_definition_id,
-            operation="lacp.bridge.get_agent_definition",
-            caller="AgentRuntimeLacpBridge.aget_registration_view",
-            pool=BlockingPool.DB_CORE,
-        )
+        aget_def = getattr(self._agent_definition_gateway, "aget_agent_definition", None)
+        if callable(aget_def):
+            definition = await aget_def(instance.agent_definition_id)
+        else:
+            definition = await monitored_to_thread(
+                self._agent_definition_gateway.get_agent_definition,
+                instance.agent_definition_id,
+                operation="lacp.bridge.get_agent_definition",
+                caller="AgentRuntimeLacpBridge.aget_registration_view",
+                pool=BlockingPool.DB_CORE,
+            )
         return LacpInstanceRegistration(
             instance_id=instance.instance_id,
             role_name=definition.name or definition.agent_id,
@@ -338,13 +346,17 @@ class LacpAgentInstanceLifecycleObserver:
                 "get_agent_instance",
                 instance_id,
             )
-            definition = await monitored_to_thread(
-                self._agent_definition_gateway.get_agent_definition,
-                instance.agent_definition_id,
-                operation="lacp.bridge.get_agent_definition",
-                caller="AgentRuntimeLacpBridge._register_instance_if_enabled",
-                pool=BlockingPool.DB_CORE,
-            )
+            aget_def = getattr(self._agent_definition_gateway, "aget_agent_definition", None)
+            if callable(aget_def):
+                definition = await aget_def(instance.agent_definition_id)
+            else:
+                definition = await monitored_to_thread(
+                    self._agent_definition_gateway.get_agent_definition,
+                    instance.agent_definition_id,
+                    operation="lacp.bridge.get_agent_definition",
+                    caller="AgentRuntimeLacpBridge._register_instance_if_enabled",
+                    pool=BlockingPool.DB_CORE,
+                )
             registration = LacpInstanceRegistration(
                 instance_id=instance.instance_id,
                 role_name=definition.name or definition.agent_id,

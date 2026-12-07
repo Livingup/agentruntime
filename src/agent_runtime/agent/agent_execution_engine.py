@@ -3682,6 +3682,9 @@ class AgentExecutionEngine:
             logger.warning("发布 context.compacted 事件失败: %s", e)
 
     async def _read_agent_definition(self, agent_definition_id: str) -> AgentDefinition:
+        aget = getattr(self._agent_definition_gateway, "aget_agent_definition", None)
+        if callable(aget):
+            return await aget(agent_definition_id)
         return await _read_catalog(self._agent_definition_gateway.get_agent_definition, agent_definition_id,
                                    operation='agent.current_definition')
 
@@ -4000,11 +4003,15 @@ class AgentExecutionEngine:
         definition = None
         if self._agent_definition_gateway is not None:
             try:
-                definition = await _read_catalog(
-                    self._agent_definition_gateway.get_agent_definition,
-                    instance.agent_definition_id,
-                    operation='agent.conversation_general_prompt',
-                )
+                aget = getattr(self._agent_definition_gateway, "aget_agent_definition", None)
+                if callable(aget):
+                    definition = await aget(instance.agent_definition_id)
+                else:
+                    definition = await _read_catalog(
+                        self._agent_definition_gateway.get_agent_definition,
+                        instance.agent_definition_id,
+                        operation='agent.conversation_general_prompt',
+                    )
             except KeyError:
                 definition = None
         conversation = create_conversation(

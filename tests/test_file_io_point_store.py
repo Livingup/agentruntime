@@ -702,3 +702,61 @@ def test_resolve_path_windows_concurrent_parent_mkdir_no_extended_prefix_leak(tm
         worker.join(timeout=5.0)
     assert not errors
     assert not worker.is_alive()
+
+
+def test_point_config_defaults_append_bytes_fstat_and_large_write_scan_routing(tmp_path: Path) -> None:
+    import hashlib
+    from agent_runtime.file_io import PoolConfig
+
+    defaults = PoolConfig()
+    cfg_defaults = FileIoConfig()
+    assert defaults.fast_max_pending == 1024
+    assert defaults.scan_max_pending == 256
+    assert cfg_defaults.large_write_route_threshold_bytes == 256 * 1024
+
+    async def run() -> None:
+        cfg = FileIoConfig(large_write_route_threshold_bytes=1024)
+        async with FileIoFactory.create(cfg) as fio:
+            submitted_pools: list[tuple[str, str]] = []
+            orig_submit = fio._driver.submit
+
+            async def tracked_submit(pool, fn, *args, **kwargs):
+                submitted_pools.append((pool, getattr(fn, "__name__", str(fn))))
+                return await orig_submit(pool, fn, *args, **kwargs)
+
+            fio._driver.submit = tracked_submit  # type: ignore[method-assign]
+
+            # 1. append_bytes(compute_hash=False): lazy parent mkdir, fstat size accuracy, skips SHA256.
+            log_file = tmp_path / "nested" / "dir" / "events.jsonl"
+            r1 = await fio.append_bytes(log_file, b"line1\n", durability=Durability.BUFFERED, compute_hash=False)
+            assert r1.sha256 == ""
+            assert r1.bytes_written == 6
+            assert r1.stat.size == 6
+
+            r2 = await fio.append_bytes(log_file, b"line2\n", durability=Durability.BUFFERED, compute_hash=True)
+            assert r2.sha256 == hashlib.sha256(b"line2\n").hexdigest()
+            assert r2.stat.size == 12
+
+            # 2. Default atomic_write routes small payloads to fast and large payloads to scan.
+            small_path = tmp_path / "small.bin"
+            large_path = tmp_path / "large.bin"
+            await fio.atomic_write(small_path, b"x" * 128, durability=Durability.BUFFERED)
+            assert submitted_pools[-1][0] == "fast"
+            await fio.atomic_write(large_path, b"y" * 2048, durability=Durability.BUFFERED)
+            assert submitted_pools[-1][0] == "scan"
+
+            # 3. atomic_move(compute_hash=False) stays on fast and skips hash; large compute_hash=True moves to scan.
+            submitted_pools.clear()
+            moved_no_hash = tmp_path / "large_moved_nohash.bin"
+            mv1 = await fio.atomic_move(large_path, moved_no_hash, compute_hash=False)
+            assert mv1.sha256 == ""
+            assert mv1.stat.size == 2048
+            assert all(pool == "fast" for pool, _ in submitted_pools)
+
+            submitted_pools.clear()
+            moved_with_hash = tmp_path / "large_moved_hashed.bin"
+            mv2 = await fio.atomic_move(moved_no_hash, moved_with_hash, compute_hash=True)
+            assert mv2.sha256 == hashlib.sha256(b"y" * 2048).hexdigest()
+            assert submitted_pools[-1][0] == "scan"
+
+    asyncio.run(run())

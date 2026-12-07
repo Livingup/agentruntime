@@ -161,6 +161,7 @@ class FileIoGateway(Protocol):
         *,
         durability: Durability = Durability.BUFFERED,
         create_parents: bool = True,
+        compute_hash: bool = True,
         ctx: CallContext | None = None,
     ) -> WriteResult: ...
 
@@ -171,6 +172,7 @@ class FileIoGateway(Protocol):
         *,
         overwrite: bool = False,
         create_parents: bool = True,
+        compute_hash: bool = True,
         ctx: CallContext | None = None,
     ) -> WriteResult: ...
 
