@@ -1,4 +1,4 @@
-"""Deterministic message projection shared by the six protocol adapters."""
+"""Deterministic message projection shared by the protocol adapters."""
 from __future__ import annotations
 
 import json
@@ -15,7 +15,7 @@ from .multimodal_url_markers import multimodal_file_close_marker, multimodal_fil
 from .tool_pairing import ToolIdMapper, ToolPairIndex
 from ..south_gateway.resource_resolver.contracts import resolve_resource_access
 
-RESPONSES = {"openai_responses", "codex_responses"}
+RESPONSES = {"openai_responses"}
 CHAT = {"openai_chat_completions", "zhipu_chat_completions"}
 
 

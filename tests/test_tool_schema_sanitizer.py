@@ -12,7 +12,6 @@ from agent_runtime.conversation_message.message.gemini_protocol import GeminiRen
 from agent_runtime.llm_client import llm_protocol_clients
 from agent_runtime.llm_api_protocol import (
     API_FORMAT_ANTHROPIC_MESSAGES,
-    API_FORMAT_CODEX_RESPONSES,
     API_FORMAT_GEMINI_GENERATE_CONTENT,
     API_FORMAT_OPENAI_CHAT_COMPLETIONS,
     API_FORMAT_OPENAI_RESPONSES,
@@ -23,7 +22,6 @@ from agent_runtime.tool.infrastructure._pydantic_model_builder import build_pyda
 from agent_runtime.tool.infrastructure.claude_schema_generator import ClaudeSchemaGenerator
 from agent_runtime.tool.infrastructure.gemini_schema_generator import GeminiSchemaGenerator
 from agent_runtime.tool.infrastructure.openai_responses_schema_generator import (
-    CodexResponsesSchemaGenerator,
     OpenAIResponsesSchemaGenerator,
 )
 from agent_runtime.tool.infrastructure.openai_schema_generator import (
@@ -38,7 +36,6 @@ from agent_runtime.tool.local_tool_factory import LocalToolFactory
 
 EXPECTED_TOOL_SCHEMA_PLATFORMS = {
     API_FORMAT_ANTHROPIC_MESSAGES,
-    API_FORMAT_CODEX_RESPONSES,
     API_FORMAT_GEMINI_GENERATE_CONTENT,
     API_FORMAT_OPENAI_CHAT_COMPLETIONS,
     API_FORMAT_OPENAI_RESPONSES,
@@ -286,7 +283,6 @@ def test_generation_preserves_standard_additional_properties_values_and_input(
     [
         OpenAIChatCompletionsSchemaGenerator(),
         OpenAIResponsesSchemaGenerator(),
-        CodexResponsesSchemaGenerator(),
         ClaudeSchemaGenerator(),
         ZhipuChatCompletionsSchemaGenerator(),
     ],

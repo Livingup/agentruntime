@@ -39,10 +39,8 @@ from agent_runtime.communication.runtime_event_publisher import (
     NoopRuntimeEventPublisher,
     RuntimeEventPublisher,
 )
-from agent_runtime.codex_oauth.models import CODEX_PROVIDER_ID
 from agent_runtime.llm_api_protocol import (
     API_FORMAT_ANTHROPIC_MESSAGES,
-    API_FORMAT_CODEX_RESPONSES,
     API_FORMAT_GEMINI_GENERATE_CONTENT,
     API_FORMAT_OPENAI_CHAT_COMPLETIONS,
     API_FORMAT_OPENAI_RESPONSES,
@@ -196,8 +194,6 @@ class LlmRequestService:
         if self._definition_resolver is None:
             return None
         resolved = request.resolved_model
-        if resolved.provider_id == CODEX_PROVIDER_ID and resolved.api_format != API_FORMAT_CODEX_RESPONSES:
-            resolved = replace(resolved, api_format=API_FORMAT_CODEX_RESPONSES)
         definitions = await self.resolve_request_definitions(request, resolved)
         return await monitored_to_thread(
             estimate_fixed_overhead_tokens,
@@ -217,8 +213,6 @@ class LlmRequestService:
         from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 
         resolved = request.resolved_model
-        if resolved.provider_id == CODEX_PROVIDER_ID and resolved.api_format != API_FORMAT_CODEX_RESPONSES:
-            resolved = replace(resolved, api_format=API_FORMAT_CODEX_RESPONSES)
 
         definitions: Any = None
 
@@ -402,15 +396,10 @@ class LlmRequestService:
     ) -> Any:
         """Dispatch using the caller's configured key position (zero for a single/default key)."""
         resolved = resolved_model
-        if resolved.api_format not in {API_FORMAT_OPENAI_RESPONSES, API_FORMAT_CODEX_RESPONSES}:
+        if resolved.api_format != API_FORMAT_OPENAI_RESPONSES:
             raise ValueError(
-                "Standard Responses dispatch only supports "
-                f"{API_FORMAT_OPENAI_RESPONSES} or {API_FORMAT_CODEX_RESPONSES}; "
+                f"Standard Responses dispatch only supports {API_FORMAT_OPENAI_RESPONSES}; "
                 f"received {resolved.api_format}."
-            )
-        if resolved.api_format == API_FORMAT_CODEX_RESPONSES and resolved.provider_id != CODEX_PROVIDER_ID:
-            raise ValueError(
-                f"api_format={API_FORMAT_CODEX_RESPONSES} 仅保留给托管 Provider {CODEX_PROVIDER_ID}。"
             )
         client = self._protocol_clients.get(resolved.api_format)
         if client is None:
@@ -452,18 +441,6 @@ class LlmRequestService:
     async def send_prompt(self, request: LlmPromptRequest) -> LlmPromptResponse:
         """发送请求并返回未采纳响应；调用方负责显式追加和保存。"""
         resolved = request.resolved_model
-        if resolved.provider_id == CODEX_PROVIDER_ID and resolved.api_format != API_FORMAT_CODEX_RESPONSES:
-            logger.warning(
-                "Managed Codex binding protocol normalized to SDK bridge: provider_id=%s binding_id=%s configured_api_format=%s",
-                resolved.provider_id,
-                resolved.binding_id,
-                resolved.api_format,
-            )
-            resolved = replace(resolved, api_format=API_FORMAT_CODEX_RESPONSES)
-        if resolved.api_format == API_FORMAT_CODEX_RESPONSES and resolved.provider_id != CODEX_PROVIDER_ID:
-            raise ValueError(
-                f"api_format={API_FORMAT_CODEX_RESPONSES} 仅保留给托管 Provider {CODEX_PROVIDER_ID}。"
-            )
         client = self._protocol_clients.get(resolved.api_format)
         if client is None:
             raise ValueError(
@@ -999,7 +976,7 @@ def _provider_event_projects_output(
     event_name: str,
     data: dict[str, Any] | None,
 ) -> bool:
-    if api_format not in {API_FORMAT_OPENAI_RESPONSES, API_FORMAT_CODEX_RESPONSES}:
+    if api_format != API_FORMAT_OPENAI_RESPONSES:
         return False
     if not isinstance(data, dict):
         return False
@@ -1404,22 +1381,7 @@ def _explicit_error_diagnostic(
     provider_id: str,
     api_format: str | None = None,
 ) -> dict[str, Any] | None:
-    if provider_id != CODEX_PROVIDER_ID:
-        return None
-    if api_format is not None and api_format != API_FORMAT_CODEX_RESPONSES:
-        return None
-    from agent_runtime.codex_oauth.diagnostics import sdk_error_projection
-    from agent_runtime.llm_client.codex_sdk_protocol_client import CodexSdkResponseError
-
-    if not isinstance(exc, CodexSdkResponseError):
-        return None
-    if not isinstance(getattr(exc, "diagnostic", None), Mapping):
-        return None
-    return sdk_error_projection(
-        exc,
-        stage="responses_request",
-        partial_output=bool(getattr(exc, "partial_output", False)),
-    )
+    return None
 
 
 async def _await_client_request(
@@ -1562,7 +1524,7 @@ def _extract_token_usage(api_format: str, raw_response: Any) -> dict[str, int]:
             "total_tokens": total_tokens,
             "cached_tokens": cached_tokens,
         }
-    if api_format in (API_FORMAT_OPENAI_RESPONSES, API_FORMAT_CODEX_RESPONSES):
+    if api_format == API_FORMAT_OPENAI_RESPONSES:
         usage = raw_response.get("usage")
         if not isinstance(usage, dict):
             return {}

@@ -16,7 +16,6 @@ from agent_runtime.cloud_user_config.config import CloudUserConfigDatabaseConfig
 from agent_runtime.cloud_user_config.local_state import CloudUserConfigLocalStateRepository
 from agent_runtime.cloud_user_config.north_gateway import bootstrap_rest_adapter
 from agent_runtime.cloud_user_config.postgres_store import CloudUserConfigCacheSnapshot, PostgresUserConfigStore
-from agent_runtime.codex_oauth.service import CodexOAuthService
 from agent_runtime.config import ConfigRegistry
 from agent_runtime.server import create_app
 from agent_runtime.sqlite_engine import DatabaseTier, SqliteEngineFactory
@@ -84,7 +83,6 @@ def test_diagnostic_get_does_not_mix_an_intervening_commit(tmp_path, monkeypatch
     monkeypatch.setenv('SPREAD_AI_DATA_ROOT', str(data))
     monkeypatch.setenv('SPREAD_AI_BACKEND_PERF_LOG', str(data / 'perf.jsonl'))
     monkeypatch.setattr(PostgresUserConfigStore, 'start_background_revision_polling', lambda *_: None)
-    monkeypatch.setattr(CodexOAuthService, 'ensure_builtin_provider', AsyncMock(return_value=None))
     def no_pg(*args, **kwargs):
         raise AssertionError('diagnostics must not open PostgreSQL')
     monkeypatch.setattr(PostgresUserConfigStore, '_connect', no_pg)
@@ -329,7 +327,6 @@ def test_first_run_commit_rechecks_after_cancelled_guard_with_old_snapshot(tmp_p
     monkeypatch.setenv('SPREAD_AI_DATA_ROOT', str(data))
     monkeypatch.setenv('SPREAD_AI_BACKEND_PERF_LOG', str(data / 'perf.jsonl'))
     monkeypatch.setattr(PostgresUserConfigStore, 'start_background_revision_polling', lambda *_: None)
-    monkeypatch.setattr(CodexOAuthService, 'ensure_builtin_provider', AsyncMock(return_value=None))
 
     def no_pg(*args, **kwargs):
         raise AssertionError('the readiness guard must not connect to a remote database')
@@ -444,7 +441,6 @@ async def test_lifespan_joins_physical_poll_commit_without_blocking_other_receip
     marker = ('fixture', 'poll')
     monkeypatch.setenv('SPREAD_AI_DATA_ROOT', str(root))
     monkeypatch.setenv('SPREAD_AI_BACKEND_PERF_LOG', str(root / 'perf.jsonl'))
-    monkeypatch.setattr(CodexOAuthService, 'ensure_builtin_provider', AsyncMock(return_value=None))
     release = threading.Event()
     committing, started, stop, cancelling = (asyncio.Event() for _ in range(4))
     loop = asyncio.get_running_loop()

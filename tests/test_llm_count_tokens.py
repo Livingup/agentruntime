@@ -14,7 +14,6 @@ from agent_runtime.conversation_message.message.models import (
     TextPart,
     UserMessage,
 )
-from agent_runtime.llm_client.codex_sdk_protocol_client import CodexResponsesProtocolClient
 from agent_runtime.llm_client.llm_protocol_clients import (
     AnthropicMessagesProtocolClient,
     GeminiGenerateContentProtocolClient,
@@ -269,7 +268,6 @@ async def test_count_tokens_rotates_api_keys_and_falls_back_when_all_fail(monkey
         (ZhipuChatCompletionsProtocolClient, 'zhipu_chat_completions', 'test'),
         (PythonSdkOpenAIChatCompletionsClient, 'openai_chat_completions', 'test'),
         (PythonSdkZhipuChatCompletionsClient, 'zhipu_chat_completions', 'test'),
-        (lambda: CodexResponsesProtocolClient(SimpleNamespace()), 'codex_responses', 'sub2api_codex'),
     ],
 )
 @pytest.mark.asyncio

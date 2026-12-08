@@ -106,10 +106,6 @@ cloud_user_config_database:
     max_size: 5
     connect_timeout_seconds: 10
 
-codex_oauth:
-  # louyi-codex SDK 的本机权威存储目录；旧 codex_oauth.sqlite3 不再读取或迁移。
-  data_dir: "${SPREAD_AI_DATA_ROOT:-~/.spread-ai}/louyi-codex"
-
 llm_http_trace:
   enabled: true
   data_dir: "${SPREAD_AI_DATA_ROOT:-~/.spread-ai}/llm-http-traces"

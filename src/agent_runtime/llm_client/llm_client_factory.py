@@ -9,8 +9,6 @@ from agent_runtime.conversation_message.south_gateway.resource_resolver.contract
     ResourceMeta,
 )
 from agent_runtime.communication.runtime_event_publisher import RuntimeEventPublisher
-from agent_runtime.codex_oauth.factory import CodexOAuthFactory
-from agent_runtime.llm_client.codex_sdk_protocol_client import CodexResponsesProtocolClient
 from agent_runtime.llm_client.llm_protocol_clients import (
     AnthropicMessagesProtocolClient,
     GeminiGenerateContentProtocolClient,
@@ -47,7 +45,7 @@ class LlmClientFactory:
     """通用 LLM 请求客户端工厂。
 
     工厂装配当前已支持的 API 协议客户端：OpenAI Responses、OpenAI Chat Completions、
-    louyi-codex Responses、Anthropic Messages、Gemini generateContent、智谱 Chat Completions。
+    Anthropic Messages、Gemini generateContent、智谱 Chat Completions。
     """
 
     _provider_admission: ProviderAdmissionController | None = None
@@ -90,7 +88,6 @@ class LlmClientFactory:
             )
             protocol_clients = (
                 PythonSdkOpenAIResponsesClient(),
-                CodexResponsesProtocolClient(CodexOAuthFactory.create_service()),
                 PythonSdkOpenAIChatCompletionsClient(),
                 PythonSdkClaudeMessagesClient(),
                 PythonSdkGeminiStreamClient(),
@@ -99,7 +96,6 @@ class LlmClientFactory:
         else:
             protocol_clients = (
                 OpenAIResponsesProtocolClient(),
-                CodexResponsesProtocolClient(CodexOAuthFactory.create_service()),
                 OpenAIChatCompletionsProtocolClient(),
                 AnthropicMessagesProtocolClient(),
                 GeminiGenerateContentProtocolClient(),

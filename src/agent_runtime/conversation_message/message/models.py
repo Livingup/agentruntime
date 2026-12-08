@@ -254,7 +254,7 @@ class CompactionMessage(MessageMetadata):
             raise ValueError("Compaction source_provider and raw must coexist")
         if self.source_provider is not None:
             require_text(self.source_provider, "source_provider")
-            if self.source_provider not in {"openai_responses", "codex_responses"}:
+            if self.source_provider != "openai_responses":
                 raise ValueError("Unsupported native compaction protocol")
             if not isinstance(self.raw, Mapping) or self.raw.get("type") != "compaction":
                 raise ValueError("Compaction raw must be a native compaction item")

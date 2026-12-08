@@ -1,14 +1,12 @@
 import tempfile
 import unittest
 
-from agent_runtime.codex_oauth.models import CODEX_PROVIDER_ID
 from agent_runtime.image_generation.llm_registry_gateway import (
     ImageGenerationLlmRegistryGateway,
     _is_supported_image_generation_binding,
     _is_supported_image_generation_resolved_model,
 )
 from agent_runtime.llm_api_protocol import (
-    API_FORMAT_CODEX_RESPONSES,
     API_FORMAT_OPENAI_CHAT_COMPLETIONS,
     API_FORMAT_OPENAI_IMAGES_GENERATIONS,
     API_FORMAT_OPENAI_RESPONSES,
@@ -109,14 +107,6 @@ class ImageGenerationLlmRegistryGatewayTests(unittest.TestCase):
             api_format=API_FORMAT_OPENAI_RESPONSES,
         )
         self.assertTrue(_is_supported_image_generation_binding("openai", binding_gpt6))
-
-        binding_codex = LlmProviderModelBinding(
-            id="codex-b",
-            model_id="gpt-6",
-            model_alias="gpt-6",
-            api_format=API_FORMAT_CODEX_RESPONSES,
-        )
-        self.assertTrue(_is_supported_image_generation_binding(CODEX_PROVIDER_ID, binding_codex))
 
         binding_image = LlmProviderModelBinding(
             id="image-b",

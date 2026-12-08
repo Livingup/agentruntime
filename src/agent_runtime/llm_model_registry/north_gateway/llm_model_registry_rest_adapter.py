@@ -11,10 +11,8 @@ from typing import Any, Callable
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from agent_runtime.codex_oauth.models import CODEX_DISPLAY_API_BASE_URL, CODEX_PROVIDER_ID
 from agent_runtime.input_modality import INPUT_MODALITY_TEXT, SUPPORTED_INPUT_MODALITIES
 from agent_runtime.llm_api_protocol import (
-    API_FORMAT_CODEX_RESPONSES,
     LlmApiFormat,
     SUPPORTED_LLM_API_FORMATS,
 )
@@ -42,9 +40,7 @@ from agent_runtime.llm_model_registry.north_gateway.llm_model_registry_contracts
     LlmProviderSaveRequest,
 )
 
-_MANAGED_CODEX_PROVIDER_ID = CODEX_PROVIDER_ID
-_MANAGED_CODEX_DISPLAY_API_BASE_URL = CODEX_DISPLAY_API_BASE_URL
-_BUILTIN_PROVIDER_IDS = {_MANAGED_CODEX_PROVIDER_ID}
+_BUILTIN_PROVIDER_IDS: set[str] = set()
 _MASKED_CUSTOM_HEADER_VALUE = "********"
 
 
@@ -442,16 +438,10 @@ def create_llm_model_registry_router(
         body: LlmProviderBody,
     ) -> LlmProviderResponse:
         """新增或覆盖保存 LLM 服务商定义。"""
-        managed_codex = _is_managed_codex_provider(provider_id, readonly_provider_ids)
-        if not managed_codex and any(item.api_format == API_FORMAT_CODEX_RESPONSES for item in body.models):
-            raise HTTPException(
-                status_code=400,
-                detail=f"{API_FORMAT_CODEX_RESPONSES} 仅保留给托管服务商 {_MANAGED_CODEX_PROVIDER_ID}。",
-            )
         invalid_api_formats = sorted({
             item.api_format
             for item in body.models
-            if not managed_codex and item.api_format not in supported_api_formats
+            if item.api_format not in supported_api_formats
         })
         if invalid_api_formats:
             raise HTTPException(
@@ -466,9 +456,7 @@ def create_llm_model_registry_router(
                 current = None
             body = _restore_provider_body(body, current)
             request = _body_to_provider_request(provider_id, body)
-            provider = gateway.save_provider(
-                _normalize_managed_codex_save_request(request, readonly_provider_ids)
-            )
+            provider = gateway.save_provider(request)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         return _provider_to_response(provider, readonly_provider_ids)
@@ -483,9 +471,7 @@ def create_llm_model_registry_router(
             current = gateway.get_provider(provider_id)
             body = _restore_provider_patch_body(body, current)
             request = _patch_provider_request(current, body)
-            provider = gateway.save_provider(
-                _normalize_managed_codex_save_request(request, readonly_provider_ids)
-            )
+            provider = gateway.save_provider(request)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"LLM 服务商不存在: {provider_id}")
         except ValueError as e:
@@ -724,13 +710,7 @@ def create_llm_model_registry_router(
         include_secrets: bool = False,
     ) -> dict[str, Any]:
         """为服务商新增模型接入项。"""
-        managed_codex = _is_managed_codex_provider(provider_id, readonly_provider_ids)
-        if not managed_codex and body.api_format == API_FORMAT_CODEX_RESPONSES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"{body.api_format} 仅保留给托管服务商 {_MANAGED_CODEX_PROVIDER_ID}。",
-            )
-        if not managed_codex and body.api_format not in supported_api_formats:
+        if body.api_format not in supported_api_formats:
             raise HTTPException(status_code=400, detail="服务商模型接入项包含当前 Registry 不支持的 API 协议: " + body.api_format)
         try:
             provider = gateway.get_provider(provider_id)
@@ -739,7 +719,6 @@ def create_llm_model_registry_router(
             body = _restore_binding_body(body, None)
             binding = _body_to_binding(body)
             updated = _provider_with_models(provider, provider.models + (binding,))
-            updated = _normalize_managed_codex_provider(updated, readonly_provider_ids)
             provider = gateway.save_provider(LlmProviderSaveRequest.from_provider(updated))
             created = _get_provider_binding(provider, binding.id)
         except KeyError:
@@ -757,13 +736,7 @@ def create_llm_model_registry_router(
         include_secrets: bool = False,
     ) -> dict[str, Any]:
         """整体替换服务商模型接入项，路径 binding_id 为被替换项 ID。"""
-        managed_codex = _is_managed_codex_provider(provider_id, readonly_provider_ids)
-        if not managed_codex and body.api_format == API_FORMAT_CODEX_RESPONSES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"{body.api_format} 仅保留给托管服务商 {_MANAGED_CODEX_PROVIDER_ID}。",
-            )
-        if not managed_codex and body.api_format not in supported_api_formats:
+        if body.api_format not in supported_api_formats:
             raise HTTPException(status_code=400, detail="服务商模型接入项包含当前 Registry 不支持的 API 协议: " + body.api_format)
         try:
             provider = gateway.get_provider(provider_id)
@@ -774,9 +747,7 @@ def create_llm_model_registry_router(
             if replacement.id != binding_id and any(item.id == replacement.id for item in provider.models):
                 raise HTTPException(status_code=409, detail=f"LLM 服务商模型接入项已存在: {provider_id}/{replacement.id}")
             models = tuple(replacement if item.id == binding_id else item for item in provider.models)
-            updated = _normalize_managed_codex_provider(
-                _provider_with_models(provider, models), readonly_provider_ids
-            )
+            updated = _provider_with_models(provider, models)
             provider = gateway.save_provider(LlmProviderSaveRequest.from_provider(updated))
             binding = _get_provider_binding(provider, replacement.id)
         except KeyError as e:
@@ -794,17 +765,7 @@ def create_llm_model_registry_router(
         include_secrets: bool = False,
     ) -> dict[str, Any]:
         """部分更新服务商模型接入项。"""
-        managed_codex = _is_managed_codex_provider(provider_id, readonly_provider_ids)
-        if (
-            not managed_codex
-            and body.api_format is not None
-            and body.api_format == API_FORMAT_CODEX_RESPONSES
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail=f"{body.api_format} 仅保留给托管服务商 {_MANAGED_CODEX_PROVIDER_ID}。",
-            )
-        if not managed_codex and body.api_format is not None and body.api_format not in supported_api_formats:
+        if body.api_format is not None and body.api_format not in supported_api_formats:
             raise HTTPException(status_code=400, detail="服务商模型接入项包含当前 Registry 不支持的 API 协议: " + body.api_format)
         try:
             provider = gateway.get_provider(provider_id)
@@ -812,9 +773,7 @@ def create_llm_model_registry_router(
             body = _restore_binding_patch_body(body, current)
             replacement = _patch_provider_binding(current, body)
             models = tuple(replacement if item.id == binding_id else item for item in provider.models)
-            updated = _normalize_managed_codex_provider(
-                _provider_with_models(provider, models), readonly_provider_ids
-            )
+            updated = _provider_with_models(provider, models)
             provider = gateway.save_provider(LlmProviderSaveRequest.from_provider(updated))
             binding = _get_provider_binding(provider, binding_id)
         except KeyError as e:
@@ -831,9 +790,7 @@ def create_llm_model_registry_router(
             provider = gateway.get_provider(provider_id)
             _get_provider_binding(provider, binding_id)
             models = tuple(item for item in provider.models if item.id != binding_id)
-            updated = _normalize_managed_codex_provider(
-                _provider_with_models(provider, models), readonly_provider_ids
-            )
+            updated = _provider_with_models(provider, models)
             gateway.save_provider(LlmProviderSaveRequest.from_provider(updated))
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
@@ -850,9 +807,7 @@ def create_llm_model_registry_router(
         try:
             provider = gateway.get_provider(provider_id)
             models = _reorder_by_ids(provider.models, body.ids, "provider_model.id")
-            updated = _normalize_managed_codex_provider(
-                _provider_with_models(provider, models), readonly_provider_ids
-            )
+            updated = _provider_with_models(provider, models)
             provider = gateway.save_provider(LlmProviderSaveRequest.from_provider(updated))
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
@@ -902,12 +857,11 @@ def _provider_to_response(
 
 
 def _provider_runtime_metadata(provider: LlmProviderDefinition, builtin_provider_ids: set[str] | None = None) -> dict[str, Any]:
-    auth_type = "oauth" if any(item.api_format == API_FORMAT_CODEX_RESPONSES for item in provider.models) else "api_key"
     readonly_provider_ids = _BUILTIN_PROVIDER_IDS if builtin_provider_ids is None else builtin_provider_ids
     builtin = _is_builtin_provider_id(provider.provider_id, readonly_provider_ids)
     return {
         "provider_type": "builtin" if builtin else "custom",
-        "auth_type": auth_type,
+        "auth_type": "api_key",
         "builtin": builtin,
         "managed": builtin,
     }
@@ -915,75 +869,6 @@ def _provider_runtime_metadata(provider: LlmProviderDefinition, builtin_provider
 
 def _is_builtin_provider_id(provider_id: str, builtin_provider_ids: set[str] | None = None) -> bool:
     return provider_id in (_BUILTIN_PROVIDER_IDS if builtin_provider_ids is None else builtin_provider_ids)
-
-
-def _is_managed_codex_provider(
-    provider_id: str,
-    builtin_provider_ids: set[str] | None = None,
- ) -> bool:
-    return (
-        provider_id == _MANAGED_CODEX_PROVIDER_ID
-        and _is_builtin_provider_id(provider_id, builtin_provider_ids)
-    )
-
-
-def _managed_codex_retry_policy() -> LlmRetryPolicy:
-    return LlmRetryPolicy(
-        max_retries_per_key=0,
-        initial_delay_seconds=0,
-        max_delay_seconds=0,
-        retryable_status_codes=(),
-    )
-
-
-def _managed_codex_binding(binding: LlmProviderModelBinding) -> LlmProviderModelBinding:
-    return LlmProviderModelBinding(
-        id=binding.id,
-        model_id=binding.model_id,
-        model_alias=binding.model_alias,
-        api_format=API_FORMAT_CODEX_RESPONSES,
-        tool_choice=binding.tool_choice,
-        thinking=binding.thinking,
-        custom_request_params=binding.custom_request_params,
-        api_base_url=None,
-        custom_headers=dict(binding.custom_headers),
-        api_keys=(),
-        price_multiplier=binding.price_multiplier,
-    )
-
-
-def _normalize_managed_codex_provider(
-    provider: LlmProviderDefinition,
-    builtin_provider_ids: set[str] | None = None,
- ) -> LlmProviderDefinition:
-    if not _is_managed_codex_provider(provider.provider_id, builtin_provider_ids):
-        return provider
-    return LlmProviderDefinition(
-        provider_id=provider.provider_id,
-        group=provider.group,
-        api_base_url=_MANAGED_CODEX_DISPLAY_API_BASE_URL,
-        custom_headers=dict(provider.custom_headers),
-        api_keys=(),
-        retry=_managed_codex_retry_policy(),
-        models=tuple(_managed_codex_binding(binding) for binding in provider.models),
-    )
-
-
-def _normalize_managed_codex_save_request(
-    request: LlmProviderSaveRequest,
-    builtin_provider_ids: set[str] | None = None,
- ) -> LlmProviderSaveRequest:
-    if not _is_managed_codex_provider(request.provider_id, builtin_provider_ids):
-        return request
-    return LlmProviderSaveRequest(
-        provider_id=request.provider_id,
-        group=request.group,
-        api_base_url=_MANAGED_CODEX_DISPLAY_API_BASE_URL,
-        custom_headers=dict(request.custom_headers),
-        api_keys=(),
-        retry=_managed_codex_retry_policy(),
-        models=tuple(_managed_codex_binding(binding) for binding in request.models),
-    )
 
 
 def _body_fields_set(body: BaseModel) -> set[str]:

@@ -302,7 +302,6 @@ async def test_cancel_during_pg_commit_joins_it_without_writing_the_marker(tmp_p
 def test_host_auth_renewal_and_status_finish_before_first_run_credential_commit(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from fastapi.testclient import TestClient
-    from agent_runtime.codex_oauth.service import CodexOAuthService
     from agent_runtime.server import create_app
     from agent_runtime.sqlite_engine.infrastructure import cold_writer
     from test_runtime_bootstrap_server_activation import _write_runtime_config
@@ -312,7 +311,6 @@ def test_host_auth_renewal_and_status_finish_before_first_run_credential_commit(
     monkeypatch.setenv('SPREAD_AI_DATA_ROOT', str(root))
     monkeypatch.setenv('SPREAD_AI_BACKEND_PERF_LOG', str(root / 'perf.jsonl'))
     monkeypatch.setattr(pg.PostgresUserConfigStore, 'start_background_revision_polling', lambda *_: None)
-    monkeypatch.setattr(CodexOAuthService, 'ensure_builtin_provider', AsyncMock())
     authority = Authority()
     monkeypatch.setattr(pg.PostgresUserConfigStore, '_read_cache_snapshot_from_database', lambda s: authority.pull(s))
     bypasses = []

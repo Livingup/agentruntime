@@ -114,8 +114,6 @@ def _write_test_runtime_config(config_path: Path, data_root: Path) -> None:
                 "  enabled: false",
                 '  backend: "local"',
                 f'  bootstrap_data_dir: "{root}/cloud-user-config"',
-                "codex_oauth:",
-                f'  data_dir: "{root}/louyi-codex"',
                 "llm_http_trace:",
                 "  enabled: true",
                 f'  data_dir: "{root}/llm-http-traces"',

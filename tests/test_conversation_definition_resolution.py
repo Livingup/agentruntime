@@ -23,7 +23,7 @@ from agent_runtime.llm_model_registry.llm_model_registry_service import Resolved
 from agent_runtime.llm_model_registry.llm_provider_definition import LlmRetryPolicy
 from agent_runtime.prompt_template.runtime_templates import ROLE_SECTION_A1, ROLE_SECTION_A2
 
-PROVIDERS = ('openai_responses', 'codex_responses', 'anthropic_messages', 'gemini_generate_content', 'openai_chat_completions', 'zhipu_chat_completions')
+PROVIDERS = ('openai_responses', 'anthropic_messages', 'gemini_generate_content', 'openai_chat_completions', 'zhipu_chat_completions')
 
 
 def model(api_format='openai_responses', **changes):
@@ -604,30 +604,4 @@ async def test_compaction_uses_selected_slot_while_first_slot_is_busy():
     state = controller.snapshot()
     assert state['inflight'] == 1 and state['waiting'] == 0
     await first_slot_lease.release()
-    assert controller.snapshot()['scope_count'] == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('managed', [False, True], ids=['default-slot', 'managed-slot'])
-async def test_standard_responses_keeps_default_and_managed_scopes(managed):
-    from agent_runtime.llm_client.llm_request_service import CODEX_PROVIDER_ID
-
-    controller = ProviderAdmissionController(max_inflight=1)
-    resolved = model('codex_responses', provider_id=CODEX_PROVIDER_ID) if managed else model()
-    observed = []
-
-    async def wire(**kwargs):
-        scope, = controller.snapshot()['scopes']
-        observed.append((scope['key_slot'], scope['inflight'], kwargs['api_key']))
-        assert 'api_key_index' not in kwargs and 'api_key_index' not in kwargs['request_params']
-        return {'id': 'receipt'}
-
-    client = SimpleNamespace(api_format=resolved.api_format, owns_credentials_and_retries=managed, request=wire)
-    service = LlmRequestService((client,), None, provider_admission=controller)
-    result = await service.request_standard_responses(
-        resolved_model=resolved, conversation_id='local', input_items=[], system_prompt=None,
-        tools=(), request_params={}, api_key='fixture', **({'api_key_index': 2} if managed else {}),
-    )
-    assert result == {'id': 'receipt'}
-    assert observed == ([('managed', 1, None)] if managed else [('0', 1, 'fixture')])
     assert controller.snapshot()['scope_count'] == 0

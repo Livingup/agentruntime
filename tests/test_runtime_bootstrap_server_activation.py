@@ -22,7 +22,6 @@ def test_runtime_bootstrap_guard_promotes_same_process_after_durable_readiness(t
     from agent_runtime import server
     from agent_runtime.sqlite_engine.infrastructure import read_pool
     from agent_runtime.cloud_user_config.postgres_store import PostgresUserConfigStore
-    from agent_runtime.codex_oauth.service import CodexOAuthService
     from agent_runtime.image_generation.settings_repository import ImageGenerationSettingsRepository
 
     data_root = tmp_path / "data"
@@ -32,7 +31,6 @@ def test_runtime_bootstrap_guard_promotes_same_process_after_durable_readiness(t
     def unexpected(*args, **kwargs):
         raise AssertionError('unexpected database access outside the fixture')
     monkeypatch.setattr(PostgresUserConfigStore, '_connect', unexpected)
-    monkeypatch.setattr(CodexOAuthService, 'ensure_builtin_provider', AsyncMock(return_value=None))
     PostgresUserConfigStore.reset_process_cache_for_tests()
     config_path = tmp_path / "agent_runtime.yaml"
     _write_runtime_config(config_path, data_root)
@@ -155,8 +153,6 @@ def _write_runtime_config(config_path: Path, data_root: Path) -> None:
                 'scene:',
                 f'  scenes_db_path: "{data_root.as_posix()}/scene/scenes.db"',
                 f'  recent_workspaces_path: "{data_root.as_posix()}/recent.json"',
-                'codex_oauth:',
-                f'  data_dir: "{data_root.as_posix()}/oauth"',
                 "conversation_repository:",
                 f"  data_dir: \"{(data_root / 'conversation').as_posix()}\"",
                 "prompt_template:",

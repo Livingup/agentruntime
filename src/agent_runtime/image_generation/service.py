@@ -28,7 +28,6 @@ from agent_runtime.image_generation.openai_images_client import OpenAIImagesGene
 from agent_runtime.image_generation.settings_repository import ImageGenerationSettingsRepository
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.llm_api_protocol import (
-    API_FORMAT_CODEX_RESPONSES,
     API_FORMAT_OPENAI_IMAGES_GENERATIONS,
     API_FORMAT_OPENAI_RESPONSES,
 )
@@ -439,9 +438,8 @@ class ImageGenerationService:
             return
         raise ImageGenerationConfigurationError(
             "Image generation only supports "
-            f"{API_FORMAT_OPENAI_IMAGES_GENERATIONS}, "
-            f"{API_FORMAT_OPENAI_RESPONSES}, or "
-            f"{API_FORMAT_CODEX_RESPONSES}: "
+            f"{API_FORMAT_OPENAI_IMAGES_GENERATIONS} or "
+            f"{API_FORMAT_OPENAI_RESPONSES}: "
             f"{resolved.provider_id}/{resolved.binding_id} ({resolved.api_format})"
         )
 
@@ -670,7 +668,7 @@ def _sanitize_image_reference(value: Any) -> Any:
 
 
 def _is_responses_image_agent_model(resolved: ResolvedLlmProviderModel) -> bool:
-    return resolved.api_format in {API_FORMAT_OPENAI_RESPONSES, API_FORMAT_CODEX_RESPONSES}
+    return resolved.api_format == API_FORMAT_OPENAI_RESPONSES
 
 
 _is_gpt_image_agent_model = _is_responses_image_agent_model

@@ -201,7 +201,6 @@ def create_app(
         UNSUPPORTED_INPUT_MODALITY_STRATEGY_SKIP_CANDIDATE,
     )
     from agent_runtime.llm_api_protocol import (
-        API_FORMAT_CODEX_RESPONSES,
         API_FORMAT_OPENAI_IMAGES_GENERATIONS,
         API_FORMAT_OPENAI_RESPONSES,
     )
@@ -282,11 +281,6 @@ def create_app(
     )
     from agent_runtime.lasp_hub.north_gateway.lasp_hub_rest_adapter import (
         create_lasp_hub_router,
-    )
-    from agent_runtime.codex_oauth.factory import CodexOAuthFactory
-    from agent_runtime.codex_oauth.models import CODEX_PROVIDER_ID
-    from agent_runtime.codex_oauth.north_gateway.codex_oauth_rest_adapter import (
-        create_codex_oauth_router,
     )
     from agent_runtime.auth.factory import RuntimeAuthFactory
     from agent_runtime.auth.north_gateway.auth_rest_adapter import create_runtime_auth_router
@@ -436,7 +430,6 @@ def create_app(
     image_generation_registry_gateway = _SwitchableRuntimeComponent(
         LlmModelRegistryFactory.create_image_generation_registry(sqlite_engine=sqlite_engine)
     )
-    codex_oauth_service = CodexOAuthFactory.create_service(llm_model_registry_gateway)
     llm_http_trace_service = LlmHttpTraceFactory.create(sqlite_engine=sqlite_engine)
     image_generation_settings_repository = create_image_generation_settings_repository(
         lambda: ConfigRegistry.instance().llm_model_registry.registry_dir,
@@ -467,8 +460,6 @@ def create_app(
             sqlite_engine=sqlite_engine,
         )
     )
-    if not cloud_user_config_database_active_at_start:
-        logger.info("Runtime 处于 bootstrap 限制模式，跳过内置 Codex Provider 写入以避免本地 LLM Registry 成为共享配置权威。")
     runtime_auth_service = RuntimeAuthFactory.create_service(sqlite_engine=sqlite_engine)
     # Bootstrap can be promoted once. Routing changes target; already accepted work still
     # belongs to the original engine. Both use this application's storage lifetime.
@@ -617,11 +608,8 @@ def create_app(
     lacp_start_task: asyncio.Task | None = None
     lasp_start_task: asyncio.Task | None = None
     config_cache_poll_task: asyncio.Task | None = None
-    codex_provider_task: asyncio.Task | None = None
-    codex_provider_ready = False
     focus_recovery_task: asyncio.Task | None = None
     focus_recovery_engine = None
-    codex_provider_lock = asyncio.Lock()
 
     async def auto_connect_mcp_services() -> None:
         logger.info("正在调度已启用 MCP 服务的后台连接…")
@@ -659,28 +647,8 @@ def create_app(
         mcp_gateway.start_metadata_refresh()
         mcp_metadata_management_started = True
 
-    async def ensure_codex_builtin_provider() -> None:
-        nonlocal codex_provider_ready
-        if codex_provider_ready:
-            return
-        async with codex_provider_lock:
-            if codex_provider_ready:
-                return
-            try:
-                await codex_oauth_service.ensure_builtin_provider()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.error(
-                    "内置 Codex Provider 同步失败，已阻止托管 Provider 流量: error_type=%s error_code=%s",
-                    exc.__class__.__name__,
-                    getattr(exc, "code", None),
-                )
-                raise RuntimeError("内置 Codex Provider 同步失败，托管 Provider 尚未就绪。") from None
-            codex_provider_ready = True
-
     def _rebuild_full_mode_components() -> None:
-        nonlocal lacp_client, mcp_metadata_cache_loaded, mcp_metadata_management_started, codex_provider_ready
+        nonlocal lacp_client, mcp_metadata_cache_loaded, mcp_metadata_management_started
 
         reset_file_resource_services_for_runtime_mode_change()
         LacpFactory.reset_for_runtime_mode_change()
@@ -756,7 +724,6 @@ def create_app(
         )
         mcp_metadata_cache_loaded = False
         mcp_metadata_management_started = False
-        codex_provider_ready = False
 
     async def _activate_from_local_snapshot(generation: int) -> bool:
         nonlocal runtime_full_mode_active
@@ -844,7 +811,7 @@ def create_app(
 
     def _start_full_mode_background_services_on_loop() -> None:
         nonlocal auto_connect_task, mcp_metadata_start_task, lacp_start_task, lasp_start_task, config_cache_poll_task
-        nonlocal codex_provider_task, focus_recovery_task, focus_recovery_engine
+        nonlocal focus_recovery_task, focus_recovery_engine
 
         if runtime_stopping:
             return
@@ -860,14 +827,6 @@ def create_app(
         if config_cache_poll_task is None or config_cache_poll_task.done():
             config_cache_poll_task = PostgresUserConfigStore.start_background_revision_polling(
                 lambda: ConfigRegistry.instance().cloud_user_config_database, sqlite_engine,
-            )
-        if not codex_provider_ready and (codex_provider_task is None or codex_provider_task.done()):
-            codex_provider_task = get_runtime_task_registry().create_task(
-                ensure_codex_builtin_provider(),
-                task_name="codex-oauth-builtin-provider-sync",
-                owner_type="server",
-                owner_id="runtime_lifespan",
-                task_class="codex_provider_sync",
             )
         if auto_connect_task is None or auto_connect_task.done():
             auto_connect_task = get_runtime_task_registry().create_task(
@@ -1064,7 +1023,6 @@ def create_app(
             workspace_git_status_service.start()
             logs_management_service.bind_loop(runtime_loop)
             logs_management_service.start_scheduler()
-            await codex_oauth_service.open()
             await skill_gateway.aopen()
             from agent_runtime.prompt_template.runtime_templates import install_initial_templates
             await monitored_to_thread(
@@ -1075,7 +1033,6 @@ def create_app(
                 operation="prompt_template.install_initial_templates",
             )
             if runtime_full_mode_active:
-                await ensure_codex_builtin_provider()
                 await load_mcp_cached_metadata()
                 _start_full_mode_background_services_on_loop()
                 if focus_recovery_task is not None:
@@ -1196,14 +1153,6 @@ def create_app(
                 )
                 with suppress(Exception, asyncio.CancelledError):
                     await config_cache_poll_task
-            if codex_provider_task is not None and not codex_provider_task.done():
-                get_runtime_task_registry().cancel(
-                    codex_provider_task,
-                    message="runtime lifespan shutdown",
-                    diagnostic_context={"component": "codex_oauth_service", "phase": "shutdown"},
-                )
-                with suppress(Exception, asyncio.CancelledError):
-                    await codex_provider_task
             try:
                 await lacp_client.shutdown()
             except (Exception, asyncio.CancelledError):
@@ -1212,14 +1161,6 @@ def create_app(
                 await mcp_gateway.shutdown()
             except (Exception, asyncio.CancelledError):
                 logger.exception("MCP gateway 关闭失败。")
-            try:
-                await codex_oauth_service.close()
-            except (Exception, asyncio.CancelledError) as exc:
-                logger.error(
-                    "louyi-codex SDK 关闭失败: error_type=%s error_code=%s",
-                    exc.__class__.__name__,
-                    getattr(exc, "code", None),
-                )
             await upload_task_service.aclose()
             await agent_runtime_gateway.adrain_scene_cleanup()
             await event_loop_monitor.stop()
@@ -1384,19 +1325,6 @@ def create_app(
                     },
                     status_code=503,
                 )
-            try:
-                await ensure_codex_builtin_provider()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                return JSONResponse(
-                    {
-                        "detail": "内置 Codex Provider 尚未完成安全投影，请稍后重试。",
-                        "bootstrap_required": False,
-                        "restricted": True,
-                    },
-                    status_code=503,
-                )
         return await call_next(request)
 
     @app.middleware("http")
@@ -1429,7 +1357,6 @@ def create_app(
             active_after = runtime_network_monitor.end_http_request()
             duration_ms = round((time.perf_counter() - started_at) * 1000)
             event_loop_snapshot = event_loop_monitor.snapshot()
-            is_codex_oauth_request = request.url.path.startswith("/api/codex-oauth")
             runtime_network_monitor.record({
                 "layer": "backend",
                 "type": "http.request.error",
@@ -1440,7 +1367,7 @@ def create_app(
                 "active_http_requests": active_after,
                 "event_loop": event_loop_snapshot,
                 "error_type": exc.__class__.__name__,
-                "error_message": exc.__class__.__name__ if is_codex_oauth_request else str(exc),
+                "error_message": str(exc),
                 "route": getattr(request.scope.get("route"), "path", None),
                 "phase": "response.headers",
                 "request_phases_ms": getattr(request.state, "runtime_request_phases_ms", {}),
@@ -1467,9 +1394,9 @@ def create_app(
                 event_loop_snapshot.get("max_lag_ms"),
                 event_loop_snapshot.get("blocked_tick_count"),
                 exc.__class__.__name__,
-                exc.__class__.__name__ if is_codex_oauth_request else exc,
+                exc,
                 getattr(request.state, "runtime_request_phases_ms", {}),
-                exc_info=not is_codex_oauth_request,
+                exc_info=True,
             )
             raise
         active_after = runtime_network_monitor.end_http_request()
@@ -1479,7 +1406,7 @@ def create_app(
         admitted = True
         suppressed_since_last_record = 0
         if auth_code is not None:
-            endpoint_key = f"{request.method} {_redact_codex_network_path(request.url.path)}"
+            endpoint_key = f"{request.method} {request.url.path}"
             admitted, suppressed_since_last_record = runtime_network_monitor.admit_auth_failure_record(endpoint_key)
 
         record_payload = {
@@ -1780,11 +1707,10 @@ def create_app(
     app.include_router(
         create_llm_model_registry_router(
             image_generation_registry_gateway,
-            builtin_provider_ids={CODEX_PROVIDER_ID},
+            builtin_provider_ids=set(),
             api_formats=(
                 API_FORMAT_OPENAI_IMAGES_GENERATIONS,
                 API_FORMAT_OPENAI_RESPONSES,
-                API_FORMAT_CODEX_RESPONSES,
             ),
             unsupported_input_modality_strategies=(
                 UNSUPPORTED_INPUT_MODALITY_STRATEGY_SKIP_CANDIDATE,
@@ -1804,11 +1730,6 @@ def create_app(
         create_web_tools_router(web_tools_service),
         prefix="/api/web-tools",
         tags=["网络工具"],
-    )
-    app.include_router(
-        create_codex_oauth_router(codex_oauth_service),
-        prefix="/api/codex-oauth",
-        tags=["Codex OAuth"],
     )
     app.include_router(
         create_llm_http_trace_router(llm_http_trace_service),
@@ -1921,7 +1842,6 @@ def create_app(
 
 
 def _safe_network_path(path: str, query_params: dict[str, object]) -> str:
-    path = _redact_codex_network_path(path)
     allowed_keys = ("after_seq", "limit", "latest", "network_trace_id")
     safe_params = []
     for key in allowed_keys:
@@ -1929,22 +1849,6 @@ def _safe_network_path(path: str, query_params: dict[str, object]) -> str:
         if value is not None:
             safe_params.append(f"{key}={value}")
     return f"{path}?{'&'.join(safe_params)}" if safe_params else path
-
-
-def _redact_codex_network_path(path: str) -> str:
-    if not path.startswith("/api/codex-oauth/"):
-        return path
-    segments = path.split("/")
-    if len(segments) > 5 and segments[3] == "auth":
-        if segments[4] == "attempts":
-            segments[5] = "<attempt>"
-        elif segments[4] in {"browser", "device"} and segments[5] != "start":
-            segments[5] = "<attempt>"
-    elif len(segments) > 4 and segments[3] == "accounts" and segments[4] != "reorder":
-        segments[4] = "<account>"
-    elif len(segments) > 4 and segments[3] == "operations":
-        segments[4] = "<operation>"
-    return "/".join(segments)
 
 
 def _is_key_network_path(path: str) -> bool:

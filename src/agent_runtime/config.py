@@ -50,7 +50,6 @@ from agent_runtime.terminal.terminal_config import TerminalConfig
 from agent_runtime.lacp.config import LacpConfig
 from agent_runtime.lasp_client.config import LaspClientConfig
 from agent_runtime.lasp_hub.config import LaspHubConfig
-from agent_runtime.codex_oauth.config import CodexOAuthConfig
 from agent_runtime.cloud_user_config.config import (
     CloudUserConfigDatabaseConfig,
     CloudUserConfigDatabasePoolConfig,
@@ -157,10 +156,6 @@ class AgentRuntimeConfig:
 
     lasp_client: LaspClientConfig = field(
         default_factory=LaspClientConfig,
-    )
-
-    codex_oauth: CodexOAuthConfig = field(
-        default_factory=CodexOAuthConfig,
     )
 
     cloud_user_config_database: CloudUserConfigDatabaseConfig = field(
@@ -478,16 +473,6 @@ class ConfigRegistry:
             return _build_terminal_config({})
         return self._get_section_config(
             "terminal", _build_terminal_config,
-        )
-
-    @property
-    def codex_oauth(self) -> CodexOAuthConfig:
-        if self._config is not None:
-            return self._config.codex_oauth
-        if self._raw_config_data is not None and "codex_oauth" not in self._raw_config_data:
-            return _build_codex_oauth_config({})
-        return self._get_section_config(
-            "codex_oauth", _build_codex_oauth_config,
         )
 
     @property
@@ -1002,12 +987,6 @@ def _build_terminal_config(data: dict[str, Any]) -> TerminalConfig:
         output_coalesce_max_bytes=int(data.get("output_coalesce_max_bytes", max_chars)),
         output_ring_max_chunks=int(data.get("output_ring_max_chunks", 1000)),
         output_ring_max_chars=int(data.get("output_ring_max_chars", 100_000)),
-    )
-
-
-def _build_codex_oauth_config(data: dict[str, Any]) -> CodexOAuthConfig:
-    return CodexOAuthConfig(
-        data_dir=str(data.get("data_dir") or _default_data_path("louyi-codex")),
     )
 
 

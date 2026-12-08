@@ -24,7 +24,7 @@ from agent_runtime.conversation_message.message.tool_pairing import ToolPairInde
 from agent_runtime.conversation_message.message.conversation_state import recompute_state
 from agent_runtime.conversation_message.south_gateway.resource_resolver.contracts import ResourceMeta, ResolvedResource
 
-PROVIDERS = ("openai_responses", "codex_responses", "anthropic_messages",
+PROVIDERS = ("openai_responses", "anthropic_messages",
              "gemini_generate_content", "openai_chat_completions", "zhipu_chat_completions")
 
 
@@ -142,7 +142,7 @@ def test_codec_requires_new_contract_fields(field):
 
 
 def native_response(provider, *, arguments='{"path":"x"}', call_id="call_1"):
-    if provider in {"openai_responses", "codex_responses"}:
+    if provider == "openai_responses":
         return {"id": "response", "output": [
             {"type": "reasoning", "id": "reason", "summary": [{"text": "PRIVATE_THOUGHT"}], "encrypted_content": "OPAQUE_SIGNATURE"},
             {"type": "message", "role": "assistant", "id": "answer", "status": "completed",
@@ -274,8 +274,6 @@ async def test_compaction_three_forms_and_binding():
     with pytest.raises(ValueError, match="bound"):
         await project_messages(conversation(native), "anthropic_messages", Resources())
     assert "summary" in json.dumps(await project_messages(conversation(both), "anthropic_messages", Resources()))
-    with pytest.raises(ValueError, match="Conflicting"):
-        conversation(native, replace(native, message_id="other", source_provider="codex_responses")).get_bound_provider()
 
 
 @pytest.mark.asyncio
@@ -364,7 +362,7 @@ async def test_developer_system_message_projection_across_all_providers(target):
         Resources(),
         options={"developer_system_message_ids": (env_msg.message_id,)},
     )
-    if target in ("openai_responses", "codex_responses", "openai_chat_completions"):
+    if target in ("openai_responses", "openai_chat_completions"):
         assert len(projected) == 2
         assert projected[0]["role"] == "developer"
         assert projected[1]["role"] == "user"

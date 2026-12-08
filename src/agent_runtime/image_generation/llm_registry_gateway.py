@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-from agent_runtime.codex_oauth.models import CODEX_PROVIDER_ID
 from agent_runtime.input_modality import INPUT_MODALITY_IMAGE, INPUT_MODALITY_TEXT
 from agent_runtime.llm_api_protocol import (
-    API_FORMAT_CODEX_RESPONSES,
     API_FORMAT_OPENAI_IMAGES_GENERATIONS,
     API_FORMAT_OPENAI_RESPONSES,
 )
@@ -231,12 +229,7 @@ def _is_supported_image_generation_binding(
     provider_id: str, binding: LlmProviderModelBinding
 ) -> bool:
     if binding.api_format == API_FORMAT_OPENAI_IMAGES_GENERATIONS:
-        return provider_id != CODEX_PROVIDER_ID and _is_image_generation_model_id(binding.model_id)
-    if provider_id == CODEX_PROVIDER_ID:
-        return (
-            binding.api_format == API_FORMAT_CODEX_RESPONSES
-            and is_openai_responses_model_id(binding.model_id)
-        )
+        return _is_image_generation_model_id(binding.model_id)
     return (
         binding.api_format == API_FORMAT_OPENAI_RESPONSES
         and is_openai_responses_model_id(binding.model_id)
@@ -247,12 +240,7 @@ def _is_supported_image_generation_resolved_model(
     resolved: ResolvedLlmProviderModel,
 ) -> bool:
     if resolved.api_format == API_FORMAT_OPENAI_IMAGES_GENERATIONS:
-        return resolved.provider_id != CODEX_PROVIDER_ID and _is_image_generation_model_id(resolved.model_id)
-    if resolved.provider_id == CODEX_PROVIDER_ID:
-        return (
-            resolved.api_format == API_FORMAT_CODEX_RESPONSES
-            and is_openai_responses_model_id(resolved.model_id)
-        )
+        return _is_image_generation_model_id(resolved.model_id)
     return (
         resolved.api_format == API_FORMAT_OPENAI_RESPONSES
         and is_openai_responses_model_id(resolved.model_id)

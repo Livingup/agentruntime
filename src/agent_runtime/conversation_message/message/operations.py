@@ -2,7 +2,6 @@
 from __future__ import annotations
 import uuid
 from .claude_protocol import ClaudeAdapter
-from .codex_protocol import CodexAdapter
 from .gemini_protocol import GeminiAdapter
 from .openai_chat_protocol import OpenAIChatAdapter
 from .openai_protocol import OpenAIAdapter
@@ -11,7 +10,7 @@ from .models import Conversation
 from .normalization import NormalizeContext, NormalizationResult, ResponseNormalizationError
 from .json_value import thaw_json
 _adapter_registry = {a.provider: a for a in (ClaudeAdapter(), GeminiAdapter(), OpenAIChatAdapter(),
-                                            OpenAIAdapter(), CodexAdapter(), ZhipuChatAdapter())}
+                                            OpenAIAdapter(), ZhipuChatAdapter())}
 def get_supported_providers():
     return list(_adapter_registry)
 def _get_adapter(provider):

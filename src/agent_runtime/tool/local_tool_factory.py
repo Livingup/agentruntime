@@ -21,7 +21,6 @@ from agent_runtime.tool.infrastructure.gemini_schema_generator import (
     GeminiSchemaGenerator,
 )
 from agent_runtime.tool.infrastructure.openai_responses_schema_generator import (
-    CodexResponsesSchemaGenerator,
     OpenAIResponsesSchemaGenerator,
 )
 from agent_runtime.tool.infrastructure.openai_schema_generator import (
@@ -48,7 +47,6 @@ class LocalToolFactory:
         """创建仅包含多协议 Schema 生成器的独立空缓存实例（供内嵌工具集如 lasp_hub 路由器复用）。"""
         schema_cache = ToolSchemaCache()
         schema_cache.register_generator(OpenAIResponsesSchemaGenerator())
-        schema_cache.register_generator(CodexResponsesSchemaGenerator())
         schema_cache.register_generator(OpenAIChatCompletionsSchemaGenerator())
         schema_cache.register_generator(ClaudeSchemaGenerator())
         schema_cache.register_generator(GeminiSchemaGenerator())

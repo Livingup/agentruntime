@@ -104,7 +104,7 @@ async def normalize_provider_response(provider: str, response: dict, context: No
                               output=(TextPart(json.dumps(item, ensure_ascii=False)),),
                               call_id=str(item.get("call_id") or item.get("id") or "").strip() or f"hosted_{uuid4().hex[:12]}")
 
-    if provider in {"openai_responses", "codex_responses"}:
+    if provider == "openai_responses":
         raw = response.get("output") or []
         for index, item in enumerate(raw):
             kind = item.get("type")
