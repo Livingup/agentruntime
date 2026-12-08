@@ -289,6 +289,54 @@ def test_wait_early_return_and_busy_until_ready() -> None:
     asyncio.run(run_case())
 
 
+@pytest.mark.parametrize("mode", ["tail", "page", "search", "since"])
+def test_wait_returns_immediately_when_command_already_finished_and_shell_ready(mode: str) -> None:
+    repo = _MemoryRepo()
+    pm = _FakeProcessManager()
+    service = TerminalService(
+        repository=repo,
+        process_manager=pm,
+        scope_resolver=TerminalRuntimeScopeResolver(),
+        default_shell=platform_supported_shell(),
+        max_output_chars_per_read=50000,
+        output_coalesce_interval_ms=0,
+    )
+    scope = TerminalRuntimeScope(
+        owner_type="task",
+        owner_id="task-1",
+        default_cwd="D:/workspace",
+        agent_instance_id="agent-1",
+        task_id="task-1",
+    )
+
+    async def run_case() -> None:
+        terminal = await service.create_terminal(scope, cwd="D:/workspace", shell=platform_supported_shell())
+        accepted = await service.execute_command(scope, command_line="echo hello", terminal_id=terminal.terminal_id)
+        command_id = accepted.command.command_id
+        await pm.finished_cb(command_id, 0, None, "completed")
+        await pm.ready(terminal.terminal_id)  # READY cleans the in-memory wait registry
+        assert repo.get_terminal(terminal.terminal_id).status == "idle"
+
+        started = asyncio.get_running_loop().time()
+        result = await service.read_output(
+            scope,
+            terminal_id=terminal.terminal_id,
+            command_id=command_id,
+            mode=mode,
+            query="hello",
+            after_chunk_index=-1 if mode == "since" else None,
+            wait_timeout_ms=3000,
+        )
+        elapsed_ms = (asyncio.get_running_loop().time() - started) * 1000
+        assert result.command_finished is True
+        assert elapsed_ms < 500, f"already-finished command blocked read for {elapsed_ms:.0f}ms"
+        # A finished command must not leave a fresh, never-set wait registry behind.
+        assert command_id not in service._command_finish_events
+        assert command_id not in service._command_output_events
+
+    asyncio.run(run_case())
+
+
 def test_unix_start_terminal_binds_shell_ready_and_command_finished_callbacks() -> None:
     from agent_runtime.terminal.infrastructure import pty_terminal_process as pty
 

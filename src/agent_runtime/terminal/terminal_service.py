@@ -2315,17 +2315,15 @@ class TerminalService:
         deadline = time.perf_counter() + (wait_timeout_ms / 1000)
         seen_output_version = self._command_output_versions.get(command_id, 0)
         wait_rounds = 0
-        # 仅当命令不在内存活跃注册表中（如历史/重启遗留命令）时回查一次 SQLite 状态，避免循环轮询。
-        if command_id not in self._command_finish_events and command_id not in self._ring_commands:
-            command = await self._repo_get_command(command_id)
-            if command is not None and command.status in TERMINAL_COMMAND_FINISHED_STATUSES:
-                return wait_rounds
         while True:
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 return wait_rounds
+            # 等待注册表（finish/output 事件）只在命令执行期存在：READY 或终端关闭后被清理。
+            # 注册表缺失即命令已结束（或为历史/重启遗留命令），再也没有任何信号会唤醒本次等待，
+            # 必须立即返回由调用方读取最新快照，绝不能重建事件后空等满预算。
             finish_event = self._command_finish_events.get(command_id)
-            if finish_event is not None and finish_event.is_set():
+            if finish_event is None or finish_event.is_set():
                 return wait_rounds
             if mode == "since" and after_chunk_index is not None:
                 chunks = self._output_ring.list_chunks(
@@ -2350,8 +2348,10 @@ class TerminalService:
                     # Output was signaled between snapshot and version check; re-probe ring.
                     seen_output_version = current_version
                     continue
-                output_event = self._command_output_events.setdefault(command_id, asyncio.Event())
-                finish_event = self._command_finish_events.setdefault(command_id, asyncio.Event())
+                output_event = self._command_output_events.get(command_id)
+                finish_event = self._command_finish_events.get(command_id)
+                if output_event is None or finish_event is None:
+                    return wait_rounds
                 # Re-check after grabbing events to close the register race without shared clear().
                 if finish_event.is_set() or self._command_output_versions.get(command_id, 0) > seen_output_version:
                     continue
@@ -2376,9 +2376,8 @@ class TerminalService:
                     seen_output_version = self._command_output_versions.get(command_id, seen_output_version)
                 continue
 
-            finish_event = self._command_finish_events.setdefault(command_id, asyncio.Event())
-            output_event = self._command_output_events.setdefault(command_id, asyncio.Event())
-            if finish_event.is_set():
+            output_event = self._command_output_events.get(command_id)
+            if output_event is None:
                 return wait_rounds
             idle_probe_seconds = min(remaining, 0.5) if mode in ("tail", "page", "search") else remaining
             wait_finish = asyncio.create_task(finish_event.wait())
