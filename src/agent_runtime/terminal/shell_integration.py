@@ -187,10 +187,12 @@ def build_powershell_integration_script() -> str:
         "  $global:__SAI_PromptNumber++\n"
         "  $stamp = 'PS[' + $global:__SAI_PaintTag + ':' + $global:__SAI_PromptNumber + ']'\n"
         "  if ([Console]::BufferWidth - [Console]::CursorLeft -lt $stamp.Length) { [Console]::WriteLine() }\n"
-        "  $promptText = \"$stamp $location$suffix \"\n"
+        "  $promptText = \"$stamp $location$suffix\"\n"
         "  [Console]::Out.Write($promptText)\n"
         "  __SAI_Emit 'B'\n"
-        "  return ''\n"
+        # Non-empty return: an empty string makes the host append its default 'PS>'.
+        # This single space is the separator after '>' (moved out of promptText).
+        "  return ' '\n"
         "}\n"
     )
 

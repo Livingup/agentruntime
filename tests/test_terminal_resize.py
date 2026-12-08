@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 from pathlib import Path
 
@@ -479,7 +480,8 @@ def test_windows_conpty_first_command_keeps_prompt_before_echo(tmp_path: Path) -
     rendered = render_terminal_chunks(chunks_cmd1, columns=160, rows=30, scrollback=1000)
     lines = rendered.text.splitlines()
     assert lines[0].startswith("PS[")
-    assert "PS>" in lines[0]
+    assert "PS>" not in lines[0]
+    assert re.match(r"^PS\[[^\]]+\] .+> \S", lines[0])
     assert lines[0].count("HELLO_ONE") == 1
     assert "HELLO_ONE" in lines[1:]
     assert "HELLO_TWO" in lines[1:]
