@@ -124,6 +124,7 @@ class ConPtyPromptParser:
         self._number = 1
         self._expected = self._stamp()
         self._tail = ""
+        self._esc_hold = ""
         self._painted = False
         self._ready = False
         self.pending_done: StreamToken | None = None
@@ -138,15 +139,71 @@ class ConPtyPromptParser:
         # EOF is not evidence that a pending paint or control frame arrived.
         return self._join(self._osc.flush())
 
+    def _strip_ansi_for_stamp(self, text: str) -> str:
+        if not self._esc_hold and "\x1b" not in text:
+            return text
+        buf = self._esc_hold + text
+        self._esc_hold = ""
+        plain: list[str] = []
+        idx = 0
+        length = len(buf)
+        while idx < length:
+            esc_idx = buf.find("\x1b", idx)
+            if esc_idx < 0:
+                plain.append(buf[idx:])
+                break
+            if esc_idx > idx:
+                plain.append(buf[idx:esc_idx])
+            if esc_idx + 1 >= length:
+                self._esc_hold = "\x1b"
+                break
+            nxt = buf[esc_idx + 1]
+            if nxt == "[":
+                pos = esc_idx + 2
+                while pos < length and 0x20 <= ord(buf[pos]) <= 0x3F:
+                    pos += 1
+                if pos >= length:
+                    if length - esc_idx <= 64:
+                        self._esc_hold = buf[esc_idx:]
+                        break
+                    idx = esc_idx + 1
+                    continue
+                if 0x40 <= ord(buf[pos]) <= 0x7E:
+                    idx = pos + 1
+                    continue
+                idx = esc_idx + 1
+                continue
+            if nxt == "]":
+                bel_idx = buf.find("\x07", esc_idx + 2)
+                st_idx = buf.find("\x1b\\", esc_idx + 2)
+                if bel_idx >= 0 and (st_idx < 0 or bel_idx < st_idx):
+                    idx = bel_idx + 1
+                    continue
+                if st_idx >= 0:
+                    idx = st_idx + 2
+                    continue
+                if length - esc_idx <= 256:
+                    self._esc_hold = buf[esc_idx:]
+                    break
+                idx = esc_idx + 1
+                continue
+            if 0x40 <= ord(nxt) <= 0x5F or nxt in "=>":
+                idx = esc_idx + 2
+                continue
+            idx = esc_idx + 1
+        return "".join(plain)
+
     def _join(self, tokens: list[StreamToken]) -> list[StreamToken]:
         out: list[StreamToken] = []
         for token in tokens:
             if token.kind == TokenKind.VISIBLE:
                 out.append(token)
                 if not self._painted:
-                    window = self._tail + token.text
-                    self._painted = self._expected in window
-                    self._tail = window[-(len(self._expected) - 1):]
+                    clean = self._strip_ansi_for_stamp(token.text)
+                    if clean:
+                        window = self._tail + clean
+                        self._painted = self._expected in window
+                        self._tail = window[-(len(self._expected) - 1):]
             elif token.kind == TokenKind.DONE:
                 self.pending_done = token
             elif token.kind == TokenKind.READY:
@@ -156,6 +213,7 @@ class ConPtyPromptParser:
                 self.pending_done = None
                 self._ready = self._painted = False
                 self._tail = ""
+                self._esc_hold = ""
                 self._number += 1
                 self._expected = self._stamp()
         return out

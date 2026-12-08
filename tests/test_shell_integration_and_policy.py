@@ -1385,3 +1385,139 @@ def test_persisted_output_wakes_since_before_slow_event_publish_finishes() -> No
         await asyncio.wait_for(output_task, timeout=1)
 
     asyncio.run(run_case())
+
+def test_read_output_short_circuits_wait_by_finished_command_status_even_if_wait_event_unset() -> None:
+    repo = _MemoryRepo()
+    pm = _FakeProcessManager()
+    service = TerminalService(
+        repository=repo,
+        process_manager=pm,
+        scope_resolver=TerminalRuntimeScopeResolver(),
+        default_shell=platform_supported_shell(),
+        output_coalesce_interval_ms=0,
+    )
+    scope = TerminalRuntimeScope(
+        owner_type="task",
+        owner_id="task-1",
+        default_cwd="D:/workspace",
+        agent_instance_id="agent-1",
+        task_id="task-1",
+    )
+
+    async def run_case() -> None:
+        terminal = await service.create_terminal(scope, cwd="D:/workspace", shell=platform_supported_shell())
+        accepted = await service.execute_command(scope, command_line="echo ok", terminal_id=terminal.terminal_id)
+        command_id = accepted.command.command_id
+        # Simulate DB already at terminal finished state while an unset wait event was left behind.
+        completed = accepted.command.complete(exit_code=0, stdout_bytes=6, stderr_bytes=0)
+        repo.save_command(completed)
+        assert command_id in service._command_finish_events
+        assert not service._command_finish_events[command_id].is_set()
+        started = asyncio.get_running_loop().time()
+        result = await service.read_output(
+            scope,
+            terminal_id=terminal.terminal_id,
+            command_id=command_id,
+            mode="tail",
+            wait_timeout_ms=5000,
+        )
+        elapsed_ms = (asyncio.get_running_loop().time() - started) * 1000
+        assert result.command_finished is True
+        assert elapsed_ms < 500, f"finished command waited {elapsed_ms:.0f}ms"
+
+    asyncio.run(run_case())
+
+def test_read_output_short_circuits_wait_for_unknown_command_id() -> None:
+    repo = _MemoryRepo()
+    pm = _FakeProcessManager()
+    service = TerminalService(
+        repository=repo,
+        process_manager=pm,
+        scope_resolver=TerminalRuntimeScopeResolver(),
+        default_shell=platform_supported_shell(),
+        output_coalesce_interval_ms=0,
+    )
+    scope = TerminalRuntimeScope(
+        owner_type="task",
+        owner_id="task-1",
+        default_cwd="D:/workspace",
+        agent_instance_id="agent-1",
+        task_id="task-1",
+    )
+
+    async def run_case() -> None:
+        terminal = await service.create_terminal(scope, cwd="D:/workspace", shell=platform_supported_shell())
+        started = asyncio.get_running_loop().time()
+        result = await service.read_output(
+            scope,
+            terminal_id=terminal.terminal_id,
+            command_id="cmd-nonexistent",
+            mode="tail",
+            wait_timeout_ms=5000,
+        )
+        elapsed_ms = (asyncio.get_running_loop().time() - started) * 1000
+        assert result.command_finished is None
+        assert elapsed_ms < 500
+
+    asyncio.run(run_case())
+
+def test_handle_exit_signals_finish_and_releases_slot_when_persistence_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _MemoryRepo()
+    pm = _FakeProcessManager()
+    service = TerminalService(
+        repository=repo,
+        process_manager=pm,
+        scope_resolver=TerminalRuntimeScopeResolver(),
+        default_shell=platform_supported_shell(),
+        output_coalesce_interval_ms=0,
+    )
+    scope = TerminalRuntimeScope(
+        owner_type="task",
+        owner_id="task-1",
+        default_cwd="D:/workspace",
+        agent_instance_id="agent-1",
+        task_id="task-1",
+    )
+
+    async def fail_save(_command):
+        raise RuntimeError("db unavailable")
+
+    async def run_case() -> None:
+        terminal = await service.create_terminal(scope, cwd="D:/workspace", shell=platform_supported_shell())
+        accepted = await service.execute_command(scope, command_line="echo fail", terminal_id=terminal.terminal_id)
+        command_id = accepted.command.command_id
+        finish_event = service._command_finish_events[command_id]
+        monkeypatch.setattr(service, "_repo_save_command", fail_save)
+        with pytest.raises(RuntimeError, match="db unavailable"):
+            await service._handle_exit(scope, terminal.terminal_id, command_id, 0, None, "completed")
+        assert finish_event.is_set()
+        assert command_id not in service._active_command_slots
+        elapsed = await service._wait_for_read(
+            terminal_id=terminal.terminal_id,
+            command_id=command_id,
+            mode="tail",
+            after_chunk_index=None,
+            wait_timeout_ms=5000,
+        )
+        assert elapsed == 0
+
+    asyncio.run(run_case())
+
+def test_conpty_prompt_parser_strips_ansi_inside_stamp_and_preserves_visible_output() -> None:
+    from agent_runtime.terminal.shell_integration import ConPtyPromptParser
+
+    parser = ConPtyPromptParser("ab12cd34")
+    chunks = [
+        "out\r\n\x1b]633;SAI;D;0\x07",
+        "PS[\x1b[",
+        "0mab12cd\x1b[?25h34:1] C:\\>",
+        "\x1b]633;SAI;B\x07",
+    ]
+    tokens = []
+    for chunk in chunks:
+        tokens.extend(parser.feed(chunk))
+    kinds = [token.kind for token in tokens]
+    assert TokenKind.DONE in kinds and TokenKind.READY in kinds
+    visible_text = "".join(token.text for token in tokens if token.kind == TokenKind.VISIBLE)
+    assert "PS[\x1b[0mab12cd\x1b[?25h34:1]" in visible_text
+    assert parser.pending_done is None

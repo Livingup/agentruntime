@@ -643,7 +643,12 @@ class TerminalService:
         if mode == "search" and not query:
             raise ValueError("search 模式必须提供 query。")
         read_wait_rounds = 0
-        if effective_wait_timeout_ms > 0 and command_id is not None:
+        if (
+            effective_wait_timeout_ms > 0
+            and command_id is not None
+            and read_command is not None
+            and read_command.status not in TERMINAL_COMMAND_FINISHED_STATUSES
+        ):
             read_wait_rounds = await self._wait_for_read(
                 terminal_id=terminal_id,
                 command_id=command_id,
@@ -1360,89 +1365,88 @@ class TerminalService:
         final_status: str | None = None,
     ) -> None:
         # Command finished (DONE). Terminal stays busy until shell READY(B).
-        await self._flush_command_outputs(terminal_id, command_id)
-        await self._persist_command_output_snapshot(terminal_id, command_id)
-        command = await self._repo_get_command(command_id)
-        terminal = await self._repo_get_terminal(terminal_id)
-        if command is None or terminal is None:
-            await self._release_command_concurrency_slot(command_id)
-            self._signal_command_finished(command_id)
-            return
-        if command.status in TERMINAL_COMMAND_FINISHED_STATUSES:
-            await self._release_command_concurrency_slot(command_id)
-            self._signal_command_finished(command_id)
-            return
-        stdout_bytes = self._stream_bytes.get((terminal_id, command_id, "stdout"), 0)
-        stdout_bytes += self._stream_bytes.get((terminal_id, command_id, "pty"), 0)
-        stderr_bytes = self._stream_bytes.get((terminal_id, command_id, "stderr"), 0)
-        status = final_status
-        if status is None:
-            if error_message and "interrupted by ctrl_c" in error_message:
-                status = "cancelled"
-            elif error_message:
-                status = "failed"
-            elif exit_code == 0:
-                status = "completed"
+        terminal: TerminalInstance | None = None
+        try:
+            await self._flush_command_outputs(terminal_id, command_id)
+            await self._persist_command_output_snapshot(terminal_id, command_id)
+            command = await self._repo_get_command(command_id)
+            terminal = await self._repo_get_terminal(terminal_id)
+            if command is None or terminal is None:
+                return
+            if command.status in TERMINAL_COMMAND_FINISHED_STATUSES:
+                return
+            stdout_bytes = self._stream_bytes.get((terminal_id, command_id, "stdout"), 0)
+            stdout_bytes += self._stream_bytes.get((terminal_id, command_id, "pty"), 0)
+            stderr_bytes = self._stream_bytes.get((terminal_id, command_id, "stderr"), 0)
+            status = final_status
+            if status is None:
+                if error_message and "interrupted by ctrl_c" in error_message:
+                    status = "cancelled"
+                elif error_message:
+                    status = "failed"
+                elif exit_code == 0:
+                    status = "completed"
+                else:
+                    status = "failed"
+            if status == "cancelled":
+                completed = command.cancel(
+                    error_message or "command interrupted by ctrl_c",
+                    exit_code=exit_code,
+                    stdout_bytes=stdout_bytes,
+                    stderr_bytes=stderr_bytes,
+                )
+            elif status == "timeout":
+                completed = command.timeout(
+                    error_message or "command timed out",
+                    exit_code=exit_code,
+                    stdout_bytes=stdout_bytes,
+                    stderr_bytes=stderr_bytes,
+                )
+            elif status == "failed" or (status != "completed" and error_message):
+                if exit_code is not None and not error_message:
+                    # DONE;N with N!=0: keep real exit code via complete() failed branch.
+                    completed = command.complete(
+                        exit_code=exit_code,
+                        stdout_bytes=stdout_bytes,
+                        stderr_bytes=stderr_bytes,
+                    )
+                else:
+                    completed = command.fail(
+                        error_message or f"command failed with exit_code={exit_code}",
+                        exit_code=exit_code,
+                        stdout_bytes=stdout_bytes,
+                        stderr_bytes=stderr_bytes,
+                    )
             else:
-                status = "failed"
-        if status == "cancelled":
-            completed = command.cancel(
-                error_message or "command interrupted by ctrl_c",
-                exit_code=exit_code,
-                stdout_bytes=stdout_bytes,
-                stderr_bytes=stderr_bytes,
-            )
-        elif status == "timeout":
-            completed = command.timeout(
-                error_message or "command timed out",
-                exit_code=exit_code,
-                stdout_bytes=stdout_bytes,
-                stderr_bytes=stderr_bytes,
-            )
-        elif status == "failed" or (status != "completed" and error_message):
-            if exit_code is not None and not error_message:
-                # DONE;N with N!=0: keep real exit code via complete() failed branch.
                 completed = command.complete(
-                    exit_code=exit_code,
+                    exit_code=0 if status == "completed" else (exit_code if exit_code is not None else 1),
                     stdout_bytes=stdout_bytes,
                     stderr_bytes=stderr_bytes,
                 )
-            else:
-                completed = command.fail(
-                    error_message or f"command failed with exit_code={exit_code}",
-                    exit_code=exit_code,
-                    stdout_bytes=stdout_bytes,
-                    stderr_bytes=stderr_bytes,
-                )
-        else:
-            completed = command.complete(
-                exit_code=0 if status == "completed" else (exit_code if exit_code is not None else 1),
-                stdout_bytes=stdout_bytes,
-                stderr_bytes=stderr_bytes,
+            await self._repo_save_command(completed)
+            # NOTE: do not mark terminal idle here; READY(B) does that.
+            await self._publish(
+                scope,
+                "terminal.session.completed",
+                {
+                    "terminal_session_id": command_id,
+                    "terminal_id": terminal_id,
+                    "command_id": command_id,
+                    "tool_call_id": scope.tool_call_id or command_id,
+                    "exit_code": completed.exit_code,
+                    "duration_ms": completed.duration_ms,
+                    "stdout_bytes": completed.stdout_bytes,
+                    "stderr_bytes": completed.stderr_bytes,
+                    "error_message": completed.error_message,
+                    "completed_at": completed.completed_at.isoformat() if completed.completed_at else None,
+                },
+                correlation_id=scope.tool_call_id,
             )
-        await self._repo_save_command(completed)
-        # NOTE: do not mark terminal idle here; READY(B) does that.
-        await self._publish(
-            scope,
-            "terminal.session.completed",
-            {
-                "terminal_session_id": command_id,
-                "terminal_id": terminal_id,
-                "command_id": command_id,
-                "tool_call_id": scope.tool_call_id or command_id,
-                "exit_code": completed.exit_code,
-                "duration_ms": completed.duration_ms,
-                "stdout_bytes": completed.stdout_bytes,
-                "stderr_bytes": completed.stderr_bytes,
-                "error_message": completed.error_message,
-                "completed_at": completed.completed_at.isoformat() if completed.completed_at else None,
-            },
-            correlation_id=scope.tool_call_id,
-        )
-        await self._release_command_concurrency_slot(command_id)
-        self._touch_terminal_activity(terminal_id, scope=scope)
-        self._signal_command_finished(command_id)
-        if self._on_workspace_mutated is not None:
+            self._touch_terminal_activity(terminal_id, scope=scope)
+        finally:
+            await self._release_command_concurrency_slot(command_id)
+            self._signal_command_finished(command_id)
+        if self._on_workspace_mutated is not None and terminal is not None:
             workspace_hint = terminal.cwd or scope.default_cwd
             if workspace_hint:
                 with suppress(Exception):
@@ -1451,19 +1455,22 @@ class TerminalService:
     async def _handle_shell_ready(self, scope: TerminalRuntimeScope, terminal_id: str) -> None:
         terminal = await self._repo_get_terminal(terminal_id)
         if terminal is None or terminal.status == TERMINAL_STATUS_DELETED:
+            self._wake_and_cleanup_terminal_wait_states(terminal_id)
             return
         command_id = terminal.current_command_id
-        # Flush D..B prompt text still bound to the command before idle/registry cleanup.
-        if command_id:
-            await self._flush_command_outputs(terminal_id, command_id)
-        if terminal.status == TERMINAL_STATUS_BUSY:
-            try:
-                await self._repo_save_terminal(terminal.mark_idle())
-            except ValueError:
-                await self._repo_save_terminal(terminal.mark_error())
-        self._touch_terminal_activity(terminal_id, scope=scope)
-        if command_id:
-            self._cleanup_command_wait_state(terminal_id, command_id)
+        try:
+            # Flush D..B prompt text still bound to the command before idle/registry cleanup.
+            if command_id:
+                await self._flush_command_outputs(terminal_id, command_id)
+            if terminal.status == TERMINAL_STATUS_BUSY:
+                try:
+                    await self._repo_save_terminal(terminal.mark_idle())
+                except ValueError:
+                    await self._repo_save_terminal(terminal.mark_error())
+            self._touch_terminal_activity(terminal_id, scope=scope)
+        finally:
+            if command_id:
+                self._cleanup_command_wait_state(terminal_id, command_id)
 
     async def _handle_terminal_exit(
         self,
