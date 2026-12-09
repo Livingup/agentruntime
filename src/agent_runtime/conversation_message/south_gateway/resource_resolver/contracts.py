@@ -91,13 +91,15 @@ async def resolve_resource_access(
     meta = await resolver.get_resource_meta(resource_id)
     get_public_url = getattr(resolver, "get_public_url", None)
     public_url = await get_public_url(resource_id) if get_public_url is not None else None
+    get_local_path = getattr(resolver, "get_local_path", None)
+    local_path = await get_local_path(resource_id) if get_local_path is not None else None
     return ResolvedResource(
         resource_id=resource_id,
         mime_type=meta.mime_type,
         resource_category=meta.resource_category,
         object_storage_url=public_url,
         base64_content=await resolver.get_base64(resource_id),
-        local_storage_path=None,
+        local_storage_path=local_path,
         size_in_bytes=meta.size_in_bytes,
         image_width=meta.image_width,
         image_height=meta.image_height,

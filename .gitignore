@@ -204,6 +204,7 @@ Desktop.ini
 !/tests/test_terminal_resize.py
 !/tests/test_mcp_config_scheduling.py
 !/tests/test_mcp_governance.py
+!/tests/test_multimodal_url_vs_base64_policy.py
 
 /web-frontend/
 

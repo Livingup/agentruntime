@@ -225,7 +225,7 @@ def build_persistence_inventory(
             persisted_data=[
                 "对象存储服务商、Endpoint、Region、Bucket、公共访问 URL 和 Key 前缀",
                 "对象存储 AccessKey ID 与 Secret",
-                "连接超时时间",
+                "连接超时时间与请求 LLM 时使用 OSS URL 替换 Base64 开关",
             ],
             server_sync_candidate=True,
             sync_recommendation="cloud_authoritative_user_config",

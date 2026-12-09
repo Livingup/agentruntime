@@ -11,17 +11,60 @@ from agent_runtime.file_resource.south_gateway.object_storage.contracts import (
     ObjectStorageGateway,
     ObjectStorageCancelChecker,
     ObjectStorageProgressCallback,
+    ObjectStorageUploadCancelledError,
     UploadedObjectStorageResource,
 )
+
+OBJECT_STORAGE_STATUS_SUCCEEDED = "succeeded"
+OBJECT_STORAGE_STATUS_SKIPPED = "skipped"
+OBJECT_STORAGE_STATUS_FAILED = "failed"
+OSS_DEGRADED_REASON_NOT_CONFIGURED = "oss_not_configured"
+OSS_DEGRADED_REASON_TIMEOUT = "oss_upload_timeout"
+OSS_DEGRADED_REASON_AUTH_ERROR = "oss_auth_error"
+OSS_DEGRADED_REASON_BUCKET_ERROR = "oss_bucket_error"
+OSS_DEGRADED_REASON_NETWORK_ERROR = "oss_network_error"
+OSS_DEGRADED_REASON_UNKNOWN = "oss_upload_failed"
 
 
 class ObjectStorageConfigurationError(RuntimeError):
     pass
 
 
+def classify_oss_exception(exc: BaseException) -> str:
+    if isinstance(exc, ObjectStorageConfigurationError):
+        return OSS_DEGRADED_REASON_NOT_CONFIGURED
+    if isinstance(exc, ObjectStorageUploadCancelledError):
+        return "cancelled"
+    if isinstance(exc, TimeoutError):
+        return OSS_DEGRADED_REASON_TIMEOUT
+    text = f"{type(exc).__name__} {exc}".lower()
+    status = getattr(exc, "status", None)
+    code = str(getattr(exc, "code", "") or "").lower()
+    if status in {401, 403} or any(
+        token in code for token in ("accessdenied", "invalidaccesskey", "signaturedoesnotmatch", "securitytoken")
+    ):
+        return OSS_DEGRADED_REASON_AUTH_ERROR
+    if status in {404, 409, 429, 500, 502, 503} or any(
+        token in code for token in ("nosuchbucket", "bucketnotempty", "invalidbucketname", "qpslimitexceeded", "servererror")
+    ):
+        return OSS_DEGRADED_REASON_BUCKET_ERROR
+    if any(token in text for token in ("timeout", "timed out", "readtimeout", "connecttimeout")):
+        return OSS_DEGRADED_REASON_TIMEOUT
+    if any(token in text for token in ("accessdenied", "invalidaccesskey", "signaturedoesnotmatch", "forbidden")):
+        return OSS_DEGRADED_REASON_AUTH_ERROR
+    if any(token in text for token in ("nosuchbucket", "invalidbucketname", "bucket")):
+        return OSS_DEGRADED_REASON_BUCKET_ERROR
+    if any(token in text for token in ("connection", "network", "request error", "dns", "nameresolution", "ssl", "eof")):
+        return OSS_DEGRADED_REASON_NETWORK_ERROR
+    return OSS_DEGRADED_REASON_UNKNOWN
+
 class RuntimeConfiguredObjectStorageGateway(ObjectStorageGateway):
     def __init__(self, settings_repository: ObjectStorageSettingsRepository) -> None:
         self._settings_repository = settings_repository
+
+    def is_configured(self) -> bool:
+        settings = self._settings_repository.get_settings()
+        return settings.gateway_provider.strip() == "aliyun_oss" and settings.configured
 
     def upload_resource_content(
         self,

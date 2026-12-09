@@ -53,6 +53,19 @@ def get_file_resource_upload_task_service():
         return _file_resource_upload_task_service
 
 
+def get_object_storage_settings_repository(*, sqlite_engine=None):
+    from agent_runtime.config import ConfigRegistry
+    from agent_runtime.file_resource.settings_repository import create_object_storage_settings_repository
+
+    try:
+        ConfigRegistry.instance()
+    except RuntimeError:
+        return None
+    return create_object_storage_settings_repository(
+        data_dir_accessor=lambda: ConfigRegistry.instance().file_resource_service.local_resource_storage_root_path,
+        sqlite_engine=sqlite_engine,
+    )
+
 def reset_file_resource_services_for_runtime_mode_change() -> None:
     """清理文件资源服务单例，以便 bootstrap 完成后按最新共享配置模式重建。"""
     global _file_resource_service, _file_resource_upload_task_service

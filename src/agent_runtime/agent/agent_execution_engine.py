@@ -2513,14 +2513,23 @@ class AgentExecutionEngine:
                     "part_count": len(assistant_message.content),
                     "tool_use_count": len(tool_uses),
                 }
+                if llm_response.media_degradation_notices:
+                    assistant_event_payload["metadata"] = {
+                        "media_degradation_notices": list(llm_response.media_degradation_notices),
+                    }
                 if assistant_text:
                     assistant_event_payload["text"] = assistant_text
                     assistant_event_payload["text_format"] = "markdown"
-                    assistant_event_payload["frontend_message"] = {
+                    frontend_msg: dict[str, Any] = {
                         "text": assistant_text,
                         "text_format": "markdown",
                         "channel": "web",
                     }
+                    if llm_response.media_degradation_notices:
+                        frontend_msg["metadata"] = {
+                            "media_degradation_notices": list(llm_response.media_degradation_notices),
+                        }
+                    assistant_event_payload["frontend_message"] = frontend_msg
                 await self._event_publisher.publish(
                     communication_context,
                     "agent.assistant.message.received",

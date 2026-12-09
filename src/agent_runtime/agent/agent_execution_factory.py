@@ -175,10 +175,12 @@ class AgentExecutionFactory:
         mcp_meta_tools.configure(mcp_gateway)
         resource_resolver = _LazyFileResourceResolver(file_resource_service_getter)
         media_ingestion = FileResourceMediaIngestion(current_service=file_resource_service_getter)
+        from agent_runtime.file_resource.shared_service import get_object_storage_settings_repository
         llm_request_service = LlmClientFactory.create(
             resource_resolver,
             event_publisher=event_publisher,
             media_ingestion=media_ingestion,
+            object_storage_settings_accessor=lambda: get_object_storage_settings_repository(sqlite_engine=sqlite_engine),
         )
 
         tool_dispatcher = AgentToolDispatcher(

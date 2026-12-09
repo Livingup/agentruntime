@@ -76,6 +76,7 @@ class ObjectStorageBootstrapBody(BaseModel):
     object_storage_access_key_id: str | None = None
     object_storage_access_key_secret: str | None = None
     connect_timeout_seconds: int = DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS
+    replace_base64_with_url: bool = True
 
 
 class RuntimeBootstrapConfigureBody(BaseModel):
@@ -846,6 +847,7 @@ def _save_object_storage_settings(body: ObjectStorageBootstrapBody) -> None:
         object_storage_access_key_id=body.object_storage_access_key_id,
         object_storage_access_key_secret=body.object_storage_access_key_secret,
         connect_timeout_seconds=body.connect_timeout_seconds,
+        replace_base64_with_url=body.replace_base64_with_url,
     )
 
 

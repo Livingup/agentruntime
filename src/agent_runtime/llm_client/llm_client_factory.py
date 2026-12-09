@@ -68,14 +68,19 @@ class LlmClientFactory:
         definition_resolver: Any = None,
         media_ingestion: Any = None,
         force_pythonsdk: bool = False,
+        object_storage_settings_accessor: Any = None,
     ) -> LlmRequestService:
         """创建通用 LLM 请求服务；force_pythonsdk=True 时禁止回滚到项目自研 HTTP 协议客户端。"""
         resolver = resource_resolver or _TextOnlyResourceResolver()
         from agent_runtime.conversation_message.south_gateway.resource_resolver.media_ingestion import FileResourceMediaIngestion
-        from agent_runtime.file_resource.shared_service import get_file_resource_service
+        from agent_runtime.file_resource.shared_service import (
+            get_file_resource_service,
+            get_object_storage_settings_repository,
+        )
         from .request_definitions import LazyRequestDefinitionResolver
         definition_resolver = definition_resolver or LazyRequestDefinitionResolver()
         media_ingestion = media_ingestion or FileResourceMediaIngestion(get_file_resource_service)
+        settings_accessor = object_storage_settings_accessor or get_object_storage_settings_repository
         import os
         use_pythonsdk = force_pythonsdk or os.environ.get("SPREAD_AI_USE_PYTHONSDK_CLIENTS", "true").strip().lower() in ("1", "true", "yes", "on")
         if use_pythonsdk:
@@ -110,4 +115,5 @@ class LlmClientFactory:
             event_publisher=event_publisher,
             http_trace_service=LlmHttpTraceFactory.create(),
             provider_admission=cls._provider_admission_controller(),
+            object_storage_settings_accessor=settings_accessor,
         )

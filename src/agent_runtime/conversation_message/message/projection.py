@@ -6,6 +6,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .json_value import thaw_json
+from .media_transport_policy import (
+    InlineMediaBudgetTracker,
+    estimate_base64_decoded_bytes,
+    evaluate_media_transport,
+    is_gemini_native_file_uri,
+)
 from .models import (
     AgentDefinitionMessage, AssistantMessage, CompactionMessage, HostedToolPart,
     LocalAgentMessage, RemoteAgentMessage, SystemMessage, TextPart, ThinkingPart,
@@ -52,7 +58,14 @@ def _text(target: str, text: str, *, assistant=False) -> dict:
 async def media_reference(part, resolver) -> str:
     resource = await resolve_resource_access(resolver, part.resource_id)
     label = {"image": "图片", "pdf": "PDF", "audio": "音频", "video": "视频"}[part.kind]
-    location = f" url={resource.object_storage_url}" if resource.object_storage_url else " 无可直接访问URL"
+    raw_url = resource.object_storage_url.strip() if isinstance(resource.object_storage_url, str) else ""
+    raw_path = resource.local_storage_path.strip() if isinstance(resource.local_storage_path, str) else ""
+    if raw_url:
+        location = f" url={raw_url}"
+    elif raw_path:
+        location = f" path={raw_path}"
+    else:
+        location = " 无可直接访问URL"
     return f"[{label} resource_id={part.resource_id}{location}]"
 
 
@@ -83,69 +96,91 @@ def native_input_modalities(conversation, target: str) -> set[str]:
 
 def _is_gemini_native_file_uri(url: str | None) -> bool:
     """Return True only for URIs natively accepted by Gemini generateContent fileData."""
-    if not isinstance(url, str):
-        return False
-    raw = url.strip()
-    if not raw:
-        return False
-    parsed = urlparse(raw)
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    if scheme == "gs" and bool(parsed.netloc):
-        return True
-    if scheme == "https" and host == "generativelanguage.googleapis.com" and "/files/" in parsed.path:
-        return True
-    if scheme in {"http", "https"} and host in {"youtu.be", "youtube.com", "www.youtube.com", "m.youtube.com"} and bool(parsed.path.strip("/")):
-        return True
-    return False
+    return is_gemini_native_file_uri(url)
 
 
-async def _native_media_block(part, resource, target: str, resolver) -> dict | None:
+async def _resolve_inline_base64(part, resource, resolver) -> str:
+    inline_data = resource.base64_content
+    if not inline_data:
+        get_base64 = getattr(resolver, "get_base64", None)
+        if get_base64 is not None:
+            inline_data = await get_base64(part.resource_id)
+    return inline_data or ""
+
+async def _native_media_block(part, resource, target: str, resolver, options: dict | None = None) -> dict | None:
     """Build the provider-native payload block for a media part, or None when text fallback is needed."""
-    url, data, mime = resource.object_storage_url, resource.base64_content, resource.mime_type
-    if not url and not data:
-        raise ValueError(f"Resource has neither URL nor content: {part.resource_id}")
-    if target in RESPONSES:
-        if part.kind == "image":
-            return {"type": "input_image", "image_url": url or f"data:{mime};base64,{data}"}
-        return {"type": "input_file", **({"file_url": url} if url else {"file_data": f"data:{mime};base64,{data}"})}
-    if target == "anthropic_messages":
-        source = {"type": "url", "url": url} if url else {"type": "base64", "media_type": mime, "data": data}
-        return {"type": "image" if part.kind == "image" else "document", "source": source}
-    if target == "gemini_generate_content":
-        if _is_gemini_native_file_uri(url):
-            return {"fileData": {"mimeType": mime, "fileUri": url.strip()}}
-        inline_data = data
-        if not inline_data:
-            get_base64 = getattr(resolver, "get_base64", None)
-            if get_base64 is not None:
-                inline_data = await get_base64(part.resource_id)
-        if not inline_data:
-            raise ValueError(f"Resource has no inline base64 content for Gemini: {part.resource_id}")
-        return {"inlineData": {"mimeType": mime, "data": inline_data}}
-    if part.kind == "image":
-        return {"type": "image_url", "image_url": {"url": url or f"data:{mime};base64,{data}"}}
-    if part.kind == "pdf":
-        if target == "zhipu_chat_completions":
-            return {"type": "file_url", "file_url": {"url": url or f"data:{mime};base64,{data}"}}
-        file_ref = (
-            {"file_id": url}
-            if url and url.startswith("file-")
-            else {"file_data": f"data:{mime};base64,{data or await resolver.get_base64(part.resource_id)}"}
-        )
-        return {"type": "file", "file": file_ref}
-    if part.kind == "audio":
-        data = data or await resolver.get_base64(part.resource_id)
+    options = options or {}
+    url = resource.object_storage_url.strip() if isinstance(resource.object_storage_url, str) else ""
+    data, mime = resource.base64_content, resource.mime_type
+    replace_base64_with_url = bool(options.get("replace_base64_with_url", True))
+    decision = evaluate_media_transport(
+        target,
+        part.kind,
+        replace_base64_with_url=replace_base64_with_url,
+        object_storage_url=url,
+    )
+    tracker = options.get("_inline_media_tracker")
+    if part.kind == "audio" and target != "gemini_generate_content":
         fmt = "mp3" if mime in {"audio/mpeg", "audio/mp3"} else "wav" if mime in {"audio/wav", "audio/x-wav"} else None
         if fmt is None:
             return None
-        return {"type": "input_audio", "input_audio": {"data": data, "format": fmt}}
+    if decision.mode == "gemini_native_uri":
+        if tracker is not None:
+            tracker.record_decision(resource_id=part.resource_id, kind=part.kind, decision=decision)
+        return {"fileData": {"mimeType": mime, "fileUri": url}}
+    if decision.mode == "file_id":
+        if tracker is not None:
+            tracker.record_decision(resource_id=part.resource_id, kind=part.kind, decision=decision)
+        return {"type": "file", "file": {"file_id": url}}
+    if decision.mode == "url":
+        if tracker is not None:
+            tracker.record_decision(resource_id=part.resource_id, kind=part.kind, decision=decision)
+        if target in RESPONSES:
+            if part.kind == "image":
+                return {"type": "input_image", "image_url": url}
+            return {"type": "input_file", "file_url": url}
+        if target == "anthropic_messages":
+            return {"type": "image" if part.kind == "image" else "document", "source": {"type": "url", "url": url}}
+        if part.kind == "image":
+            return {"type": "image_url", "image_url": {"url": url}}
+        if part.kind == "pdf" and target == "zhipu_chat_completions":
+            return {"type": "file_url", "file_url": {"url": url}}
+    inline_data = await _resolve_inline_base64(part, resource, resolver) if not data else data
+    if not inline_data:
+        raise ValueError(f"Resource has neither URL nor usable inline base64 content ({decision.reason}): {part.resource_id}")
+    inline_bytes = estimate_base64_decoded_bytes(inline_data, resource.size_in_bytes)
+    if tracker is not None:
+        tracker.track_inline_bytes(resource_id=part.resource_id, part_kind=part.kind, byte_count=inline_bytes)
+        tracker.record_decision(resource_id=part.resource_id, kind=part.kind, decision=decision, inline_bytes=inline_bytes)
+    if target in RESPONSES:
+        if part.kind == "image":
+            return {"type": "input_image", "image_url": f"data:{mime};base64,{inline_data}"}
+        return {"type": "input_file", "file_data": f"data:{mime};base64,{inline_data}"}
+    if target == "anthropic_messages":
+        return {
+            "type": "image" if part.kind == "image" else "document",
+            "source": {"type": "base64", "media_type": mime, "data": inline_data},
+        }
+    if target == "gemini_generate_content":
+        return {"inlineData": {"mimeType": mime, "data": inline_data}}
+    if part.kind == "image":
+        return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{inline_data}"}}
+    if part.kind == "pdf":
+        if target == "zhipu_chat_completions":
+            return {"type": "file_url", "file_url": {"url": f"data:{mime};base64,{inline_data}"}}
+        return {"type": "file", "file": {"file_data": f"data:{mime};base64,{inline_data}"}}
+    if part.kind == "audio":
+        fmt = "mp3" if mime in {"audio/mpeg", "audio/mp3"} else "wav" if mime in {"audio/wav", "audio/x-wav"} else None
+        if fmt is None:
+            return None
+        return {"type": "input_audio", "input_audio": {"data": inline_data, "format": fmt}}
     return None
 
 
 async def render_media(parts, target: str, resolver, options: dict, *, assistant=False) -> list[dict]:
     blocks = []
     modalities = set(options.get("supported_input_modalities", ("text", "image", "pdf")))
+    runtime_options = options if "_inline_media_tracker" in options else {**options, "_inline_media_tracker": InlineMediaBudgetTracker(target)}
     for part in parts:
         if isinstance(part, TextPart):
             if assistant and target in RESPONSES and not (part.text and part.text.strip()):
@@ -161,7 +196,7 @@ async def render_media(parts, target: str, resolver, options: dict, *, assistant
             blocks.append(_text(target, await media_reference(part, resolver), assistant=assistant))
             continue
         resource = await resolve_resource_access(resolver, part.resource_id)
-        native_block = await _native_media_block(part, resource, target, resolver)
+        native_block = await _native_media_block(part, resource, target, resolver, runtime_options)
         if native_block is None:
             blocks.append(_text(target, await media_reference(part, resolver), assistant=assistant))
             continue
@@ -328,6 +363,10 @@ def _wrap_developer_tag_parts(parts: list[Any]) -> list[Any]:
 
 async def project_messages(conversation, target: str, resolver, options: dict | None = None) -> list[dict]:
     options = options or {}
+    tracker = options.get("_inline_media_tracker")
+    if tracker is None:
+        tracker = InlineMediaBudgetTracker(target)
+    runtime_options = {**options, "_inline_media_tracker": tracker}
     bound = conversation.get_bound_provider()
     if bound and bound != target:
         raise ValueError(f"Conversation bound to native compaction protocol: {bound}")
@@ -338,17 +377,17 @@ async def project_messages(conversation, target: str, resolver, options: dict | 
             for part in message.content:
                 if isinstance(part, ToolUsePart):
                     mapper.get(message, part)
-    developer_system_ids = set(options.get("developer_system_message_ids") or ())
-    system_as_developer = bool(options.get("system_messages_as_developer"))
+    developer_system_ids = set(runtime_options.get("developer_system_message_ids") or ())
+    system_as_developer = bool(runtime_options.get("system_messages_as_developer"))
     items = []
     for message in conversation.messages:
         if isinstance(message, AssistantMessage):
-            items.extend(await _assistant(message, target, resolver, options, mapper))
+            items.extend(await _assistant(message, target, resolver, runtime_options, mapper))
         elif isinstance(message, ToolMessage):
-            items.extend(await _tool(message, target, resolver, options, index, mapper))
+            items.extend(await _tool(message, target, resolver, runtime_options, index, mapper))
         elif isinstance(message, AgentDefinitionMessage):
-            text = options["agent_definitions"][message.agent_definition_id]
-            role = "developer" if supports_developer(target, options) else "user"
+            text = runtime_options["agent_definitions"][message.agent_definition_id]
+            role = "developer" if supports_developer(target, runtime_options) else "user"
             if role == "user":
                 text = f"【@Agent定义 message_id={_label(message.message_id)}】\n" + text
             items.append(_message(target, role, [_text(target, text)]))
@@ -360,11 +399,11 @@ async def project_messages(conversation, target: str, resolver, options: dict | 
             system_as_developer or message.message_id in developer_system_ids
         ):
             parts = list(message.content)
-            if supports_developer(target, options):
-                blocks = await render_media(parts, target, resolver, options)
+            if supports_developer(target, runtime_options):
+                blocks = await render_media(parts, target, resolver, runtime_options)
                 items.append(_message(target, "developer", blocks))
             else:
-                blocks = await render_media(_wrap_developer_tag_parts(parts), target, resolver, options)
+                blocks = await render_media(_wrap_developer_tag_parts(parts), target, resolver, runtime_options)
                 items.append(_message(target, "user", blocks))
         else:
             if isinstance(message, CompactionMessage) and not message.content:
@@ -375,7 +414,7 @@ async def project_messages(conversation, target: str, resolver, options: dict | 
                 parts[0] = TextPart(header + "\n" + parts[0].text)
             else:
                 parts.insert(0, TextPart(header))
-            blocks = await render_media(parts, target, resolver, options)
+            blocks = await render_media(parts, target, resolver, runtime_options)
             items.append(_message(target, "user", blocks))
     if target in {"anthropic_messages", "gemini_generate_content"}:
         key = "parts" if target == "gemini_generate_content" else "content"

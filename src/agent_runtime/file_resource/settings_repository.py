@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS object_storage_settings (
     object_storage_access_key_id TEXT,
     object_storage_access_key_secret TEXT,
     connect_timeout_seconds INTEGER NOT NULL,
+    replace_base64_with_url INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
 );
 """
@@ -35,6 +36,7 @@ DEFAULT_OBJECT_STORAGE_BUCKET_NAME = "agent-runtime-resources"
 DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL = "https://agent-runtime-resources.oss-cn-hongkong.aliyuncs.com/agent-runtime/file-resource"
 DEFAULT_OBJECT_STORAGE_OBJECT_KEY_PREFIX = "agent-runtime/file-resource"
 DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS = 120
+DEFAULT_OBJECT_STORAGE_REPLACE_BASE64_WITH_URL = True
 OBJECT_STORAGE_SHARED_KEY = ('file_resource.object_storage_settings', 'default')
 
 
@@ -50,6 +52,7 @@ class ObjectStorageRuntimeSettings:
     object_storage_access_key_secret: str | None
     connect_timeout_seconds: int
     updated_at: str | None
+    replace_base64_with_url: bool = DEFAULT_OBJECT_STORAGE_REPLACE_BASE64_WITH_URL
 
     @property
     def configured(self) -> bool:
@@ -66,20 +69,27 @@ class ObjectStorageRuntimeSettings:
 
 def _init_schema(conn: sqlite3.Connection) -> None:
     conn.execute(_SCHEMA)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(object_storage_settings)").fetchall()}
+    if "replace_base64_with_url" not in columns:
+        conn.execute(
+            "ALTER TABLE object_storage_settings ADD COLUMN replace_base64_with_url INTEGER NOT NULL DEFAULT 1"
+        )
 
 
 _SELECT_SQL = (
     "SELECT gateway_provider, object_storage_endpoint, object_storage_region, "
     "object_storage_bucket_name, object_storage_public_base_url, object_storage_object_key_prefix, "
-    "object_storage_access_key_id, object_storage_access_key_secret, connect_timeout_seconds, updated_at "
+    "object_storage_access_key_id, object_storage_access_key_secret, connect_timeout_seconds, updated_at, "
+    "replace_base64_with_url "
     "FROM object_storage_settings WHERE id = 1"
 )
 _UPSERT_SQL = (
     "INSERT INTO object_storage_settings ("
     "id, gateway_provider, object_storage_endpoint, object_storage_region, "
     "object_storage_bucket_name, object_storage_public_base_url, object_storage_object_key_prefix, "
-    "object_storage_access_key_id, object_storage_access_key_secret, connect_timeout_seconds, updated_at"
-    ") VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+    "object_storage_access_key_id, object_storage_access_key_secret, connect_timeout_seconds, updated_at, "
+    "replace_base64_with_url"
+    ") VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
     "ON CONFLICT(id) DO UPDATE SET "
     "gateway_provider = excluded.gateway_provider, "
     "object_storage_endpoint = excluded.object_storage_endpoint, "
@@ -90,7 +100,8 @@ _UPSERT_SQL = (
     "object_storage_access_key_id = excluded.object_storage_access_key_id, "
     "object_storage_access_key_secret = excluded.object_storage_access_key_secret, "
     "connect_timeout_seconds = excluded.connect_timeout_seconds, "
-    "updated_at = excluded.updated_at"
+    "updated_at = excluded.updated_at, "
+    "replace_base64_with_url = excluded.replace_base64_with_url"
 )
 
 
@@ -111,6 +122,10 @@ def _settings_from_row(row: tuple[Any, ...] | None) -> ObjectStorageRuntimeSetti
             DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS,
         ),
         updated_at=str(row[9]) if row[9] is not None else None,
+        replace_base64_with_url=_normalize_bool(
+            row[10] if len(row) > 10 else DEFAULT_OBJECT_STORAGE_REPLACE_BASE64_WITH_URL,
+            default=DEFAULT_OBJECT_STORAGE_REPLACE_BASE64_WITH_URL,
+        ),
     )
 
 
@@ -159,6 +174,7 @@ class ObjectStorageSettingsRepository:
         object_storage_access_key_id: str | None,
         object_storage_access_key_secret: str | None,
         connect_timeout_seconds: int,
+        replace_base64_with_url: bool = DEFAULT_OBJECT_STORAGE_REPLACE_BASE64_WITH_URL,
     ) -> ObjectStorageRuntimeSettings:
         settings, _ = prepare_object_storage_save(
             gateway_provider=gateway_provider,
@@ -170,6 +186,7 @@ class ObjectStorageSettingsRepository:
             object_storage_access_key_id=object_storage_access_key_id,
             object_storage_access_key_secret=object_storage_access_key_secret,
             connect_timeout_seconds=connect_timeout_seconds,
+            replace_base64_with_url=replace_base64_with_url,
         )
         params = (
             settings.gateway_provider,
@@ -182,6 +199,7 @@ class ObjectStorageSettingsRepository:
             settings.object_storage_access_key_secret,
             settings.connect_timeout_seconds,
             settings.updated_at,
+            1 if settings.replace_base64_with_url else 0,
         )
         if self._bridge is not None and self._bridge.is_available():
             self._bridge.execute_write(
@@ -207,7 +225,7 @@ class ObjectStorageSettingsRepository:
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(path))
         configure_sqlite_connection(conn, is_long_lived=False)
-        conn.execute(_SCHEMA)
+        _init_schema(conn)
         conn.commit()
         return conn
 
@@ -236,6 +254,7 @@ class PostgresObjectStorageSettingsRepository:
         object_storage_access_key_id: str | None,
         object_storage_access_key_secret: str | None,
         connect_timeout_seconds: int,
+        replace_base64_with_url: bool = DEFAULT_OBJECT_STORAGE_REPLACE_BASE64_WITH_URL,
     ) -> ObjectStorageRuntimeSettings:
         settings, payload = prepare_object_storage_save(
             gateway_provider=gateway_provider, object_storage_endpoint=object_storage_endpoint,
@@ -245,6 +264,7 @@ class PostgresObjectStorageSettingsRepository:
             object_storage_access_key_id=object_storage_access_key_id,
             object_storage_access_key_secret=object_storage_access_key_secret,
             connect_timeout_seconds=connect_timeout_seconds,
+            replace_base64_with_url=replace_base64_with_url,
         )
         self._store_accessor().save_payload(self._NAMESPACE, self._ITEM_ID, payload)
         return settings
@@ -289,6 +309,7 @@ def _default_object_storage_settings() -> ObjectStorageRuntimeSettings:
         object_storage_access_key_secret=None,
         connect_timeout_seconds=DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS,
         updated_at=None,
+        replace_base64_with_url=DEFAULT_OBJECT_STORAGE_REPLACE_BASE64_WITH_URL,
     )
 
 
@@ -315,6 +336,10 @@ def object_storage_settings_from_payload(
             DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS,
         ),
         updated_at=str(payload["updated_at"]) if payload.get("updated_at") is not None else None,
+        replace_base64_with_url=_normalize_bool(
+            payload.get("replace_base64_with_url"),
+            default=DEFAULT_OBJECT_STORAGE_REPLACE_BASE64_WITH_URL,
+        ),
     )
 
 
@@ -322,6 +347,7 @@ def prepare_object_storage_save(
     *, gateway_provider: str, object_storage_endpoint: str, object_storage_region: str,
     object_storage_bucket_name: str, object_storage_public_base_url: str, object_storage_object_key_prefix: str,
     object_storage_access_key_id: str | None, object_storage_access_key_secret: str | None, connect_timeout_seconds: int,
+    replace_base64_with_url: bool = DEFAULT_OBJECT_STORAGE_REPLACE_BASE64_WITH_URL,
 ) -> tuple[ObjectStorageRuntimeSettings, dict[str, Any]]:
     """Normalize one shared setting and its PG payload, without touching the authority or the snapshot."""
     settings = ObjectStorageRuntimeSettings(
@@ -339,6 +365,7 @@ def prepare_object_storage_save(
         object_storage_access_key_secret=_normalize_nullable_text(object_storage_access_key_secret),
         connect_timeout_seconds=max(int(connect_timeout_seconds), DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS),
         updated_at=_utc_now_text(),
+        replace_base64_with_url=bool(replace_base64_with_url),
     )
     return settings, _object_storage_settings_payload(settings)
 
@@ -356,8 +383,23 @@ def _object_storage_settings_payload(
         "object_storage_access_key_id": settings.object_storage_access_key_id,
         "object_storage_access_key_secret": settings.object_storage_access_key_secret,
         "connect_timeout_seconds": settings.connect_timeout_seconds,
+        "replace_base64_with_url": settings.replace_base64_with_url,
         "updated_at": settings.updated_at,
     }
+
+def _normalize_bool(value: object, *, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return default
 
 
 def _nullable_text(value: object) -> str | None:

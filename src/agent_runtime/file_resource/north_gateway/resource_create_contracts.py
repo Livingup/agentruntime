@@ -70,6 +70,12 @@ class FileResourceCreateResult:
     # 资源本地存储路径。
     local_storage_path: str
 
+    # 对象存储上传状态：succeeded / skipped / failed。
+    object_storage_status: str = "succeeded"
+
+    # 未上传或降级原因码（仅 skipped / failed 时有值）。
+    degraded_reason: str | None = None
+
 
 class FileResourceCreateNorthGateway(Protocol):
     """统一文件资源创建业务北向网关接口。"""

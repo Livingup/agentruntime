@@ -119,6 +119,9 @@ class LlmPromptResponse:
     # 本次 LLM 请求计算出的费用明细（单位：元，未配置价格时为 None）。
     cost: dict[str, Any] | None = None
 
+    # 本轮请求发生判据②/③降级时的脱敏提示摘要。
+    media_degradation_notices: tuple[dict[str, Any], ...] = ()
+
 
 @dataclass(frozen=True, slots=True)
 class LlmTokenCountRequest:

@@ -66,6 +66,8 @@ class FileResourceResponse(BaseModel):
     size_in_bytes: int
     object_storage_url: str
     local_storage_path: str
+    object_storage_status: str = "succeeded"
+    degraded_reason: str | None = None
     width: int | None = None
     height: int | None = None
     page_count: int | None = None
@@ -100,6 +102,7 @@ class ObjectStorageSettingsResponse(BaseModel):
     object_storage_access_key_id_configured: bool
     object_storage_access_key_secret_configured: bool
     connect_timeout_seconds: int
+    replace_base64_with_url: bool = True
     db_path: str
     updated_at: str | None = None
 
@@ -114,6 +117,7 @@ class ObjectStorageSettingsUpdateBody(BaseModel):
     object_storage_access_key_id: str | None = None
     object_storage_access_key_secret: str | None = None
     connect_timeout_seconds: int = DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS
+    replace_base64_with_url: bool = True
 
 
 def create_file_resource_router(
@@ -178,7 +182,8 @@ def create_file_resource_router(
         for index, resource in enumerate(resolved):
             if resource is None:
                 continue
-            responses.append(_resource_response(resource, name=body.resources[index].name))
+            created_item = created[index] if index < len(created) else None
+            responses.append(_resource_response(resource, name=body.resources[index].name, created_item=created_item))
         return CreateFileResourcesResponse(resources=responses)
 
     @router.post("/from-urls", response_model=CreateFileResourcesResponse)
@@ -202,7 +207,8 @@ def create_file_resource_router(
         for index, resource in enumerate(resolved):
             if resource is None:
                 continue
-            responses.append(_resource_response(resource, name=body.resources[index].name))
+            created_item = created[index] if index < len(created) else None
+            responses.append(_resource_response(resource, name=body.resources[index].name, created_item=created_item))
         return CreateFileResourcesResponse(resources=responses)
 
     @router.post("/upload-tasks", response_model=FileResourceUploadTaskResponse)
@@ -314,6 +320,7 @@ def create_file_resource_router(
             object_storage_access_key_id=next_access_key_id,
             object_storage_access_key_secret=next_access_key_secret,
             connect_timeout_seconds=body.connect_timeout_seconds,
+            replace_base64_with_url=body.replace_base64_with_url,
         )
         return _object_storage_settings_response(repository)
 
@@ -503,14 +510,19 @@ def _object_storage_settings_response(
         object_storage_access_key_id_configured=bool((settings.object_storage_access_key_id or "").strip()),
         object_storage_access_key_secret_configured=bool((settings.object_storage_access_key_secret or "").strip()),
         connect_timeout_seconds=settings.connect_timeout_seconds,
+        replace_base64_with_url=settings.replace_base64_with_url,
         db_path=str(repository.db_path()),
         updated_at=settings.updated_at,
     )
 
 
-def _resource_response(resource, *, name: str | None) -> FileResourceResponse:
+def _resource_response(resource, *, name: str | None, created_item: Any | None = None) -> FileResourceResponse:
     metadata = resource.resource_metadata
     metadata_dict = _metadata_dict(metadata)
+    object_storage_status = getattr(created_item, "object_storage_status", None) if created_item is not None else None
+    if not object_storage_status:
+        object_storage_status = "succeeded" if (getattr(resource, "object_storage_url", "") or "").strip() else "skipped"
+    degraded_reason = getattr(created_item, "degraded_reason", None) if created_item is not None else None
     return FileResourceResponse(
         resource_id=resource.resource_id,
         name=name,
@@ -518,6 +530,8 @@ def _resource_response(resource, *, name: str | None) -> FileResourceResponse:
         size_in_bytes=resource.resource_size_in_bytes,
         object_storage_url=resource.object_storage_url,
         local_storage_path=resource.local_storage_path,
+        object_storage_status=object_storage_status,
+        degraded_reason=degraded_reason,
         width=metadata_dict.get("width"),
         height=metadata_dict.get("height"),
         page_count=metadata_dict.get("page_count"),

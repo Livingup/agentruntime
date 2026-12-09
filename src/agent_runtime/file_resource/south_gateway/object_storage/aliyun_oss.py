@@ -16,8 +16,8 @@ from agent_runtime.file_resource.south_gateway.object_storage.contracts import (
     UploadedObjectStorageResource,
 )
 
-_MULTIPART_UPLOAD_THRESHOLD_BYTES = 16 * 1024 * 1024
-_MULTIPART_UPLOAD_PART_SIZE_BYTES = 8 * 1024 * 1024
+_MULTIPART_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024
+_MULTIPART_UPLOAD_PART_SIZE_BYTES = 4 * 1024 * 1024
 _MIN_OSS_SOCKET_TIMEOUT_SECONDS = 120
 
 

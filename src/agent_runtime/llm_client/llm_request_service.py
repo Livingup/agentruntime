@@ -16,6 +16,7 @@ from contextlib import suppress
 from dataclasses import replace
 from typing import Any, Awaitable, Callable
 
+from agent_runtime.conversation_message.message.media_transport_policy import InlineMediaBudgetTracker
 from agent_runtime.conversation_message.message.normalization import NormalizeContext, ResponseNormalizationError
 
 import httpx
@@ -26,10 +27,15 @@ from agent_runtime.conversation_message.message.operations import (
     render_messages,
 )
 from agent_runtime.conversation_message.message.models import (
+    AudioPart,
     Conversation,
+    ImagePart,
+    PdfPart,
     ThinkingPart,
+    ToolResultPart,
     ToolUsePart,
     AssistantMessage,
+    VideoPart,
 )
 from agent_runtime.conversation_message.message.openai_protocol import (
     OpenAIAdapter,
@@ -132,6 +138,7 @@ class LlmRequestService:
         definition_resolver: Any = None,
         media_ingestion: Any = None,
         provider_admission: ProviderAdmissionController | None = None,
+        object_storage_settings_accessor: Callable[[], Any] | None = None,
     ) -> None:
         # 具体 API 协议客户端表。key 是 api_format，如 openai_responses。
         self._protocol_clients = {client.api_format: client for client in protocol_clients}
@@ -146,6 +153,30 @@ class LlmRequestService:
         self._definition_resolver = definition_resolver
         self._media_ingestion = media_ingestion
         self._provider_admission = provider_admission or ProviderAdmissionController.from_environment()
+        self._object_storage_settings_accessor = object_storage_settings_accessor
+
+    async def _resolve_replace_base64_with_url(
+        self,
+        conversation: Conversation,
+        request_render_options: Mapping[str, Any],
+    ) -> bool:
+        if "replace_base64_with_url" in request_render_options and request_render_options["replace_base64_with_url"] is not None:
+            return bool(request_render_options["replace_base64_with_url"])
+        if not _conversation_has_media(conversation):
+            return True
+        accessor = self._object_storage_settings_accessor
+        if accessor is not None:
+            repo = accessor()
+            if repo is not None:
+                from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+                settings = await monitored_to_thread(
+                    repo.get_settings,
+                    caller="llm_client",
+                    operation="llm.object_storage_settings",
+                    pool=BlockingPool.DB_CORE,
+                )
+                return bool(getattr(settings, "replace_base64_with_url", True))
+        return True
 
     async def _call_with_provider_admission(
         self,
@@ -308,12 +339,18 @@ class LlmRequestService:
 
         try:
             definitions = await self.resolve_request_definitions(prompt_like_request, resolved)
+            replace_base64_with_url = await self._resolve_replace_base64_with_url(
+                request.conversation,
+                request.render_options,
+            )
             render_options = {
                 **request.render_options,
                 "request_params": request_params,
                 "supported_input_modalities": resolved.supported_input_modalities,
                 "agent_definitions": definitions.agent_definitions,
                 "definition_fingerprint": definitions.fingerprint,
+                "replace_base64_with_url": replace_base64_with_url,
+                "_inline_media_tracker": InlineMediaBudgetTracker(resolved.api_format),
             }
             if "prompt_cache_breakpoint" in request_params:
                 render_options["prompt_cache_breakpoint"] = request_params.pop("prompt_cache_breakpoint")
@@ -462,12 +499,19 @@ class LlmRequestService:
         definitions = await self.resolve_request_definitions(request, resolved)
         client_system_prompt = definitions.instructions
         client_tools = definitions.tools
+        replace_base64_with_url = await self._resolve_replace_base64_with_url(
+            request.conversation,
+            request.render_options,
+        )
+        tracker = InlineMediaBudgetTracker(resolved.api_format)
         render_options = {
             **request.render_options,
             "request_params": request_params,
             "supported_input_modalities": resolved.supported_input_modalities,
             "agent_definitions": definitions.agent_definitions,
             "definition_fingerprint": definitions.fingerprint,
+            "replace_base64_with_url": replace_base64_with_url,
+            "_inline_media_tracker": tracker,
         }
         if "prompt_cache_breakpoint" in request_params:
             render_options["prompt_cache_breakpoint"] = request_params.pop("prompt_cache_breakpoint")
@@ -477,6 +521,15 @@ class LlmRequestService:
             self._resource_resolver,
             render_options,
         )
+        if tracker.decisions:
+            logger.info(
+                "多模态传输投影决策: conversation_id=%s api_format=%s replace_switch=%s total_inline_bytes=%d summary=%s",
+                request.conversation.id,
+                resolved.api_format,
+                replace_base64_with_url,
+                tracker.total_inline_bytes,
+                tracker.summary(),
+            )
         api_key_items = [] if owns_credentials_and_retries else list(resolved.api_keys)
         api_keys: list[str | None] = [item.key for item in api_key_items]
         if owns_credentials_and_retries or not api_keys:
@@ -629,6 +682,7 @@ class LlmRequestService:
                         **render_options,
                         "agent_definitions": definitions.agent_definitions,
                         "definition_fingerprint": definitions.fingerprint,
+                        "_inline_media_tracker": InlineMediaBudgetTracker(resolved.api_format),
                     }
                     rendered_messages = await render_messages(
                         request.conversation, resolved.api_format, self._resource_resolver, render_options,
@@ -812,6 +866,12 @@ class LlmRequestService:
                         break
                     await asyncio.sleep(_retry_delay(resolved.retry.initial_delay_seconds, resolved.retry.max_delay_seconds, retry_index))
                 else:
+                    active_tracker = render_options.get("_inline_media_tracker")
+                    degradation_notices = (
+                        active_tracker.degraded_notices(reasons={"user_switch_off", "oss_url_missing"})
+                        if active_tracker is not None
+                        else ()
+                    )
                     completed_payload = {
                         **request_payload,
                         "definition_fingerprint": definitions.fingerprint,
@@ -824,6 +884,8 @@ class LlmRequestService:
                         "cost": request_cost,
                         "context_window_max": resolved.context_window,
                     }
+                    if degradation_notices:
+                        completed_payload["media_degradation_notices"] = list(degradation_notices)
                     await self._event_publisher.publish(
                         request.communication_context,
                         "llm.response.completed",
@@ -836,8 +898,12 @@ class LlmRequestService:
                         raw_response=raw_response,
                         assistant_message=assistant_message,
                         normalization_result=normalization_result,
-                        render_state={"provider": resolved.api_format, "options": render_options,
-                                      "cache_breakpoint_indexes": getattr(rendered_messages, "applied_cache_breakpoint_indexes", None)},
+                        render_state={
+                            "provider": resolved.api_format,
+                            "options": {k: v for k, v in render_options.items() if k != "_inline_media_tracker"},
+                            "media_transport": active_tracker.summary() if active_tracker is not None else {},
+                            "cache_breakpoint_indexes": getattr(rendered_messages, "applied_cache_breakpoint_indexes", None),
+                        },
                         definition_fingerprint=definitions.fingerprint,
                         api_key_index=key_index,
                         attempt_count=attempt_count,
@@ -850,6 +916,7 @@ class LlmRequestService:
                         llm_call_id=llm_call_id,
                         llm_request_id=llm_request_id,
                         cost=request_cost,
+                        media_degradation_notices=degradation_notices,
                     )
             # A key change would replay the same prompt just as a same-key retry would.
             if getattr(last_error, "partial_output", False):
@@ -1585,3 +1652,22 @@ def _extract_token_usage(api_format: str, raw_response: Any) -> dict[str, int]:
             result["reasoning_tokens"] = thoughts_tokens
         return result
     return {}
+
+
+def _conversation_has_media(conversation: Conversation) -> bool:
+    """Return True if any message in the conversation contains a multimodal media part."""
+    media_types = (ImagePart, PdfPart, AudioPart, VideoPart)
+    for message in getattr(conversation, "messages", ()):
+        parts = getattr(message, "content", None)
+        if parts:
+            for part in parts:
+                if isinstance(part, media_types):
+                    return True
+        results = getattr(message, "results", None)
+        if results:
+            for result in results:
+                if isinstance(result, ToolResultPart):
+                    for part in getattr(result, "content", ()):
+                        if isinstance(part, media_types):
+                            return True
+    return False

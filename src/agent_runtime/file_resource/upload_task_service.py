@@ -249,11 +249,25 @@ class FileResourceUploadTaskService:
             # After the last commit wins, publish its durable result rather than losing its ID to a late stop.
             resolved = await service.aget_resource_metadata_batch([item.resource_id for item in created])
             resources = []
+            statuses: list[str] = []
             for index, resource in enumerate(resolved):
                 if resource is None:
                     continue
-                resources.append(_resource_dict(resource, name=task.names[index] if index < len(task.names) else None))
-            self._publish(task, status="completed", phase="completed", message="上传完成。", progress_percent=100, resources=resources)
+                created_item = created[index] if index < len(created) else None
+                item_dict = _resource_dict(
+                    resource,
+                    name=task.names[index] if index < len(task.names) else None,
+                    created_item=created_item,
+                )
+                resources.append(item_dict)
+                statuses.append(str(item_dict.get("object_storage_status") or "succeeded"))
+            if any(status == "failed" for status in statuses):
+                completion_message = "上传完成（部分附件 OSS 上传失败，已保留本地缓存并将使用 Base64 发送）。"
+            elif any(status == "skipped" for status in statuses):
+                completion_message = "已完成本地缓存建档（未配置 OSS，将使用 Base64 发送）。"
+            else:
+                completion_message = "上传完成。"
+            self._publish(task, status="completed", phase="completed", message=completion_message, progress_percent=100, resources=resources)
         except (FileResourceCancelledError, asyncio.CancelledError):
             task.cancel_event.set()
             self._publish(task, status="cancelled", phase="cancelled", message="上传已取消。", progress_percent=task.progress_percent)
@@ -356,9 +370,13 @@ def _set_async_waiter_result(future: asyncio.Future[bool]) -> None:
         future.set_result(True)
 
 
-def _resource_dict(resource, *, name: str | None) -> dict[str, Any]:
+def _resource_dict(resource, *, name: str | None, created_item: Any | None = None) -> dict[str, Any]:
     metadata = resource.resource_metadata
     metadata_dict = _metadata_dict(metadata)
+    object_storage_status = getattr(created_item, "object_storage_status", None) if created_item is not None else None
+    if not object_storage_status:
+        object_storage_status = "succeeded" if (getattr(resource, "object_storage_url", "") or "").strip() else "skipped"
+    degraded_reason = getattr(created_item, "degraded_reason", None) if created_item is not None else None
     return {
         "resource_id": resource.resource_id,
         "name": name,
@@ -366,6 +384,8 @@ def _resource_dict(resource, *, name: str | None) -> dict[str, Any]:
         "size_in_bytes": resource.resource_size_in_bytes,
         "object_storage_url": resource.object_storage_url,
         "local_storage_path": resource.local_storage_path,
+        "object_storage_status": object_storage_status,
+        "degraded_reason": degraded_reason,
         "width": metadata_dict.get("width"),
         "height": metadata_dict.get("height"),
         "page_count": metadata_dict.get("page_count"),
