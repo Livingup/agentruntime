@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
 import process from "node:process"
 
 const DEFAULT_RUNTIME_URL = "http://127.0.0.1:8000"
@@ -28,11 +30,27 @@ const RESOURCE_PATHS = Object.freeze({
   tool: "/api/tools/",
 })
 
-const RESOURCES = new Set(Object.keys(RESOURCE_PATHS))
+const RESOURCES = new Set([...Object.keys(RESOURCE_PATHS), "auth", "env"])
 const REGISTRY_SAVE_RESOURCES = new Set(["llm-model", "llm-provider", "llm-policy", "image-model", "image-provider", "image-policy"])
 const RESOLVABLE_POLICY_RESOURCES = new Set(["llm-policy", "image-policy"])
 const READONLY_SINGLETON_RESOURCES = new Set(["llm-metadata", "image-responses-models", "lacp-status", "system-settings"])
 const UPDATABLE_SINGLETON_RESOURCES = new Set(["skill-settings", "web-tools", "object-storage", "lacp-settings"])
+const ENV_INSPECT_ENDPOINTS = Object.freeze([
+  ["llm_policies", "/api/llm-registry/execution-policies?summary=true"],
+  ["llm_providers", "/api/llm-registry/providers?summary=true"],
+  ["llm_models", "/api/llm-registry/models?summary=true"],
+  ["image_settings", "/api/image-generation/settings"],
+  ["image_responses_models", "/api/image-generation/responses-model-options"],
+  ["web_tools", "/api/web-tools/settings"],
+  ["object_storage", "/api/file-resources/object-storage-settings"],
+  ["skill_settings", "/api/skills/settings"],
+  ["skills", "/api/skills?summary=true"],
+  ["mcp_services", "/api/mcp-config/?summary=true"],
+  ["lacp_settings", "/api/lacp/settings"],
+  ["lacp_status", "/api/lacp/status"],
+  ["agents", "/api/agents?summary=true"],
+  ["prompts", "/api/prompt-snippets/?summary=true"],
+])
 const ACTIONS = new Set([
   "list",
   "get",
@@ -51,6 +69,8 @@ const ACTIONS = new Set([
   "test",
   "inspect",
   "tools",
+  "login",
+  "logout",
 ])
 
 class ConfigClientError extends Error {
@@ -94,6 +114,8 @@ function parseArgs(argv) {
     subPath: null,
     file: null,
     runtimeUrl: process.env.SPREAD_AI_RUNTIME_URL || null,
+    sessionFile: null,
+    deleteLoginFile: false,
     tokenFile: null,
     tokenStdin: false,
     authFile: null,
@@ -118,6 +140,12 @@ function parseArgs(argv) {
         break
       case "--runtime-url":
         options.runtimeUrl = requireValue(argv, ++index, arg)
+        break
+      case "--session-file":
+        options.sessionFile = requireValue(argv, ++index, arg)
+        break
+      case "--delete-login-file":
+        options.deleteLoginFile = true
         break
       case "--token-file":
         options.tokenFile = requireValue(argv, ++index, arg)
@@ -174,22 +202,29 @@ function ensureSupportedNodeVersion() {
 function helpText() {
   return [
     "Usage: node scripts/manage-config.mjs <resource> <action> [options]",
-    "Resources: agent, mcp, llm-model, llm-provider, llm-policy, llm-metadata, image-model, image-provider, image-policy, image-settings, image-responses-models, web-tools, object-storage, lacp-settings, lacp-status, system-settings, prompt, skill, skill-settings, skill-group, tool",
-    "Actions: list, get, create, update, patch, delete, enable, disable, resolved, reorder, edit-content (or edit), refresh, connect, test, inspect, tools",
-    "Read-only metadata: skill list/get (plus skill refresh), tool list/get, llm-metadata, image-responses-models, lacp-status, system-settings. Tool execution is not exposed.",
-    "Options: --id <id> --sub-path <path> --file <path|-> --runtime-url <url> --login-file <path> --token-file <path> --token-stdin --auth-file <path>",
-    "Auth priority: explicit token sources first, then login properties file, then advanced token environment fallbacks. Never pass passwords or tokens as command-line values.",
+    "Resources: auth, env, agent, mcp, llm-model, llm-provider, llm-policy, llm-metadata, image-model, image-provider, image-policy, image-settings, image-responses-models, web-tools, object-storage, lacp-settings, lacp-status, system-settings, prompt, skill, skill-settings, skill-group, tool",
+    "Actions: list, get, create, update, patch, delete, enable, disable, resolved, reorder, edit-content (or edit), refresh, connect, test, inspect, tools, login, logout",
+    "Session & inspect: auth login --login-file <path> [--session-file <path>] [--delete-login-file]; auth logout [--session-file <path>]; env inspect --session-file <path>",
+    "Read-only metadata: env inspect, skill list/get (plus skill refresh), tool list/get, llm-metadata, image-responses-models, lacp-status, system-settings. Tool execution is not exposed.",
+    "Options: --id <id> --sub-path <path> --file <path|-> --runtime-url <url> --session-file <path> --login-file <path> --delete-login-file --token-file <path> --token-stdin --auth-file <path>",
+    "Auth priority: explicit session/token sources first, then login properties file, then token/session environment fallbacks. Never pass passwords or tokens as command-line values.",
   ].join("\n")
 }
 
 async function execute(args) {
   const built = await buildRequest(args)
-  const explicitTokenRequested = Boolean(args.tokenFile || args.tokenStdin || args.authFile)
-  const loginProperties = args.loginFile && !explicitTokenRequested ? await readLoginProperties(args.loginFile) : null
-  const runtimeUrl = (args.runtimeUrl || loginProperties?.runtime_url || DEFAULT_RUNTIME_URL).replace(/\/+$/, "")
-  const auth = await resolveAuth(args, runtimeUrl, loginProperties)
+  if (built.composite === "auth-login") {
+    return await executeAuthLogin(args)
+  }
+  if (built.composite === "auth-logout") {
+    return await executeAuthLogout(args)
+  }
+  const { runtimeUrl, auth } = await resolveAuthAndUrl(args)
 
   try {
+    if (built.composite === "env-inspect") {
+      return await executeEnvInspect(runtimeUrl, auth.token)
+    }
     if (built.composite === "object-storage-test") {
       return await executeObjectStorageTest(runtimeUrl, auth.token)
     }
@@ -276,8 +311,125 @@ async function executeObjectStorageTest(runtimeUrl, token) {
   }
 }
 
+async function executeEnvInspect(runtimeUrl, token) {
+  const sections = {}
+  for (const [key, endpointPath] of ENV_INSPECT_ENDPOINTS) {
+    try {
+      const response = await fetch(`${runtimeUrl}${endpointPath}`, {
+        method: "GET",
+        headers: { Accept: "application/json", Authorization: `Bearer ${token}` },
+      })
+      const text = await response.text()
+      if (!response.ok) {
+        const err = configErrorFromResponse(text, response.statusText, response.status)
+        sections[key] = { ok: false, status: response.status, error: err.message }
+      } else {
+        sections[key] = { ok: true, data: text.trim() ? parseJsonOrText(text) : {} }
+      }
+    } catch (error) {
+      sections[key] = {
+        ok: false,
+        status: null,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+  return { runtime_url: runtimeUrl, sections }
+}
+
+function defaultSessionFilePath() {
+  return path.join(os.tmpdir(), "spread-ai-session.json")
+}
+
+async function executeAuthLogin(args) {
+  if (!args.loginFile) {
+    throw missingAuthError("auth login requires --login-file or SPREAD_AI_RUNTIME_LOGIN_FILE.")
+  }
+  const loginProperties = await readLoginProperties(args.loginFile)
+  const runtimeUrl = await resolveRuntimeUrl(args, loginProperties, null)
+  const token = await loginForToken(runtimeUrl, loginProperties)
+  const sessionFile = path.resolve(args.sessionFile || defaultSessionFilePath())
+  await fs.mkdir(path.dirname(sessionFile), { recursive: true })
+  await fs.writeFile(
+    sessionFile,
+    `${JSON.stringify({ access_token: token, runtime_url: runtimeUrl, created_at: new Date().toISOString() }, null, 2)}\n`,
+    { encoding: "utf8", mode: 0o600 },
+  )
+  let loginFileDeleted = false
+  if (args.deleteLoginFile) {
+    try {
+      await fs.unlink(args.loginFile)
+      loginFileDeleted = true
+    } catch (error) {
+      if (!error || error.code !== "ENOENT") {
+        throw error
+      }
+    }
+  }
+  return {
+    status: "logged_in",
+    session_file: sessionFile,
+    runtime_url: runtimeUrl,
+    login_file_deleted: loginFileDeleted,
+  }
+}
+
+async function executeAuthLogout(args) {
+  const targetFile = path.resolve(args.sessionFile || args.tokenFile || args.authFile || defaultSessionFilePath())
+  let rawText = null
+  try {
+    rawText = await fs.readFile(targetFile, "utf8")
+  } catch (error) {
+    if (error && error.code === "ENOENT") {
+      return {
+        status: "logged_out",
+        session_file: targetFile,
+        session_file_deleted: false,
+        remote_logout_attempted: false,
+      }
+    }
+    throw error
+  }
+
+  let tokenMeta = null
+  try {
+    tokenMeta = parseTokenContent(rawText, "Session file")
+  } catch {
+    tokenMeta = null
+  }
+
+  let remoteLogoutAttempted = false
+  if (tokenMeta?.token) {
+    const runtimeUrl = await resolveRuntimeUrl(args, null, tokenMeta)
+    await logoutToken(runtimeUrl, tokenMeta.token)
+    remoteLogoutAttempted = true
+  }
+
+  let sessionFileDeleted = false
+  try {
+    await fs.unlink(targetFile)
+    sessionFileDeleted = true
+  } catch (error) {
+    if (!error || error.code !== "ENOENT") {
+      throw error
+    }
+  }
+  return {
+    status: "logged_out",
+    session_file: targetFile,
+    session_file_deleted: sessionFileDeleted,
+    remote_logout_attempted: remoteLogoutAttempted,
+  }
+}
+
 async function buildRequest(args) {
   const { resource, action, id, subPath } = args
+  if (resource === "auth") {
+    return buildAuthRequest(args)
+  }
+  if (resource === "env") {
+    return buildEnvRequest(args)
+  }
   if (resource === "image-settings") {
     return buildImageSettingsRequest(args)
   }
@@ -472,6 +624,29 @@ async function buildSkillGroupRequest(args) {
   return { method: "PATCH", relativePath: relativePath(id, "group"), body: await readPayload(args.file) }
 }
 
+function buildAuthRequest(args) {
+  if (args.id || args.subPath || args.file) {
+    throw new ConfigClientError("auth does not accept --id, --sub-path, or --file.")
+  }
+  if (args.action === "login") {
+    return { composite: "auth-login" }
+  }
+  if (args.action === "logout") {
+    return { composite: "auth-logout" }
+  }
+  throw new ConfigClientError("auth supports only login and logout.")
+}
+
+function buildEnvRequest(args) {
+  if (args.id || args.subPath || args.file) {
+    throw new ConfigClientError("env does not accept --id, --sub-path, or --file.")
+  }
+  if (args.action === "inspect") {
+    return { composite: "env-inspect" }
+  }
+  throw new ConfigClientError("env supports only inspect.")
+}
+
 function buildToolReadRequest(args) {
   const { action, id, subPath } = args
   if (subPath) {
@@ -533,41 +708,116 @@ function joinEndpoint(runtimeUrl, basePath, relative) {
   return `${runtimeUrl}${normalizedBasePath}/${relative.replace(/^\/+/, "")}`
 }
 
-async function resolveAuth(args, runtimeUrl, loginProperties) {
-  if (args.tokenFile) {
-    return { token: await readTokenFile(args.tokenFile, "Token file not found"), logoutAfterUse: false }
-  }
-  if (args.tokenStdin) {
-    const token = stripUtf8Bom(await readStdin()).trim()
-    if (token) {
-      return { token, logoutAfterUse: false }
-    }
-    throw missingAuthError("Token stdin was empty.")
-  }
-  if (args.authFile) {
-    return { token: await readTokenFromAuthFile(args.authFile, "Auth file"), logoutAfterUse: false }
+async function resolveAuthAndUrl(args) {
+  const explicit = await readExplicitTokenMetadata(args)
+  if (explicit) {
+    const runtimeUrl = await resolveRuntimeUrl(args, null, explicit)
+    return { runtimeUrl, auth: { token: explicit.token, logoutAfterUse: false } }
   }
 
-  if (loginProperties) {
-    return { token: await loginForToken(runtimeUrl, loginProperties), logoutAfterUse: true }
+  if (args.loginFile) {
+    const loginProperties = await readLoginProperties(args.loginFile)
+    const runtimeUrl = await resolveRuntimeUrl(args, loginProperties, null)
+    return {
+      runtimeUrl,
+      auth: { token: await loginForToken(runtimeUrl, loginProperties), logoutAfterUse: true },
+    }
+  }
+
+  const fallback = await readFallbackEnvTokenMetadata()
+  if (fallback) {
+    const runtimeUrl = await resolveRuntimeUrl(args, null, fallback)
+    return { runtimeUrl, auth: { token: fallback.token, logoutAfterUse: false } }
+  }
+
+  throw missingAuthError("No Runtime authentication source was provided.")
+}
+
+async function readExplicitTokenMetadata(args) {
+  if (args.sessionFile) {
+    return await readTokenFile(args.sessionFile, "Session file not found", "Session file")
+  }
+  if (args.tokenFile) {
+    return await readTokenFile(args.tokenFile, "Token file not found", "Token file")
+  }
+  if (args.tokenStdin) {
+    return parseTokenContent(await readStdin(), "Token stdin")
+  }
+  if (args.authFile) {
+    return await readTokenFromAuthFile(args.authFile, "Auth file")
+  }
+  return null
+}
+
+async function readFallbackEnvTokenMetadata() {
+  const fallbackSessionFile = firstNonBlankEnv("SPREAD_AI_MANAGEMENT_SESSION_FILE", "SPREAD_AI_RUNTIME_SESSION_FILE")
+  if (fallbackSessionFile) {
+    return await readTokenFile(fallbackSessionFile, "Session file not found", "Session file")
   }
 
   const fallbackTokenFile = firstNonBlankEnv("SPREAD_AI_MANAGEMENT_TOKEN_FILE", "SPREAD_AI_RUNTIME_TOKEN_FILE")
   if (fallbackTokenFile) {
-    return { token: await readTokenFile(fallbackTokenFile, "Token file not found"), logoutAfterUse: false }
+    return await readTokenFile(fallbackTokenFile, "Token file not found", "Token file")
   }
 
   const fallbackEnvToken = firstNonBlankEnv("SPREAD_AI_MANAGEMENT_TOKEN", "SPREAD_AI_RUNTIME_TOKEN")
   if (fallbackEnvToken) {
-    return { token: fallbackEnvToken, logoutAfterUse: false }
+    return parseTokenContent(fallbackEnvToken, "Environment token")
   }
 
   const fallbackAuthFile = firstNonBlankEnv("SPREAD_AI_MANAGEMENT_AUTH_FILE", "SPREAD_AI_RUNTIME_AUTH_FILE")
   if (fallbackAuthFile) {
-    return { token: await readTokenFromAuthFile(fallbackAuthFile, "Auth file"), logoutAfterUse: false }
+    return await readTokenFromAuthFile(fallbackAuthFile, "Auth file")
   }
 
-  throw missingAuthError("No Runtime authentication source was provided.")
+  return null
+}
+
+async function resolveRuntimeUrl(args, loginProperties, sessionMetadata) {
+  const candidates = [
+    args.runtimeUrl,
+    sessionMetadata?.runtime_url,
+    loginProperties?.runtime_url,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim().replace(/\/+$/, "")
+    }
+  }
+  const discovered = await discoverPackagedBackendUrl()
+  if (discovered) {
+    return discovered
+  }
+  return DEFAULT_RUNTIME_URL
+}
+
+async function discoverPackagedBackendUrl() {
+  const candidateFiles = []
+  if (typeof process.env.SPREAD_AI_BACKEND_RUNTIME_DIR === "string" && process.env.SPREAD_AI_BACKEND_RUNTIME_DIR.trim()) {
+    candidateFiles.push(path.join(process.env.SPREAD_AI_BACKEND_RUNTIME_DIR.trim(), "backend-state.json"))
+  }
+  if (typeof process.env.APPDATA === "string" && process.env.APPDATA.trim()) {
+    candidateFiles.push(path.join(process.env.APPDATA.trim(), "spread-ai-web", "backend-runtime", "backend-state.json"))
+  }
+  if (process.platform === "darwin") {
+    candidateFiles.push(path.join(os.homedir(), "Library", "Application Support", "spread-ai-web", "backend-runtime", "backend-state.json"))
+  }
+  const xdgConfigHome = (process.env.XDG_CONFIG_HOME || "").trim() || path.join(os.homedir(), ".config")
+  candidateFiles.push(path.join(xdgConfigHome, "spread-ai-web", "backend-runtime", "backend-state.json"))
+
+  for (const stateFile of candidateFiles) {
+    try {
+      const raw = await fs.readFile(stateFile, "utf8")
+      const parsed = JSON.parse(stripUtf8Bom(raw))
+      const baseUrl = typeof parsed?.baseUrl === "string" ? parsed.baseUrl.trim() : ""
+      if (baseUrl && /^https?:\/\//i.test(baseUrl)) {
+        return baseUrl.replace(/\/+$/, "")
+      }
+    } catch {
+      // Missing or malformed state file should never block URL fallback.
+    }
+  }
+  return null
 }
 
 function firstNonBlankEnv(...names) {
@@ -580,27 +830,37 @@ function firstNonBlankEnv(...names) {
   return null
 }
 
-async function readTokenFile(filePath, missingPrefix) {
-  const token = stripUtf8Bom(await readUtf8File(filePath, missingPrefix)).trim()
-  if (token) {
-    return token
-  }
-  throw missingAuthError(`${missingPrefix}: token file is empty.`)
+async function readTokenFile(filePath, missingPrefix, label = "Token file") {
+  return parseTokenContent(await readUtf8File(filePath, missingPrefix), label)
 }
 
-async function readTokenFromAuthFile(authFile, label) {
+async function readTokenFromAuthFile(authFile, label = "Auth file") {
   const text = await readUtf8File(authFile, `${label} not found`)
-  const parsed = parseJsonObject(text, `Invalid ${label.toLowerCase()}: ${authFile}`)
-  const token = parsed.access_token || parsed.token
-  if (typeof token === "string" && token.trim()) {
-    return token.trim()
+  return parseTokenContent(text, label)
+}
+
+function parseTokenContent(rawText, label = "Token") {
+  const trimmed = stripUtf8Bom(rawText).trim()
+  if (!trimmed) {
+    throw missingAuthError(`${label} is empty.`)
   }
-  throw missingAuthError(`${label} must contain access_token or token.`)
+  if (trimmed.startsWith("{")) {
+    const parsed = parseJsonObject(trimmed, `Invalid ${label.toLowerCase()}`)
+    const token = parsed.access_token || parsed.token
+    if (typeof token === "string" && token.trim()) {
+      const runtimeUrl = typeof parsed.runtime_url === "string" && parsed.runtime_url.trim()
+        ? parsed.runtime_url.trim()
+        : null
+      return { token: token.trim(), runtime_url: runtimeUrl }
+    }
+    throw missingAuthError(`${label} must contain access_token or token.`)
+  }
+  return { token: trimmed, runtime_url: null }
 }
 
 function missingAuthError(detail) {
   return new ConfigClientError(
-    `${detail} Provide a UTF-8 login properties file with username and password via --login-file or SPREAD_AI_RUNTIME_LOGIN_FILE. Explicit token sources (--token-file, --token-stdin, --auth-file) and token environment variables are advanced fallback paths only.`,
+    `${detail} Provide a UTF-8 login properties file with username and password via --login-file or SPREAD_AI_RUNTIME_LOGIN_FILE (recommended: run 'auth login' once and pass --session-file). Explicit token sources (--session-file, --token-file, --token-stdin, --auth-file) and token environment variables are also supported. Never pass passwords or tokens as command-line values.`,
     { status: 401, code: "auth_required" },
   )
 }

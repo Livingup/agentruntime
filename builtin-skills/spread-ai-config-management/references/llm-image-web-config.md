@@ -1,6 +1,6 @@
 # LLM、图片生成与网络工具配置及实测指南
 
-> 本文档说明 Spread AI 三套紧密相关但边界分明的能力配置与轻量连通性实测方法。所有操作均通过 `node scripts/manage-config.mjs` 调用 Runtime REST API，严禁直写数据库。
+> 本文档说明 Spread AI 三套紧密相关但边界分明的能力配置与轻量连通性实测方法。所有操作均通过 `node scripts/manage-config.mjs` 调用 Runtime REST API，严禁直写数据库。多步连续操作请先执行 `auth login` 并统一复用 `--session-file <session>`（单条命令也可用 `--login-file <auth>`）。
 
 ---
 
@@ -9,31 +9,31 @@
 ### 1.1 三层结构与配置顺序
 1. **查支持枚举**：
    ```bash
-   node scripts/manage-config.mjs llm-metadata get --login-file <auth>
+   node scripts/manage-config.mjs llm-metadata get --session-file <session>
    ```
    返回当前支持的 `api_formats`（含 `openai_responses`、`openai_chat_completions`、`anthropic_messages`、`gemini_generate_content`、`zhipu_chat_completions`）、`input_modalities` 与 `unsupported_input_modality_strategies`。
 2. **创建/更新模型元数据 (`llm-model`)**：
    参考 `examples/llm-model.json`，命令：
    ```bash
-   node scripts/manage-config.mjs llm-model create --id <model_id> --file <model.json> --login-file <auth>
+   node scripts/manage-config.mjs llm-model create --id <model_id> --file <model.json> --session-file <session>
    ```
 3. **创建/更新服务商及模型接入项 (`llm-provider`)**：
    参考 `examples/llm-provider.json`（支持 `api_keys` 多 Key 轮换、`retry` 策略、`models` 接入项数组）。
    > [!IMPORTANT]
    > `llm-provider create/update`（`PUT`）会整体覆盖该服务商定义；若仅新增单个模型接入项而不覆盖已有接入项，可用 `--sub-path models` 走 `POST /api/llm-registry/providers/{id}/models`，或先 `llm-provider get --id <id>` 合并后再写回。
    ```bash
-   node scripts/manage-config.mjs llm-provider create --id <provider_id> --file <provider.json> --login-file <auth>
+   node scripts/manage-config.mjs llm-provider create --id <provider_id> --file <provider.json> --session-file <session>
    ```
 4. **创建/更新执行策略组 (`llm-policy`)**：
    参考 `examples/llm-policy.json`，将 `provider_id + model_binding_id` 编入 `candidates`：
    ```bash
-   node scripts/manage-config.mjs llm-policy create --id <policy_id> --file <policy.json> --login-file <auth>
+   node scripts/manage-config.mjs llm-policy create --id <policy_id> --file <policy.json> --session-file <session>
    ```
 
 ### 1.2 轻量连通性测试（必须执行）
 配置完策略组后，**不要假设可用**，立即执行一次轻量探活：
 ```bash
-node scripts/manage-config.mjs llm-policy test --id <policy_id> --login-file <auth>
+node scripts/manage-config.mjs llm-policy test --id <policy_id> --session-file <session>
 ```
 返回字段示例：
 - `success`: `true` / `false`
@@ -59,15 +59,15 @@ Spread AI 图片生成使用**独立的图片专用 Registry**（`image-model`�
 ### 2.2 两种方式的完整配置流
 
 #### 方式 A：直连生图模型（`openai_images_generations`）
-1. `image-model create --id gpt-image-2.6-flare --file examples/image-model.json`
-2. `image-provider create --id <img_provider_id> --file <img_provider.json>`（参考 `examples/image-provider.json`）
-3. `image-policy create --id <img_policy_id> --file <img_policy.json>`（注意 `unsupported_input_modality_strategy` 必须设为 `"skip_candidate"`）
-4. `image-settings update --file <img_settings.json>`（`{"llm_policy_group_id": "<img_policy_id>"}`）
+1. `image-model create --id gpt-image-2.6-flare --file examples/image-model.json --session-file <session>`
+2. `image-provider create --id <img_provider_id> --file <img_provider.json> --session-file <session>`（参考 `examples/image-provider.json`）
+3. `image-policy create --id <img_policy_id> --file <img_policy.json> --session-file <session>`（注意 `unsupported_input_modality_strategy` 必须设为 `"skip_candidate"`）
+4. `image-settings update --file <img_settings.json> --session-file <session>`（`{"llm_policy_group_id": "<img_policy_id>"}`）
 
 #### 方式 B：通过 GPT 模型内置生图工具（`openai_responses`）
 1. **查可复用的 `gpt*` 顶层模型**：
    ```bash
-   node scripts/manage-config.mjs image-responses-models get --login-file <auth>
+   node scripts/manage-config.mjs image-responses-models get --session-file <session>
    ```
    若用户前面已在主 LLM 中配置了 `gpt*` 模型，这里会直接列出该 `model_id`，**无需在 `image-model` 重复配置**；若列表为空，先用 `llm-model create` 补一条通用 `gpt*` 模型元数据。
 2. **创建图片专用服务商 (`image-provider`)**：
@@ -80,7 +80,7 @@ Spread AI 图片生成使用**独立的图片专用 Registry**（`image-model`�
 
 ### 2.3 轻量生图实测（必须执行）
 ```bash
-node scripts/manage-config.mjs image-settings test --login-file <auth>
+node scripts/manage-config.mjs image-settings test --session-file <session>
 ```
 后端会用当前生效的生图策略生成一张最小测试图并自动清理临时产生的测试资源（`resource_cleaned: true`）。根据 `success`、`api_format`、`error_type` 和 `error_message` 向用户反馈真实结果。
 
@@ -95,16 +95,16 @@ node scripts/manage-config.mjs image-settings test --login-file <auth>
   2. `anthropic_messages`
   3. `gemini_generate_content`
   4. `zhipu_chat_completions`
-- 每次查看现状：`node scripts/manage-config.mjs web-tools get --login-file <auth>` 会返回当前 `candidates`、`status`（`ok` / `unset` / `missing` / `invalid`）以及 `supported_api_formats`。
+- 每次查看现状：`node scripts/manage-config.mjs web-tools get --session-file <session>` 会返回当前 `candidates`、`status`（`ok` / `unset` / `missing` / `invalid`）以及 `supported_api_formats`。
 
 ### 3.2 配置与轻量实测
 1. 从 `llm-provider list` / `llm-provider get --id <pid>` 中挑选支持上述 4 种 `api_format` 之一的 `(provider_id, model_binding_id)`；
 2. 构造 `web-tools-settings.json`（参考 `examples/web-tools-settings.json`）并提交：
    ```bash
-   node scripts/manage-config.mjs web-tools update --file <web_settings.json> --login-file <auth>
+   node scripts/manage-config.mjs web-tools update --file <web_settings.json> --session-file <session>
    ```
 3. **执行轻量联网实测**：
    ```bash
-   node scripts/manage-config.mjs web-tools test --login-file <auth>
+   node scripts/manage-config.mjs web-tools test --session-file <session>
    ```
    若上游中转站屏蔽了原生联网工具（如 Responses `web_search` tool 或 Gemini Google Search grounding），测试会返回真实报错（如 `400` 不支持的 tool type 或无结果），此时应如实告知用户更换支持的候选接入项或跳过网络工具。

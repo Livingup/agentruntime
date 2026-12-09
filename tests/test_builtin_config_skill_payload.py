@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -211,6 +212,190 @@ def test_object_storage_test_composite_uploads_and_cleans_up():
             assert len(calls) == 2
             assert calls[0][0] == 'POST' and calls[0][1] == '/api/file-resources'
             assert calls[1][0] == 'DELETE' and calls[1][1] == '/api/file-resources/res_probe_1'
+        finally:
+            http.shutdown()
+            worker.join(5)
+
+
+def test_auth_login_session_reuse_and_logout_lifecycle(tmp_path: Path) -> None:
+    events: list[tuple[str, str, str | None]] = []
+
+    class SessionHandler(BaseHTTPRequestHandler):
+        def handle_request(self):
+            length = int(self.headers.get('Content-Length', 0))
+            body = json.loads(self.rfile.read(length)) if length else None
+            events.append((self.command, self.path, self.headers.get('Authorization')))
+            if self.command == 'POST' and self.path == '/api/auth/login':
+                assert body['username'] == 'alice'
+                assert body['password'] == 's3cr3t!'
+                reply = json.dumps({'access_token': 'session-tok-123'}).encode()
+            elif self.command == 'POST' and self.path == '/api/auth/logout':
+                reply = json.dumps({'ok': True}).encode()
+            elif self.command == 'GET' and self.path == '/api/agents?summary=true':
+                assert self.headers.get('Authorization') == 'Bearer session-tok-123'
+                reply = json.dumps({'agents': []}).encode()
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        do_GET = do_POST = handle_request
+
+        def log_message(self, *args):
+            pass
+
+    login_file = tmp_path / 'login.properties'
+    login_file.write_text('username=alice\npassword=s3cr3t!\n', encoding='utf-8')
+    session_file = tmp_path / 'session.json'
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), SessionHandler) as http:
+        worker = Thread(target=http.serve_forever, daemon=True)
+        worker.start()
+        try:
+            url = f'http://127.0.0.1:{http.server_port}'
+            login_res = subprocess.run(
+                [
+                    'node', str(CLI), 'auth', 'login',
+                    '--runtime-url', url,
+                    '--login-file', str(login_file),
+                    '--session-file', str(session_file),
+                    '--delete-login-file',
+                ],
+                cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+            )
+            assert login_res.returncode == 0, login_res.stderr
+            assert 'session-tok-123' not in login_res.stdout
+            assert 's3cr3t!' not in login_res.stdout
+            assert not login_file.exists()
+            assert session_file.is_file()
+            login_data = json.loads(login_res.stdout)
+            assert login_data['status'] == 'logged_in'
+            assert login_data['login_file_deleted'] is True
+
+            # Subsequent call reuses session token without triggering /api/auth/login or /logout
+            list_res = subprocess.run(
+                ['node', str(CLI), 'agent', 'list', '--session-file', str(session_file)],
+                cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+            )
+            assert list_res.returncode == 0, list_res.stderr
+            assert json.loads(list_res.stdout) == {'agents': []}
+
+            logout_res = subprocess.run(
+                ['node', str(CLI), 'auth', 'logout', '--session-file', str(session_file)],
+                cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+            )
+            assert logout_res.returncode == 0, logout_res.stderr
+            assert not session_file.exists()
+            logout_data = json.loads(logout_res.stdout)
+            assert logout_data['status'] == 'logged_out'
+            assert logout_data['session_file_deleted'] is True
+            assert logout_data['remote_logout_attempted'] is True
+
+            assert [p for _, p, _ in events] == [
+                '/api/auth/login',
+                '/api/agents?summary=true',
+                '/api/auth/logout',
+            ]
+        finally:
+            http.shutdown()
+            worker.join(5)
+
+
+def test_token_file_accepts_json_payload_without_401(endpoint, tmp_path: Path) -> None:
+    json_token_file = tmp_path / 'auth-blob.json'
+    json_token_file.write_text(json.dumps({'access_token': 'fixture-only'}), encoding='utf-8')
+    res = subprocess.run(
+        ['node', str(CLI), 'llm-policy', 'list', '--runtime-url', endpoint, '--token-file', str(json_token_file)],
+        cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+    )
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout)['authenticated'] is True
+
+
+def test_env_inspect_aggregates_all_sections_and_tolerates_partial_error(tmp_path: Path) -> None:
+    seen_paths: list[str] = []
+
+    class InspectHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            assert self.headers.get('Authorization') == 'Bearer inspect-tok'
+            seen_paths.append(self.path)
+            if self.path == '/api/lacp/status':
+                reply = json.dumps({'detail': 'simulated failure'}).encode()
+                self.send_response(500)
+            else:
+                reply = json.dumps({'path': self.path}).encode()
+                self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    session_file = tmp_path / 'session.json'
+    session_file.write_text(json.dumps({'access_token': 'inspect-tok'}), encoding='utf-8')
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), InspectHandler) as http:
+        worker = Thread(target=http.serve_forever, daemon=True)
+        worker.start()
+        try:
+            url = f'http://127.0.0.1:{http.server_port}'
+            res = subprocess.run(
+                ['node', str(CLI), 'env', 'inspect', '--runtime-url', url, '--session-file', str(session_file)],
+                cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=15,
+            )
+            assert res.returncode == 0, res.stderr
+            payload = json.loads(res.stdout)
+            sections = payload['sections']
+            assert len(sections) == 14
+            assert len(seen_paths) == 14
+            assert sections['llm_policies'] == {'ok': True, 'data': {'path': '/api/llm-registry/execution-policies?summary=true'}}
+            assert sections['lacp_status'] == {'ok': False, 'status': 500, 'error': 'simulated failure'}
+            assert sections['prompts']['ok'] is True
+        finally:
+            http.shutdown()
+            worker.join(5)
+
+
+def test_auto_discovers_url_from_backend_state_file(tmp_path: Path) -> None:
+    class DiscoveryHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            assert self.headers.get('Authorization') == 'Bearer discovered-tok'
+            reply = json.dumps({'discovered': True}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    runtime_dir = tmp_path / 'backend-runtime'
+    runtime_dir.mkdir(parents=True)
+    token_file = tmp_path / 'token.txt'
+    token_file.write_text('discovered-tok\n', encoding='utf-8')
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), DiscoveryHandler) as http:
+        worker = Thread(target=http.serve_forever, daemon=True)
+        worker.start()
+        try:
+            state_file = runtime_dir / 'backend-state.json'
+            state_file.write_text(json.dumps({'baseUrl': f'http://127.0.0.1:{http.server_port}'}), encoding='utf-8')
+            env = {k: v for k, v in os.environ.items() if k != 'SPREAD_AI_RUNTIME_URL'}
+            env['SPREAD_AI_BACKEND_RUNTIME_DIR'] = str(runtime_dir)
+            res = subprocess.run(
+                ['node', str(CLI), 'system-settings', 'get', '--token-file', str(token_file)],
+                cwd=BUNDLE, env=env, capture_output=True, encoding='utf-8', timeout=10,
+            )
+            assert res.returncode == 0, res.stderr
+            assert json.loads(res.stdout) == {'discovered': True}
         finally:
             http.shutdown()
             worker.join(5)

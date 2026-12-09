@@ -1,5 +1,7 @@
 # 阿里云 OSS、Skills 根目录、MCP 与 LACP 配置及实测指南
 
+> 多步连续操作请先执行 `auth login` 并统一复用 `--session-file <session>`（单条命令也可用 `--login-file <auth>`）。
+
 ---
 
 ## 一、阿里云 OSS 对象存储配置与实测
@@ -14,7 +16,7 @@
 
 1. 查看当前 OSS 配置（AK/SK 仅返回 `*_configured` 布尔值，绝不回显明文）：
    ```bash
-   node scripts/manage-config.mjs object-storage get --login-file <auth>
+   node scripts/manage-config.mjs object-storage get --session-file <session>
    ```
 2. 保存 OSS 配置（参考 `examples/object-storage-settings.json`）：
    - `gateway_provider`: 固定 `"aliyun_oss"`
@@ -27,12 +29,12 @@
    - `connect_timeout_seconds`: 建议不低于 `120`
    - `replace_base64_with_url`: 默认 `true`
    ```bash
-   node scripts/manage-config.mjs object-storage update --file <oss.json> --login-file <auth>
+   node scripts/manage-config.mjs object-storage update --file <oss.json> --session-file <session>
    ```
 
 ### 1.3 轻量连通性实测（必须执行）
 ```bash
-node scripts/manage-config.mjs object-storage test --login-file <auth>
+node scripts/manage-config.mjs object-storage test --session-file <session>
 ```
 脚本会自动上传一张 1×1 像素透明测试 PNG 到 Runtime `/api/file-resources`，检查 `object_storage_status === "succeeded"` 且成功生成 `object_storage_url`，随后自动调用 `DELETE /api/file-resources/{id}` 清理测试对象与档案：
 - `oss_auth_error`：AccessKey ID/Secret 错误或 RAM 权限不足（需 `AliyunOSSFullAccess` 或对应 Bucket 读写/删权限）。
@@ -46,21 +48,21 @@ node scripts/manage-config.mjs object-storage test --login-file <auth>
 ### 2.1 查询、修改根目录与刷新验证
 1. 查询当前生效的 `skills_dir`：
    ```bash
-   node scripts/manage-config.mjs skill-settings get --login-file <auth>
+   node scripts/manage-config.mjs skill-settings get --session-file <session>
    ```
 2. 修改 `skills_dir`（参考 `examples/skill-settings.json`）：
    ```bash
-   node scripts/manage-config.mjs skill-settings update --file <skill-settings.json> --login-file <auth>
+   node scripts/manage-config.mjs skill-settings update --file <skill-settings.json> --session-file <session>
    ```
 3. 强制重新扫描并列出已发现 Skill：
    ```bash
-   node scripts/manage-config.mjs skill refresh --login-file <auth>
-   node scripts/manage-config.mjs skill list --login-file <auth>
+   node scripts/manage-config.mjs skill refresh --session-file <session>
+   node scripts/manage-config.mjs skill list --session-file <session>
    ```
 4. 按需设置 Skill 分组（分组独立保存在本机 YAML，不改 `SKILL.md`）：
    ```bash
    # payload: {"group": "coding"}
-   node scripts/manage-config.mjs skill-group update --id <skill_id> --file <group.json> --login-file <auth>
+   node scripts/manage-config.mjs skill-group update --id <skill_id> --file <group.json> --session-file <session>
    ```
 
 ---
@@ -76,14 +78,14 @@ node scripts/manage-config.mjs object-storage test --login-file <auth>
 - **敏感字段掩码规则**：`mcp get` 默认把 `env`/`headers` 中含 `authorization`/`api-key`/`token`/`secret`/`password`/`key` 的值掩码为 `********`；新增（`create`）严禁提交 `********`；更新（`update`）若保持未改动的敏感字段为 `********`，后端会自动保留旧值。
 
 ### 3.2 创建/更新与四步连通性验证
-1. 创建服务：`node scripts/manage-config.mjs mcp create --file <mcp.json> --login-file <auth>`
-   （更新已有服务：`mcp update --id <service_id> --file <patch.json>`；启停：`mcp enable --id <id>` / `mcp disable --id <id>`）
-2. 手动建连（若尚未连接）：`node scripts/manage-config.mjs mcp connect --id <service_id> --login-file <auth>`
-3. **测试连接**：`node scripts/manage-config.mjs mcp test --id <service_id> --login-file <auth>`
+1. 创建服务：`node scripts/manage-config.mjs mcp create --file <mcp.json> --session-file <session>`
+   （更新已有服务：`mcp update --id <service_id> --file <patch.json> --session-file <session>`；启停：`mcp enable --id <id> --session-file <session>` / `mcp disable --id <id> --session-file <session>`）
+2. 手动建连（若尚未连接）：`node scripts/manage-config.mjs mcp connect --id <service_id> --session-file <session>`
+3. **测试连接**：`node scripts/manage-config.mjs mcp test --id <service_id> --session-file <session>`
    核验 `success === true` 且 `supports_tools === true`。
 4. **拉取真实工具名清单（创建 Agent 前必查）**：
-   `node scripts/manage-config.mjs mcp tools --id <service_id> --login-file <auth>`
-   `node scripts/manage-config.mjs mcp inspect --id <service_id> --login-file <auth>`
+   `node scripts/manage-config.mjs mcp tools --id <service_id> --session-file <session>`
+   `node scripts/manage-config.mjs mcp inspect --id <service_id> --session-file <session>`
    创建 Agent 定义时的 `mcp_tools[].tool_ids` 必须以 `mcp tools` 返回的真实工具名为准。
 
 ---
@@ -97,12 +99,12 @@ LACP 跨设备/跨实例协作需要**两处配合**（如果用户跳过 LACP�
 常用命令：
 - 查看当前设置与连接状态：
   ```bash
-  node scripts/manage-config.mjs lacp-settings get --login-file <auth>
-  node scripts/manage-config.mjs lacp-status get --login-file <auth>
+  node scripts/manage-config.mjs lacp-settings get --session-file <session>
+  node scripts/manage-config.mjs lacp-status get --session-file <session>
   ```
 - 保存并热重载 LACP 客户端（参考 `examples/lacp-settings.json`）：
   - 注意：`enabled: true` 时，`registry_url` 和 `api_key` 均**必须非空**（若 LACP Registry 本地未强制校验 key，也需与 Registry 配置一致或按服务要求填入非空 key）。
   ```bash
-  node scripts/manage-config.mjs lacp-settings update --file <lacp-settings.json> --login-file <auth>
+  node scripts/manage-config.mjs lacp-settings update --file <lacp-settings.json> --session-file <session>
   ```
 - 核验结果：再次运行 `lacp-status get`，确认 `connected === true` 且 `last_error` 为空。

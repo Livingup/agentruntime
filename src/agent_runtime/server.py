@@ -1965,6 +1965,9 @@ def run_server(
         load_runtime_config(config_file_path, env_file_path, watch=watch)
         runtime_cfg = ConfigRegistry.instance().agent_runtime_service
         effective_host = host or runtime_cfg.service_host
+        effective_port = port or runtime_cfg.service_port
+        local_client_host = "127.0.0.1" if effective_host in ("0.0.0.0", "::", "") else effective_host
+        os.environ["SPREAD_AI_RUNTIME_URL"] = f"http://{local_client_host}:{effective_port}"
         app = create_app(
             frontend_dist_dir=frontend_dist_dir,
             runtime_bind_host=effective_host,
@@ -1973,7 +1976,7 @@ def run_server(
         uvicorn.run(
             app,
             host=effective_host,
-            port=port or runtime_cfg.service_port,
+            port=effective_port,
             # The process already installed the stderr writer and FileIo ERROR channel.
             # Uvicorn's default dictConfig closes them before serving the first request.
             log_config=None,

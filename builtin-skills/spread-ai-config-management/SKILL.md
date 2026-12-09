@@ -4,7 +4,7 @@ description: Manage Spread AI configuration, author local Skill packages, and di
 compatibility: Cross-platform through Node.js 18+, shell commands, and native file manipulation tools.
 metadata:
   display-name: Spread AI 系统管理与运维排错
-  version: "1.8.0"
+  version: "1.9.0"
   managed-by: spread-ai-runtime
   entrypoint.node: scripts/manage-config.mjs
 allowed-tools: terminal_execute_command terminal_read_output file_read file_create file_modify directory_explore text_search
@@ -58,18 +58,30 @@ flowchart TD
 ### 1. 入口与支持的资源/动作
 - **脚本入口**：`node scripts/manage-config.mjs <resource> <action> [options]`
 - **资源类型 (`<resource>`)**：
+  - 会话与一键体检：`auth` (`login`, `logout`)、`env` (`inspect`)
   - 通用与编排：`agent`, `prompt`, `mcp`, `tool`, `skill`, `skill-settings`, `skill-group`, `system-settings`
   - LLM 与生图：`llm-model`, `llm-provider`, `llm-policy`, `llm-metadata`, `image-model`, `image-provider`, `image-policy`, `image-settings`, `image-responses-models`
   - 工具与平台：`web-tools`, `object-storage`, `lacp-settings`, `lacp-status`
-- **操作动作 (`<action>`)**：`list`, `get`, `create`, `update`, `patch`, `delete`, `enable`, `disable`, `resolved`, `reorder`, `edit-content` (或 `edit`), `refresh`, `connect`, `test`, `inspect`, `tools`
+- **操作动作 (`<action>`)**：`list`, `get`, `create`, `update`, `patch`, `delete`, `enable`, `disable`, `resolved`, `reorder`, `edit-content` (或 `edit`), `refresh`, `connect`, `test`, `inspect`, `tools`, `login`, `logout`
+- **本机地址自动发现（无需询问用户端口）**：未显式传入 `--runtime-url` 时，脚本依次读取环境变量 `SPREAD_AI_RUNTIME_URL`（服务端启动自动注入至子终端）、会话/登录文件中的 `runtime_url`，以及桌面端 `backend-state.json`（`SPREAD_AI_BACKEND_RUNTIME_DIR` 或 `%APPDATA%\spread-ai-web\backend-runtime\backend-state.json`），最终兜底 `http://127.0.0.1:8000`。
 
-### 2. 身份认证与凭据约定
-- **当前工作区凭据文件约定**：`<workspace-root>/账户密码.txt`（如 `G:\project\agent\账户密码.txt`），包含 `username=...` 和 `password=...`。
-- **调用方式**：通过 `--login-file <path>` 传递，或预设环境变量 `SPREAD_AI_RUNTIME_LOGIN_FILE`。
+### 2. 身份认证与一次登录会话复用（防 429 与工作区零污染）
+- **单次便捷用法**：单条命令可直接传 `--login-file <path>`（或环境变量 `SPREAD_AI_RUNTIME_LOGIN_FILE`），脚本自动完成当次登录并登出。
+- **多步批处理/初始化推荐用法（必须复用 `--session-file`）**：连续执行多条读取/修改/测试命令时，**严禁**循环传 `--login-file` 触发登录 429 限流，且临时文件**必须写在系统临时目录**（`$env:TEMP` / `/tmp`），严禁污染用户工作区：
+  ```bash
+  # 1. 登录一次并立刻删除含明文密码的临时登录文件
+  node scripts/manage-config.mjs auth login --login-file "$env:TEMP/spread-ai-login.properties" --session-file "$env:TEMP/spread-ai-session.json" --delete-login-file
+  # 2. 单次调用聚合盘点全部 14 类配置现状
+  node scripts/manage-config.mjs env inspect --session-file "$env:TEMP/spread-ai-session.json"
+  # 3. 后续读写/测试命令统一传 --session-file "$env:TEMP/spread-ai-session.json"
+  # 4. 全部完成后安全登出并删除临时会话文件
+  node scripts/manage-config.mjs auth logout --session-file "$env:TEMP/spread-ai-session.json"
+  ```
+- **Token 解析兼容**：`--session-file`、`--token-file` 与 `--auth-file` 统一兼容纯文本裸 Token 与含 `access_token`/`token` 字段的 JSON 文件，避免误传引发 `401`。
 - **安全红线**：
-  - 严禁通过命令行参数或 Query String 传递明文账号密码；
-  - 严禁在任何日志或对话输出中打印凭据文件正文；
-  - 脚本执行时会请求 `POST /api/auth/login` 并在内存中持有 Bearer Token，调用完毕后自动调用 `POST /api/auth/logout` 登出。
+  - 严禁通过命令行参数或 Query String 传递明文账号密码或 Token；
+  - 严禁在任何日志、回复或用户工作区中留存明文凭据；
+  - 开发环境若存在约定凭据文件（如 `<workspace-root>/账户密码.txt`），仍可通过 `--login-file <path>` 传入 `auth login`。
 
 ---
 
@@ -223,21 +235,22 @@ LLM 接入体系遵循三层架构：
 2. **模型元数据 (`llm-model`)**：声明模型 ID、上下文窗口大小、最大输出 Token、是否支持视觉多模态、计费单价；
 3. **执行策略组 (`llm-policy`)**：聚合一个或多个已绑定的提供商模型候选，配置调用优先级顺序、降级重试链与容错规则。
 
-### 常用操作命令（含轻量测试与详情指南）
-- **查看支持协议与枚举**：`node scripts/manage-config.mjs llm-metadata get --login-file <auth>`
+### 常用操作命令（多步操作统一复用 `--session-file <session>`）
+- **一键全量环境体检**：`node scripts/manage-config.mjs env inspect --session-file <session>`
+- **查看支持协议与枚举**：`node scripts/manage-config.mjs llm-metadata get --session-file <session>`
 - **查看所有策略组 / 服务商 / 模型**：
-  `node scripts/manage-config.mjs llm-policy list --login-file <auth>`
-  `node scripts/manage-config.mjs llm-provider list --login-file <auth>`
-  `node scripts/manage-config.mjs llm-model list --login-file <auth>`
+  `node scripts/manage-config.mjs llm-policy list --session-file <session>`
+  `node scripts/manage-config.mjs llm-provider list --session-file <session>`
+  `node scripts/manage-config.mjs llm-model list --session-file <session>`
 - **查看策略组解析详情 (注意脱敏，禁止回贴明文 API Key)**：
-  `node scripts/manage-config.mjs llm-policy resolved --id <policy_id> --login-file <auth>`
+  `node scripts/manage-config.mjs llm-policy resolved --id <policy_id> --session-file <session>`
 - **轻量测试 LLM 策略组连通性**：
-  `node scripts/manage-config.mjs llm-policy test --id <policy_id> --login-file <auth>`
+  `node scripts/manage-config.mjs llm-policy test --id <policy_id> --session-file <session>`
 - **轻量测试图片生成 / 网络工具**：
-  `node scripts/manage-config.mjs image-settings test --login-file <auth>`
-  `node scripts/manage-config.mjs web-tools get --login-file <auth>`
-  `node scripts/manage-config.mjs web-tools update --file examples/web-tools-settings.json --login-file <auth>`
-  `node scripts/manage-config.mjs web-tools test --login-file <auth>`
+  `node scripts/manage-config.mjs image-settings test --session-file <session>`
+  `node scripts/manage-config.mjs web-tools get --session-file <session>`
+  `node scripts/manage-config.mjs web-tools update --file examples/web-tools-settings.json --session-file <session>`
+  `node scripts/manage-config.mjs web-tools test --session-file <session>`
 
 > **完整配置流与实测排错指引**（LLM 三层新增、生图直连 vs GPT Responses 复用主 LLM 元数据、网络工具 4 协议复用）：见 [`references/llm-image-web-config.md`](references/llm-image-web-config.md)。
 > **MCP 服务、`connect/test/inspect/tools`、阿里云 OSS（及海外地域指引）与 LACP 设置**：见 [`references/mcp-and-oss-config.md`](references/mcp-and-oss-config.md)。

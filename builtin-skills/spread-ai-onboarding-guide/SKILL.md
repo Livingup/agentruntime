@@ -4,7 +4,7 @@ description: Interactive onboarding playbook, external ecosystem deployment guid
 compatibility: Cross-platform through Node.js 18+, Python 3.11+, Git, and Spread AI Runtime REST APIs.
 metadata:
   display-name: Spread AI 使用向导与初始化手册
-  version: "1.0.0"
+  version: "1.1.0"
   managed-by: spread-ai-runtime
 allowed-tools: terminal_execute_command terminal_read_output file_read file_create file_modify directory_explore text_search
 ---
@@ -32,66 +32,76 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 
 ---
 
-## 二、初始化引导总流程（State-First + 四拍节奏）
+## 二、对用户沟通与会话卫生铁律（开局先读）
 
-### 阶段 0：鉴权获取与环境盘点（必须最先完成）
-1. **向用户索取 Runtime 登录凭据**：
-   - 询问用户是否已有现成登录配置文件（含 `username=...`、`password=...` 的 UTF-8 文件）；
-   - 若无，请用户提供首次安装时设置的 Runtime 本地用户名与密码，由你写入本地工作区或用户指定路径的登录配置文件（如 `spread-ai-login.txt`，注意提醒用户妥善保管，严禁在对话日志或回复中回显密码）。
-2. **只读体检现有配置**（用单次 `--login-file <auth>` 复用登录完成盘点）：
-   - `llm-policy list`、`llm-provider list`、`llm-model list`
-   - `image-settings get`、`image-responses-models get`
-   - `web-tools get`
-   - `object-storage get`
-   - `skill-settings get`、`skill list`
-   - `mcp list`、`lacp-settings get`、`lacp-status get`
-   - `agent list`、`prompt list`
-3. 向用户展示简明体检表（已就绪 / 未配置 / 待测试），只针对缺失或未测通项推进。
+1. **零工程黑话**：面向用户只称呼「Spread AI」，**严禁**提及 `Runtime`、`REST API`、`manage-config.mjs`、`--login-file`、`--token-file`、`--auth-file`、`--session-file`、`127.0.0.1:8000` 或任何本机端口/内部参数；**严禁**问用户服务地址/端口或向用户要 `username=...` 配置文件路径。
+2. **自然语言索取凭据**：只需说明「为了帮您查看和完成 Spread AI 配置，请提供首次安装/打开 Spread AI 时设置的登录账号和密码（仅本次使用，不会记录在回复或项目文件里；若不便提供，也可由我指导您在界面手动点击）」。
+3. **系统临时目录 + 一次登录复用（防 429 / 防 401 / 不污染工作区）**：
+   - 临时登录文件与会话文件**必须**放在系统临时目录（Windows `$env:TEMP` / macOS&Linux `/tmp`），**严禁**写入用户当前工作区目录。
+   - **标准登录与体检两步式**：
+     ```bash
+     # 1. 只登录 1 次，拿到会话令牌后立刻删除含明文密码的登录文件（脚本自动感知本机 Spread AI 地址）
+     node scripts/manage-config.mjs auth login --login-file "$env:TEMP/spread-ai-login.properties" --session-file "$env:TEMP/spread-ai-session.json" --delete-login-file
+     # 2. 单次调用完成 14 项只读环境体检
+     node scripts/manage-config.mjs env inspect --session-file "$env:TEMP/spread-ai-session.json"
+     ```
+   - 后续所有 `manage-config.mjs` 命令统一传 `--session-file "$env:TEMP/spread-ai-session.json"`；全部收尾后执行：
+     ```bash
+     node scripts/manage-config.mjs auth logout --session-file "$env:TEMP/spread-ai-session.json"
+     ```
 
 ---
 
-### 阶段 1~7：四拍交互引导（一次只推进一项）
+## 三、严格三层 8 步自底向上引导顺序（严禁倒置与平级乱选）
 
-每推进一项配置，固定按四拍执行：
-1. **讲清用途与注意事项** → 2. **询问“现在配置”还是“跳过”** → 3. **收集最少必填参数并调用 `manage-config.mjs` 落库** → 4. **运行轻量实测并如实反馈结果（失败时诊断原因，让用户决定修正或跳过）**。
+### 阶段 0：鉴权登录与一键体检
+1. 用自然语言向用户索取 Spread AI 登录账号和密码，写入系统临时目录后执行 `auth login --delete-login-file` 与 `env inspect`。
+2. 向用户展示简洁的环境现状表（已就绪 / 未配置 / 待验证）和自底向上配置路线图，然后**直接进入当前第一个未决步骤**；**严禁**丢出「先装编排套件 / 先装 codebase-rag / 我自己定顺序」的乱序菜单，也**严禁**把 Step 8 推荐为第一项。
 
-#### Step 1 — LLM 模型、服务商与策略组（可选，用户不提供则跳过）
-- 若用户已在首次上手时配好 1 个可用策略组：询问是否先对已有策略组跑一次 `llm-policy test --id <policy_id>` 确认连通，以及是否需要再新增其他模型/服务商/策略组。
-- 用户无需新增或不提供服务商 URL / API Key → 直接跳过，沿用既有策略组。
+### 第 1 层 — 基础能力与基础设施（Step 1~4，决定上层可用工具）
 
-#### Step 2 — 统一图片生成工具（可选，用户不提供则跳过）
-- 说明支持两种方式（**均仅支持 GPT 生图**）：
-  1. **直接调用 GPT 生图模型（`openai_images_generations`）**：无需通用对话模型，只需配置 `image-model`（`gpt-image-*`）→ `image-provider` → `image-policy` → `image-settings`。
-  2. **通过 GPT 模型内置生图工具（`openai_responses`）**：**自动检查 `image-responses-models get`**；若 Step 1 或已有通用 LLM 中存在 `gpt*` 模型元数据，**直接复用该模型元数据，禁止重复创建**，仅在图片专用 Registry 补全 `image-provider` → `image-policy` → `image-settings`（若与通用服务商同中转站，可征询后沿用 URL/Key）。
-- 配置后必须执行 `image-settings test` 验证生图及资源自动清理。
+#### Step 1 — LLM 模型、服务商与策略组（可选新增，已配好则先实测复用）
+- 对已有主力对话策略组跑一次 `llm-policy test --id <policy_id> --session-file <session>` 确认连通；询问是否需要再新增模型/服务商/策略组，不需要则沿用既有。
 
-#### Step 3 — 网络搜索工具（可选，用户不提供或不支持则跳过）
-- 说明网络搜索（`web_search` / `read_url_context`）**直接复用主 LLM 配置**，目前支持 `openai_responses`、`anthropic_messages`、`gemini_generate_content`、`zhipu_chat_completions` 四种协议。
-- 检查用户已有 LLM 服务商接入项是否含以上协议；有则征询后写入 `web-tools update`，并立即执行 `web-tools test` 实测（注意部分第三方中转站会禁用原生搜索 tool，测不通时如实告知并建议更换候选或跳过）。
+#### Step 2 — 基础工具：统一图片生成工具（可选，不配则跳过）
+- 说明仅支持 GPT 生图，分两种方式：
+  1. **直连生图模型（`openai_images_generations`）**：无需通用对话模型，独立配置 `image-model`（`gpt-image-*`）→ `image-provider` → `image-policy` → `image-settings`。
+  2. **通过 GPT 模型内置生图工具（`openai_responses`）**：先查 `image-responses-models get`；若主 LLM 中已有 `gpt*` 模型元数据则**直接复用，禁止在 `image-model` 重复建**，仅补 `image-provider` → `image-policy` → `image-settings`。
+- 配置后必须执行 `image-settings test --session-file <session>` 验证生图及资源自动清理。
 
-#### Step 4 — 阿里云 OSS 对象存储（非必选，用户不想配即跳过）
-- **先讲清用途与边界**：
-  - 作用：活跃会话发送图片/PDF 时先上传用户自己的阿里云 OSS，以公网 URL 替代大体积 Base64 传给 LLM（降体积、提首 Token 速度、支持跨设备 Agent 传图）；会话全部结束后 Runtime 自动清理云端 OSS 对象，本地缓存与历史预览不受影响。
-  - 非必选：跳过仍可通过本地 Base64 正常使用多模态对话。
-  - **地域提示（必讲）**：若配置的 LLM 服务商位于中国大陆以外（如 OpenAI/Claude/Gemini 官方或海外中转），OSS Bucket **务必选择境外可访问地域（推荐香港 `cn-hongkong`）**，避免跨境拉取超时。
-- 用户确认配置后收集 Region、Endpoint、Bucket、Public Base URL、AccessKey ID/Secret（说明每个人的 Bucket/Endpoint 都是各自独立配置的），保存并执行 `object-storage test`（自动上传 1×1 PNG 验证 `succeeded` 后自动删除）。
+#### Step 3 — 基础工具：网络搜索工具（可选，不配或不支持则跳过）
+- 说明网络搜索（`web_search` / `read_url_context`）**直接复用主 LLM 配置**，支持 `openai_responses`、`anthropic_messages`、`gemini_generate_content`、`zhipu_chat_completions` 四种协议。
+- 征询并写入 `web-tools update` 后，立即执行 `web-tools test --session-file <session>` 实测；若中转站屏蔽原生搜索则如实告知并更换候选或跳过。
+
+#### Step 4 — 基础设施：阿里云 OSS 对象存储（非必选，用户不想配即跳过）
+- 先讲清用途（活跃会话传图/PDF 用公网 URL 替代大体积 Base64，降体积提速度并支持跨端传图；会话全部结束后自动清理云端 OSS 对象，本地预览不受影响；不配仍可正常用 Base64）。
+- **地域铁律**：若 LLM 服务商在中国大陆以外，OSS Bucket **务必选境外可访问地域（推荐香港 `cn-hongkong`）**。
+- 收集独立参数保存后执行 `object-storage test --session-file <session>` 实测（自动上传 1×1 测试图并清理）。
+
+### 第 2 层 — 知识库与生态 MCP 底座（Step 5~7，上层编排 Agent 的前置依赖）
 
 #### Step 5 — Skills 根目录配置与专业 Skill 准备
-- 查询 `skill-settings get`，向用户解释 Skill 是 Spread AI Agent 的专业方法论与工作手册。
-- 若用户希望使用官方/团队配套的专业 Skill 仓库（包含 `task-context-recall`、`system-design-methodology`、`backend-architecture-standard`、`ui-design-standard`、`verification-and-debugging`、`memory-index-maintenance`、`git-file-knowledge-sync` 等，供后续 `Scout` 与 `problem-worker` 使用），征得同意后引导从 `https://gitee.com/mindloop/skills.git` 下载并将 `skills_dir` 指向对应 `skills/` 目录；随后执行 `skill refresh` 与 `skill list` 确认内置 Skill 与专业 Skill 均已被发现。
+- 查询 `skill-settings get`，说明 Skill 是 Agent 的专业工程规范与工作手册。
+- 征得同意后引导从 `https://gitee.com/mindloop/skills.git` 下载专业 Skill 仓（供下游 `Scout` 与 `problem-worker` 使用）并将 `skills_dir` 指向其 `skills/` 目录，随后执行 `skill refresh` 与 `skill list` 确认已发现。
 
-#### Step 6 — 外部核心 MCP 服务部署与接入
-1. **`codebase-rag`（强烈推荐）**：按 `references/setup-codebase-rag.md` 引导用户从 `https://gitee.com/mindloop/codebase-rag.git` 下载、配好 `.env` / `config.yaml` 与依赖并启动，配置 `codebase-rag` MCP 服务，执行 `mcp test --id codebase-rag` 与 `mcp tools --id codebase-rag` 核验。
-2. **`lacp`（推荐，可妥协跳过）**：按 `references/setup-lacp.md` 说明跨实例/跨设备协作价值；若用户确认需要，引导从 `https://gitee.com/mindloop/lacp.git` 下载构建启动，同时配置 `lacp` MCP 服务与 `lacp-settings update`，并双侧核验 `mcp test --id lacp` 与 `lacp-status get`（`connected === true`）。若用户选择不配，妥协跳过即可。
+#### Step 6 — `codebase-rag` 代码语义检索 MCP 服务（核心强依赖，必须在装编排套件之前完成！）
+- **依赖说明**：`Scout`、`problem-worker`、`task-orchestrator` 在做代码定位、三资产召回与文件知识沉淀时强依赖 `codebase-rag`；强烈建议在进入 Step 8 前完成安装与实测。
+- 按 `references/setup-codebase-rag.md` 引导从 `https://gitee.com/mindloop/codebase-rag.git` 下载、配好环境与依赖并启动，创建 MCP 后执行 `mcp test --id codebase-rag` 与 `mcp tools --id codebase-rag` 核验。
 
-#### Step 7 — 配置 `Scout`、`problem-worker` 与 `task-orchestrator`（强烈推荐）
-- 严格阅读 `references/orchestration-blueprints.md` 并按照实测结果动态裁剪能力：
-  - 创建前置 Prompt 片段（先 `prompt list` 检查存在性）；
-  - 按 `Scout` → `problem-worker` → `task-orchestrator` 顺序创建；
-  - `default_llm_policy_group_id` 填入用户已测通的主力 LLM 策略组 ID；
-  - 生图工具（`generate_image`、`image_save`）仅在 Step 2 实测通过后挂载；
-  - 网络工具（`web_search`、`read_url_context`）仅在 Step 3 实测通过后挂载；
+#### Step 7 — `lacp` 跨端 Agent 协作 MCP + 客户端设置（可选，推荐但可妥协跳过）
+- 说明用途：用于本机 Agent 与其他设备/外部 Agent 实例跨端沟通交流；若用户暂不需要跨端协作，可直接跳过。
+- 若用户需要，按 `references/setup-lacp.md` 引导从 `https://gitee.com/mindloop/lacp.git` 下载构建启动，同时配置 `lacp` MCP 与 `lacp-settings update`，并核验 `mcp test --id lacp` 与 `lacp-status get`（`connected === true`）。
+
+### 第 3 层 — 上层应用装配（Step 8，最终汇聚步，严禁前置）
+
+#### Step 8 — 装配 `Scout`、`problem-worker` 与 `task-orchestrator`（仅在 Step 1~7 全部完成或明确跳过后执行）
+- 严格阅读 `references/orchestration-blueprints.md` 并按 Step 1~7 的**实际实测与跳过结果**动态裁剪能力：
+  - 若用户在前序主动跳过了 `codebase-rag`，装配前须先提醒“将缺少代码语义检索与知识沉淀能力”并确认后再创建；
+  - 按前置 Prompt 片段 → `Scout` → `problem-worker` → `task-orchestrator` 顺序创建；
+  - `default_llm_policy_group_id` 填入已测通的主力 LLM 策略组 ID；
+  - `generate_image`/`image_save` 仅在 Step 2 实测通过后挂载；
+  - `web_search`/`read_url_context` 仅在 Step 3 实测通过后挂载；
   - `codebase-rag` MCP 仅在 Step 6 实测通过后挂载（工具清单以 `mcp tools` 实际返回为准）；
-  - **`lacp` MCP：若用户跳过了 LACP，绝不在 `task-orchestrator` 和 `problem-worker` 的 `mcp_tools` 中写入 `lacp`**；
+  - **Step 7 跳过 LACP 时，绝不在 `task-orchestrator` 和 `problem-worker` 的 `mcp_tools` 中写入 `lacp`**；
   - `skill_ids` 仅绑定 `skill list` 中真实存在的 Skill ID。
-- 创建后执行 `agent get` 逐一验证，并向用户输出最终能力总表与“如何使用 `task-orchestrator` 开始第一个任务”的简明指引。
+- 创建后执行 `agent get` 逐一验收，调用 `auth logout` 清理系统临时会话文件，向用户展示最终能力总表与“如何使用 `task-orchestrator` 开始第一个任务”的简明指引。

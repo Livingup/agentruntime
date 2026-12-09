@@ -2,6 +2,9 @@
 
 本文档沉淀 Spread AI 三位一体编排核心（`Scout` + `problem-worker` + `task-orchestrator`）的完整提示词片段与 Agent 定义模板，以及**根据初始化实测结果进行动态能力裁剪**的装配规则。
 
+> **执行前提（Step 8 最终汇聚步，严禁前置）**：
+> 本蓝图仅在初始化流程的前两层（Step 1~7：LLM、基础生图/联网工具、阿里云 OSS、Skills 目录、核心依赖 `codebase-rag`、可选 `lacp`）全部实测通过或由用户明确确认跳过后执行。`codebase-rag` 是编排套件的核心前置依赖；若用户此前跳过了 `codebase-rag`，装配前必须再次提醒其后果并获确认。
+
 ---
 
 ## 一、动态能力裁剪矩阵（创建前必核对）
@@ -13,8 +16,8 @@
 | **`default_llm_policy_group_id`** | 用户在系统中存在且测通的主力 LLM 策略组 | 替换为实际策略组 ID（**严禁写死占位符**）。 |
 | **图片生成工具** (`generate_image`, `image_save`) | Step 2 图片生成已配置且 `image-settings test` 通过 | 未配置或未测通 → 从 `problem-worker.tool_ids` **移除** `generate_image` 与 `image_save`（可保留只读 `image_read`）。 |
 | **网络搜索工具** (`web_search`, `read_url_context`) | Step 3 网络搜索已配置且 `web-tools test` 通过 | 未配置或未测通 → 从 `problem-worker.tool_ids` **移除** `web_search` 与 `read_url_context`。 |
-| **`codebase-rag` MCP** | Step 6 已配置且 `mcp test --id codebase-rag` 通过 | ① 已测通：对照 `mcp tools --id codebase-rag` 返回的真实工具名挂载到 `Scout`（只读查询工具）与 `problem-worker`（读写同步工具）；<br>② 若跳过：从 `Scout` 和 `problem-worker` 的 `mcp_tools` 中移除 `codebase-rag`。 |
-| **`lacp` MCP 与 `lasp_exposed`** | Step 6 已配置 `lacp` MCP + `lacp-settings` 且双侧连通测试通过 | ① **用户跳过 LACP 时：必须从 `task-orchestrator` 与 `problem-worker` 的 `mcp_tools` 中完全移除 `lacp`**；<br>② 若用户也未启用 LASP 公开需求，`task-orchestrator.lasp_exposed` 保持 `false` 即可。 |
+| **`codebase-rag` MCP** | Step 6 已配置且 `mcp test --id codebase-rag` 通过 | ① 已测通：对照 `mcp tools --id codebase-rag` 返回的真实工具名挂载到 `Scout`（只读查询工具）与 `problem-worker`（读写同步工具）；<br>② 若用户执意跳过：从 `Scout` 和 `problem-worker` 的 `mcp_tools` 中移除 `codebase-rag`。 |
+| **`lacp` MCP 与 `lasp_exposed`** | Step 7 已配置 `lacp` MCP + `lacp-settings` 且双侧连通测试通过 | ① **用户跳过 LACP 时：必须从 `task-orchestrator` 与 `problem-worker` 的 `mcp_tools` 中完全移除 `lacp`**；<br>② 若用户也未启用 LASP 公开需求，`task-orchestrator.lasp_exposed` 保持 `false` 即可。 |
 | **其他内置 `tool_ids`** | 先运行 `tool list` 核对当前 Runtime 实际工具表 | `tool_ids` 取模板清单与 `tool list` 真实存在 ID 的交集（例如确保不包含未知或已下线工具）。 |
 | **专业 `skill_ids`** | 先运行 `skill list` 核对当前 `skills_dir` 已发现 Skill | `skill_ids` 只保留 `skill list` 中真实存在的 Skill ID；若缺少配套专业 Skill（如 `task-context-recall`、`system-design-methodology` 等），先按 Step 5 引导安装或提示用户补齐后更新定义。 |
 

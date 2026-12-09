@@ -111,3 +111,14 @@ def test_runtime_usage_guide_template_is_managed_and_upgraded_on_startup() -> No
     gateway = _FakePromptGateway({USAGE_GUIDE_TEMPLATE_ID: "outdated guide prompt"})
     install_initial_templates(gateway)
     assert gateway.get_snippet(USAGE_GUIDE_TEMPLATE_ID).text == templates[USAGE_GUIDE_TEMPLATE_ID]
+
+
+def test_usage_guide_template_enforces_bottom_up_order_no_jargon_and_session_reuse() -> None:
+    text = builtin_templates()[USAGE_GUIDE_TEMPLATE_ID]
+    for step_marker in ("Step 1 —", "Step 2 —", "Step 3 —", "Step 4 —", "Step 5 —", "Step 6 —", "Step 7 —", "Step 8 —"):
+        assert step_marker in text
+    assert text.index("Step 1 —") < text.index("Step 6 —") < text.index("Step 8 —")
+    assert text.index("codebase-rag") < text.index("Step 8 —")
+    assert "auth login" in text and "env inspect" in text and "--session-file" in text
+    assert "严禁" in text and "绝不允许" in text
+    assert "服务地址/端口" in text and "登录账号和密码" in text
