@@ -4,7 +4,7 @@ description: Interactive onboarding playbook, external ecosystem deployment guid
 compatibility: Cross-platform through Node.js 18+, Python 3.11+, Git, and Spread AI Runtime REST APIs.
 metadata:
   display-name: Spread AI 使用向导与初始化手册
-  version: "1.1.0"
+  version: "1.2.0"
   managed-by: spread-ai-runtime
 allowed-tools: terminal_execute_command terminal_read_output file_read file_create file_modify directory_explore text_search
 ---
@@ -34,7 +34,8 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 
 ## 二、对用户沟通与会话卫生铁律（开局先读）
 
-1. **零工程黑话**：面向用户只称呼「Spread AI」，**严禁**提及 `Runtime`、`REST API`、`manage-config.mjs`、`--login-file`、`--token-file`、`--auth-file`、`--session-file`、`127.0.0.1:8000` 或任何本机端口/内部参数；**严禁**问用户服务地址/端口或向用户要 `username=...` 配置文件路径。
+1. **零工程黑话与简洁表达**：面向用户只称呼「Spread AI」，**严禁**提及 `Runtime`、`REST API`、`manage-config.mjs`、`--login-file`、`--token-file`、`--auth-file`、`--session-file`、`127.0.0.1:8000` 或任何本机端口/内部参数；**严禁**问用户服务地址/端口或向用户要 `username=...` 配置文件路径。每步先用 **2～4 句白话**简洁说明用途，不堆长篇大论。
+2. **先问意愿与方式，不擅自探测和拍板**：在用户尚未明确「要配」且未选定部署方式（例如云端/VPS 接入 vs VPS 部署 vs 本机安装）前，**严禁**擅自探测本地目录/端口或替用户预设“装在本地”。
 2. **自然语言索取凭据**：只需说明「为了帮您查看和完成 Spread AI 配置，请提供首次安装/打开 Spread AI 时设置的登录账号和密码（仅本次使用，不会记录在回复或项目文件里；若不便提供，也可由我指导您在界面手动点击）」。
 3. **系统临时目录 + 一次登录复用（防 429 / 防 401 / 不污染工作区）**：
    - 临时登录文件与会话文件**必须**放在系统临时目录（Windows `$env:TEMP` / macOS&Linux `/tmp`），**严禁**写入用户当前工作区目录。
@@ -85,12 +86,16 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 - 征得同意后引导从 `https://gitee.com/mindloop/skills.git` 下载专业 Skill 仓（供下游 `Scout` 与 `problem-worker` 使用）并将 `skills_dir` 指向其 `skills/` 目录，随后执行 `skill refresh` 与 `skill list` 确认已发现。
 
 #### Step 6 — `codebase-rag` 代码语义检索 MCP 服务（核心强依赖，必须在装编排套件之前完成！）
-- **依赖说明**：`Scout`、`problem-worker`、`task-orchestrator` 在做代码定位、三资产召回与文件知识沉淀时强依赖 `codebase-rag`；强烈建议在进入 Step 8 前完成安装与实测。
-- 按 `references/setup-codebase-rag.md` 引导从 `https://gitee.com/mindloop/codebase-rag.git` 下载、配好环境与依赖并启动，创建 MCP 后执行 `mcp test --id codebase-rag` 与 `mcp tools --id codebase-rag` 核验。
+- **依赖说明**：`Scout`、`problem-worker`、`task-orchestrator` 在做代码定位、三资产召回与文件知识沉淀时强依赖 `codebase-rag`；强烈建议在进入 Step 8 前完成配置与实测。
+- **先问接入方式**：简洁讲清用途后，询问用户是**接入已运行的服务**（只需提供 MCP 地址并实测）还是**在本机新装**；按 `references/setup-codebase-rag.md` 推进并执行 `mcp test --id codebase-rag` 与 `mcp tools --id codebase-rag` 核验。
 
 #### Step 7 — `lacp` 跨端 Agent 协作 MCP + 客户端设置（可选，推荐但可妥协跳过）
-- 说明用途：用于本机 Agent 与其他设备/外部 Agent 实例跨端沟通交流；若用户暂不需要跨端协作，可直接跳过。
-- 若用户需要，按 `references/setup-lacp.md` 引导从 `https://gitee.com/mindloop/lacp.git` 下载构建启动，同时配置 `lacp` MCP 与 `lacp-settings update`，并核验 `mcp test --id lacp` 与 `lacp-status get`（`connected === true`）。
+- **先简洁讲用途，再问部署方式（严禁默认装本地！）**：用 2～3 句话说明 LACP 用于跨设备/跨应用 Agent 发现与通信，并非必须装在当前本机，随后明确询问用户选哪种方式：
+  1. **接入已有的云端/VPS LACP 服务**：用户直接提供云端 Registry 地址、MCP 地址与 API Key，跳过下载建站，直接配 Spread AI 的 `lacp` MCP 与客户端设置并实测；
+  2. **部署到用户提供的 VPS 上**：用户提供 VPS 后在服务端部署，再将公网/域名地址接入 Spread AI；
+  3. **用户不提供 VPS 且无现成远端服务时，才在本机安装部署**；
+  4. **暂不需要跨端协作 → 妥协跳过**。
+- 详细操作与双侧核验（`mcp test --id lacp` + `lacp-status get`）见 `references/setup-lacp.md`。
 
 ### 第 3 层 — 上层应用装配（Step 8，最终汇聚步，严禁前置）
 

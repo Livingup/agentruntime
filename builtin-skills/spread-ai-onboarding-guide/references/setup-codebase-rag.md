@@ -4,6 +4,14 @@
 
 ---
 
+## 零、先确认接入方式（不默认从头装起）
+
+先用 2～3 句话向用户讲清 `codebase-rag` 的用途，再询问用户当前情况：
+1. **如果用户已在本地或远端跑着 `codebase-rag`**：无需重新下载和安装依赖，直接让用户提供 MCP 地址（及如有自定义端口/鉴权头），直接跳到「第四节」完成 Spread AI MCP 注册与实测。
+2. **如果需要从头安装部署**：征得用户同意后，按「一 → 四」节在本机完成下载、配置、启动与接入实测。
+
+---
+
 ## 一、下载与环境准备（需先征求用户同意再执行）
 
 1. **仓库地址**：
@@ -72,10 +80,10 @@
    > 若用户修改了 `config.yaml` 中 `mcp.servers.codebase_rag.host/port`，按用户实际地址填写 URL。
 2. 写入并实测：
    ```bash
-   node scripts/manage-config.mjs mcp create --file <codebase-rag-mcp.json> --login-file <auth>
-   node scripts/manage-config.mjs mcp connect --id codebase-rag --login-file <auth>
-   node scripts/manage-config.mjs mcp test --id codebase-rag --login-file <auth>
-   node scripts/manage-config.mjs mcp tools --id codebase-rag --login-file <auth>
+   node scripts/manage-config.mjs mcp create --file <codebase-rag-mcp.json> --session-file <session>
+   node scripts/manage-config.mjs mcp connect --id codebase-rag --session-file <session>
+   node scripts/manage-config.mjs mcp test --id codebase-rag --session-file <session>
+   node scripts/manage-config.mjs mcp tools --id codebase-rag --session-file <session>
    ```
 3. **验收标准**：
    - `mcp test` 返回 `success === true` 且 `supports_tools === true`；

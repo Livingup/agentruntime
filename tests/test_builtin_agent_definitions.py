@@ -122,3 +122,6 @@ def test_usage_guide_template_enforces_bottom_up_order_no_jargon_and_session_reu
     assert "auth login" in text and "env inspect" in text and "--session-file" in text
     assert "严禁" in text and "绝不允许" in text
     assert "服务地址/端口" in text and "登录账号和密码" in text
+    assert "2～4 句白话" in text
+    assert "云端/VPS" in text and "部署到用户提供的 VPS 上" in text
+    assert "先问「要不要配」及「怎么配」" in text
