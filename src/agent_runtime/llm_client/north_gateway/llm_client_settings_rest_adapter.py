@@ -7,12 +7,14 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from agent_runtime.cloud_user_config.postgres_store import CloudUserConfigWriteUnavailableError
+from agent_runtime.llm_client.settings_repository import MAX_STREAM_IDLE_TIMEOUT_MINUTES
 
 
 class LlmClientSettingsResponse(BaseModel):
     """LLM 客户端设置响应模型。"""
 
     response_header_timeout_minutes: int
+    stream_idle_timeout_minutes: int
     updated_at: str | None = None
 
 
@@ -24,6 +26,16 @@ class LlmClientSettingsUpdateBody(BaseModel):
         gt=0,
         le=1440,
         description="LLM 响应首包/响应头等待超时时间（分钟），范围 1~1440 分钟",
+    )
+    stream_idle_timeout_minutes: int | None = Field(
+        default=None,
+        gt=0,
+        le=MAX_STREAM_IDLE_TIMEOUT_MINUTES,
+        description=(
+            "LLM 流式块间空闲超时时间（分钟），范围 1~"
+            f"{MAX_STREAM_IDLE_TIMEOUT_MINUTES} 分钟（须小于 1 小时请求总超时 watchdog）；"
+            "未传时保留当前值"
+        ),
     )
 
 
@@ -44,6 +56,7 @@ def create_llm_client_settings_router(
         settings = repo.get_settings()
         return LlmClientSettingsResponse(
             response_header_timeout_minutes=settings.response_header_timeout_minutes,
+            stream_idle_timeout_minutes=settings.stream_idle_timeout_minutes,
             updated_at=settings.updated_at,
         )
 
@@ -53,6 +66,7 @@ def create_llm_client_settings_router(
         try:
             settings = repo.save_settings(
                 response_header_timeout_minutes=body.response_header_timeout_minutes,
+                stream_idle_timeout_minutes=body.stream_idle_timeout_minutes,
             )
         except CloudUserConfigWriteUnavailableError:
             raise HTTPException(
@@ -62,6 +76,7 @@ def create_llm_client_settings_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return LlmClientSettingsResponse(
             response_header_timeout_minutes=settings.response_header_timeout_minutes,
+            stream_idle_timeout_minutes=settings.stream_idle_timeout_minutes,
             updated_at=settings.updated_at,
         )
 

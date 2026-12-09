@@ -50,7 +50,10 @@ from agent_runtime.llm_client.llm_protocol_clients import (
     _count_gemini_tokens,
     _count_openai_responses_tokens,
 )
-from agent_runtime.llm_client.settings_repository import aresolve_llm_response_header_timeout_seconds
+from agent_runtime.llm_client.settings_repository import (
+    aresolve_llm_response_header_timeout_seconds,
+    aresolve_llm_stream_idle_timeout_seconds,
+)
 from agent_runtime.llm_http_trace.models import LlmHttpTraceContext
 from agent_runtime.llm_http_trace.service import LlmHttpTraceService
 from agent_runtime.llm_model_registry.llm_model_registry_service import ResolvedLlmProviderModel
@@ -66,10 +69,14 @@ async def _build_transport_timeouts() -> TransportTimeouts:
     """按本次尝试的环境覆盖或异步读取的设置构造传输超时。"""
     timeout_seconds = await aresolve_llm_response_header_timeout_seconds()
     timeout_ms = int(max(1.0, timeout_seconds) * 1000)
+    # 流式块间空闲：连续 N 毫秒未从 socket 读到任何字节即判超时，每收到一个 chunk 重置一次；
+    # 它不是整条请求的总时长上限，长文件流式生成必须放长（默认 20 分钟，与首包超时对齐）。
+    stream_idle_seconds = await aresolve_llm_stream_idle_timeout_seconds()
+    stream_idle_ms = int(max(1.0, stream_idle_seconds) * 1000)
     return TransportTimeouts(
         connect_timeout_ms=15000,
         response_header_timeout_ms=timeout_ms,
-        stream_idle_timeout_ms=120000,
+        stream_idle_timeout_ms=stream_idle_ms,
     )
 
 
