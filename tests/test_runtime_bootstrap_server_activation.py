@@ -217,7 +217,10 @@ def _persist_durable_bootstrap_state(bootstrap_data_dir: Path) -> None:
     ).save_config(cloud_config)
     local_state = CloudUserConfigLocalStateRepository(lambda: str(bootstrap_data_dir))
     from agent_runtime.prompt_template.runtime_templates import builtin_templates
+    from agent_runtime.agent_definition.builtin_agent_definitions import builtin_agent_definitions
     items = {('prompt_snippet', name): {'name': name, 'text': text} for name, text in builtin_templates().items()}
+    for agent_id, definition in builtin_agent_definitions().items():
+        items['agent_definition', agent_id] = definition.to_dict()
     items['image_generation.runtime_settings', 'default'] = {'llm_policy_group_id': 'in-use'}
     local_state.save_snapshot(config_key=_cloud_user_config_database_key(cloud_config), revision=1, items=items)
     local_state.mark_object_storage_skipped()

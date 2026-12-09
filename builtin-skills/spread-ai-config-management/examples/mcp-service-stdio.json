@@ -1,0 +1,17 @@
+{
+  "service_id": "my-stdio-mcp",
+  "name": "本地 Stdio MCP 服务示例",
+  "description": "通过标准输入输出启动的本机 MCP 工具服务",
+  "enabled": true,
+  "group": "default",
+  "lifecycle_mode": "on_demand",
+  "idle_timeout_seconds": 300,
+  "max_concurrent_calls": 4,
+  "call_queue_timeout_seconds": 30.0,
+  "transport": {
+    "type": "stdio",
+    "command": "node",
+    "args": ["dist/mcp-server.js"],
+    "env": {}
+  }
+}

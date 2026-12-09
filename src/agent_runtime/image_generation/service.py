@@ -112,6 +112,88 @@ class ImageGenerationService:
     def validate_policy(self, policy_group_id: str) -> None:
         self._require_usable_policy(policy_group_id)
 
+    async def test_configuration(self) -> dict[str, Any]:
+        """执行一次极简生图连通性探活，并在完成后清理探活生成的测试文件资源。"""
+        started_at = time.perf_counter()
+        policy_group_id: str | None = None
+        try:
+            policy_group_id, _ = await monitored_to_thread(
+                self._load_configured_policy,
+                pool=BlockingPool.DB_CORE,
+                operation="image_generation.test_resolve_policy",
+                caller="image_generation.test",
+            )
+        except (ImageGenerationConfigurationError, KeyError, ValueError) as exc:
+            return {
+                "success": False,
+                "policy_group_id": policy_group_id,
+                "provider_id": None,
+                "binding_id": None,
+                "model_id": None,
+                "model_alias": None,
+                "api_format": None,
+                "latency_ms": int((time.perf_counter() - started_at) * 1000),
+                "resource_cleaned": False,
+                "error_type": "configuration_error",
+                "error_message": str(exc),
+            }
+
+        try:
+            result = await asyncio.wait_for(
+                self.generate_image(
+                    ImageGenerationRequest(
+                        prompt="A simple solid blue square icon on a plain white background.",
+                        mode=MODE_GENERATE,
+                        n=1,
+                        size="1024x1024",
+                        output_format="png",
+                    )
+                ),
+                timeout=90.0,
+            )
+        except Exception as exc:  # noqa: BLE001 - 探活接口需返回结构化失败诊断
+            return {
+                "success": False,
+                "policy_group_id": policy_group_id,
+                "provider_id": None,
+                "binding_id": None,
+                "model_id": None,
+                "model_alias": None,
+                "api_format": None,
+                "latency_ms": int((time.perf_counter() - started_at) * 1000),
+                "resource_cleaned": False,
+                "error_type": type(exc).__name__,
+                "error_message": _sanitize_probe_error(exc),
+            }
+
+        resource_cleaned = False
+        resource_ids = [item.resource_id for item in result.images if item.resource_id]
+        if resource_ids:
+            try:
+                await call_file_resource_async(
+                    self._file_resource_service,
+                    "delete_resources",
+                    resource_ids,
+                    caller="image_generation.test",
+                )
+                resource_cleaned = True
+            except Exception:  # noqa: BLE001 - 清理失败不影响连通性成功判定
+                logger.warning("生图探活清理测试资源失败: count=%s", len(resource_ids))
+
+        return {
+            "success": True,
+            "policy_group_id": policy_group_id,
+            "provider_id": result.provider_id,
+            "binding_id": result.binding_id,
+            "model_id": result.model_id,
+            "model_alias": result.model_alias,
+            "api_format": result.api_format,
+            "latency_ms": int((time.perf_counter() - started_at) * 1000),
+            "resource_cleaned": resource_cleaned,
+            "error_type": None,
+            "error_message": None,
+        }
+
     async def generate_image(self, request: ImageGenerationRequest) -> ImageGenerationResult:
         if not request.prompt.strip():
             raise ValueError("prompt must not be empty.")
@@ -855,6 +937,17 @@ def _iter_dicts_deep(value: Any):
     elif isinstance(value, list):
         for child in value:
             yield from _iter_dicts_deep(child)
+
+
+def _sanitize_probe_error(exc: BaseException, *, max_length: int = 400) -> str:
+    text = f"{exc}".strip() or type(exc).__name__
+    text = re.sub(
+        r"(sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{8,}|(?:api[_-]?key|token|secret)\s*[=:]\s*[^\s,;]+)",
+        "[REDACTED]",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return text[:max_length] + "..." if len(text) > max_length else text
 
 
 def _text_or_none(value: Any) -> str | None:

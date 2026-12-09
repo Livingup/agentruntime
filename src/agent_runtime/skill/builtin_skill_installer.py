@@ -19,6 +19,11 @@ from typing import Any, Iterator
 logger = logging.getLogger(__name__)
 
 BUILTIN_CONFIG_MANAGEMENT_SKILL_ID = "spread-ai-config-management"
+BUILTIN_ONBOARDING_GUIDE_SKILL_ID = "spread-ai-onboarding-guide"
+BUILTIN_SKILL_IDS = (
+    BUILTIN_CONFIG_MANAGEMENT_SKILL_ID,
+    BUILTIN_ONBOARDING_GUIDE_SKILL_ID,
+)
 _BUILTIN_SKILLS_DIR_ENV = "SPREAD_AI_BUILTIN_SKILLS_DIR"
 _INSTALL_LOCK_TIMEOUT_SECONDS = 10.0
 _INSTALL_LOCK_STALE_SECONDS = 120.0
@@ -68,7 +73,7 @@ class BuiltinSkillInstaller:
 
     def install_all(self, skills_dir: str | Path) -> list[BuiltinSkillInstallResult]:
         """Ensure every built-in Skill directory exists in the user Skill repository."""
-        return [self.install_skill(BUILTIN_CONFIG_MANAGEMENT_SKILL_ID, skills_dir)]
+        return [self.install_skill(skill_id, skills_dir) for skill_id in BUILTIN_SKILL_IDS]
 
     def install_skill(self, skill_id: str, skills_dir: str | Path) -> BuiltinSkillInstallResult:
         """Install one built-in Skill if its target directory is absent."""

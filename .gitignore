@@ -205,6 +205,9 @@ Desktop.ini
 !/tests/test_mcp_config_scheduling.py
 !/tests/test_mcp_governance.py
 !/tests/test_multimodal_url_vs_base64_policy.py
+!/tests/test_builtin_config_skill_payload.py
+!/tests/test_builtin_agent_definitions.py
+!/tests/test_config_probe_endpoints.py
 
 /web-frontend/
 

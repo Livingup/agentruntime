@@ -227,7 +227,9 @@ class AgentExecutionFactory:
         )
         if install_templates:
             from agent_runtime.prompt_template.runtime_templates import install_initial_templates
+            from agent_runtime.agent_definition.builtin_agent_definitions import install_initial_agent_definitions
             install_initial_templates(prompt_snippet_gateway)
+            install_initial_agent_definitions(agent_definition_gateway)
         engine = AgentExecutionEngine(
             runtime_gateway=runtime_gateway,
             agent_definition_gateway=agent_definition_gateway,

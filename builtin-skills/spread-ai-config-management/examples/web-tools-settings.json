@@ -1,0 +1,10 @@
+{
+  "candidates": [
+    {
+      "id": "web_primary",
+      "provider_id": "my-openai-provider",
+      "model_binding_id": "gpt-6-2-astra-responses",
+      "enabled": true
+    }
+  ]
+}

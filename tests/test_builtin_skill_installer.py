@@ -8,17 +8,24 @@ from tempfile import TemporaryDirectory
 
 from agent_runtime.skill.builtin_skill_installer import (
     BUILTIN_CONFIG_MANAGEMENT_SKILL_ID,
+    BUILTIN_ONBOARDING_GUIDE_SKILL_ID,
+    BUILTIN_SKILL_IDS,
     BuiltinSkillInstaller,
 )
 
 
-def _write_source_skill(source_root: Path, *, body: str = "initial") -> Path:
-    skill_dir = source_root / BUILTIN_CONFIG_MANAGEMENT_SKILL_ID
+def _write_source_skill(
+    source_root: Path,
+    *,
+    skill_id: str = BUILTIN_CONFIG_MANAGEMENT_SKILL_ID,
+    body: str = "initial",
+) -> Path:
+    skill_dir = source_root / skill_id
     skill_dir.mkdir(parents=True, exist_ok=True)
     (skill_dir / "SKILL.md").write_text(
         "---\n"
-        f"name: {BUILTIN_CONFIG_MANAGEMENT_SKILL_ID}\n"
-        "description: Built-in config management skill.\n"
+        f"name: {skill_id}\n"
+        f"description: Built-in {skill_id} skill.\n"
         "---\n\n"
         f"# {body}\n",
         encoding="utf-8",
@@ -215,6 +222,26 @@ class BuiltinSkillInstallerTests(unittest.TestCase):
                     await files.aclose()
 
         asyncio.run(_run())
+
+    def test_installs_both_builtin_skills_in_order_without_overwrite(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_root = root / "builtin-skills"
+            target_root = root / "user-skills"
+            for skill_id in BUILTIN_SKILL_IDS:
+                _write_source_skill(source_root, skill_id=skill_id, body=f"body-{skill_id}")
+            installer = BuiltinSkillInstaller(source_root=source_root)
+
+            first = installer.install_all(target_root)
+            self.assertEqual([r.skill_id for r in first], list(BUILTIN_SKILL_IDS))
+            self.assertEqual([r.status for r in first], ["installed", "installed"])
+
+            onboarding_skill_md = target_root / BUILTIN_ONBOARDING_GUIDE_SKILL_ID / "SKILL.md"
+            onboarding_skill_md.write_text("custom onboarding", encoding="utf-8")
+
+            second = installer.install_all(target_root)
+            self.assertEqual([r.status for r in second], ["unchanged", "unchanged"])
+            self.assertEqual(onboarding_skill_md.read_text(encoding="utf-8"), "custom onboarding")
 
 
 if __name__ == "__main__":

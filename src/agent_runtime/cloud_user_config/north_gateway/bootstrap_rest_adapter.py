@@ -232,6 +232,7 @@ def create_runtime_bootstrap_router(
         if body.object_storage_settings is not None and body.object_storage_skipped:
             raise HTTPException(status_code=400, detail="OSS 配置和跳过 OSS 只能二选一。")
         if body.object_storage_settings is not None:
+            _validate_object_storage_bootstrap_body(body.object_storage_settings)
             _save_object_storage_settings(body.object_storage_settings)
             _local_state_repository().mark_object_storage_configured()
         elif body.object_storage_skipped:
@@ -310,6 +311,7 @@ async def _persist_host_first_run(
     if body.object_storage_settings is not None and body.object_storage_skipped:
         raise HTTPException(400, 'OSS 配置和跳过 OSS 只能二选一。')
     if body.object_storage_settings is not None:
+        _validate_object_storage_bootstrap_body(body.object_storage_settings)
         config = target or await saved_target()
         active = registry.active_cloud_database
         candidate_only = (
@@ -828,6 +830,27 @@ def _object_storage_status(
             skipped=skipped,
             configured_or_skipped=readiness.object_storage_configured_or_skipped,
             error_message="本机对象存储设置读取失败。",
+        )
+
+
+def _validate_object_storage_bootstrap_body(body: ObjectStorageBootstrapBody) -> None:
+    missing: list[str] = []
+    if not body.object_storage_region.strip():
+        missing.append("Region")
+    if not body.object_storage_endpoint.strip():
+        missing.append("Endpoint")
+    if not body.object_storage_bucket_name.strip():
+        missing.append("Bucket")
+    if not body.object_storage_public_base_url.strip():
+        missing.append("Public Base URL")
+    if not (body.object_storage_access_key_id or "").strip():
+        missing.append("AccessKey ID")
+    if not (body.object_storage_access_key_secret or "").strip():
+        missing.append("AccessKey Secret")
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"配置阿里云 OSS 时以下字段不能为空：{', '.join(missing)}",
         )
 
 

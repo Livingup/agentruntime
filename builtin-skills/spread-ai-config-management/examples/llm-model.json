@@ -1,0 +1,13 @@
+{
+  "context_window": 1000000,
+  "max_output_tokens": 128000,
+  "group": "gpt",
+  "compression_threshold": 272000,
+  "supports_tool_calling": true,
+  "supports_structured_output": false,
+  "supported_input_modalities": ["text", "image", "pdf"],
+  "input_price_per_million": null,
+  "output_price_per_million": null,
+  "cache_creation_price_per_million": null,
+  "cache_read_price_per_million": null
+}

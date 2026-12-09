@@ -1,0 +1,15 @@
+{
+  "service_id": "codebase-rag",
+  "name": "Codebase RAG 语义检索",
+  "description": "代码库语义搜索、项目知识图谱与增量索引 MCP 服务",
+  "enabled": true,
+  "group": "coding",
+  "lifecycle_mode": "persistent",
+  "max_concurrent_calls": 16,
+  "call_queue_timeout_seconds": 30.0,
+  "transport": {
+    "type": "streamable-http",
+    "url": "http://127.0.0.1:19090/mcp",
+    "headers": {}
+  }
+}

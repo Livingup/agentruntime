@@ -26,6 +26,20 @@ class WebToolsSettingsUpdateBody(BaseModel):
     candidates: list[WebToolPolicyCandidateBody]
 
 
+class WebToolsTestResponse(BaseModel):
+    success: bool
+    candidate_count: int = 0
+    provider_id: str | None = None
+    binding_id: str | None = None
+    model_id: str | None = None
+    model_alias: str | None = None
+    api_format: str | None = None
+    latency_ms: int = 0
+    result_preview: str | None = None
+    error_type: str | None = None
+    error_message: str | None = None
+
+
 def create_web_tools_router(service: WebToolsService) -> APIRouter:
     router = APIRouter()
 
@@ -52,6 +66,11 @@ def create_web_tools_router(service: WebToolsService) -> APIRouter:
         except (ValueError, WebToolsConfigurationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return get_settings()
+
+    @router.post("/test", response_model=WebToolsTestResponse)
+    async def test_web_tools() -> WebToolsTestResponse:
+        result = await service.test_configuration()
+        return WebToolsTestResponse(**result)
 
     return router
 

@@ -4,7 +4,7 @@ description: Manage Spread AI configuration, author local Skill packages, and di
 compatibility: Cross-platform through Node.js 18+, shell commands, and native file manipulation tools.
 metadata:
   display-name: Spread AI 系统管理与运维排错
-  version: "1.7.0"
+  version: "1.8.0"
   managed-by: spread-ai-runtime
   entrypoint.node: scripts/manage-config.mjs
 allowed-tools: terminal_execute_command terminal_read_output file_read file_create file_modify directory_explore text_search
@@ -57,8 +57,11 @@ flowchart TD
 
 ### 1. 入口与支持的资源/动作
 - **脚本入口**：`node scripts/manage-config.mjs <resource> <action> [options]`
-- **资源类型 (`<resource>`)**：`agent`, `prompt`, `llm-provider`, `llm-model`, `llm-policy`, `image-provider`, `image-model`, `image-policy`, `image-settings`, `mcp`, `skill`, `tool`
-- **操作动作 (`<action>`)**：`list`, `get`, `create`, `update`, `patch`, `delete`, `enable`, `disable`, `resolved`, `reorder`, `edit-content` (或 `edit`)
+- **资源类型 (`<resource>`)**：
+  - 通用与编排：`agent`, `prompt`, `mcp`, `tool`, `skill`, `skill-settings`, `skill-group`, `system-settings`
+  - LLM 与生图：`llm-model`, `llm-provider`, `llm-policy`, `llm-metadata`, `image-model`, `image-provider`, `image-policy`, `image-settings`, `image-responses-models`
+  - 工具与平台：`web-tools`, `object-storage`, `lacp-settings`, `lacp-status`
+- **操作动作 (`<action>`)**：`list`, `get`, `create`, `update`, `patch`, `delete`, `enable`, `disable`, `resolved`, `reorder`, `edit-content` (或 `edit`), `refresh`, `connect`, `test`, `inspect`, `tools`
 
 ### 2. 身份认证与凭据约定
 - **当前工作区凭据文件约定**：`<workspace-root>/账户密码.txt`（如 `G:\project\agent\账户密码.txt`），包含 `username=...` 和 `password=...`。
@@ -154,12 +157,14 @@ Payload 格式：`{ "text": "完整的新提示词文本内容" }`
 
 Spread AI 的 Skill 遵循 Agent Skills 开放标准，**完全依托本地文件系统组织，不需要走 HTTP 上传接口**。管家 Agent 直接操作文件系统即可实现 Skill 的新建、修改与扩充。
 
-### 1. 查找系统生效的 Skill 根目录
-执行以下命令读取当前系统配置的 Skill 根目录：
+### 1. 查找与修改系统生效的 Skill 根目录
+执行以下命令读取或修改当前系统配置的 Skill 根目录（设置命令走 `skill-settings`，分组走 `skill-group`，列表只读仍走 `skill list/get`）：
 ```bash
-node scripts/manage-config.mjs skill get --id settings --login-file <auth>
+node scripts/manage-config.mjs skill-settings get --login-file <auth>
+node scripts/manage-config.mjs skill-settings update --file examples/skill-settings.json --login-file <auth>
+node scripts/manage-config.mjs skill refresh --login-file <auth>
 ```
-返回结果示例：
+`skill-settings get` 返回结果示例：
 ```json
 {
   "skills_dir": "G:\\project\\evolution\\skills",
@@ -218,14 +223,24 @@ LLM 接入体系遵循三层架构：
 2. **模型元数据 (`llm-model`)**：声明模型 ID、上下文窗口大小、最大输出 Token、是否支持视觉多模态、计费单价；
 3. **执行策略组 (`llm-policy`)**：聚合一个或多个已绑定的提供商模型候选，配置调用优先级顺序、降级重试链与容错规则。
 
-### 常用操作命令
-- **查看所有策略组**：`node scripts/manage-config.mjs llm-policy list --login-file <auth>`
-- **查看策略组解析详情 (含候选模型与状态)**：
-  ```bash
-  node scripts/manage-config.mjs llm-policy resolved --id gpt-6-astra --login-file <auth>
-  ```
-- **查看所有服务商**：`node scripts/manage-config.mjs llm-provider list --login-file <auth>`
-- **查看所有模型**：`node scripts/manage-config.mjs llm-model list --login-file <auth>`
+### 常用操作命令（含轻量测试与详情指南）
+- **查看支持协议与枚举**：`node scripts/manage-config.mjs llm-metadata get --login-file <auth>`
+- **查看所有策略组 / 服务商 / 模型**：
+  `node scripts/manage-config.mjs llm-policy list --login-file <auth>`
+  `node scripts/manage-config.mjs llm-provider list --login-file <auth>`
+  `node scripts/manage-config.mjs llm-model list --login-file <auth>`
+- **查看策略组解析详情 (注意脱敏，禁止回贴明文 API Key)**：
+  `node scripts/manage-config.mjs llm-policy resolved --id <policy_id> --login-file <auth>`
+- **轻量测试 LLM 策略组连通性**：
+  `node scripts/manage-config.mjs llm-policy test --id <policy_id> --login-file <auth>`
+- **轻量测试图片生成 / 网络工具**：
+  `node scripts/manage-config.mjs image-settings test --login-file <auth>`
+  `node scripts/manage-config.mjs web-tools get --login-file <auth>`
+  `node scripts/manage-config.mjs web-tools update --file examples/web-tools-settings.json --login-file <auth>`
+  `node scripts/manage-config.mjs web-tools test --login-file <auth>`
+
+> **完整配置流与实测排错指引**（LLM 三层新增、生图直连 vs GPT Responses 复用主 LLM 元数据、网络工具 4 协议复用）：见 [`references/llm-image-web-config.md`](references/llm-image-web-config.md)。
+> **MCP 服务、`connect/test/inspect/tools`、阿里云 OSS（及海外地域指引）与 LACP 设置**：见 [`references/mcp-and-oss-config.md`](references/mcp-and-oss-config.md)。
 
 ### 图片生成工具配置管理 (`image-*`)
 

@@ -1,0 +1,12 @@
+{
+  "gateway_provider": "aliyun_oss",
+  "object_storage_region": "cn-hongkong",
+  "object_storage_endpoint": "https://oss-cn-hongkong.aliyuncs.com",
+  "object_storage_bucket_name": "your-oss-bucket-name",
+  "object_storage_public_base_url": "https://your-oss-bucket-name.oss-cn-hongkong.aliyuncs.com/agent-runtime/file-resource",
+  "object_storage_object_key_prefix": "agent-runtime/file-resource",
+  "object_storage_access_key_id": "<YOUR_ACCESS_KEY_ID>",
+  "object_storage_access_key_secret": "<YOUR_ACCESS_KEY_SECRET>",
+  "connect_timeout_seconds": 120,
+  "replace_base64_with_url": true
+}

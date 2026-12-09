@@ -21,8 +21,16 @@ from agent_runtime.sqlite_engine import SqliteEngineFactory
 
 
 DB = {'host': 'fixture.invalid', 'port': 5432, 'database': 'first', 'username': 'fixture', 'password': 'only-in-fixture'}
-OSS = {'object_storage_access_key_id': ' fixture-id ', 'object_storage_access_key_secret': ' fixture-secret ',
-       'object_storage_object_key_prefix': '/folder/', 'connect_timeout_seconds': 1}
+OSS = {
+    'object_storage_endpoint': 'https://oss-cn-hongkong.aliyuncs.com',
+    'object_storage_region': 'cn-hongkong',
+    'object_storage_bucket_name': 'fixture-bucket',
+    'object_storage_public_base_url': 'https://fixture-bucket.oss-cn-hongkong.aliyuncs.com/folder',
+    'object_storage_access_key_id': ' fixture-id ',
+    'object_storage_access_key_secret': ' fixture-secret ',
+    'object_storage_object_key_prefix': '/folder/',
+    'connect_timeout_seconds': 1,
+}
 BOOT = '/api/runtime-bootstrap'
 SNAP = 'cloud_user_config_shared_snapshot'
 CREDS = 'cloud_user_config_bootstrap_settings'

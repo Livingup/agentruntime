@@ -10,18 +10,29 @@ const RESOURCE_PATHS = Object.freeze({
   "llm-model": "/api/llm-registry/models",
   "llm-provider": "/api/llm-registry/providers",
   "llm-policy": "/api/llm-registry/execution-policies",
+  "llm-metadata": "/api/llm-registry/metadata",
   "image-model": "/api/image-generation/llm-registry/models",
   "image-provider": "/api/image-generation/llm-registry/providers",
   "image-policy": "/api/image-generation/llm-registry/execution-policies",
   "image-settings": "/api/image-generation/settings",
+  "image-responses-models": "/api/image-generation/responses-model-options",
+  "web-tools": "/api/web-tools/settings",
+  "object-storage": "/api/file-resources/object-storage-settings",
+  "lacp-settings": "/api/lacp/settings",
+  "lacp-status": "/api/lacp/status",
+  "system-settings": "/api/system-settings",
   prompt: "/api/prompt-snippets/",
   skill: "/api/skills",
+  "skill-settings": "/api/skills/settings",
+  "skill-group": "/api/skills",
   tool: "/api/tools/",
 })
 
 const RESOURCES = new Set(Object.keys(RESOURCE_PATHS))
 const REGISTRY_SAVE_RESOURCES = new Set(["llm-model", "llm-provider", "llm-policy", "image-model", "image-provider", "image-policy"])
 const RESOLVABLE_POLICY_RESOURCES = new Set(["llm-policy", "image-policy"])
+const READONLY_SINGLETON_RESOURCES = new Set(["llm-metadata", "image-responses-models", "lacp-status", "system-settings"])
+const UPDATABLE_SINGLETON_RESOURCES = new Set(["skill-settings", "web-tools", "object-storage", "lacp-settings"])
 const ACTIONS = new Set([
   "list",
   "get",
@@ -35,6 +46,11 @@ const ACTIONS = new Set([
   "reorder",
   "edit-content",
   "edit",
+  "refresh",
+  "connect",
+  "test",
+  "inspect",
+  "tools",
 ])
 
 class ConfigClientError extends Error {
@@ -158,30 +174,34 @@ function ensureSupportedNodeVersion() {
 function helpText() {
   return [
     "Usage: node scripts/manage-config.mjs <resource> <action> [options]",
-    "Resources: agent, mcp, llm-model, llm-provider, llm-policy, image-model, image-provider, image-policy, image-settings, prompt, skill, tool",
-    "Actions: list, get, create, update, patch, delete, enable, disable, resolved, reorder, edit-content (or edit)",
-    "Read-only metadata: skill list/get and tool list/get. Tool execution is not exposed.",
+    "Resources: agent, mcp, llm-model, llm-provider, llm-policy, llm-metadata, image-model, image-provider, image-policy, image-settings, image-responses-models, web-tools, object-storage, lacp-settings, lacp-status, system-settings, prompt, skill, skill-settings, skill-group, tool",
+    "Actions: list, get, create, update, patch, delete, enable, disable, resolved, reorder, edit-content (or edit), refresh, connect, test, inspect, tools",
+    "Read-only metadata: skill list/get (plus skill refresh), tool list/get, llm-metadata, image-responses-models, lacp-status, system-settings. Tool execution is not exposed.",
     "Options: --id <id> --sub-path <path> --file <path|-> --runtime-url <url> --login-file <path> --token-file <path> --token-stdin --auth-file <path>",
     "Auth priority: explicit token sources first, then login properties file, then advanced token environment fallbacks. Never pass passwords or tokens as command-line values.",
   ].join("\n")
 }
 
 async function execute(args) {
-  const { method, relativePath, body } = await buildRequest(args)
+  const built = await buildRequest(args)
   const explicitTokenRequested = Boolean(args.tokenFile || args.tokenStdin || args.authFile)
   const loginProperties = args.loginFile && !explicitTokenRequested ? await readLoginProperties(args.loginFile) : null
   const runtimeUrl = (args.runtimeUrl || loginProperties?.runtime_url || DEFAULT_RUNTIME_URL).replace(/\/+$/, "")
-  const url = joinEndpoint(runtimeUrl, RESOURCE_PATHS[args.resource], relativePath)
-  const headers = { Accept: "application/json" }
   const auth = await resolveAuth(args, runtimeUrl, loginProperties)
-  headers.Authorization = `Bearer ${auth.token}`
-  const init = { method, headers }
-  if (body !== null) {
-    headers["Content-Type"] = "application/json; charset=utf-8"
-    init.body = body
-  }
 
   try {
+    if (built.composite === "object-storage-test") {
+      return await executeObjectStorageTest(runtimeUrl, auth.token)
+    }
+    const { method, relativePath: relPath, body, basePath } = built
+    const url = joinEndpoint(runtimeUrl, basePath || RESOURCE_PATHS[args.resource], relPath)
+    const headers = { Accept: "application/json", Authorization: `Bearer ${auth.token}` }
+    const init = { method, headers }
+    if (body !== null) {
+      headers["Content-Type"] = "application/json; charset=utf-8"
+      init.body = body
+    }
+
     let response
     try {
       response = await fetch(url, init)
@@ -206,13 +226,78 @@ async function execute(args) {
   }
 }
 
+async function executeObjectStorageTest(runtimeUrl, token) {
+  const probePngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+  const createResp = await fetch(`${runtimeUrl}/api/file-resources`, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json; charset=utf-8",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      resources: [
+        {
+          name: "oss-connectivity-probe.png",
+          mime_type: "image/png",
+          base64_content: probePngBase64,
+        },
+      ],
+    }),
+  })
+  const createText = await createResp.text()
+  if (!createResp.ok) {
+    throw configErrorFromResponse(createText, createResp.statusText, createResp.status)
+  }
+  const created = parseJsonOrText(createText)
+  const item = Array.isArray(created?.resources) ? created.resources[0] : null
+  const resourceId = item?.resource_id || null
+  let cleaned = false
+  if (resourceId) {
+    try {
+      const delResp = await fetch(`${runtimeUrl}/api/file-resources/${encodeURIComponent(resourceId)}`, {
+        method: "DELETE",
+        headers: { Accept: "application/json", Authorization: `Bearer ${token}` },
+      })
+      cleaned = delResp.ok
+    } catch {
+      cleaned = false
+    }
+  }
+  const status = item?.object_storage_status || "unknown"
+  const success = status === "succeeded" && Boolean(item?.object_storage_url)
+  return {
+    success,
+    object_storage_status: status,
+    degraded_reason: item?.degraded_reason ?? null,
+    object_storage_url: item?.object_storage_url ?? "",
+    resource_id: resourceId,
+    cleaned,
+  }
+}
+
 async function buildRequest(args) {
   const { resource, action, id, subPath } = args
   if (resource === "image-settings") {
     return buildImageSettingsRequest(args)
   }
+  if (READONLY_SINGLETON_RESOURCES.has(resource)) {
+    return buildReadonlySingletonRequest(args)
+  }
+  if (UPDATABLE_SINGLETON_RESOURCES.has(resource)) {
+    return buildUpdatableSingletonRequest(args)
+  }
+  if (resource === "skill-group") {
+    return buildSkillGroupRequest(args)
+  }
   if (resource === "tool") {
     return buildToolReadRequest(args)
+  }
+  if (resource === "skill" && action === "refresh") {
+    if (id || subPath) {
+      throw new ConfigClientError("skill refresh does not accept --id or --sub-path.")
+    }
+    return { method: "POST", relativePath: "refresh", body: null }
   }
   switch (action) {
     case "list":
@@ -257,6 +342,34 @@ async function buildRequest(args) {
       }
       requireId(id, "disable")
       return { method: "POST", relativePath: relativePath(id, "disable"), body: null }
+    case "connect":
+      if (resource !== "mcp") {
+        throw new ConfigClientError("connect is only supported for mcp.")
+      }
+      requireId(id, "connect")
+      return { method: "POST", relativePath: relativePath(id, "connect"), body: null }
+    case "test":
+      if (resource === "mcp") {
+        requireId(id, "test")
+        return { method: "POST", basePath: "/api/mcp/", relativePath: relativePath(id, "test"), body: null }
+      }
+      if (resource === "llm-policy") {
+        requireId(id, "test")
+        return { method: "POST", relativePath: relativePath(id, "test"), body: null }
+      }
+      throw new ConfigClientError(`${resource} does not support test.`)
+    case "inspect":
+      if (resource !== "mcp") {
+        throw new ConfigClientError("inspect is only supported for mcp.")
+      }
+      requireId(id, "inspect")
+      return { method: "GET", basePath: "/api/mcp/", relativePath: relativePath(id, "inspect"), body: null }
+    case "tools":
+      if (resource !== "mcp") {
+        throw new ConfigClientError("tools is only supported for mcp.")
+      }
+      requireId(id, "tools")
+      return { method: "GET", basePath: "/api/mcp/", relativePath: relativePath(id, "tools"), body: null }
     case "resolved":
       if (!RESOLVABLE_POLICY_RESOURCES.has(resource)) {
         throw new ConfigClientError("resolved is only supported for llm-policy and image-policy.")
@@ -299,9 +412,64 @@ async function buildImageSettingsRequest(args) {
       return { method: "GET", relativePath: "", body: null }
     case "update":
       return { method: "PUT", relativePath: "", body: await readPayload(args.file) }
+    case "test":
+      return { method: "POST", basePath: "/api/image-generation/", relativePath: "test", body: null }
     default:
-      throw new ConfigClientError("image-settings supports only list, get, and update.")
+      throw new ConfigClientError("image-settings supports only list, get, update, and test.")
   }
+}
+
+function buildReadonlySingletonRequest(args) {
+  const { resource, action, id, subPath } = args
+  if (id || subPath) {
+    throw new ConfigClientError(`${resource} is a singleton and does not accept --id or --sub-path.`)
+  }
+  if (action === "list" || action === "get") {
+    return { method: "GET", relativePath: "", body: null }
+  }
+  throw new ConfigClientError(`${resource} is read-only and supports only list and get.`)
+}
+
+async function buildUpdatableSingletonRequest(args) {
+  const { resource, action, id, subPath } = args
+  if (id || subPath) {
+    throw new ConfigClientError(`${resource} is a singleton and does not accept --id or --sub-path.`)
+  }
+  switch (action) {
+    case "list":
+    case "get":
+      return { method: "GET", relativePath: "", body: null }
+    case "update":
+      if (!args.file) {
+        throw new ConfigClientError(`${resource} update requires --file.`)
+      }
+      return { method: "PUT", relativePath: "", body: await readPayload(args.file) }
+    case "test":
+      if (resource === "web-tools") {
+        return { method: "POST", basePath: "/api/web-tools/", relativePath: "test", body: null }
+      }
+      if (resource === "object-storage") {
+        return { composite: "object-storage-test" }
+      }
+      throw new ConfigClientError(`${resource} does not support test.`)
+    default:
+      throw new ConfigClientError(`${resource} supports only list, get, and update${resource === "web-tools" || resource === "object-storage" ? ", plus test" : ""}.`)
+  }
+}
+
+async function buildSkillGroupRequest(args) {
+  const { action, id, subPath } = args
+  if (subPath) {
+    throw new ConfigClientError("skill-group does not accept --sub-path.")
+  }
+  if (action !== "update" && action !== "patch") {
+    throw new ConfigClientError("skill-group supports only update or patch with --id <skill_id> --file <payload>.")
+  }
+  requireId(id, action)
+  if (!args.file) {
+    throw new ConfigClientError(`skill-group ${action} requires --file.`)
+  }
+  return { method: "PATCH", relativePath: relativePath(id, "group"), body: await readPayload(args.file) }
 }
 
 function buildToolReadRequest(args) {

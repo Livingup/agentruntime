@@ -211,6 +211,7 @@ def create_app(
         create_llm_http_trace_router,
     )
     from agent_runtime.llm_client import LlmClientFactory
+    from agent_runtime.llm_client.policy_probe import test_execution_policy
     from agent_runtime.llm_client.settings_repository import create_llm_client_settings_repository
     from agent_runtime.llm_client.north_gateway.llm_client_settings_rest_adapter import (
         create_llm_client_settings_router,
@@ -1025,12 +1026,17 @@ def create_app(
             logs_management_service.start_scheduler()
             await skill_gateway.aopen()
             from agent_runtime.prompt_template.runtime_templates import install_initial_templates
+            from agent_runtime.agent_definition.builtin_agent_definitions import install_initial_agent_definitions
+
+            def _install_initial_builtin_assets() -> None:
+                install_initial_templates(prompt_gateway)
+                install_initial_agent_definitions(agent_definition_gateway)
+
             await monitored_to_thread(
-                install_initial_templates,
-                prompt_gateway,
+                _install_initial_builtin_assets,
                 pool=BlockingPool.DB_CORE,
                 caller="runtime_lifespan",
-                operation="prompt_template.install_initial_templates",
+                operation="runtime.install_initial_builtin_assets",
             )
             if runtime_full_mode_active:
                 await load_mcp_cached_metadata()
@@ -1700,6 +1706,10 @@ def create_app(
         create_llm_model_registry_router(
             llm_model_registry_gateway,
             execution_policy_reference_checker=_probe_llm_execution_policy_references,
+            execution_policy_tester=lambda policy_id: test_execution_policy(
+                policy_id,
+                registry_gateway=llm_model_registry_gateway,
+            ),
         ),
         prefix="/api/llm-registry",
         tags=["LLM 服务商与模型注册"],

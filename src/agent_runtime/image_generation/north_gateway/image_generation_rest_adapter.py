@@ -29,6 +29,20 @@ class ImageGenerationSettingsUpdateBody(BaseModel):
     llm_policy_group_id: str | None = None
 
 
+class ImageGenerationTestResponse(BaseModel):
+    success: bool
+    policy_group_id: str | None = None
+    provider_id: str | None = None
+    binding_id: str | None = None
+    model_id: str | None = None
+    model_alias: str | None = None
+    api_format: str | None = None
+    latency_ms: int = 0
+    resource_cleaned: bool = False
+    error_type: str | None = None
+    error_message: str | None = None
+
+
 def create_image_generation_router(service: ImageGenerationService) -> APIRouter:
     router = APIRouter()
 
@@ -73,6 +87,11 @@ def create_image_generation_router(service: ImageGenerationService) -> APIRouter
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return get_settings()
+
+    @router.post("/test", response_model=ImageGenerationTestResponse)
+    async def test_image_generation() -> ImageGenerationTestResponse:
+        result = await service.test_configuration()
+        return ImageGenerationTestResponse(**result)
 
     return router
 

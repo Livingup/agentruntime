@@ -1,0 +1,16 @@
+{
+  "name": "默认主对话策略组",
+  "description": "主 LLM 对话与 Agent 默认执行策略组，按候选顺序自动容错切换。",
+  "group": "default",
+  "enabled": true,
+  "unsupported_input_modality_strategy": "degrade",
+  "candidates": [
+    {
+      "id": "primary-gpt",
+      "provider_id": "my-openai-provider",
+      "model_binding_id": "gpt-6-2-astra-responses",
+      "enabled": true
+    }
+  ],
+  "enable_openai_responses_compact": false
+}

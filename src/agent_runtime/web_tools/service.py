@@ -4,6 +4,7 @@ import asyncio
 import html
 import json
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -81,6 +82,78 @@ class WebToolsService:
 
     def supported_api_formats(self) -> tuple[str, ...]:
         return self._adapter_registry.supported_api_formats()
+
+    async def test_configuration(self) -> dict[str, Any]:
+        """执行一次轻量网络搜索连通性探活。"""
+        started_at = time.perf_counter()
+        candidate_count = 0
+        try:
+            resolved = await monitored_to_thread(
+                self._resolve_enabled_candidates,
+                pool=BlockingPool.DB_CORE,
+                operation="web_tools.test_resolve_candidates",
+                caller="web_tools.test",
+            )
+            candidate_count = len(resolved)
+        except (WebToolsConfigurationError, KeyError, ValueError) as exc:
+            return {
+                "success": False,
+                "candidate_count": 0,
+                "provider_id": None,
+                "binding_id": None,
+                "model_id": None,
+                "model_alias": None,
+                "api_format": None,
+                "latency_ms": int((time.perf_counter() - started_at) * 1000),
+                "result_preview": None,
+                "error_type": "configuration_error",
+                "error_message": str(exc),
+            }
+
+        try:
+            result = await asyncio.wait_for(
+                self.web_search(WebSearchRequest(query="Python official website", max_results=3)),
+                timeout=60.0,
+            )
+        except Exception as exc:  # noqa: BLE001 - 探活接口需返回结构化失败诊断
+            text = f"{exc}".strip() or type(exc).__name__
+            sanitized = re.sub(
+                r"(sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{8,}|(?:api[_-]?key|token|secret)\s*[=:]\s*[^\s,;]+)",
+                "[REDACTED]",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if len(sanitized) > 400:
+                sanitized = sanitized[:400] + "..."
+            return {
+                "success": False,
+                "candidate_count": candidate_count,
+                "provider_id": None,
+                "binding_id": None,
+                "model_id": None,
+                "model_alias": None,
+                "api_format": None,
+                "latency_ms": int((time.perf_counter() - started_at) * 1000),
+                "result_preview": None,
+                "error_type": type(exc).__name__,
+                "error_message": sanitized,
+            }
+
+        summary = str(result.data.get("summary") or result.content or "").strip()
+        preview = summary[:200] + "..." if len(summary) > 200 else summary
+        return {
+            "success": True,
+            "candidate_count": candidate_count,
+            "provider_id": result.provider_id,
+            "binding_id": result.binding_id,
+            "model_id": result.model_id,
+            "model_alias": result.model_alias,
+            "api_format": result.api_format,
+            "latency_ms": int((time.perf_counter() - started_at) * 1000),
+            "result_preview": preview or "OK",
+            "error_type": None,
+            "error_message": None,
+        }
 
     async def web_search(self, request: WebSearchRequest) -> WebToolResult:
         queries = _normalize_text_batch(

@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -291,6 +291,23 @@ class LlmRegistryMetadataResponse(BaseModel):
     unsupported_input_modality_strategies: list[str] = Field(default_factory=list)
 
 
+class LlmExecutionPolicyTestResponse(BaseModel):
+    """LLM 执行策略组连通性测试响应。"""
+
+    success: bool
+    policy_group_id: str
+    provider_id: str | None = None
+    model_binding_id: str | None = None
+    model_id: str | None = None
+    model_alias: str | None = None
+    api_format: str | None = None
+    candidate_index: int | None = None
+    latency_ms: int = 0
+    reply_preview: str | None = None
+    error_type: str | None = None
+    error_message: str | None = None
+
+
 # ── 路由工厂 ─────────────────────────────────────────────────────
 
 
@@ -301,6 +318,7 @@ def create_llm_model_registry_router(
     unsupported_input_modality_strategies: tuple[str, ...] | None = None,
     readonly_models: bool = False,
     execution_policy_reference_checker: Callable[[str], list[str]] | None = None,
+    execution_policy_tester: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
 ) -> APIRouter:
     """根据网关实例创建 LLM 注册 REST API 路由。
 
@@ -576,6 +594,26 @@ def create_llm_model_registry_router(
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         return _resolved_execution_policy_to_response(resolved)
+
+    if execution_policy_tester is not None:
+
+        @router.post(
+            "/execution-policies/{policy_group_id}/test",
+            response_model=LlmExecutionPolicyTestResponse,
+        )
+        async def test_execution_policy_endpoint(
+            policy_group_id: str,
+        ) -> LlmExecutionPolicyTestResponse:
+            try:
+                result = await execution_policy_tester(policy_group_id)
+            except KeyError:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"LLM 执行策略组不存在: {policy_group_id}",
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            return LlmExecutionPolicyTestResponse(**result)
 
     @router.get("/execution-policies/{policy_group_id}/candidates", response_model=list[dict[str, Any]])
     def list_execution_policy_candidates(policy_group_id: str) -> list[dict[str, Any]]:

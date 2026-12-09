@@ -30,10 +30,10 @@ CREATE TABLE IF NOT EXISTS object_storage_settings (
 """
 
 DEFAULT_OBJECT_STORAGE_GATEWAY_PROVIDER = "aliyun_oss"
-DEFAULT_OBJECT_STORAGE_ENDPOINT = "https://oss-cn-hongkong.aliyuncs.com"
-DEFAULT_OBJECT_STORAGE_REGION = "cn-hongkong"
-DEFAULT_OBJECT_STORAGE_BUCKET_NAME = "agent-runtime-resources"
-DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL = "https://agent-runtime-resources.oss-cn-hongkong.aliyuncs.com/agent-runtime/file-resource"
+DEFAULT_OBJECT_STORAGE_ENDPOINT = ""
+DEFAULT_OBJECT_STORAGE_REGION = ""
+DEFAULT_OBJECT_STORAGE_BUCKET_NAME = ""
+DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL = ""
 DEFAULT_OBJECT_STORAGE_OBJECT_KEY_PREFIX = "agent-runtime/file-resource"
 DEFAULT_OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS = 120
 DEFAULT_OBJECT_STORAGE_REPLACE_BASE64_WITH_URL = True
@@ -110,10 +110,10 @@ def _settings_from_row(row: tuple[Any, ...] | None) -> ObjectStorageRuntimeSetti
         return _default_object_storage_settings()
     return ObjectStorageRuntimeSettings(
         gateway_provider=_normalize_gateway_provider(row[0]),
-        object_storage_endpoint=str(row[1] or DEFAULT_OBJECT_STORAGE_ENDPOINT),
-        object_storage_region=str(row[2] or DEFAULT_OBJECT_STORAGE_REGION),
-        object_storage_bucket_name=str(row[3] or DEFAULT_OBJECT_STORAGE_BUCKET_NAME),
-        object_storage_public_base_url=str(row[4] or DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL),
+        object_storage_endpoint=str(row[1] or "").strip(),
+        object_storage_region=str(row[2] or "").strip(),
+        object_storage_bucket_name=str(row[3] or "").strip(),
+        object_storage_public_base_url=str(row[4] or "").strip(),
         object_storage_object_key_prefix=str(row[5] or DEFAULT_OBJECT_STORAGE_OBJECT_KEY_PREFIX),
         object_storage_access_key_id=_nullable_text(row[6]),
         object_storage_access_key_secret=_nullable_text(row[7]),
@@ -320,12 +320,10 @@ def object_storage_settings_from_payload(
         return _default_object_storage_settings()
     return ObjectStorageRuntimeSettings(
         gateway_provider=_normalize_gateway_provider(payload.get("gateway_provider")),
-        object_storage_endpoint=str(payload.get("object_storage_endpoint") or DEFAULT_OBJECT_STORAGE_ENDPOINT),
-        object_storage_region=str(payload.get("object_storage_region") or DEFAULT_OBJECT_STORAGE_REGION),
-        object_storage_bucket_name=str(payload.get("object_storage_bucket_name") or DEFAULT_OBJECT_STORAGE_BUCKET_NAME),
-        object_storage_public_base_url=str(
-            payload.get("object_storage_public_base_url") or DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL
-        ),
+        object_storage_endpoint=str(payload.get("object_storage_endpoint") or "").strip(),
+        object_storage_region=str(payload.get("object_storage_region") or "").strip(),
+        object_storage_bucket_name=str(payload.get("object_storage_bucket_name") or "").strip(),
+        object_storage_public_base_url=str(payload.get("object_storage_public_base_url") or "").strip(),
         object_storage_object_key_prefix=str(
             payload.get("object_storage_object_key_prefix") or DEFAULT_OBJECT_STORAGE_OBJECT_KEY_PREFIX
         ),
@@ -352,12 +350,10 @@ def prepare_object_storage_save(
     """Normalize one shared setting and its PG payload, without touching the authority or the snapshot."""
     settings = ObjectStorageRuntimeSettings(
         gateway_provider=_normalize_gateway_provider(gateway_provider),
-        object_storage_endpoint=object_storage_endpoint.strip() or DEFAULT_OBJECT_STORAGE_ENDPOINT,
-        object_storage_region=object_storage_region.strip() or DEFAULT_OBJECT_STORAGE_REGION,
-        object_storage_bucket_name=object_storage_bucket_name.strip() or DEFAULT_OBJECT_STORAGE_BUCKET_NAME,
-        object_storage_public_base_url=(
-            object_storage_public_base_url.strip() or DEFAULT_OBJECT_STORAGE_PUBLIC_BASE_URL
-        ).rstrip('/'),
+        object_storage_endpoint=object_storage_endpoint.strip(),
+        object_storage_region=object_storage_region.strip(),
+        object_storage_bucket_name=object_storage_bucket_name.strip(),
+        object_storage_public_base_url=object_storage_public_base_url.strip().rstrip('/'),
         object_storage_object_key_prefix=(
             object_storage_object_key_prefix.strip() or DEFAULT_OBJECT_STORAGE_OBJECT_KEY_PREFIX
         ).strip('/'),

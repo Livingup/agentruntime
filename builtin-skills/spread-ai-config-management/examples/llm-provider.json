@@ -1,0 +1,34 @@
+{
+  "group": "default",
+  "api_base_url": "https://api.openai.com/v1",
+  "custom_headers": {},
+  "api_keys": [
+    {
+      "name": "primary",
+      "key": "${OPENAI_API_KEY}"
+    }
+  ],
+  "support_openai_responses_compact": true,
+  "retry": {
+    "max_retries_per_key": 3,
+    "initial_delay_seconds": 1.0,
+    "max_delay_seconds": 30.0,
+    "retryable_status_codes": [429, 500, 502, 503, 504]
+  },
+  "models": [
+    {
+      "id": "gpt-6-2-astra-responses",
+      "model_id": "gpt-6.2-Astra",
+      "model_alias": "gpt-6.2-Astra",
+      "api_format": "openai_responses",
+      "tool_choice": null,
+      "thinking": null,
+      "custom_request_params": null,
+      "api_base_url": null,
+      "custom_headers": {},
+      "api_keys": [],
+      "support_openai_responses_compact": true,
+      "price_multiplier": 1.0
+    }
+  ]
+}
