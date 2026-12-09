@@ -4,7 +4,7 @@ description: Interactive onboarding playbook, external ecosystem deployment guid
 compatibility: Cross-platform through Node.js 18+, Python 3.11+, Git, and Spread AI Runtime REST APIs.
 metadata:
   display-name: Spread AI 使用向导与初始化手册
-  version: "1.2.2"
+  version: "1.3.0"
   managed-by: spread-ai-runtime
 allowed-tools: terminal_execute_command terminal_read_output file_read file_create file_modify directory_explore text_search
 ---
@@ -55,9 +55,26 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 
 ## 三、严格三层 8 步自底向上引导顺序（严禁倒置与平级乱选）
 
-### 阶段 0：鉴权登录与一键体检
+### 阶段 0：鉴权登录、现状体检与开局初始化清单
 1. 用自然语言向用户索取 Spread AI 登录账号和密码，写入系统临时目录后执行 `auth login --delete-login-file` 与 `env inspect`。
-2. 向用户展示简洁的环境现状表（已就绪 / 未配置 / 待验证）和自底向上配置路线图，然后**直接进入当前第一个未决步骤**；**严禁**丢出「先装编排套件 / 先装 codebase-rag / 我自己定顺序」的乱序菜单，也**严禁**把 Step 8 推荐为第一项。
+2. **向用户展示完整的「Spread AI 初始化配置清单」**（对照下列模板填入实际检查状态，每项说清**当前状态 + 一句话作用 + 依赖关系 + 是否可跳过**）：
+
+| 顺序 | 配置项 | 当前状态 | 一句话作用 | 依赖关系 | 建议级别 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Step 1 | **LLM 模型/服务商/策略组** | 按实测填 | 让 Spread AI 能正常对话与思考的基础引擎 | 所有 Agent 与联网搜索的上游底座 | 已有先测通，按需新增 |
+| Step 2 | **图片生成工具** | 按实测填 | 让执行 Agent 能生成和编辑图片（仅支持 GPT） | 可与通用对话隔离，也可复用已配 `gpt*` 模型 | **可跳过** |
+| Step 3 | **联网搜索工具** | 按实测填 | 让执行 Agent 能实时搜网页、读 URL 内容 | **依赖 Step 1**（复用主 LLM 支持联网的接入项） | **可跳过** |
+| Step 4 | **阿里云 OSS 对象存储** | 按实测填 | 大图/PDF 走 URL 降延迟并支持跨端传图 | 独立；境外 LLM 需选 `cn-hongkong` | **可跳过** |
+| Step 5 | **Skills 根目录与专业 Skill** | 按实测填 | 为编排套件提供工程与架构规范手册 | **被 Step 8 编排 Agent 依赖** | **强烈建议必做** |
+| Step 6 | **`codebase-rag` 代码语义检索** | 按实测填 | 索引本机 Git 仓库做语义检索与知识沉淀 | 必须装本机；**强依赖 Gemini Key + Qdrant**；**Step 8 强依赖它** | **强烈建议必做** |
+| Step 7 | **`lacp` 跨端 Agent 协作** | 按实测填 | 跨设备/跨应用发现并联络其他 Agent | 独立服务（云端/VPS 或本机），需 MCP+客户端双侧配通 | **可跳过** |
+| Step 8 | **内置编排套件** (`Scout` / `problem-worker` / `task-orchestrator`) | 按实测填 | 一句话拆解、检索、编码、核验完成复杂开发任务 | **强依赖 Step 1、Step 5、Step 6**；可选用 Step 2/3/7 | **强烈建议必做** |
+
+3. **清单下方必须说明跳过规则与硬依赖边界**：
+   - 你可按需要跳过任意项（甚至**全部跳过**）；
+   - 不配生图工具、联网搜索、OSS 或 `lacp` 时，创建三个内置编排 Agent 会自动去掉对应工具权限或 MCP 服务，不影响核心研发流程；
+   - **但 `codebase-rag` 是三个内置编排 Agent 的强依赖基础能力**：若跳过 `codebase-rag`（或全部跳过），我们将**不创建** `Scout`、`problem-worker`、`task-orchestrator`。
+4. **询问用户并按自底向上顺序启动**：列完清单后询问用户准备从第一项未决步骤开始（或跳过哪几项），**严禁**丢出「先装编排套件 / 先装 codebase-rag / 我自己定顺序」的平级乱序菜单。
 
 ### 第 1 层 — 基础能力与基础设施（Step 1~4，决定上层可用工具）
 
@@ -102,14 +119,14 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 
 ### 第 3 层 — 上层应用装配（Step 8，最终汇聚步，严禁前置）
 
-#### Step 8 — 装配 `Scout`、`problem-worker` 与 `task-orchestrator`（仅在 Step 1~7 全部完成或明确跳过后执行）
-- 严格阅读 `references/orchestration-blueprints.md` 并按 Step 1~7 的**实际实测与跳过结果**动态裁剪能力：
-  - 若用户在前序主动跳过了 `codebase-rag`，装配前须先提醒“将缺少代码语义检索与知识沉淀能力”并确认后再创建；
+#### Step 8 — 装配 `Scout`、`problem-worker` 与 `task-orchestrator`（强依赖 Step 1 / Step 5 / Step 6）
+- **硬前置门禁（不可绕过）**：这 3 个内置编排 Agent **强依赖 `codebase-rag` 代码语义检索服务**。**如果用户在 Step 6 跳过了 `codebase-rag`（或未实测通过），则本步骤跳过执行、不创建这 3 个 Agent**，只需明确说明“因未配置 `codebase-rag`，暂不创建三个内置编排 Agent；待日后配好随时可补建”，随后收尾清理会话即可。
+- 当 Step 6 已实测通过时，严格阅读 `references/orchestration-blueprints.md` 并按 Step 1~7 的**实际实测与跳过结果**动态裁剪能力：
   - 按前置 Prompt 片段 → `Scout` → `problem-worker` → `task-orchestrator` 顺序创建；
   - `default_llm_policy_group_id` 填入已测通的主力 LLM 策略组 ID；
-  - `generate_image`/`image_save` 仅在 Step 2 实测通过后挂载；
-  - `web_search`/`read_url_context` 仅在 Step 3 实测通过后挂载；
-  - `codebase-rag` MCP 仅在 Step 6 实测通过后挂载（工具清单以 `mcp tools` 实际返回为准）；
+  - `generate_image`/`image_save` 仅在 Step 2 实测通过后挂载（跳过则移除，不添此工具）；
+  - `web_search`/`read_url_context` 仅在 Step 3 实测通过后挂载（跳过则移除，不添此工具）；
+  - `codebase-rag` MCP 按 Step 6 `mcp tools` 真实返回值挂载；
   - **Step 7 跳过 LACP 时，绝不在 `task-orchestrator` 和 `problem-worker` 的 `mcp_tools` 中写入 `lacp`**；
   - `skill_ids` 仅绑定 `skill list` 中真实存在的 Skill ID。
 - 创建后执行 `agent get` 逐一验收，调用 `auth logout` 清理系统临时会话文件，向用户展示最终能力总表与“如何使用 `task-orchestrator` 开始第一个任务”的简明指引。

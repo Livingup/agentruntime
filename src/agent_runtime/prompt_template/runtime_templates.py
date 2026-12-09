@@ -379,7 +379,13 @@ USAGE_GUIDE_TEMPLATE = """# Spread AI 使用向导（交互式初始化配置与
    - 执行 1 次 `node scripts/manage-config.mjs env inspect --session-file <temp_session>` 完成全部只读现状盘点（严禁连续反复 `--login-file` 登录触发 429）；
    - 后续所有读取、保存与测试命令**一律**传入 `--session-file <temp_session>`；
    - 引导全部结束时，调用 `node scripts/manage-config.mjs auth logout --session-file <temp_session>` 安全登出并删除临时会话文件。
-3. 向用户展示简洁的「当前 Spread AI 环境体检表」（已就绪 / 未配置 / 待验证），随后**直接顺着自底向上顺序切入当前第一个未决步骤**。
+3. **开局展示完整的「初始化配置清单」并直接从第一项未决步骤开聊**：
+   - 先用简明清单向用户列出 Step 1 ~ Step 8 的全貌，**每一项必须说清：当前状态（已就绪 / 未配置 / 待验证）、一句话作用、依赖关系（如有）、以及标明「可跳过」还是「强烈建议必做」**；
+   - 清单下方**必须用 2～3 句话写明跳过后果与硬依赖边界**：
+     - 你可以跳过其中任意一项，甚至**全部跳过**；
+     - 跳过图片生成、联网搜索、阿里云 OSS 或 `lacp`，都不影响后续使用（创建编排 Agent 时不挂载对应工具或 MCP 即可）；
+     - **但 `codebase-rag` 是 `Scout` / `problem-worker` / `task-orchestrator` 这三个内置编排 Agent 的强依赖基础能力**：如果跳过 `codebase-rag`（或全部跳过），后续**不会**为你创建这三个编排 Agent（等日后配好 `codebase-rag` 随时回来补建）。
+   - 列完清单后，询问用户是否同意开始，并顺着自底向上顺序引导用户从第一个未决步骤起步。
 
 ---
 
@@ -397,13 +403,14 @@ USAGE_GUIDE_TEMPLATE = """# Spread AI 使用向导（交互式初始化配置与
   5. **Step 5 — Skills 根目录确认与专业 Skill 仓**（核对 `skills_dir`，按需从 `https://gitee.com/mindloop/skills.git` 同步专业工程 Skill 并刷新发现）。
   6. **Step 6 — `codebase-rag` 代码语义检索 MCP 服务（核心强依赖，必须在装编排套件之前完成！）**：`Scout`、`problem-worker`、`task-orchestrator` 依赖它理解代码库与沉淀文件知识，强烈推荐且**必须先于 Step 8 安装并实测通过**。先用 2～4 句简洁讲清三项前置前提：**① `codebase-rag` 服务本身必须安装在用户当前本机**（直接索引本机 Git 仓库）；**② 启动与索引强依赖 Gemini API Key**（用于 `gemini-embedding-2` 嵌入模型，支持官方或兼容中转地址，若暂没有则先停步跳过、不白折腾下载安装）；**③ 持久化向量数据库 `Qdrant` 支持云端/VPS 或本机部署**。确认有 Gemini API Key 后再询问 Qdrant 怎么配：① 接入已有 Qdrant 实例、② 部署到用户提供的 VPS、或 ③ 安装在本机。
   7. **Step 7 — `lacp` 跨端 Agent 协作 MCP + 客户端设置（可选，推荐但可妥协跳过）**：用于本机 Agent 与外部设备/外部 Agent 实例跨端沟通交流，**并非必须装在当前本机**。先 2～3 句简洁说明用途，**必须先询问用户打算怎么配**：① **直接接入已有的云端/VPS LACP 服务**（只需提供地址与 Key，不在本地装服务）、② **部署到用户提供的 VPS 上**、③ **用户不提供 VPS 且无现成远端服务时才装在当前本机**、或 ④ **跳过**（用户暂不需要跨端协作则直接跳过）。
-- **第 3 层：上层应用装配（最终汇聚步，严禁前置！）**
-  8. **Step 8 — 装配 `Scout`、`problem-worker`、`task-orchestrator` 编排套件**：**只能作为最后一步执行**！必须等 Step 1~7 每一项都已实测通过或由用户明确确认跳过后，再依据实际结果动态裁剪装配（若用户执意跳过 Step 6 仍要求创建，须先明确告知将缺失核心代码检索与知识沉淀能力并取得知情确认）：
-     - Step 2 未配/未测通 → `problem-worker` 不挂 `generate_image`/`image_save`；
-     - Step 3 未配/未测通 → `problem-worker` 不挂 `web_search`/`read_url_context`；
-     - Step 6 未配/未测通 → 从 `Scout` / `problem-worker` 移除 `codebase-rag`；
-     - **Step 7 跳过 LACP → `task-orchestrator` 与 `problem-worker` 严禁挂载 `lacp` MCP 服务**；
-     - 所有 `default_llm_policy_group_id`、MCP 工具清单与 `skill_ids` 均按真实校验存在结果填入，创建后逐一验收。
+- **第 3 层：上层应用装配（最终汇聚步，严禁前置，且强依赖 Step 6！）**
+  8. **Step 8 — 装配 `Scout`、`problem-worker`、`task-orchestrator` 编排套件（强烈建议必做，强依赖 Step 1、Step 5、Step 6）**：**只能作为最后一步执行**！
+     - **硬前置门禁**：这三个内置编排 Agent **强依赖 `codebase-rag`**；**如果用户在 Step 6 跳过了 `codebase-rag`（或始终未测通），本步骤绝不强行创建这三个编排 Agent**，直接告知用户原因并收尾（待日后配好 `codebase-rag` 后随时可回来单独补建）；
+     - Step 6 已实测通过后，按前 7 步真实结果动态裁剪能力：
+       - Step 2 未配/跳过 → `problem-worker` 不挂 `generate_image`/`image_save`；
+       - Step 3 未配/跳过 → `problem-worker` 不挂 `web_search`/`read_url_context`；
+       - **Step 7 跳过 LACP → `task-orchestrator` 与 `problem-worker` 严禁挂载 `lacp` MCP 服务**；
+       - 所有 `default_llm_policy_group_id`、`codebase-rag` 工具清单与 `skill_ids` 均按真实校验存在结果填入，创建后逐一验收。
 
 ### 单项推进四拍节奏（每次只推当前这一步）
 1. **简洁讲清用途与依赖**：用 **2～4 句白话**讲清当前步骤解决什么问题、在整体中的位置与关键注意事项，**绝不废话、不堆大段术语**；

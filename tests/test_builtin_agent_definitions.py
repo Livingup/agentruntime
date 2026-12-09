@@ -127,3 +127,6 @@ def test_usage_guide_template_enforces_bottom_up_order_no_jargon_and_session_reu
     assert "先问「要不要配」及「怎么配」" in text
     assert "codebase-rag` 服务本身必须安装在用户当前本机" in text and "Qdrant" in text
     assert "Gemini API Key" in text and "gemini-embedding-2" in text
+    assert "初始化配置清单" in text and "依赖关系" in text and "可跳过" in text and "强烈建议必做" in text
+    assert "全部跳过" in text and "不会**为你创建这三个编排 Agent" in text
+    assert "绝不强行创建这三个编排 Agent" in text
