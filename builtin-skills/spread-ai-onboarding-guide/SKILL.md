@@ -4,7 +4,7 @@ description: Interactive onboarding playbook, external ecosystem deployment guid
 compatibility: Cross-platform through Node.js 18+, Python 3.11+, Git, and Spread AI Runtime REST APIs.
 metadata:
   display-name: Spread AI 使用向导与初始化手册
-  version: "1.2.0"
+  version: "1.2.1"
   managed-by: spread-ai-runtime
 allowed-tools: terminal_execute_command terminal_read_output file_read file_create file_modify directory_explore text_search
 ---
@@ -86,8 +86,10 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 - 征得同意后引导从 `https://gitee.com/mindloop/skills.git` 下载专业 Skill 仓（供下游 `Scout` 与 `problem-worker` 使用）并将 `skills_dir` 指向其 `skills/` 目录，随后执行 `skill refresh` 与 `skill list` 确认已发现。
 
 #### Step 6 — `codebase-rag` 代码语义检索 MCP 服务（核心强依赖，必须在装编排套件之前完成！）
-- **依赖说明**：`Scout`、`problem-worker`、`task-orchestrator` 在做代码定位、三资产召回与文件知识沉淀时强依赖 `codebase-rag`；强烈建议在进入 Step 8 前完成配置与实测。
-- **先问接入方式**：简洁讲清用途后，询问用户是**接入已运行的服务**（只需提供 MCP 地址并实测）还是**在本机新装**；按 `references/setup-codebase-rag.md` 推进并执行 `mcp test --id codebase-rag` 与 `mcp tools --id codebase-rag` 核验。
+- **依赖与部署架构说明（与 LACP 的关键区别）**：
+  - `codebase-rag` 用来索引并沉淀**用户本机的 Git 仓库知识**，因此 **`codebase-rag` 服务本体必须安装在当前这台本机**（若本机已跑着只需注册 MCP 与实测）；
+  - 它依赖的持久化向量数据库 **`Qdrant`** 则既可以放云端/VPS，也可以装在本机。
+- **先简洁讲用途，再问 Qdrant 配置方式**：用 2～3 句话讲清用途后，询问用户 Qdrant 的方案：① **接入已安装好的 Qdrant 实例**（云端 / VPS / 本机已有）、② **部署 Qdrant 到用户提供的 VPS 上**、或 ③ **用户不提供 VPS 且无现成实例时，随本机一起安装 Qdrant**。详细步骤与实测见 `references/setup-codebase-rag.md`。
 
 #### Step 7 — `lacp` 跨端 Agent 协作 MCP + 客户端设置（可选，推荐但可妥协跳过）
 - **先简洁讲用途，再问部署方式（严禁默认装本地！）**：用 2～3 句话说明 LACP 用于跨设备/跨应用 Agent 发现与通信，并非必须装在当前本机，随后明确询问用户选哪种方式：

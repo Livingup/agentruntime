@@ -125,3 +125,4 @@ def test_usage_guide_template_enforces_bottom_up_order_no_jargon_and_session_reu
     assert "2～4 句白话" in text
     assert "云端/VPS" in text and "部署到用户提供的 VPS 上" in text
     assert "先问「要不要配」及「怎么配」" in text
+    assert "codebase-rag` 服务本身必须安装在用户当前本机" in text and "Qdrant" in text
