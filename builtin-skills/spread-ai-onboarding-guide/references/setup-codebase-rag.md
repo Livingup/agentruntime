@@ -4,11 +4,12 @@
 
 ---
 
-## 零、先简洁说明架构并确认 Qdrant 方案（与 LACP 的关键区别）
+## 零、先简洁说明前置条件并确认 Gemini Key 与 Qdrant 方案（严禁未确认就下载安装）
 
-先用 2～3 句话向用户讲清 `codebase-rag` 与 `Qdrant` 的关系，再询问用户准备怎么配：
-1. **`codebase-rag` 服务本体必须装在当前本机**：因为它需要直接读取并索引用户本机的 Git 仓库（不能只靠远端部署）。若本机尚未部署则按第一节在本机下载安装；若用户本机已跑着 `codebase-rag`，跳过下载安装直接核对地址、注册 MCP 并实测。
-2. **持久化向量数据库 `Qdrant` 支持云端/VPS 或本机**：先让用户选定以下三种之一，再动手配环境：
+动手 `git clone` 或安装任何依赖前，必须先用 2～4 句话向用户一次性说清三个关键前提并确认：
+1. **`codebase-rag` 服务本体必须装在当前本机**：因为它需要直接读取并索引用户本机的 Git 仓库（若本机已跑着 `codebase-rag`，跳过下载安装直接核对地址、注册 MCP 并实测）。
+2. **必须具备可用的 Gemini API Key（前置硬条件）**：`codebase-rag` 的向量嵌入目前固定使用 Gemini `gemini-embedding-2`（支持 Google 官方或 Gemini 兼容中转地址 + Key，对应 `.env` 中的 `GEMINI_EMBED_KEY_1`），**没有它服务无法启动和建立索引**；若用户暂时没有 Gemini API Key，**不要先下载仓库装环境**，直接说明影响并让用户决定先跳过或等拿到 Key 再配。至于知识总结所用的对话 LLM，可直接复用前面已配好的 LLM 服务商。
+3. **持久化向量数据库 `Qdrant` 支持云端/VPS 或本机**：确认有 Gemini API Key 后，再让用户选定以下三种之一：
    - **方案 A：接入已安装好的 Qdrant 实例**（云端托管 / 用户已有 VPS / 本机已运行）→ 请用户提供连接地址（`QDRANT_HOST`、`QDRANT_PORT` / `QDRANT_GRPC_PORT`、是否启用 `QDRANT_HTTPS` 与 `QDRANT_API_KEY`）；
    - **方案 B：部署 Qdrant 到用户提供的 VPS 上** → 用户提供 VPS 后完成服务端 Qdrant 部署，再将连接信息写入 `.env`；
    - **方案 C：用户不提供 VPS 也没有现成 Qdrant 实例 → 在用户当前本机安装 Qdrant**（如本机 Docker 或二进制运行，需先征得用户同意）。

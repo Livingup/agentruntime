@@ -4,7 +4,7 @@ description: Interactive onboarding playbook, external ecosystem deployment guid
 compatibility: Cross-platform through Node.js 18+, Python 3.11+, Git, and Spread AI Runtime REST APIs.
 metadata:
   display-name: Spread AI 使用向导与初始化手册
-  version: "1.2.1"
+  version: "1.2.2"
   managed-by: spread-ai-runtime
 allowed-tools: terminal_execute_command terminal_read_output file_read file_create file_modify directory_explore text_search
 ---
@@ -86,10 +86,11 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 - 征得同意后引导从 `https://gitee.com/mindloop/skills.git` 下载专业 Skill 仓（供下游 `Scout` 与 `problem-worker` 使用）并将 `skills_dir` 指向其 `skills/` 目录，随后执行 `skill refresh` 与 `skill list` 确认已发现。
 
 #### Step 6 — `codebase-rag` 代码语义检索 MCP 服务（核心强依赖，必须在装编排套件之前完成！）
-- **依赖与部署架构说明（与 LACP 的关键区别）**：
-  - `codebase-rag` 用来索引并沉淀**用户本机的 Git 仓库知识**，因此 **`codebase-rag` 服务本体必须安装在当前这台本机**（若本机已跑着只需注册 MCP 与实测）；
-  - 它依赖的持久化向量数据库 **`Qdrant`** 则既可以放云端/VPS，也可以装在本机。
-- **先简洁讲用途，再问 Qdrant 配置方式**：用 2～3 句话讲清用途后，询问用户 Qdrant 的方案：① **接入已安装好的 Qdrant 实例**（云端 / VPS / 本机已有）、② **部署 Qdrant 到用户提供的 VPS 上**、或 ③ **用户不提供 VPS 且无现成实例时，随本机一起安装 Qdrant**。详细步骤与实测见 `references/setup-codebase-rag.md`。
+- **前置前提说明（动手下载/安装前必须先向用户说清！）**：
+  1. **`codebase-rag` 服务本体必须装在当前本机**：用于直接索引本机 Git 仓库（若本机已运行则只需核对地址并注册 MCP）；
+  2. **强依赖可用的 Gemini API Key**：嵌入模型固定使用 Gemini `gemini-embedding-2`（支持官网直连或兼容中转地址 + Key，否则无法启动/索引；**确认用户有可用 Gemini Key 后再引导下载安装，暂没有则先停步或跳过，避免白折腾**）；
+  3. **持久化向量库 `Qdrant` 支持云端/VPS 或本机**：知识总结 LLM 可直接复用前面已配好的对话服务商。
+- **询问确认**：简洁讲清以上三点并确认有 Gemini API Key 后，询问 Qdrant 方案：① **接入已有 Qdrant 实例**（云端/VPS/本机已有）、② **部署到用户提供的 VPS 上**、或 ③ **装在本机**。详细步骤与实测见 `references/setup-codebase-rag.md`。
 
 #### Step 7 — `lacp` 跨端 Agent 协作 MCP + 客户端设置（可选，推荐但可妥协跳过）
 - **先简洁讲用途，再问部署方式（严禁默认装本地！）**：用 2～3 句话说明 LACP 用于跨设备/跨应用 Agent 发现与通信，并非必须装在当前本机，随后明确询问用户选哪种方式：
