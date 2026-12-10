@@ -3,7 +3,7 @@
 **Spread AI** 本机多 Agent 协作运行时后端服务（Python 3.11 + FastAPI + asyncio + SQLite），为长程复杂软件工程任务提供**多协议 LLM 调度、多 Agent 状态编排、上下文渐进压缩、LACP/LASP 跨端协作**以及**零反向依赖的高并发本地文件 I/O、SQLite 与性能监控底座**。
 
 > **生态仓库一览**
-> - **AgentRuntime（本仓库）**：本机后端运行时服务，承载 Spread AI 全平台 **28 个业务域中的全部 27 个后端业务域**（528 个 Python 模块、160 套自动化测试）。
+> - **AgentRuntime（本仓库）**：本机后端运行时服务，承载 Spread AI 全平台 **28 个业务域中的全部 27 个后端业务域**（530+ 个核心 Python 模块、169 套后端自动化测试）。
 > - **Agent-Frontend**：三端同构工作台（Electron / Web / Mobile-Web，承载第 28 个域 `app_shell` 与前端视图）— `https://gitee.com/mindloop/agent-frontend`
 > - **Codebase RAG**：Git 感知多模态代码语义知识库 MCP 服务 — `https://gitee.com/mindloop/codebase-rag`
 > - **LACP**：跨设备 / 跨应用 Agent 协作注册中心协议服务 — `https://gitee.com/mindloop/lacp`
@@ -13,12 +13,12 @@
 ## 一、核心架构特性
 
 1. **全维度可自定义 Agent 底座**：不写死固定角色与硬编码工作流——系统提示词片段、本地工具、Skill 资产、MCP 服务、可派生子 Agent 与模型策略组全部支持动态配置与实时重读，运行时聚焦业务无关的通用执行与隔离能力。
-2. **统一消息事实 + 6 种主流 LLM 协议动态投影**：底层以 8 类不可变消息事实落库，每次请求与重试按目标协议实时投影（覆盖 `openai_responses`、`codex_responses`、`openai_chat_completions`、`anthropic_messages`、`gemini_generate_content`、`zhipu_chat_completions`），支持跨协议无缝切换、多协作来源信封注入与权限回收即时生效。
+2. **统一消息事实 + 5 种主流对话协议动态投影**：底层以 8 类不可变消息事实落库，每次请求与重试按目标协议实时投影（覆盖 `openai_responses`、`openai_chat_completions`、`anthropic_messages`、`gemini_generate_content`、`zhipu_chat_completions`，外加独立生图协议 `openai_images_generations` 与 5 种官方联网接口），支持跨协议无缝切换、多协作来源信封注入、协议媒体能力矩阵（公网 OSS URL 与内联 Base64 体积预算动态降级）以及权限回收即时生效。
 3. **多 Agent 协作、5 态任务编排图与跨端路由**：
    - 有状态子 Agent 租约树（多轮异步纠偏、批量级联释放与原子完成临界区）；
    - `task_orchestration` 5 态自由演进问题依赖图（双事件拓扑判环、乐观锁无锁死返工、证据血缘失效传播与 ≤6KB 有界 `TurnDigest`）；
    - 同时支持 **LACP**（跨应用点对点协作）与内置 **LASP Hub / Client**（WS 自鉴权注册中心 + 两阶段七态有界持久化派单队列 + `RouterAgentRunner` 语义意图路由与连续会话澄清/双保险授权 + 滚动分片只读封存）。
-4. **缓存友好的三层渐进上下文压缩（T0 / T1 / T2）**：基于 `focus / resolve` 单焦点线性分段与顶层固定工具全集前缀，保住上游 Prompt Cache 命中率；按需执行 T0（派生子 Agent 视角提炼）、T1（焦点闭合归并净 diff 与异步过滤读噪声）、T2（高水位旁路价值剪枝与尾部/租约硬保护），并与 OpenAI Responses 云端流内压缩自动互斥。
+4. **缓存友好的三层渐进上下文压缩（T0 / T1 / T2）**：基于 `focus / resolve` 单焦点线性分段与顶层固定工具全集前缀，保住上游 Prompt Cache 命中率；结合远端 `count_tokens` 精确计数与本地比例校准控制水位，按需执行 T0（派生子 Agent 视角提炼）、T1（焦点闭合归并净 diff 与异步过滤读噪声）、T2（高水位旁路价值剪枝与尾部/租约硬保护），并与 OpenAI Responses 云端流内压缩自动互斥。
 5. **主事件循环纯度治理 + 三大零反向依赖高并发底座**：主 `asyncio` 线程严格收口为轻量控制平面，严禁同步文件 I/O、同步 SQLite、慢锁反转与重 CPU 阻塞；底层自研 `file_io`、`sqlite_engine`、`perf_monitor` 三大通用底座并形成严格无环依赖 DAG。
 
 ---
@@ -73,7 +73,7 @@ Spread AI 全平台共划分 **28 个高内聚业务域**（4 个核心域 + 19 
 | 域 ID | 域名称 | 缩写 | 核心职责 | 本仓模块目录 |
 | :--- | :--- | :--- | :--- | :--- |
 | `agent_execution` | Agent 执行 | `EXEC` | 单实例单执行循环、LLM 轮次推进、工具派发、父子租约树、生命周期工具与压缩触发 | `agent/`、`subagent/`、`agent_lifecycle/` |
-| `conversation_message` | 会话消息 | `MSG` | 8 类不可变消息落库、6 协议动态投影、展示气泡持久化、历史候选列表与增量水合 | `conversation_message/`、`chat_bubble/` |
+| `conversation_message` | 会话消息 | `MSG` | 8 类不可变消息落库、5 种对话协议动态投影与多模态降级、展示气泡持久化、历史候选列表与增量水合 | `conversation_message/`、`chat_bubble/` |
 | `focus_context` | 问题焦点与上下文压缩 | `FOCUS` | `focus/resolve` 生命周期、分段结论、T0/T1/T2 后台压缩内脑、精简写回与会话快照 | `focus_context/`、`context_compression/` |
 | `task_orchestration` | 任务级问题编排 | `ORCH` | 任务宪章、5 态问题依赖图与双事件判环、派单账本、证据血缘失效传播、有界摘要与叙事过程日志 | `task_orchestration/` |
 
@@ -81,20 +81,20 @@ Spread AI 全平台共划分 **28 个高内聚业务域**（4 个核心域 + 19 
 
 | 域 ID | 域名称 | 缩写 | 核心职责 | 本仓模块目录 |
 | :--- | :--- | :--- | :--- | :--- |
-| `llm` | 模型接入 | `LLM` | 服务商与模型注册、策略组故障转移与 Key 轮换、流式留痕、Codex OAuth 设备授权 | `llm_client/`、`llm_model_registry/`、`llm_http_trace/`、`codex_oauth/` |
+| `llm` | 模型接入 | `LLM` | 服务商与模型注册、策略组故障转移与 Key 轮换、远端 `count_tokens` 计数与流式 HTTP 留痕 | `llm_client/`、`llm_model_registry/`、`llm_http_trace/` |
 | `agent_definition` | Agent 定义与提示词 | `AGDEF` | Agent 静态模板、提示词片段资产、动态运行时变量与内置模板首装 | `agent_definition/`、`prompt_template/` |
 | `tool` | 工具协议 | `TOOL` | 本地工具注册、`direct/blocking` 执行分流、多平台 JSON Schema 版本缓存、前端元素调试工具 | `tool/`、`frontend_debug/`、`agent/tool_dispatch/` |
 | `workspace` | 工作区 | `WS` | 文件树、Git 状态、项目记忆 `memory.md`、工作区读写/切片/检索工具与同路径 SHA256 CAS 写锁 | `file_tools/` |
-| `web_tools` | 网络工具 | `WEB` | 多供应商批量网络搜索、URL 正文读取及其搜索设置同步 | `web_tools/` |
+| `web_tools` | 网络工具 | `WEB` | 5 种官方内置联网协议（含 DeepSeek 独立搜索接口直连）显式绑定、批量搜索与 URL 正文读取 | `web_tools/` |
 | `terminal` | 终端 | `TERM` | 实例级 PTY 会话、Shell Integration 命令终态标记、控制/输出通道隔离与微批持久化 | `terminal/` |
 | `mcp` | MCP 协议 | `MCP` | 外部 MCP 服务定义、连接池与退避重连、元数据 30s 刷新缓存与元工具暴露 | `mcp/` |
-| `skill` | Skill 资产 | `SKILL` | Skill 目录扫描发现、`SKILL.md` 解析、分组管理与内置配置治理 Skill 自动安装 | `skill/`、`builtin-skills/` |
+| `skill` | Skill 资产 | `SKILL` | Skill 目录热发现、`SKILL.md` 解析、分组管理及内置向导/零入聊凭据安全配置治理 Skill 自动安装 | `skill/`、`builtin-skills/` |
 | `scene` | 场景与项目 | `SCENE` | 工作区项目清单、场景聚合、前端 presence 心跳/多标签 claim 与空置释放 | `scene/` |
 | `file_resource` | 文件资源 | `FILE` | 统一文件上传、内容哈希去重、URL 导入、上传取消补偿与 OSS 对象存储集成 | `file_resource/` |
 | `image_generation` | 图片生成 | `IMG` | 图片生成/编辑策略组、OpenAI Images 适配与产物落盘归档 | `image_generation/` |
 | `cloud_user_config` | 云端用户配置 | `CFG` | 本机 PostgreSQL 引导凭据、共享配置 `revision` 轮询同步、换库重配置与系统设置只读视图 | `cloud_user_config/`、`system_settings/` |
 | `machine_network` | 本机网络暴露面 | `MNET` | 局域网可达性开关、`service_host` 原子更新、局域网地址枚举与重启生效判定 | `machine_network/` |
-| `logs_management` | 日志治理 | `LOG` | 受控八类日志/数据库统计盘点、安全清理执行与在线/离线 SQLite 物理空间释放 | `logs_management/` |
+| `logs_management` | 日志治理 | `LOG` | 11 类落盘存储四层生命周期治理（分片高低水位淘汰、定时延迟删除队列、孤儿清扫与空闲页自动物理压缩） | `logs_management/` |
 | `lacp` | 远程 Agent 协作 | `LACP` | LACP 远程实例按需注册、断线重连与本进程恢复、入站消息桥接与远程观察事件 | `lacp/` |
 | `lasp_hub` | LASP 注册中心与聚合路由 | `LASPHUB` | 内置 LASP v0.1 WS 自鉴权注册中心、七态有界派单队列、`RouterAgentRunner` 与分片只读封存 | `lasp_hub/` |
 | `lasp_client` | LASP 受管客户端 | `LASPCLI` | Spread AI 作为 LASP 受管端接入注册中心、原生人类注入回声抑制、双协议隔离与暴露开关 | `lasp_client/` |
@@ -203,7 +203,7 @@ python -m agent_runtime.desktop_server --config-file config/agent_runtime.yaml -
 ### 5.3 运行单元测试
 
 ```powershell
-# 全量运行 160 套单元测试
+# 全量运行后端单元测试套件（169 套测试文件）
 pytest
 
 # 运行单模块测试示例
