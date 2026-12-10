@@ -19,7 +19,7 @@
 | **`codebase-rag` MCP** | **硬前置依赖**：Step 6 已配置且 `mcp test --id codebase-rag` 通过 | ① 已测通：对照 `mcp tools --id codebase-rag` 返回的真实工具名挂载到 `Scout`（只读查询工具）与 `problem-worker`（读写同步工具）；<br>② **若跳过或未测通：禁止创建 `Scout` / `problem-worker` / `task-orchestrator`**（跳过整个 Step 8）。 |
 | **`lacp` MCP 与 `lasp_exposed`** | Step 7 已配置 `lacp` MCP + `lacp-settings` 且双侧连通测试通过 | ① **用户跳过 LACP 时：必须从 `task-orchestrator` 与 `problem-worker` 的 `mcp_tools` 中完全移除 `lacp`**；<br>② 若用户也未启用 LASP 公开需求，`task-orchestrator.lasp_exposed` 保持 `false` 即可。 |
 | **其他内置 `tool_ids`** | 先运行 `tool list` 核对当前 Runtime 实际工具表 | `tool_ids` 取模板清单与 `tool list` 真实存在 ID 的交集（例如确保不包含未知或已下线工具）。 |
-| **专业 `skill_ids`** | 先运行 `skill list` 核对当前 `skills_dir` 已发现 Skill | `skill_ids` 只保留 `skill list` 中真实存在的 Skill ID；若缺少配套专业 Skill（如 `task-context-recall`、`system-design-methodology` 等），先按 Step 5 引导安装或提示用户补齐后更新定义。 |
+| **专业 `skill_ids`** | 先运行 `skill list` 核对当前 `skills_dir` 已发现 Skill（所需 15 个 Skill 已内置在 `spread-ai-onboarding-guide/resources/skills/`，在 Step 5 通过 `scripts/install-bundled-skills.mjs` 安装） | `skill_ids` 只保留 `skill list` 中真实存在的 Skill ID；若缺少配套专业 Skill（如 `task-context-recall`、`system-design-methodology` 等），先在 Step 5 运行 `scripts/install-bundled-skills.mjs` 从本地内置资源安装并刷新，严禁诱导用户从外部 Git 仓库下载。 |
 
 ---
 

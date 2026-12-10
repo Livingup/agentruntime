@@ -130,3 +130,5 @@ def test_usage_guide_template_enforces_bottom_up_order_no_jargon_and_session_reu
     assert "初始化配置清单" in text and "依赖关系" in text and "可跳过" in text and "强烈建议必做" in text
     assert "全部跳过" in text and "不会**为你创建这三个编排 Agent" in text
     assert "绝不强行创建这三个编排 Agent" in text
+    assert "gitee.com/mindloop/skills" not in text and "skills.git" not in text
+    assert "install-bundled-skills.mjs" in text and "resources/skills/" in text

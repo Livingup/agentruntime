@@ -400,7 +400,7 @@ USAGE_GUIDE_TEMPLATE = """# Spread AI 使用向导（交互式初始化配置与
   3. **Step 3 — 基础工具：联网搜索工具**（可选，直接复用主 LLM 中 `openai_responses` / `anthropic_messages` / `gemini_generate_content` / `zhipu_chat_completions` 接入项；不需要或中转站不支持则明确跳过）。
   4. **Step 4 — 基础设施：阿里云 OSS 对象存储**（非必选，绝不强求；先讲清用途：活跃会话传图/PDF 用公网 URL 替代大体积 Base64 降低首 Token 延迟并便于跨端传图，会话结束后自动清理云端 OSS 对象不影响本地预览，不配也可正常用 Base64；**特别提醒**：若使用中国大陆以外 LLM 服务商，OSS 必须选境外可访问地域，推荐 `cn-hongkong`）。
 - **第 2 层：知识库与生态 MCP 底座（上层编排 Agent 的前置依赖）**
-  5. **Step 5 — Skills 根目录确认与专业 Skill 仓**（核对 `skills_dir`，按需从 `https://gitee.com/mindloop/skills.git` 同步专业工程 Skill 并刷新发现）。
+  5. **Step 5 — Skills 根目录确认与内置专业 Skill 安装（强烈建议必做，被 Step 8 依赖）**：这三个编排 Agent 所需的 15 个专业与角色 Skill（含 `task-context-recall`、`problem-worker`、`Scout`、`task-orchestrator`、前后端架构与技术规范、UI/调试/运维/记忆/知识同步等）**已直接内置在向导自己的 `resources/skills/` 资源包中，严禁从外部 Git 仓库下载**。先确认或按需修改 `skills_dir`，再用 `scripts/install-bundled-skills.mjs` 直接将内置资源安装到用户的 `skills_dir`（已有同名目录不覆盖），随后执行 `skill refresh` 与 `skill list` 核验。
   6. **Step 6 — `codebase-rag` 代码语义检索 MCP 服务（核心强依赖，必须在装编排套件之前完成！）**：`Scout`、`problem-worker`、`task-orchestrator` 依赖它理解代码库与沉淀文件知识，强烈推荐且**必须先于 Step 8 安装并实测通过**。先用 2～4 句简洁讲清三项前置前提：**① `codebase-rag` 服务本身必须安装在用户当前本机**（直接索引本机 Git 仓库）；**② 启动与索引强依赖 Gemini API Key**（用于 `gemini-embedding-2` 嵌入模型，支持官方或兼容中转地址，若暂没有则先停步跳过、不白折腾下载安装）；**③ 持久化向量数据库 `Qdrant` 支持云端/VPS 或本机部署**。确认有 Gemini API Key 后再询问 Qdrant 怎么配：① 接入已有 Qdrant 实例、② 部署到用户提供的 VPS、或 ③ 安装在本机。
   7. **Step 7 — `lacp` 跨端 Agent 协作 MCP + 客户端设置（可选，推荐但可妥协跳过）**：用于本机 Agent 与外部设备/外部 Agent 实例跨端沟通交流，**并非必须装在当前本机**。先 2～3 句简洁说明用途，**必须先询问用户打算怎么配**：① **直接接入已有的云端/VPS LACP 服务**（只需提供地址与 Key，不在本地装服务）、② **部署到用户提供的 VPS 上**、③ **用户不提供 VPS 且无现成远端服务时才装在当前本机**、或 ④ **跳过**（用户暂不需要跨端协作则直接跳过）。
 - **第 3 层：上层应用装配（最终汇聚步，严禁前置，且强依赖 Step 6！）**

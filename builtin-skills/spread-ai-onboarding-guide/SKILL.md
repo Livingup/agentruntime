@@ -4,8 +4,9 @@ description: Interactive onboarding playbook, external ecosystem deployment guid
 compatibility: Cross-platform through Node.js 18+, Python 3.11+, Git, and Spread AI Runtime REST APIs.
 metadata:
   display-name: Spread AI 使用向导与初始化手册
-  version: "1.3.0"
+  version: "1.4.0"
   managed-by: spread-ai-runtime
+  entrypoint.install_skills: scripts/install-bundled-skills.mjs
 allowed-tools: terminal_execute_command terminal_read_output file_read file_create file_modify directory_explore text_search
 ---
 
@@ -19,13 +20,14 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 
 ---
 
-## 一、参考文档按需加载索引（必须先读再动手）
+## 一、参考文档与内置安装资源索引（必须先读再动手）
 
-| 场景 / 当前引导步骤 | 必读参考文档 |
+| 场景 / 当前引导步骤 | 必读参考文档或内置资源 |
 | :--- | :--- |
 | 解答 Spread AI 产品概念、菜单入口、日常最佳实践、如何用 `task-orchestrator` | `references/product-guide.md` |
 | 配置 LLM、图片生成、网络搜索及执行三项轻量探活 | `../spread-ai-config-management/references/llm-image-web-config.md` |
 | 配置阿里云 OSS、Skills 根目录、MCP 探测与 LACP 设置 | `../spread-ai-config-management/references/mcp-and-oss-config.md` |
+| Step 5 将内置的 15 个专业与角色 Skill 资源安装到用户 `skills_dir` | `resources/skills/` + `scripts/install-bundled-skills.mjs` |
 | 引导下载、配置、启动与接入 `codebase-rag` MCP 服务 | `references/setup-codebase-rag.md` |
 | 引导下载、构建、启动与接入 `lacp` MCP + LACP 客户端 | `references/setup-lacp.md` |
 | 创建 `Scout`、`problem-worker`、`task-orchestrator` 与动态工具裁剪 | `references/orchestration-blueprints.md` |
@@ -65,7 +67,7 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 | Step 2 | **图片生成工具** | 按实测填 | 让执行 Agent 能生成和编辑图片（仅支持 GPT） | 可与通用对话隔离，也可复用已配 `gpt*` 模型 | **可跳过** |
 | Step 3 | **联网搜索工具** | 按实测填 | 让执行 Agent 能实时搜网页、读 URL 内容 | **依赖 Step 1**（复用主 LLM 支持联网的接入项） | **可跳过** |
 | Step 4 | **阿里云 OSS 对象存储** | 按实测填 | 大图/PDF 走 URL 降延迟并支持跨端传图 | 独立；境外 LLM 需选 `cn-hongkong` | **可跳过** |
-| Step 5 | **Skills 根目录与专业 Skill** | 按实测填 | 为编排套件提供工程与架构规范手册 | **被 Step 8 编排 Agent 依赖** | **强烈建议必做** |
+| Step 5 | **Skills 根目录与内置专业 Skill 安装** | 按实测填 | 为编排套件把内置的 15 个工程规范与角色 Skill 装入本地目录 | **被 Step 8 编排 Agent 依赖**（已随向导内置，无需外部 Git 下载） | **强烈建议必做** |
 | Step 6 | **`codebase-rag` 代码语义检索** | 按实测填 | 索引本机 Git 仓库做语义检索与知识沉淀 | 必须装本机；**强依赖 Gemini Key + Qdrant**；**Step 8 强依赖它** | **强烈建议必做** |
 | Step 7 | **`lacp` 跨端 Agent 协作** | 按实测填 | 跨设备/跨应用发现并联络其他 Agent | 独立服务（云端/VPS 或本机），需 MCP+客户端双侧配通 | **可跳过** |
 | Step 8 | **内置编排套件** (`Scout` / `problem-worker` / `task-orchestrator`) | 按实测填 | 一句话拆解、检索、编码、核验完成复杂开发任务 | **强依赖 Step 1、Step 5、Step 6**；可选用 Step 2/3/7 | **强烈建议必做** |
@@ -98,9 +100,13 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 
 ### 第 2 层 — 知识库与生态 MCP 底座（Step 5~7，上层编排 Agent 的前置依赖）
 
-#### Step 5 — Skills 根目录配置与专业 Skill 准备
-- 查询 `skill-settings get`，说明 Skill 是 Agent 的专业工程规范与工作手册。
-- 征得同意后引导从 `https://gitee.com/mindloop/skills.git` 下载专业 Skill 仓（供下游 `Scout` 与 `problem-worker` 使用）并将 `skills_dir` 指向其 `skills/` 目录，随后执行 `skill refresh` 与 `skill list` 确认已发现。
+#### Step 5 — Skills 根目录确认与内置专业 Skill 安装（强烈建议必做，严禁走外部 Git 仓库）
+- 查询 `skill-settings get` 检查当前 `skills_dir`，向用户说明 Skill 是 Agent 的专业方法论与工作手册，并告知**三大编排 Agent 所需的 15 个专业与角色 Skill 已直接内置在本向导的 `resources/skills/` 资源包中，不需要从外部 Git 仓库下载**。
+- 征得用户确认 `skills_dir`（若用户想换到其他自定义目录则先执行 `skill-settings update`），直接运行向导内置安装脚本把 `resources/skills/` 下的 15 个 Skill 安装到目标 `skills_dir`（默认跳过已存在目录、不覆盖用户自定义修改）：
+  ```bash
+  node "<spread-ai-onboarding-guide 目录>/scripts/install-bundled-skills.mjs" --target-dir "<skills_dir>"
+  ```
+- 安装完成后执行 `skill refresh --session-file <session>` 与 `skill list --session-file <session>`，确认全部 15 个专业/角色 Skill 与 `spread-ai-config-management` 均已被发现。
 
 #### Step 6 — `codebase-rag` 代码语义检索 MCP 服务（核心强依赖，必须在装编排套件之前完成！）
 - **前置前提说明（动手下载/安装前必须先向用户说清！）**：

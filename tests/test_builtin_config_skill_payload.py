@@ -399,3 +399,78 @@ def test_auto_discovers_url_from_backend_state_file(tmp_path: Path) -> None:
         finally:
             http.shutdown()
             worker.join(5)
+
+
+def test_bundled_orchestration_skills_install_cleanly_and_do_not_leak_before_install(tmp_path: Path) -> None:
+    expected_bundled = {
+        'task-context-recall',
+        'problem-worker',
+        'Scout',
+        'task-orchestrator',
+        'system-design-methodology',
+        'backend-architecture-standard',
+        'tech-architecture-standard',
+        'frontend-architecture-standard',
+        'frontend-tech-architecture-standard',
+        'ui-design-standard',
+        'verification-and-debugging',
+        'chrome-cdp',
+        'DevOps',
+        'memory-index-maintenance',
+        'git-file-knowledge-sync',
+    }
+    installer_script = ONBOARDING_BUNDLE / 'scripts' / 'install-bundled-skills.mjs'
+    assert installer_script.is_file()
+
+    # BuiltinSkillInstaller installs only the 2 top-level built-in skills;
+    # nested resources/skills/* must NOT be discovered before Step 5 installation.
+    builtin_installer = BuiltinSkillInstaller(source_root=BUNDLE.parent)
+    builtin_installer.install_all(tmp_path)
+    repo = FilesystemSkillRepository(lambda: str(tmp_path))
+    assert {s.skill_id for s in repo.list_all()} == {
+        BUILTIN_CONFIG_MANAGEMENT_SKILL_ID,
+        BUILTIN_ONBOARDING_GUIDE_SKILL_ID,
+    }
+
+    # --list enumerates all 15 bundled skills.
+    listed = subprocess.run(
+        ['node', str(installer_script), '--list'],
+        cwd=ONBOARDING_BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+    )
+    assert listed.returncode == 0, listed.stderr
+    assert set(json.loads(listed.stdout)['skills']) == expected_bundled
+
+    # Installing from installed onboarding skill copies all 15 bundled skills into target skills_dir.
+    installed_script = tmp_path / BUILTIN_ONBOARDING_GUIDE_SKILL_ID / 'scripts' / 'install-bundled-skills.mjs'
+    install_res = subprocess.run(
+        ['node', str(installed_script), '--target-dir', str(tmp_path)],
+        cwd=tmp_path, capture_output=True, encoding='utf-8', timeout=15,
+    )
+    assert install_res.returncode == 0, install_res.stderr
+    install_payload = json.loads(install_res.stdout)
+    assert set(install_payload['installed']) == expected_bundled
+    assert install_payload['skipped_existing'] == []
+
+    # Re-running preserves existing directories without overwriting custom edits.
+    custom_marker = tmp_path / 'problem-worker' / 'SKILL.md'
+    original_content = custom_marker.read_text(encoding='utf-8')
+    custom_marker.write_text('custom worker notes', encoding='utf-8')
+    rerun_res = subprocess.run(
+        ['node', str(installed_script), '--target-dir', str(tmp_path)],
+        cwd=tmp_path, capture_output=True, encoding='utf-8', timeout=15,
+    )
+    assert rerun_res.returncode == 0, rerun_res.stderr
+    rerun_payload = json.loads(rerun_res.stdout)
+    assert set(rerun_payload['skipped_existing']) == expected_bundled
+    assert rerun_payload['installed'] == []
+    assert custom_marker.read_text(encoding='utf-8') == 'custom worker notes'
+    custom_marker.write_text(original_content, encoding='utf-8')
+
+    # After Step 5 installation + scan, all 15 bundled skills + 2 top-level built-in skills are discoverable.
+    repo.scan()
+    discovered_ids = {s.skill_id for s in repo.list_all()}
+    assert expected_bundled | {BUILTIN_CONFIG_MANAGEMENT_SKILL_ID, BUILTIN_ONBOARDING_GUIDE_SKILL_ID} <= discovered_ids
+
+    # Also validate blueprint Scout and problem-worker skill_ids are all satisfied.
+    required_by_blueprints = expected_bundled - {'Scout', 'task-orchestrator'} | {'spread-ai-config-management'}
+    assert required_by_blueprints <= discovered_ids
