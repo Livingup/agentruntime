@@ -118,6 +118,8 @@ def test_usage_guide_template_enforces_bottom_up_order_no_jargon_and_session_reu
     for step_marker in ("Step 1 —", "Step 2 —", "Step 3 —", "Step 4 —", "Step 5 —", "Step 6 —", "Step 7 —", "Step 8 —"):
         assert step_marker in text
     assert text.index("Step 1 —") < text.index("Step 6 —") < text.index("Step 8 —")
+    assert "5 种官方" in text
+    assert "deepseek_web_tools" in text
     assert text.index("codebase-rag") < text.index("Step 8 —")
     assert "auth login" in text and "env inspect" in text and "--session-file" in text
     assert "严禁" in text and "绝不允许" in text

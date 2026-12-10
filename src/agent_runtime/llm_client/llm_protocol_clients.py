@@ -833,6 +833,12 @@ def _aggregate_chat_completions_sse(text: str) -> dict[str, Any]:
         for key in ("id", "object", "created", "model", "system_fingerprint"):
             if key in data:
                 response[key] = data[key]
+        if isinstance(data.get("web_search"), list) and data["web_search"]:
+            existing_ws = response.get("web_search")
+            if isinstance(existing_ws, list):
+                existing_ws.extend(data["web_search"])
+            else:
+                response["web_search"] = list(data["web_search"])
         if data.get("usage") is not None:
             response["usage"] = data["usage"]
         choices = data.get("choices") or []

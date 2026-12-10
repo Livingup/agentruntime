@@ -1,12 +1,37 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 import pytest
 
+from agent_runtime.llm_api_protocol import (
+    API_FORMAT_ANTHROPIC_MESSAGES,
+    API_FORMAT_GEMINI_GENERATE_CONTENT,
+    API_FORMAT_OPENAI_CHAT_COMPLETIONS,
+    API_FORMAT_OPENAI_RESPONSES,
+    API_FORMAT_ZHIPU_CHAT_COMPLETIONS,
+)
+from agent_runtime.llm_model_registry.llm_model_registry_service import ResolvedLlmProviderModel
+from agent_runtime.llm_model_registry.llm_provider_definition import LlmApiKey, LlmRetryPolicy
 from agent_runtime.web_tools.adapters import (
+    WEB_PROTOCOL_DEEPSEEK_DIRECT,
+    ZhipuWebNativeToolAdapter,
     build_read_url_user_prompt,
     build_web_search_user_prompt,
     build_web_tool_system_prompt,
+    list_official_web_protocols,
+    resolve_official_web_protocol,
 )
-from agent_runtime.web_tools.models import ReadUrlContextRequest, WebSearchRequest
+from agent_runtime.web_tools.models import (
+    ReadUrlContextRequest,
+    WebSearchRequest,
+    WebToolPolicyCandidate,
+    WebToolsRuntimeSettings,
+)
 from agent_runtime.web_tools.service import (
+    WebToolsService,
+    _build_deepseek_tool_endpoint,
+    _build_deepseek_tool_payload,
     _clean_trailing_url_punct,
     _enrich_sources,
     _extract_markdown_images,
@@ -256,4 +281,192 @@ def test_render_html_document_batch_groups_query_and_results():
     assert "<footer>" in html_content
     assert "<h2>Sources</h2>" in html_content
     assert "https://whitehouse.gov/bio" in html_content
+
+
+def test_official_web_protocols_registry_and_validation() -> None:
+    protocols = list_official_web_protocols()
+    assert [p.id for p in protocols] == [
+        API_FORMAT_OPENAI_RESPONSES,
+        WEB_PROTOCOL_DEEPSEEK_DIRECT,
+        API_FORMAT_ZHIPU_CHAT_COMPLETIONS,
+        API_FORMAT_GEMINI_GENERATE_CONTENT,
+        API_FORMAT_ANTHROPIC_MESSAGES,
+    ]
+    assert resolve_official_web_protocol(WEB_PROTOCOL_DEEPSEEK_DIRECT, API_FORMAT_OPENAI_CHAT_COMPLETIONS).mode == "deepseek_direct_api"
+    assert resolve_official_web_protocol(None, API_FORMAT_OPENAI_RESPONSES).id == API_FORMAT_OPENAI_RESPONSES
+
+    with pytest.raises(ValueError, match="不支持自动映射"):
+        resolve_official_web_protocol(None, API_FORMAT_OPENAI_CHAT_COMPLETIONS)
+
+    with pytest.raises(ValueError, match="不支持模型的"):
+        resolve_official_web_protocol(API_FORMAT_ZHIPU_CHAT_COMPLETIONS, API_FORMAT_OPENAI_RESPONSES)
+
+
+def test_zhipu_adapter_uses_compatible_params_and_extracts_top_level_results() -> None:
+    overrides = ZhipuWebNativeToolAdapter().build_request_overrides(
+        operation="web_search",
+        request=WebSearchRequest(query="Python 3", max_results=3, allowed_domains=("python.org",)),
+    )
+    ws_cfg = overrides["tools"][0]["web_search"]
+    assert ws_cfg == {"enable": True, "search_result": True}
+    assert "search_domain_filter" not in ws_cfg
+    assert "search_engine" not in ws_cfg
+    assert "require_search" not in ws_cfg
+
+    from agent_runtime.llm_client.llm_protocol_clients import _aggregate_chat_completions_sse
+
+    sse_text = (
+        'data: {"id":"req_1","choices":[{"index":0,"delta":{"role":"assistant","content":"Python 3.14"}}],'
+        '"web_search":[{"title":"Python.org","link":"https://www.python.org/","content":"Welcome"}]}\n\n'
+        'data: {"id":"req_1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+        'data: [DONE]\n\n'
+    )
+    aggregated = _aggregate_chat_completions_sse(sse_text)
+    assert isinstance(aggregated.get("web_search"), list)
+    assert len(aggregated["web_search"]) == 1
+    assert aggregated["web_search"][0]["link"] == "https://www.python.org/"
+
+    sources, images = _extract_raw_sources_and_images(
+        {
+            "web_search": [
+                {
+                    "title": "Python.org",
+                    "link": "https://www.python.org/",
+                    "content": "Welcome to Python.org",
+                    "media": "Python",
+                    "publish_date": "2026-10-01",
+                    "icon": "https://www.python.org/favicon.png",
+                }
+            ]
+        }
+    )
+    assert len(sources) == 1
+    assert sources[0]["url"] == "https://www.python.org/"
+    assert sources[0]["title"] == "Python.org"
+    assert sources[0]["source"] == "Python"
+    assert images == []
+
+
+def test_deepseek_endpoint_and_payload_helpers() -> None:
+    assert _build_deepseek_tool_endpoint("https://api.deepseek.com", "web_search") == "https://api.deepseek.com/v1/tools/search"
+    assert _build_deepseek_tool_endpoint("https://api.deepseek.com/v1", "web_search") == "https://api.deepseek.com/v1/tools/search"
+    assert _build_deepseek_tool_endpoint("https://api.deepseek.com/anthropic", "read_url_context") == "https://api.deepseek.com/v1/tools/fetch"
+
+    long_query = "a" * 200
+    payload = _build_deepseek_tool_payload(
+        "web_search",
+        WebSearchRequest(query=long_query, max_results=5, allowed_domains=("python.org",)),
+    )
+    assert len(payload["query"]) == 128
+    assert payload["count"] == 5
+
+    fetch_payload = _build_deepseek_tool_payload("read_url_context", ReadUrlContextRequest(url="https://python.org"))
+    assert fetch_payload == {"url": "https://python.org"}
+
+
+@pytest.mark.asyncio
+async def test_web_tools_service_executes_deepseek_direct_with_key_rotation(monkeypatch) -> None:
+    calls: list[tuple[str, dict, str]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict | str) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.text = body if isinstance(body, str) else json.dumps(body)
+
+        def json(self) -> dict:
+            assert isinstance(self._body, dict)
+            return self._body
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, *, json: dict, headers: dict):
+            calls.append((url, json, headers["Authorization"]))
+            if headers["Authorization"] == "Bearer bad-key":
+                return _FakeResp(500, "upstream hiccup")
+            if url.endswith("/v1/tools/search"):
+                return _FakeResp(
+                    200,
+                    {
+                        "results": [
+                            {
+                                "title": "Python Downloads",
+                                "url": "https://www.python.org/downloads/",
+                                "snippet": "Latest Python releases",
+                                "summary": "Download the latest release from Python.org.",
+                                "site_name": "Python.org",
+                                "date": "2026-10-01",
+                            }
+                        ]
+                    },
+                )
+            return _FakeResp(200, {"content": "# Python Downloads\n\nDownload ![logo](https://www.python.org/logo.png)"})
+
+    async def _fake_ssl(**kwargs):
+        return True
+
+    monkeypatch.setattr("agent_runtime.web_tools.service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("agent_runtime.web_tools.service.get_shared_httpx_ssl_context", _fake_ssl)
+
+    resolved = ResolvedLlmProviderModel(
+        provider_id="deepseek",
+        binding_id="deepseek-chat",
+        model_id="deepseek-v4-flash",
+        model_alias="deepseek-chat",
+        api_format=API_FORMAT_OPENAI_CHAT_COMPLETIONS,
+        sdk_platform="openai",
+        api_base_url="https://api.deepseek.com",
+        api_keys=(LlmApiKey(key="bad-key", name="k1"), LlmApiKey(key="good-key", name="k2")),
+        custom_headers={},
+        retry=LlmRetryPolicy(),
+        tool_choice=None,
+        thinking=None,
+        custom_request_params=None,
+        context_window=128000,
+        max_output_tokens=8192,
+        compression_threshold=100000,
+        supports_tool_calling=True,
+        supports_structured_output=False,
+        supported_input_modalities=("text",),
+    )
+    settings_repo = MagicMock()
+    settings_repo.get_settings.return_value = WebToolsRuntimeSettings(
+        candidates=(
+            WebToolPolicyCandidate(
+                id="web_ds",
+                provider_id="deepseek",
+                model_binding_id="deepseek-chat",
+                enabled=True,
+                protocol_id=WEB_PROTOCOL_DEEPSEEK_DIRECT,
+            ),
+        )
+    )
+    reg_gw = MagicMock()
+    reg_gw.resolve_provider_model.return_value = resolved
+    svc = WebToolsService(
+        settings_repository=settings_repo,
+        llm_registry_gateway=reg_gw,
+        llm_request_service=MagicMock(),
+    )
+
+    search_res = await svc.web_search(WebSearchRequest(query="Python official website", max_results=3))
+    assert search_res.protocol_id == WEB_PROTOCOL_DEEPSEEK_DIRECT
+    assert search_res.attempt_count == 2
+    assert search_res.api_key_index == 1
+    assert search_res.data["results"][0]["url"] == "https://www.python.org/downloads/"
+    assert calls[0][0] == "https://api.deepseek.com/v1/tools/search"
+
+    fetch_res = await svc.read_url_context(ReadUrlContextRequest(url="https://www.python.org/downloads/"))
+    assert fetch_res.protocol_id == WEB_PROTOCOL_DEEPSEEK_DIRECT
+    assert "Python Downloads" in fetch_res.data["summary"]
+    assert fetch_res.data["images"][0]["url"] == "https://www.python.org/logo.png"
+    assert calls[-1][0] == "https://api.deepseek.com/v1/tools/fetch"
 

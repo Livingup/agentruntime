@@ -252,7 +252,7 @@ LLM 接入体系遵循三层架构：
   `node scripts/manage-config.mjs web-tools update --file examples/web-tools-settings.json --session-file <session>`
   `node scripts/manage-config.mjs web-tools test --session-file <session>`
 
-> **完整配置流与实测排错指引**（LLM 三层新增、生图直连 vs GPT Responses 复用主 LLM 元数据、网络工具 4 协议复用）：见 [`references/llm-image-web-config.md`](references/llm-image-web-config.md)。
+> **完整配置流与实测排错指引**（LLM 三层新增、生图直连 vs GPT Responses 复用主 LLM 元数据、网络工具 5 种官方协议绑定）：见 [`references/llm-image-web-config.md`](references/llm-image-web-config.md)。
 > **MCP 服务、`connect/test/inspect/tools`、阿里云 OSS（及海外地域指引）与 LACP 设置**：见 [`references/mcp-and-oss-config.md`](references/mcp-and-oss-config.md)。
 
 ### 图片生成工具配置管理 (`image-*`)

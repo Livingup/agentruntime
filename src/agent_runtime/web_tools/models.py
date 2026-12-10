@@ -18,27 +18,41 @@ class WebToolPolicyCandidate:
     provider_id: str
     model_binding_id: str
     enabled: bool = True
+    protocol_id: str | None = None
 
     def __post_init__(self) -> None:
         validate_registry_id(self.id, "candidate.id")
         validate_registry_id(self.provider_id, "candidate.provider_id")
         validate_registry_id(self.model_binding_id, "candidate.model_binding_id")
+        if self.protocol_id is not None:
+            normalized_protocol = str(self.protocol_id).strip()
+            if not normalized_protocol:
+                object.__setattr__(self, "protocol_id", None)
+            else:
+                validate_registry_id(normalized_protocol, "candidate.protocol_id")
+                object.__setattr__(self, "protocol_id", normalized_protocol)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "provider_id": self.provider_id,
             "model_binding_id": self.model_binding_id,
             "enabled": self.enabled,
         }
+        if self.protocol_id is not None:
+            payload["protocol_id"] = self.protocol_id
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WebToolPolicyCandidate:
+        raw_protocol = data.get("protocol_id")
+        protocol_id = (str(raw_protocol).strip() or None) if raw_protocol is not None else None
         return cls(
             id=str(data.get("id", "")),
             provider_id=str(data.get("provider_id", "")),
             model_binding_id=str(data.get("model_binding_id", "")),
             enabled=bool(data.get("enabled", True)),
+            protocol_id=protocol_id,
         )
 
 
@@ -86,3 +100,4 @@ class WebToolResult:
     candidate_index: int
     attempt_count: int
     api_key_index: int | None
+    protocol_id: str | None = None

@@ -4,7 +4,7 @@ description: Interactive onboarding playbook, external ecosystem deployment guid
 compatibility: Cross-platform through Node.js 18+, Python 3.11+, Git, and Spread AI Runtime REST APIs.
 metadata:
   display-name: Spread AI 使用向导与初始化手册
-  version: "1.4.0"
+  version: "1.4.1"
   managed-by: spread-ai-runtime
   entrypoint.install_skills: scripts/install-bundled-skills.mjs
 allowed-tools: terminal_execute_command terminal_read_output file_read file_create file_modify directory_explore text_search
@@ -65,7 +65,7 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | Step 1 | **LLM 模型/服务商/策略组** | 按实测填 | 让 Spread AI 能正常对话与思考的基础引擎 | 所有 Agent 与联网搜索的上游底座 | 已有先测通，按需新增 |
 | Step 2 | **图片生成工具** | 按实测填 | 让执行 Agent 能生成和编辑图片（仅支持 GPT） | 可与通用对话隔离，也可复用已配 `gpt*` 模型 | **可跳过** |
-| Step 3 | **联网搜索工具** | 按实测填 | 让执行 Agent 能实时搜网页、读 URL 内容 | **依赖 Step 1**（复用主 LLM 支持联网的接入项） | **可跳过** |
+| Step 3 | **联网搜索工具** | 按实测填 | 让执行 Agent 能实时搜网页、读 URL 内容 | **依赖 Step 1**（5 种官方联网协议，由用户确认并显式绑定服务商，不自动扫描） | **可跳过** |
 | Step 4 | **阿里云 OSS 对象存储** | 按实测填 | 大图/PDF 走 URL 降延迟并支持跨端传图 | 独立；境外 LLM 需选 `cn-hongkong` | **可跳过** |
 | Step 5 | **Skills 根目录与内置专业 Skill 安装** | 按实测填 | 为编排套件把内置的 15 个工程规范与角色 Skill 装入本地目录 | **被 Step 8 编排 Agent 依赖**（已随向导内置，无需外部 Git 下载） | **强烈建议必做** |
 | Step 6 | **`codebase-rag` 代码语义检索** | 按实测填 | 索引本机 Git 仓库做语义检索与知识沉淀 | 必须装本机；**强依赖 Gemini Key + Qdrant**；**Step 8 强依赖它** | **强烈建议必做** |
@@ -90,8 +90,8 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 - 配置后必须执行 `image-settings test --session-file <session>` 验证生图及资源自动清理。
 
 #### Step 3 — 基础工具：网络搜索工具（可选，不配或不支持则跳过）
-- 说明网络搜索（`web_search` / `read_url_context`）**直接复用主 LLM 配置**，支持 `openai_responses`、`anthropic_messages`、`gemini_generate_content`、`zhipu_chat_completions` 四种协议。
-- 征询并写入 `web-tools update` 后，立即执行 `web-tools test --session-file <session>` 实测；若中转站屏蔽原生搜索则如实告知并更换候选或跳过。
+- 说明系统**不再自动扫描**主 LLM 服务商列表，而是提供 **5 种官方内置联网协议**由用户自主确认并显式绑定对应服务商接入项（传入 `protocol_id`）：`openai_responses`（OpenAI 官方内置）、`deepseek_web_tools`（DeepSeek 官方独立 `/v1/tools/search` 与 `/v1/tools/fetch` 接口，可绑定 `openai_chat_completions` / `openai_responses` / `anthropic_messages` 接入项）、`zhipu_chat_completions`（智谱官方内置）、`gemini_generate_content`（Gemini 官方内置）、`anthropic_messages`（Anthropic 官方内置）。
+- 由用户确认其服务商支持上述某项官方联网能力并选定 `(provider_id, model_binding_id)` 后，写入 `web-tools update` 并立即执行 `web-tools test --session-file <session>` 实测；若渠道不支持或暂没有可用 Key，则如实告知并更换候选或跳过。
 
 #### Step 4 — 基础设施：阿里云 OSS 对象存储（非必选，用户不想配即跳过）
 - 先讲清用途（活跃会话传图/PDF 用公网 URL 替代大体积 Base64，降体积提速度并支持跨端传图；会话全部结束后自动清理云端 OSS 对象，本地预览不受影响；不配仍可正常用 Base64）。

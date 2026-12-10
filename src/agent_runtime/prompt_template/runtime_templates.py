@@ -397,7 +397,7 @@ USAGE_GUIDE_TEMPLATE = """# Spread AI 使用向导（交互式初始化配置与
 - **第 1 层：基础能力与基础设施（决定上层 Agent 能用什么工具）**
   1. **Step 1 — LLM 模型 / 服务商 / 策略组**（核验已有主力对话策略组是否连通，按需新增；不需要则直接沿用）。
   2. **Step 2 — 基础工具：统一图片生成工具**（可选，仅支持 GPT 生图：直连生图模型 `openai_images_generations` 或复用通用 `gpt*` 模型走 `openai_responses` 内置生图工具；用户不需要则明确跳过）。
-  3. **Step 3 — 基础工具：联网搜索工具**（可选，直接复用主 LLM 中 `openai_responses` / `anthropic_messages` / `gemini_generate_content` / `zhipu_chat_completions` 接入项；不需要或中转站不支持则明确跳过）。
+  3. **Step 3 — 基础工具：联网搜索工具**（可选；支持 5 种官方内置联网协议：OpenAI Responses `openai_responses`、DeepSeek 官方独立搜索接口 `deepseek_web_tools`（直接调用 `/v1/tools/search` 与 `/v1/tools/fetch` 复用 DeepSeek 服务商 Base URL 与 API Key）、智谱官方 `zhipu_chat_completions`、Gemini 官方 `gemini_generate_content`、Anthropic 官方 `anthropic_messages`；由用户确认并绑定自己支持官方联网的服务商接入项，不需要或不支持则明确跳过）。
   4. **Step 4 — 基础设施：阿里云 OSS 对象存储**（非必选，绝不强求；先讲清用途：活跃会话传图/PDF 用公网 URL 替代大体积 Base64 降低首 Token 延迟并便于跨端传图，会话结束后自动清理云端 OSS 对象不影响本地预览，不配也可正常用 Base64；**特别提醒**：若使用中国大陆以外 LLM 服务商，OSS 必须选境外可访问地域，推荐 `cn-hongkong`）。
 - **第 2 层：知识库与生态 MCP 底座（上层编排 Agent 的前置依赖）**
   5. **Step 5 — Skills 根目录确认与内置专业 Skill 安装（强烈建议必做，被 Step 8 依赖）**：这三个编排 Agent 所需的 15 个专业与角色 Skill（含 `task-context-recall`、`problem-worker`、`Scout`、`task-orchestrator`、前后端架构与技术规范、UI/调试/运维/记忆/知识同步等）**已直接内置在向导自己的 `resources/skills/` 资源包中，严禁从外部 Git 仓库下载**。先确认或按需修改 `skills_dir`，再用 `scripts/install-bundled-skills.mjs` 直接将内置资源安装到用户的 `skills_dir`（已有同名目录不覆盖），随后执行 `skill refresh` 与 `skill list` 核验。

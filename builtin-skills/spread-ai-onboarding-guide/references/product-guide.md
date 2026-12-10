@@ -21,7 +21,7 @@ Spread AI 是一个**本机 AI Agent 运行时 + 三端工作台（桌面端 / W
 | **Agent 页面** | 定义不同类型的 Agent 及其能力边界 | 每个 Agent 有两层提示词（顶层 `general_system_prompt` + `system_prompt` 片段引用）、本地工具权限、MCP 工具权限、Skill 列表、可用子 Agent 与默认 LLM 策略组。 |
 | **Prompt 页面** | 管理可复用的系统提示词片段与内置动态变量 | 修改提示词片段后，所有引用它的 Agent 在下次启动新会话时自动生效；`runtime.*` 核心模板随 Runtime 版本升级自动维护。 |
 | **LLM 页面** | 三层管理模型、服务商与执行策略组 | `Model`（窗口/价格/多模态能力）→ `Provider`（Base URL、协议、多 Key、模型接入项）→ `Policy`（按候选顺序容错降级切换）。 |
-| **Tools 页面** | 统一工具目录、图片生成设置与网络工具设置 | 图片生成（`generate_image`）使用独立 GPT 策略；网络搜索（`web_search` / `read_url_context`）复用主 LLM 支持的 4 类协议接入项。 |
+| **Tools 页面** | 统一工具目录、图片生成设置与网络工具设置 | 图片生成（`generate_image`）使用独立 GPT 策略；网络搜索（`web_search` / `read_url_context`）提供 5 种官方内置联网协议列表（OpenAI Responses、DeepSeek 官方独立搜索接口、智谱官方、Gemini 官方、Anthropic 官方），由用户确认并按协议过滤绑定主 LLM 服务商接入项，不再自动扫描。 |
 | **Skill 页面** | 查看与分组本地 `SKILL.md` 技能包 | Skill 直接放在本机 `skills_dir` 目录中，Runtime 自动监听热发现；分组信息独立保存，不污染原技能文件。 |
 | **MCP 页面** | 接入外部 MCP 服务（如 `codebase-rag`、`lacp`） | 支持 `streamable-http` 与 `stdio`；支持 `persistent`（常驻）与 `on_demand`（按需唤醒+空闲回收）；Agent 通过 5 个通用元工具按需发现 Schema 并调用。 |
 | **LACP 页面** | 跨进程 / 跨设备 Agent 发现与点对点协作 | 启用需配齐 Registry URL 与 API Key；在具体 Chat 会话中手动开启某个实例的 LACP 注册后，其他 Agent 才可通过 `lacp` MCP 发现并给它发消息。 |
@@ -49,4 +49,4 @@ Spread AI 是一个**本机 AI Agent 运行时 + 三端工作台（桌面端 / W
 - **AI 没反应或报错 401/429/404**：先对策略组跑一次 `llm-policy test --id <policy_id>`，或打开 `Logs → LLM HTTP` 页面查看具体失败候选、状态码与上游返回信息。
 - **修改了 Skill 没看到**：确认目录直接位于 `skills_dir` 一级子目录下且包含合规 `SKILL.md`（`name` 与文件夹名一致、`description` 非空），然后执行 `skill refresh` 或 `skill list`。
 - **MCP 显示未连接或调用失败**：先在外部确认对应服务进程（如 `codebase-rag` `19090` 端口或 `lacp` `12589` 端口）正在运行，再运行 `mcp test --id <service_id>` 查看报错。
-- **生图或联网搜报错**：先确认对应功能是否已绑定有效策略/候选，并跑 `image-settings test` 或 `web-tools test`；若第三方中转站不支持 OpenAI Responses 内置生图或原生搜索，需更换支持该协议的服务商或改用直连生图模式。
+- **生图或联网搜报错**：先确认对应功能是否已绑定有效策略/候选，并在页面点击「测试连通性」或跑 `image-settings test` / `web-tools test`；网络工具仅支持 OpenAI Responses、DeepSeek 官方独立搜索接口、智谱官方、Gemini 官方、Anthropic 官方这 5 种官方内置联网协议，若第三方中转站不支持对应官方内置联网工具或 OpenAI Responses 内置生图，需更换官方/兼容服务商或改用直连生图模式。

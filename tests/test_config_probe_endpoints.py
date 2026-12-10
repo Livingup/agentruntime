@@ -25,7 +25,10 @@ from agent_runtime.image_generation.north_gateway.image_generation_rest_adapter 
     create_image_generation_router,
 )
 from agent_runtime.image_generation.service import ImageGenerationService
-from agent_runtime.llm_api_protocol import API_FORMAT_OPENAI_RESPONSES
+from agent_runtime.llm_api_protocol import (
+    API_FORMAT_OPENAI_CHAT_COMPLETIONS,
+    API_FORMAT_OPENAI_RESPONSES,
+)
 from agent_runtime.llm_client import policy_probe
 from agent_runtime.llm_model_registry.llm_execution_policy import (
     LlmExecutionPolicy,
@@ -308,3 +311,85 @@ def test_web_tools_test_endpoint_handles_unset_and_success() -> None:
     assert body_ok["success"] is True
     assert body_ok["candidate_count"] == 1
     assert "Python" in body_ok["result_preview"]
+
+
+def test_web_tools_settings_exposes_supported_protocols_and_validates_protocol_id() -> None:
+    saved: list[WebToolsRuntimeSettings] = []
+    current = WebToolsRuntimeSettings(
+        candidates=(
+            WebToolPolicyCandidate(
+                id="c1",
+                provider_id="deepseek",
+                model_binding_id="ds-chat",
+                enabled=True,
+                protocol_id="deepseek_web_tools",
+            ),
+        )
+    )
+
+    class _Repo:
+        def get_settings(self) -> WebToolsRuntimeSettings:
+            return saved[-1] if saved else current
+
+        def save_settings(self, *, candidates):
+            nxt = WebToolsRuntimeSettings(candidates=candidates, updated_at="2026-12-09T00:00:00Z")
+            saved.append(nxt)
+            return nxt
+
+    reg_gw = MagicMock()
+    reg_gw.resolve_provider_model.return_value = _resolved_model(api_format=API_FORMAT_OPENAI_CHAT_COMPLETIONS)
+    svc = WebToolsService(
+        settings_repository=_Repo(),
+        llm_registry_gateway=reg_gw,
+        llm_request_service=MagicMock(),
+    )
+    app = FastAPI()
+    app.include_router(create_web_tools_router(svc), prefix="/api/web-tools")
+    client = TestClient(app)
+
+    get_resp = client.get("/api/web-tools/settings")
+    assert get_resp.status_code == 200
+    get_body = get_resp.json()
+    assert [p["id"] for p in get_body["supported_protocols"]] == [
+        "openai_responses",
+        "deepseek_web_tools",
+        "zhipu_chat_completions",
+        "gemini_generate_content",
+        "anthropic_messages",
+    ]
+    assert get_body["candidates"][0]["protocol_id"] == "deepseek_web_tools"
+
+    # Reject candidate whose protocol_id does not permit openai_chat_completions
+    bad_resp = client.put(
+        "/api/web-tools/settings",
+        json={
+            "candidates": [
+                {
+                    "id": "bad",
+                    "provider_id": "deepseek",
+                    "model_binding_id": "ds-chat",
+                    "enabled": True,
+                    "protocol_id": "openai_responses",
+                }
+            ]
+        },
+    )
+    assert bad_resp.status_code == 400
+
+    # Accept valid explicit protocol_id
+    put_resp = client.put(
+        "/api/web-tools/settings",
+        json={
+            "candidates": [
+                {
+                    "id": "ok_ds",
+                    "provider_id": "deepseek",
+                    "model_binding_id": "ds-chat",
+                    "enabled": True,
+                    "protocol_id": "deepseek_web_tools",
+                }
+            ]
+        },
+    )
+    assert put_resp.status_code == 200
+    assert put_resp.json()["candidates"][0]["protocol_id"] == "deepseek_web_tools"

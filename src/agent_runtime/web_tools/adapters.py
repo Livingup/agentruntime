@@ -2,15 +2,115 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from agent_runtime.llm_api_protocol import (
     API_FORMAT_ANTHROPIC_MESSAGES,
     API_FORMAT_GEMINI_GENERATE_CONTENT,
+    API_FORMAT_OPENAI_CHAT_COMPLETIONS,
     API_FORMAT_OPENAI_RESPONSES,
     API_FORMAT_ZHIPU_CHAT_COMPLETIONS,
 )
 from agent_runtime.web_tools.models import ReadUrlContextRequest, WebSearchRequest, WebToolOperation
+
+
+WEB_PROTOCOL_DEEPSEEK_DIRECT = "deepseek_web_tools"
+WebProtocolMode = Literal["llm_native_tool", "deepseek_direct_api"]
+
+
+@dataclass(frozen=True, slots=True)
+class WebOfficialProtocolSpec:
+    id: str
+    name: str
+    mode: WebProtocolMode
+    allowed_api_formats: tuple[str, ...]
+    description: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "mode": self.mode,
+            "allowed_api_formats": list(self.allowed_api_formats),
+            "description": self.description,
+        }
+
+
+OFFICIAL_WEB_PROTOCOLS: tuple[WebOfficialProtocolSpec, ...] = (
+    WebOfficialProtocolSpec(
+        id=API_FORMAT_OPENAI_RESPONSES,
+        name="OpenAI 官方内置联网搜索",
+        mode="llm_native_tool",
+        allowed_api_formats=(API_FORMAT_OPENAI_RESPONSES,),
+        description="通过 OpenAI Responses 原生 web_search 工具执行实时搜索与网页读取。",
+    ),
+    WebOfficialProtocolSpec(
+        id=WEB_PROTOCOL_DEEPSEEK_DIRECT,
+        name="DeepSeek 官方独立搜索接口",
+        mode="deepseek_direct_api",
+        allowed_api_formats=(
+            API_FORMAT_OPENAI_CHAT_COMPLETIONS,
+            API_FORMAT_OPENAI_RESPONSES,
+            API_FORMAT_ANTHROPIC_MESSAGES,
+        ),
+        description="直接调用 DeepSeek 官方 /v1/tools/search 与 /v1/tools/fetch 接口（复用服务商 Base URL 与 API Key）。",
+    ),
+    WebOfficialProtocolSpec(
+        id=API_FORMAT_ZHIPU_CHAT_COMPLETIONS,
+        name="智谱官方内置联网搜索",
+        mode="llm_native_tool",
+        allowed_api_formats=(API_FORMAT_ZHIPU_CHAT_COMPLETIONS,),
+        description="通过智谱官方 Chat 原生 web_search 工具执行实时搜索。",
+    ),
+    WebOfficialProtocolSpec(
+        id=API_FORMAT_GEMINI_GENERATE_CONTENT,
+        name="Gemini 官方内置联网搜索",
+        mode="llm_native_tool",
+        allowed_api_formats=(API_FORMAT_GEMINI_GENERATE_CONTENT,),
+        description="通过 Gemini 官方原生 googleSearch 与 urlContext 工具搜索与读取网页。",
+    ),
+    WebOfficialProtocolSpec(
+        id=API_FORMAT_ANTHROPIC_MESSAGES,
+        name="Anthropic 官方内置联网搜索",
+        mode="llm_native_tool",
+        allowed_api_formats=(API_FORMAT_ANTHROPIC_MESSAGES,),
+        description="通过 Claude 官方 Messages 原生 web_search 工具执行实时搜索。",
+    ),
+)
+_OFFICIAL_PROTOCOL_BY_ID: dict[str, WebOfficialProtocolSpec] = {
+    spec.id: spec for spec in OFFICIAL_WEB_PROTOCOLS
+}
+
+
+def list_official_web_protocols() -> tuple[WebOfficialProtocolSpec, ...]:
+    return OFFICIAL_WEB_PROTOCOLS
+
+
+def get_official_web_protocol(protocol_id: str) -> WebOfficialProtocolSpec:
+    spec = _OFFICIAL_PROTOCOL_BY_ID.get(protocol_id)
+    if spec is None:
+        raise ValueError(f"当前网络工具不支持官方协议 protocol_id={protocol_id}。")
+    return spec
+
+
+def resolve_official_web_protocol(
+    protocol_id: str | None,
+    api_format: str,
+) -> WebOfficialProtocolSpec:
+    if protocol_id is None:
+        spec = _OFFICIAL_PROTOCOL_BY_ID.get(api_format)
+        if spec is None or spec.mode != "llm_native_tool":
+            raise ValueError(
+                f"当前网络工具不支持自动映射 api_format={api_format}，请在配置中显式选择支持的官方联网协议。"
+            )
+        return spec
+    spec = get_official_web_protocol(protocol_id)
+    if api_format not in spec.allowed_api_formats:
+        raise ValueError(
+            f"官方联网协议 '{spec.id}' 不支持模型的 api_format='{api_format}'，"
+            f"允许值：{', '.join(spec.allowed_api_formats)}。"
+        )
+    return spec
 
 
 class WebNativeToolAdapter(Protocol):
@@ -125,15 +225,9 @@ class ZhipuWebNativeToolAdapter:
     ) -> dict[str, Any]:
         web_search: dict[str, Any] = {
             "enable": True,
-            "search_engine": "search_pro",
             "search_result": True,
-            "content_size": "high",
-            "require_search": True,
         }
         if isinstance(request, WebSearchRequest):
-            web_search["count"] = _bounded_count(request.max_results)
-            if request.allowed_domains:
-                web_search["search_domain_filter"] = ",".join(request.allowed_domains)
             if request.recency:
                 web_search["search_recency_filter"] = request.recency
         return {

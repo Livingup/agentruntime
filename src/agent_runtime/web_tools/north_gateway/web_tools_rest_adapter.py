@@ -12,6 +12,15 @@ class WebToolPolicyCandidateBody(BaseModel):
     provider_id: str
     model_binding_id: str
     enabled: bool = True
+    protocol_id: str | None = None
+
+
+class WebOfficialProtocolBody(BaseModel):
+    id: str
+    name: str
+    mode: str
+    allowed_api_formats: list[str]
+    description: str
 
 
 class WebToolsSettingsResponse(BaseModel):
@@ -19,6 +28,7 @@ class WebToolsSettingsResponse(BaseModel):
     status: str
     status_message: str | None = None
     supported_api_formats: list[str]
+    supported_protocols: list[WebOfficialProtocolBody]
     updated_at: str | None = None
 
 
@@ -29,6 +39,7 @@ class WebToolsSettingsUpdateBody(BaseModel):
 class WebToolsTestResponse(BaseModel):
     success: bool
     candidate_count: int = 0
+    protocol_id: str | None = None
     provider_id: str | None = None
     binding_id: str | None = None
     model_id: str | None = None
@@ -48,10 +59,20 @@ def create_web_tools_router(service: WebToolsService) -> APIRouter:
         settings = service.get_settings()
         status, status_message = _settings_status(service)
         return WebToolsSettingsResponse(
-            candidates=[_candidate_to_body(item) for item in settings.candidates],
+            candidates=[_candidate_to_body(item, service) for item in settings.candidates],
             status=status,
             status_message=status_message,
             supported_api_formats=list(service.supported_api_formats()),
+            supported_protocols=[
+                WebOfficialProtocolBody(
+                    id=spec.id,
+                    name=spec.name,
+                    mode=spec.mode,
+                    allowed_api_formats=list(spec.allowed_api_formats),
+                    description=spec.description,
+                )
+                for spec in service.supported_protocols()
+            ],
             updated_at=settings.updated_at,
         )
 
@@ -87,12 +108,16 @@ def _settings_status(service: WebToolsService) -> tuple[str, str | None]:
     return "ok", None
 
 
-def _candidate_to_body(candidate: WebToolPolicyCandidate) -> WebToolPolicyCandidateBody:
+def _candidate_to_body(
+    candidate: WebToolPolicyCandidate,
+    service: WebToolsService,
+) -> WebToolPolicyCandidateBody:
     return WebToolPolicyCandidateBody(
         id=candidate.id,
         provider_id=candidate.provider_id,
         model_binding_id=candidate.model_binding_id,
         enabled=candidate.enabled,
+        protocol_id=service.resolve_candidate_protocol_id(candidate),
     )
 
 
@@ -102,4 +127,5 @@ def _body_to_candidate(body: WebToolPolicyCandidateBody) -> WebToolPolicyCandida
         provider_id=body.provider_id,
         model_binding_id=body.model_binding_id,
         enabled=body.enabled,
+        protocol_id=body.protocol_id,
     )

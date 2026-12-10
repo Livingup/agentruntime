@@ -89,17 +89,18 @@ node scripts/manage-config.mjs image-settings test --session-file <session>
 ## 三、网络搜索工具配置（`web_search` / `read_url_context`）
 
 ### 3.1 设计机制
-- 网络搜索工具**直接复用主 LLM Registry 中已注册的服务商与模型接入项**，不需要单独创建 Provider 或模型。
-- 后端当前支持的原生联网适配器协议共 **4 种**：
-  1. `openai_responses`
-  2. `anthropic_messages`
-  3. `gemini_generate_content`
-  4. `zhipu_chat_completions`
-- 每次查看现状：`node scripts/manage-config.mjs web-tools get --session-file <session>` 会返回当前 `candidates`、`status`（`ok` / `unset` / `missing` / `invalid`）以及 `supported_api_formats`。
+- 网络搜索工具采用**「官方内置联网搜索协议列表 + 用户确认并显式绑定服务商模型」**机制：系统不自动扫描或猜测第三方服务商是否支持联网，仅按选定官方协议允许的 `api_format` 过滤待选项。
+- 后端当前支持的官方内置联网协议共 **5 种**（字段 `protocol_id`）：
+  1. `openai_responses` — OpenAI 官方内置联网搜索（允许 `openai_responses`）
+  2. `deepseek_web_tools` — DeepSeek 官方独立搜索接口（直接调用 `POST /v1/tools/search` 与 `POST /v1/tools/fetch`，复用服务商 `api_base_url` 与 `api_keys`，允许 `openai_chat_completions` / `openai_responses` / `anthropic_messages`）
+  3. `zhipu_chat_completions` — 智谱官方内置联网搜索（允许 `zhipu_chat_completions`）
+  4. `gemini_generate_content` — Gemini 官方内置联网搜索（允许 `gemini_generate_content`）
+  5. `anthropic_messages` — Anthropic 官方内置联网搜索（允许 `anthropic_messages`）
+- 每次查看现状：`node scripts/manage-config.mjs web-tools get --session-file <session>` 会返回当前 `candidates`、`status`（`ok` / `unset` / `missing` / `invalid`）、`supported_protocols` 与 `supported_api_formats`。
 
 ### 3.2 配置与轻量实测
-1. 从 `llm-provider list` / `llm-provider get --id <pid>` 中挑选支持上述 4 种 `api_format` 之一的 `(provider_id, model_binding_id)`；
-2. 构造 `web-tools-settings.json`（参考 `examples/web-tools-settings.json`）并提交：
+1. 让用户确认其支持某项官方联网协议（`protocol_id`），从 `llm-provider list` / `llm-provider get --id <pid>` 中按该协议允许的 `api_format` 过滤出 `(provider_id, model_binding_id)`；
+2. 构造 `web-tools-settings.json`（参考 `examples/web-tools-settings.json`，建议显式带上 `"protocol_id"`）并提交：
    ```bash
    node scripts/manage-config.mjs web-tools update --file <web_settings.json> --session-file <session>
    ```

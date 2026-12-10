@@ -3,27 +3,33 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import os
 import re
 import time
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
+
 from agent_runtime.conversation_message.message.models import TextPart, TextPartMeta, ThinkingPart
 from agent_runtime.conversation_message.message.operations import create_conversation
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+from agent_runtime.infrastructure.http_ssl import get_shared_httpx_ssl_context
 from agent_runtime.llm_client.llm_protocol_clients import LlmRequestCancelled
 from agent_runtime.llm_client.llm_request_models import LlmPromptRequest
 from agent_runtime.llm_client.llm_request_service import (
     LlmProviderModelServiceUnavailable,
     LlmRequestService,
- )
+)
 from agent_runtime.llm_model_registry.llm_model_registry_service import ResolvedLlmProviderModel
 from agent_runtime.llm_model_registry.north_gateway.llm_model_registry_contracts import LlmModelRegistryGateway
 from agent_runtime.web_tools.adapters import (
     WebNativeToolAdapterRegistry,
+    WebOfficialProtocolSpec,
     build_read_url_user_prompt,
     build_web_search_user_prompt,
-    build_web_tool_system_prompt,
+    list_official_web_protocols,
+    resolve_official_web_protocol,
 )
 from agent_runtime.web_tools.models import (
     ReadUrlContextRequest,
@@ -49,6 +55,7 @@ class WebToolsConfigurationError(RuntimeError):
 class ResolvedWebToolCandidate:
     candidate: WebToolPolicyCandidate
     resolved_model: ResolvedLlmProviderModel
+    protocol: WebOfficialProtocolSpec
 
 
 class WebToolsService:
@@ -83,6 +90,21 @@ class WebToolsService:
     def supported_api_formats(self) -> tuple[str, ...]:
         return self._adapter_registry.supported_api_formats()
 
+    def supported_protocols(self) -> tuple[WebOfficialProtocolSpec, ...]:
+        return list_official_web_protocols()
+
+    def resolve_candidate_protocol_id(self, candidate: WebToolPolicyCandidate) -> str | None:
+        if candidate.protocol_id:
+            return candidate.protocol_id
+        try:
+            resolved = self._llm_registry_gateway.resolve_provider_model(
+                candidate.provider_id,
+                candidate.model_binding_id,
+            )
+            return resolve_official_web_protocol(None, resolved.api_format).id
+        except (KeyError, ValueError):
+            return None
+
     async def test_configuration(self) -> dict[str, Any]:
         """执行一次轻量网络搜索连通性探活。"""
         started_at = time.perf_counter()
@@ -99,6 +121,7 @@ class WebToolsService:
             return {
                 "success": False,
                 "candidate_count": 0,
+                "protocol_id": None,
                 "provider_id": None,
                 "binding_id": None,
                 "model_id": None,
@@ -128,6 +151,7 @@ class WebToolsService:
             return {
                 "success": False,
                 "candidate_count": candidate_count,
+                "protocol_id": None,
                 "provider_id": None,
                 "binding_id": None,
                 "model_id": None,
@@ -144,6 +168,7 @@ class WebToolsService:
         return {
             "success": True,
             "candidate_count": candidate_count,
+            "protocol_id": result.protocol_id,
             "provider_id": result.provider_id,
             "binding_id": result.binding_id,
             "model_id": result.model_id,
@@ -258,6 +283,14 @@ class WebToolsService:
         for candidate_index, item in enumerate(resolved_candidates):
             resolved = item.resolved_model
             try:
+                if item.protocol.mode == "deepseek_direct_api":
+                    return await self._execute_deepseek_direct(
+                        operation=operation,
+                        request=request,
+                        resolved=resolved,
+                        protocol=item.protocol,
+                        candidate_index=candidate_index,
+                    )
                 adapter = self._adapter_registry.get(resolved.api_format)
                 request_overrides = adapter.build_request_overrides(operation=operation, request=request)
                 request_overrides.pop("tools", None)
@@ -300,6 +333,7 @@ class WebToolsService:
                     candidate_index=candidate_index,
                     attempt_count=response.attempt_count,
                     api_key_index=response.api_key_index,
+                    protocol_id=item.protocol.id,
                 )
             except Exception as exc:
                 if isinstance(exc, LlmRequestCancelled) or bool(getattr(exc, "partial_output", False)):
@@ -312,6 +346,76 @@ class WebToolsService:
             raise RuntimeError(f"Web tool {operation} failed after {len(resolved_candidates)} candidates: {last_error}") from last_error
         raise WebToolsConfigurationError("Web tools provider policy has no usable candidates.")
 
+    async def _execute_deepseek_direct(
+        self,
+        *,
+        operation: WebToolOperation,
+        request: WebSearchRequest | ReadUrlContextRequest,
+        resolved: ResolvedLlmProviderModel,
+        protocol: WebOfficialProtocolSpec,
+        candidate_index: int,
+    ) -> WebToolResult:
+        endpoint = _build_deepseek_tool_endpoint(resolved.api_base_url, operation)
+        payload = _build_deepseek_tool_payload(operation, request)
+        keys = [_resolve_env_placeholder(item.key) for item in (resolved.api_keys or ())]
+        keys = [k for k in keys if k]
+        if not keys:
+            raise LlmProviderModelServiceUnavailable(
+                provider_id=resolved.provider_id,
+                binding_id=resolved.binding_id,
+                attempt_count=0,
+                cause=ValueError(f"服务商 '{resolved.provider_id}' 未配置可用 API Key。"),
+            )
+
+        ssl_context = await get_shared_httpx_ssl_context(caller="web_tools.deepseek")
+        last_exc: Exception | None = None
+        async with httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=15.0), verify=ssl_context) as client:
+            for key_idx, api_key in enumerate(keys):
+                headers = {str(k): str(v) for k, v in (resolved.custom_headers or {}).items()}
+                headers["Authorization"] = f"Bearer {api_key}"
+                headers["Content-Type"] = "application/json"
+                headers["Accept"] = "application/json"
+                try:
+                    response = await client.post(endpoint, json=payload, headers=headers)
+                    if response.status_code >= 400:
+                        snippet = response.text.strip()[:300]
+                        last_exc = RuntimeError(
+                            f"DeepSeek Web Tools HTTP {response.status_code}: {snippet}"
+                        )
+                        continue
+                    body = response.json()
+                    if not isinstance(body, dict):
+                        last_exc = RuntimeError("DeepSeek Web Tools 响应格式异常：非 JSON 对象。")
+                        continue
+                    data = _parse_deepseek_direct_data(operation, request, body)
+                    content = _render_html_document(operation, request, data)
+                    return WebToolResult(
+                        operation=operation,
+                        content=content,
+                        data=data,
+                        provider_id=resolved.provider_id,
+                        binding_id=resolved.binding_id,
+                        model_id=resolved.model_id,
+                        model_alias=resolved.model_alias,
+                        api_format=resolved.api_format,
+                        candidate_index=candidate_index,
+                        attempt_count=key_idx + 1,
+                        api_key_index=key_idx,
+                        protocol_id=protocol.id,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 尝试下一个 Key，全部失败后交由候选切换
+                    last_exc = exc
+                    continue
+
+        raise LlmProviderModelServiceUnavailable(
+            provider_id=resolved.provider_id,
+            binding_id=resolved.binding_id,
+            attempt_count=len(keys),
+            cause=last_exc or RuntimeError("DeepSeek Web Tools 请求失败。"),
+        )
+
     def _resolve_enabled_candidates(self) -> tuple[ResolvedWebToolCandidate, ...]:
         settings = self._settings_repository.get_settings()
         enabled = settings.enabled_candidates()
@@ -323,8 +427,14 @@ class WebToolsService:
                 candidate.provider_id,
                 candidate.model_binding_id,
             )
-            self._adapter_registry.get(resolved.api_format)
-            resolved_items.append(ResolvedWebToolCandidate(candidate=candidate, resolved_model=resolved))
+            protocol = resolve_official_web_protocol(candidate.protocol_id, resolved.api_format)
+            resolved_items.append(
+                ResolvedWebToolCandidate(
+                    candidate=candidate,
+                    resolved_model=resolved,
+                    protocol=protocol,
+                )
+            )
         return tuple(resolved_items)
 
     def _require_supported_candidate(self, candidate: WebToolPolicyCandidate) -> None:
@@ -332,7 +442,7 @@ class WebToolsService:
             candidate.provider_id,
             candidate.model_binding_id,
         )
-        self._adapter_registry.get(resolved.api_format)
+        resolve_official_web_protocol(candidate.protocol_id, resolved.api_format)
 
 
 def _build_user_prompt(
@@ -549,6 +659,19 @@ def _extract_raw_sources_and_images(raw_response: Any) -> tuple[list[dict[str, A
                                     published_at=s.get("published_at") or s.get("date"),
                                     img=s.get("image") or s.get("images"),
                                 )
+            if "web_search" in node and isinstance(node["web_search"], list):
+                for s in node["web_search"]:
+                    if isinstance(s, dict):
+                        s_url = s.get("link") or s.get("url")
+                        if s_url:
+                            add_source(
+                                title=s.get("title"),
+                                url=s_url,
+                                snippet=s.get("content") or s.get("snippet"),
+                                source=s.get("media") or s.get("source"),
+                                published_at=s.get("publish_date") or s.get("published_at"),
+                                img=s.get("image") or s.get("images"),
+                            )
             if "sources" in node and isinstance(node["sources"], list):
                 for s in node["sources"]:
                     if isinstance(s, dict) and (s.get("url") or s.get("link")):
@@ -1067,3 +1190,129 @@ def _render_sources(reference_sources: list[dict[str, str]]) -> str:
             + "</li>"
         )
     return "<ol>" + "".join(rendered) + "</ol>"
+
+
+def _resolve_env_placeholder(raw: str | None) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    match = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", text)
+    if match:
+        return os.environ.get(match.group(1), "").strip()
+    return text
+
+
+def _build_deepseek_tool_endpoint(api_base_url: str, operation: WebToolOperation) -> str:
+    base = str(api_base_url or "").strip().rstrip("/")
+    if not base:
+        raise ValueError("服务商 api_base_url 不能为空。")
+    if base.endswith("/anthropic"):
+        base = base[: -len("/anthropic")].rstrip("/")
+    suffix = "/tools/search" if operation == "web_search" else "/tools/fetch"
+    if base.endswith("/v1"):
+        return f"{base}{suffix}"
+    return f"{base}/v1{suffix}"
+
+
+def _build_deepseek_tool_payload(
+    operation: WebToolOperation,
+    request: WebSearchRequest | ReadUrlContextRequest,
+) -> dict[str, Any]:
+    if operation == "web_search" and isinstance(request, WebSearchRequest):
+        query = request.query.strip()
+        if len(query) > 128:
+            query = query[:128].strip()
+        else:
+            tokens = [f"site:{d}" for d in request.allowed_domains] + [
+                f"-site:{d}" for d in request.blocked_domains
+            ]
+            for token in tokens:
+                candidate = f"{query} {token}" if query else token
+                if len(candidate) <= 128:
+                    query = candidate
+        return {
+            "query": query,
+            "count": max(1, min(50, int(request.max_results))),
+        }
+    if operation == "read_url_context" and isinstance(request, ReadUrlContextRequest):
+        return {"url": request.url.strip()}
+    raise TypeError(f"Invalid web tool request for DeepSeek direct API: operation={operation}.")
+
+
+def _parse_deepseek_direct_data(
+    operation: WebToolOperation,
+    request: WebSearchRequest | ReadUrlContextRequest,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    if operation == "web_search":
+        raw_results = body.get("results") if isinstance(body.get("results"), list) else []
+        results: list[dict[str, Any]] = []
+        citations: list[dict[str, Any]] = []
+        images: list[dict[str, Any]] = []
+        seen_img_urls: set[str] = set()
+        summary_chunks: list[str] = []
+        key_points: list[str] = []
+        for item in raw_results:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            title = str(item.get("title") or "").strip() or url
+            raw_summary = str(item.get("summary") or "").strip()
+            raw_snippet = str(item.get("snippet") or "").strip()
+            snippet = raw_snippet or raw_summary[:300]
+            source = str(item.get("site_name") or item.get("source") or "").strip()
+            published_at = str(item.get("date") or item.get("published_at") or "").strip() or None
+            if url:
+                results.append(
+                    {
+                        "title": title,
+                        "url": url,
+                        "snippet": snippet,
+                        "source": source,
+                        "published_at": published_at,
+                    }
+                )
+                citations.append({"url": url, "title": title})
+            chunk = raw_summary or raw_snippet or title
+            if chunk:
+                summary_chunks.append(chunk)
+            if title and len(key_points) < 5:
+                key_points.append(title)
+            text_blob = "\n".join(part for part in (raw_summary, str(item.get("content") or "")) if part)
+            if text_blob:
+                for img in _extract_markdown_images(text_blob):
+                    if img["url"] not in seen_img_urls:
+                        seen_img_urls.add(img["url"])
+                        images.append(img)
+        summary = "\n\n".join(summary_chunks[:5]).strip() or "No search results returned."
+        return {
+            "summary": summary,
+            "results": results,
+            "images": images,
+            "key_points": key_points,
+            "citations": citations,
+        }
+
+    # read_url_context
+    target_url = request.url.strip() if isinstance(request, ReadUrlContextRequest) else ""
+    page_content = str(body.get("content") or "").strip()
+    summary = page_content[:12000] if page_content else "No page content returned."
+    return {
+        "summary": summary,
+        "results": (
+            [
+                {
+                    "title": target_url,
+                    "url": target_url,
+                    "snippet": page_content[:300],
+                    "source": "",
+                    "published_at": None,
+                }
+            ]
+            if target_url
+            else []
+        ),
+        "images": _extract_markdown_images(page_content) if page_content else [],
+        "key_points": [],
+        "citations": [{"url": target_url, "title": None}] if target_url else [],
+    }
