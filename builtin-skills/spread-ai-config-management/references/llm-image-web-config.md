@@ -20,9 +20,10 @@
 3. **创建/更新服务商及模型接入项 (`llm-provider`)**：
    参考 `examples/llm-provider.json`（支持 `api_keys` 多 Key 轮换、`retry` 策略、`models` 接入项数组）。
    > [!IMPORTANT]
-   > `llm-provider create/update`（`PUT`）会整体覆盖该服务商定义；若仅新增单个模型接入项而不覆盖已有接入项，可用 `--sub-path models` 走 `POST /api/llm-registry/providers/{id}/models`，或先 `llm-provider get --id <id>` 合并后再写回。
+   > - 如需用户提供新服务商的 API Key：**严禁在聊天消息收取明文，也严禁 `file_read` 用户填写的文件**！先执行 `node scripts/manage-config.mjs secret init --template provider-key` 让用户填写保存，在 Payload JSON 中将 `key` 字段设为 `"{{secret:api_key}}"`，再执行时追加 `--secrets-file <secret_file> --delete-secrets-file --delete-file`。
+   > - `llm-provider create/update`（`PUT`）会整体覆盖该服务商定义；若仅新增单个模型接入项而不覆盖已有接入项，可用 `--sub-path models` 走 `POST /api/llm-registry/providers/{id}/models`，或先 `llm-provider get --id <id>` 合并后再写回。
    ```bash
-   node scripts/manage-config.mjs llm-provider create --id <provider_id> --file <provider.json> --session-file <session>
+   node scripts/manage-config.mjs llm-provider create --id <provider_id> --file <provider.json> --secrets-file <secret_file> --delete-secrets-file --delete-file --session-file <session>
    ```
 4. **创建/更新执行策略组 (`llm-policy`)**：
    参考 `examples/llm-policy.json`，将 `provider_id + model_binding_id` 编入 `candidates`：

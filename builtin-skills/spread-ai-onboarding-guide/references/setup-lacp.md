@@ -10,7 +10,7 @@ LACP（Local Agent Communication Protocol Registry）是用于**跨进程、跨�
 
 1. **路径 A：接入用户已有的云端 / VPS LACP 服务（直接跳到第二节）**
    - 用户已经在云端或 VPS 跑好了 LACP 注册中心时，**绝不在本机下载或启动 LACP 服务**。
-   - 只需请用户提供：`Registry URL`（如 `https://lacp.example.com`）、`MCP URL`（如 `https://lacp.example.com/mcp`，通常即 Registry URL + `/mcp`）以及 `API Key`，直接进入第二节完成 Spread AI 双侧配置与实测。
+   - 仅在对话中请用户提供非敏感地址：`Registry URL`（如 `https://lacp.example.com`）与 `MCP URL`（如 `https://lacp.example.com/mcp`，通常即 Registry URL + `/mcp`）；至于 **`API Key` 严禁让用户在聊天里发送**，必须先运行 `node scripts/manage-config.mjs secret init --template lacp` 生成模板文件，让用户本地填入并保存后再进入第二节完成双侧配置。
 2. **路径 B：部署到用户提供的 VPS 上**
    - 用户希望新建并愿意提供一台 VPS 时，先与用户确认 VPS 连接方式与部署方式，完成服务端下载、构建、启动与反向代理/鉴权配置后，再拿着公网或域名地址进入第二节。
 3. **路径 C：用户不提供 VPS 且无现成远端服务 → 在本机安装部署（再看 1.1 节）**
@@ -42,12 +42,12 @@ LACP（Local Agent Communication Protocol Registry）是用于**跨进程、跨�
 
 ---
 
-## 二、Spread AI 双侧配置（MCP 服务 + LACP 客户端设置）
+## 二、Spread AI 双侧配置（MCP 服务 + LACP 客户端设置，密钥通过 `--secrets-file` 注入）
 
-LACP 启用时必须在 Spread AI 完成两处配置，缺一不可（无论路径 A / B / C 均一致，以下命令统一复用 `--session-file <session>`）：
+LACP 启用时必须在 Spread AI 完成两处配置，缺一不可（无论路径 A / B / C 均一致，以下命令统一复用 `--session-file <session>`）。**如使用现有远端或手工填入的 LACP API Key，严禁把明文 Key 写进对话消息或直接硬编码进 JSON Payload；若已执行 `secret init --template lacp` 并由用户填好保存，按下方占位符方式注入并自动清理**：
 
 ### 1. 注册 `lacp` MCP 服务（供 Agent 主动调用 `lacp_discover` / `lacp_send_message` / `lacp_query_status`）
-将 `<LACP_MCP_URL>` 替换为实际地址（例如云端 `https://lacp.example.com/mcp` 或本机 `http://127.0.0.1:12589/mcp`）：
+将 `<LACP_MCP_URL>` 替换为实际地址（例如云端 `https://lacp.example.com/mcp` 或本机 `http://127.0.0.1:12589/mcp`）；若 LACP Registry 启用了 API Key 鉴权，在 `transport.headers` 中写 `"Authorization": "Bearer {{secret:api_key}}"`：
 ```json
 {
   "service_id": "lacp",
@@ -61,30 +61,32 @@ LACP 启用时必须在 Spread AI 完成两处配置，缺一不可（无论路�
   "transport": {
     "type": "streamable-http",
     "url": "<LACP_MCP_URL>",
-    "headers": {}
+    "headers": {
+      "Authorization": "Bearer {{secret:api_key}}"
+    }
   }
 }
 ```
-> 若 LACP Registry 启用了 API Key 鉴权，需按 Registry 要求在 `transport.headers` 中配置 `Authorization: Bearer <API_KEY>`。
+> 注意：第一次执行先**不要**加 `--delete-secrets-file`，因为紧接着第 2 步配置客户端还需要同一份 `<lacp_secret>`；可以加 `--delete-file` 清理该 JSON Payload。
 ```bash
-node scripts/manage-config.mjs mcp create --file <lacp-mcp.json> --session-file <session>
+node scripts/manage-config.mjs mcp create --file <lacp-mcp.json> --secrets-file <lacp_secret> --delete-file --session-file <session>
 node scripts/manage-config.mjs mcp connect --id lacp --session-file <session>
 node scripts/manage-config.mjs mcp test --id lacp --session-file <session>
 node scripts/manage-config.mjs mcp tools --id lacp --session-file <session>
 ```
 
 ### 2. 配置 Spread AI LACP 客户端（供本机接收远程消息并上报注册）
-准备 Payload（将 `<LACP_REGISTRY_URL>` 替换为实际地址，如 `https://lacp.example.com` 或 `http://127.0.0.1:12589`；`enabled: true` 时 `registry_url` 和 `api_key` 均必须非空）：
+准备 Payload（将 `<LACP_REGISTRY_URL>` 替换为实际地址，如 `https://lacp.example.com` 或 `http://127.0.0.1:12589`；`enabled: true` 时 `registry_url` 和 `api_key` 均必须非空，`api_key` 使用 `"{{secret:api_key}}"` 占位符）：
 ```json
 {
   "enabled": true,
   "registry_url": "<LACP_REGISTRY_URL>",
-  "api_key": "<LACP_API_KEY>"
+  "api_key": "{{secret:api_key}}"
 }
 ```
-保存并验证 WebSocket 连接状态：
+保存并热重载 LACP 客户端，同时在本步**一并自动销毁 `<lacp_secret>` 与临时 JSON**，随后验证 WebSocket 连接状态：
 ```bash
-node scripts/manage-config.mjs lacp-settings update --file <lacp-settings.json> --session-file <session>
+node scripts/manage-config.mjs lacp-settings update --file <lacp-settings.json> --secrets-file <lacp_secret> --delete-secrets-file --delete-file --session-file <session>
 node scripts/manage-config.mjs lacp-status get --session-file <session>
 ```
 **验收标准**：`mcp test --id lacp` 返回 `success === true`，且 `lacp-status get` 返回 `enabled === true` 与 `connected === true`。

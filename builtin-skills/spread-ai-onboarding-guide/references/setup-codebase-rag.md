@@ -39,12 +39,17 @@
 1. 复制模板文件：
    - `.env.example` → `.env`
    - `config.example.yaml` → `config.yaml`
-2. 引导用户核对并填写关键配置：
-   - **数据目录**（`.env` 中的 `CODEBASE_RAG_DATA_DIR`）：用于存放日志、Agent traces 与注册信息；
-   - **Qdrant 连接**（`.env` 中的 `QDRANT_HOST`、`QDRANT_PORT`、`QDRANT_GRPC_PORT`、`QDRANT_HTTPS`、`QDRANT_API_KEY`）：确认 `config.yaml` 中 `qdrant_storage.collection.dense_vector.size` 与 Embedding 维度一致（默认 Gemini embedding 为 `3072`）；
-   - **Embedding 服务**：`config.yaml` 的 `embedding.dense` 与 `.env` 中对应的 API Key（如 `GEMINI_EMBED_KEY_1`）；
-   - **知识总结 Agent 所用 LLM**：在 `config.yaml` 的 `agent.llm` 中确认可用服务商/模型与 `.env` 中对应的 API Key（支持 `gemini`、`openai_chat`、`openai_responses`、`anthropic`、`zhipu`、`deepseek`）。
-   > 严禁在对话日志或输出中打印 `.env` 中的明文 API Key。
+2. **引导用户本地填写敏感配置（严禁索取进聊天，严禁 `file_read` `.env`）**：
+   - 提示用户在终端或编辑器打开刚复制好的 `<目标目录>\.env` 与 `config.yaml`，自行填入敏感密钥与非敏感配置：
+     - **Embedding 服务（`.env`）**：在 `GEMINI_EMBED_KEY_1` 填入可用的 Gemini API Key（支持官网或兼容中转），并在 `config.yaml` 核对 `embedding.dense` 与中转 `base_url`（如有）；
+     - **Qdrant 连接（`.env`）**：核对 `QDRANT_HOST`、`QDRANT_PORT`、`QDRANT_GRPC_PORT`、`QDRANT_HTTPS`、`QDRANT_API_KEY`；确认 `config.yaml` 中 `qdrant_storage.collection.dense_vector.size` 与 Embedding 维度一致（默认 Gemini embedding 为 `3072`）；
+     - **知识总结 Agent 所用 LLM（`config.yaml` + `.env`）**：在 `config.yaml` 的 `agent.llm` 中确认可用服务商/模型（支持 `gemini`、`openai_chat`、`openai_responses`、`anthropic`、`zhipu`、`deepseek`），并由用户自行把对应 Key 填入 `.env`；
+     - **数据目录（`.env`）**：确认 `CODEBASE_RAG_DATA_DIR`。
+   - 用户回复「填好了」后，**严禁使用 `file_read` 读取 `.env` 或打印其内容**！改为运行只返回键状态而不回显值的就绪检查命令：
+     ```bash
+     node scripts/manage-config.mjs secret verify --file "<目标目录>/.env" --keys GEMINI_EMBED_KEY_1
+     ```
+     （如使用了远程加密 Qdrant 或单独 LLM Key，可把对应 Key 名一并加入 `--keys`，确认 `ready === true` 再启动服务。）
 
 ---
 

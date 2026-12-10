@@ -474,3 +474,210 @@ def test_bundled_orchestration_skills_install_cleanly_and_do_not_leak_before_ins
     # Also validate blueprint Scout and problem-worker skill_ids are all satisfied.
     required_by_blueprints = expected_bundled - {'Scout', 'task-orchestrator'} | {'spread-ai-config-management'}
     assert required_by_blueprints <= discovered_ids
+
+
+def test_secret_init_verify_and_clean_lifecycle_never_echoes_values(tmp_path: Path) -> None:
+    secret_file = tmp_path / 'oss-secret.properties'
+    init_res = subprocess.run(
+        ['node', str(CLI), 'secret', 'init', '--template', 'oss', '--file', str(secret_file)],
+        cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+    )
+    assert init_res.returncode == 0, init_res.stderr
+    init_data = json.loads(init_res.stdout)
+    assert init_data['status'] == 'created'
+    assert init_data['template'] == 'oss'
+    assert init_data['keys'] == ['access_key_id', 'access_key_secret']
+    assert secret_file.is_file()
+
+    verify_placeholder = subprocess.run(
+        [
+            'node', str(CLI), 'secret', 'verify',
+            '--file', str(secret_file),
+            '--keys', 'access_key_id,access_key_secret,extra_key',
+        ],
+        cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+    )
+    assert verify_placeholder.returncode == 0, verify_placeholder.stderr
+    placeholder_data = json.loads(verify_placeholder.stdout)
+    assert placeholder_data['ready'] is False
+    assert placeholder_data['keys'] == {
+        'access_key_id': 'placeholder',
+        'access_key_secret': 'placeholder',
+        'extra_key': 'missing',
+    }
+
+    env_file = tmp_path / '.env'
+    env_file.write_text(
+        '# comment\nexport GEMINI_EMBED_KEY_1="gemini-live-secret-val"\nEMPTY_KEY=\n',
+        encoding='utf-8',
+    )
+    verify_filled = subprocess.run(
+        ['node', str(CLI), 'secret', 'verify', '--file', str(env_file), '--keys', 'GEMINI_EMBED_KEY_1'],
+        cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+    )
+    assert verify_filled.returncode == 0, verify_filled.stderr
+    assert 'gemini-live-secret-val' not in verify_filled.stdout
+    assert 'gemini-live-secret-val' not in verify_filled.stderr
+    assert json.loads(verify_filled.stdout)['ready'] is True
+
+    verify_empty = subprocess.run(
+        ['node', str(CLI), 'secret', 'verify', '--file', str(env_file), '--keys', 'EMPTY_KEY'],
+        cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+    )
+    assert verify_empty.returncode == 0, verify_empty.stderr
+    assert json.loads(verify_empty.stdout) == {
+        'file': str(env_file.resolve()),
+        'ready': False,
+        'keys': {'EMPTY_KEY': 'empty'},
+    }
+
+    clean_res = subprocess.run(
+        ['node', str(CLI), 'secret', 'clean', '--file', str(secret_file)],
+        cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+    )
+    assert clean_res.returncode == 0, clean_res.stderr
+    assert json.loads(clean_res.stdout)['deleted'] is True
+    assert not secret_file.exists()
+
+    clean_again = subprocess.run(
+        ['node', str(CLI), 'secret', 'clean', '--file', str(secret_file)],
+        cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+    )
+    assert clean_again.returncode == 0, clean_again.stderr
+    assert json.loads(clean_again.stdout)['deleted'] is False
+
+
+def test_auth_login_rejects_unreplaced_placeholder(endpoint, tmp_path: Path) -> None:
+    login_file = tmp_path / 'login-placeholder.properties'
+    init_res = subprocess.run(
+        ['node', str(CLI), 'secret', 'init', '--template', 'login', '--file', str(login_file)],
+        cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+    )
+    assert init_res.returncode == 0, init_res.stderr
+
+    login_res = subprocess.run(
+        [
+            'node', str(CLI), 'auth', 'login',
+            '--runtime-url', endpoint,
+            '--login-file', str(login_file),
+            '--delete-login-file',
+        ],
+        cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+    )
+    assert login_res.returncode != 0
+    err = json.loads(login_res.stderr)
+    assert err['code'] == 'placeholder_not_replaced'
+    assert login_file.exists()
+
+
+def test_secrets_file_injection_validation_redaction_and_cleanup(tmp_path: Path) -> None:
+    received: list[dict] = []
+    fail_mode = {'fail': True}
+
+    class SecretHandler(BaseHTTPRequestHandler):
+        def do_PUT(self):
+            length = int(self.headers.get('Content-Length', 0))
+            body = json.loads(self.rfile.read(length))
+            received.append(body)
+            if fail_mode['fail']:
+                msg = f"rejected ak={body.get('object_storage_access_key_id')}"
+                reply = json.dumps({'detail': msg}).encode()
+                self.send_response(400)
+            else:
+                reply = json.dumps({'ok': True}).encode()
+                self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    token_file = tmp_path / 'session.txt'
+    token_file.write_text('fixture-tok', encoding='utf-8')
+    secrets_file = tmp_path / 'oss-secret.properties'
+    payload_file = tmp_path / 'oss-payload.json'
+    payload_file.write_text(
+        json.dumps({
+            'gateway_provider': 'aliyun_oss',
+            'object_storage_access_key_id': '{{secret:access_key_id}}',
+            'object_storage_access_key_secret': '{{secret:access_key_secret}}',
+        }),
+        encoding='utf-8',
+    )
+
+    subprocess.run(
+        ['node', str(CLI), 'secret', 'init', '--template', 'oss', '--file', str(secrets_file)],
+        cwd=BUNDLE, check=True, capture_output=True, encoding='utf-8', timeout=10,
+    )
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), SecretHandler) as http:
+        worker = Thread(target=http.serve_forever, daemon=True)
+        worker.start()
+        try:
+            url = f'http://127.0.0.1:{http.server_port}'
+
+            # 1. Missing --secrets-file is rejected before network call
+            no_sec = subprocess.run(
+                ['node', str(CLI), 'object-storage', 'update', '--runtime-url', url, '--session-file', str(token_file), '--file', str(payload_file)],
+                cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+            )
+            assert no_sec.returncode != 0
+            assert '--secrets-file' in json.loads(no_sec.stderr)['error']
+            assert len(received) == 0
+
+            # 2. Unreplaced placeholder in secrets file is rejected before network call
+            unreplaced = subprocess.run(
+                [
+                    'node', str(CLI), 'object-storage', 'update',
+                    '--runtime-url', url, '--session-file', str(token_file),
+                    '--file', str(payload_file), '--secrets-file', str(secrets_file),
+                    '--delete-secrets-file', '--delete-file',
+                ],
+                cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+            )
+            assert unreplaced.returncode != 0
+            assert json.loads(unreplaced.stderr)['code'] == 'placeholder_not_replaced'
+            assert secrets_file.exists() and payload_file.exists()
+            assert len(received) == 0
+
+            # 3. Filled secrets + upstream HTTP error: secret is redacted from stderr and files are preserved
+            secrets_file.write_text(
+                'access_key_id=LTAI5tSecretId123\naccess_key_secret=SuperSecretKey456\n',
+                encoding='utf-8',
+            )
+            err_run = subprocess.run(
+                [
+                    'node', str(CLI), 'object-storage', 'update',
+                    '--runtime-url', url, '--session-file', str(token_file),
+                    '--file', str(payload_file), '--secrets-file', str(secrets_file),
+                    '--delete-secrets-file', '--delete-file',
+                ],
+                cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+            )
+            assert err_run.returncode != 0
+            assert 'LTAI5tSecretId123' not in err_run.stderr
+            assert 'SuperSecretKey456' not in err_run.stderr
+            assert '***' in json.loads(err_run.stderr)['error']
+            assert secrets_file.exists() and payload_file.exists()
+
+            # 4. Success: injected values arrive at runtime and both files are deleted
+            fail_mode['fail'] = False
+            ok_run = subprocess.run(
+                [
+                    'node', str(CLI), 'object-storage', 'update',
+                    '--runtime-url', url, '--session-file', str(token_file),
+                    '--file', str(payload_file), '--secrets-file', str(secrets_file),
+                    '--delete-secrets-file', '--delete-file',
+                ],
+                cwd=BUNDLE, capture_output=True, encoding='utf-8', timeout=10,
+            )
+            assert ok_run.returncode == 0, ok_run.stderr
+            assert received[-1]['object_storage_access_key_id'] == 'LTAI5tSecretId123'
+            assert received[-1]['object_storage_access_key_secret'] == 'SuperSecretKey456'
+            assert not secrets_file.exists()
+            assert not payload_file.exists()
+        finally:
+            http.shutdown()
+            worker.join(5)

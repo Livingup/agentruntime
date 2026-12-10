@@ -4,7 +4,7 @@ description: Interactive onboarding playbook, external ecosystem deployment guid
 compatibility: Cross-platform through Node.js 18+, Python 3.11+, Git, and Spread AI Runtime REST APIs.
 metadata:
   display-name: Spread AI 使用向导与初始化手册
-  version: "1.4.1"
+  version: "1.5.0"
   managed-by: spread-ai-runtime
   entrypoint.install_skills: scripts/install-bundled-skills.mjs
 allowed-tools: terminal_execute_command terminal_read_output file_read file_create file_modify directory_explore text_search
@@ -34,31 +34,41 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 
 ---
 
-## 二、对用户沟通与会话卫生铁律（开局先读）
+## 二、对用户沟通与隐私隔离铁律（开局先读）
 
-1. **零工程黑话与简洁表达**：面向用户只称呼「Spread AI」，**严禁**提及 `Runtime`、`REST API`、`manage-config.mjs`、`--login-file`、`--token-file`、`--auth-file`、`--session-file`、`127.0.0.1:8000` 或任何本机端口/内部参数；**严禁**问用户服务地址/端口或向用户要 `username=...` 配置文件路径。每步先用 **2～4 句白话**简洁说明用途，不堆长篇大论。
+1. **零工程黑话与简洁表达**：面向用户只称呼「Spread AI」，**严禁**提及 `Runtime`、`REST API`、`manage-config.mjs`、`--login-file`、`--token-file`、`--auth-file`、`--session-file`、`--secrets-file`、`secret init`、`127.0.0.1:8000` 或任何本机端口/内部参数；**严禁**问用户服务地址/端口或向用户要旧版凭据路径。每步先用 **2～4 句白话**简洁说明用途，不堆长篇大论。
 2. **先问意愿与方式，不擅自探测和拍板**：在用户尚未明确「要配」且未选定部署方式（例如云端/VPS 接入 vs VPS 部署 vs 本机安装）前，**严禁**擅自探测本地目录/端口或替用户预设“装在本地”。
-2. **自然语言索取凭据**：只需说明「为了帮您查看和完成 Spread AI 配置，请提供首次安装/打开 Spread AI 时设置的登录账号和密码（仅本次使用，不会记录在回复或项目文件里；若不便提供，也可由我指导您在界面手动点击）」。
-3. **系统临时目录 + 一次登录复用（防 429 / 防 401 / 不污染工作区）**：
-   - 临时登录文件与会话文件**必须**放在系统临时目录（Windows `$env:TEMP` / macOS&Linux `/tmp`），**严禁**写入用户当前工作区目录。
+3. **隐私零入聊 + 零进 LLM 上下文铁律（占位符模板文件 + 脚本直读消费）**：
+   - **严禁让用户在聊天消息里发任何明文凭据**：包括登录账号密码、LLM / 生图 / 联网 / Gemini / Qdrant API Key、阿里云 OSS AccessKey、LACP Key、VPS 凭据等。即使用户选项点击“我授权由你代配”或主动提出直接发在聊天里，也**绝不让其在对话框输出密码/Key**，以免明文发往云端大模型并残留在历史记录/HTTP 留痕中。
+   - **标准三步操作（不准 `file_read` 读回明文！）**：
+     1. 先运行 `node scripts/manage-config.mjs secret init --template <login|provider-key|oss|lacp>` 在系统临时目录创建占位符模板文件，并用白话把文件完整路径告诉用户，请其本地编辑保存后回复「填好了」（若用户不方便填文件，可指导其在 Spread AI 界面自行填入）。
+     2. **严禁调用 `file_read` 查看用户填好的凭据文件或 `.env` 文件**！
+     3. 让脚本在进程内直接消费并立刻清理：
+        - 登录凭据：`auth login --login-file <file> --session-file <session> --delete-login-file`
+        - 含密钥的配置（新增服务商 Key / OSS / LACP）：在 JSON Payload 中写 `{{secret:<key>}}`，执行时传 `--secrets-file <secret_file> --delete-secrets-file --delete-file --session-file <session>`
+        - 外部 `.env`（如 `codebase-rag`）：仅跑 `secret verify --file <repo>/.env --keys ...` 校验 `ready === true`
+4. **系统临时目录 + 一次登录复用（防 429 / 防 401 / 不污染工作区）**：
+   - 临时模板、会话文件与 JSON Payload **必须**放在系统临时目录（Windows `$env:TEMP\spread-ai-onboarding` / macOS&Linux `/tmp/spread-ai-onboarding`），**严禁**写入用户当前工作区目录。
    - **标准登录与体检两步式**：
      ```bash
-     # 1. 只登录 1 次，拿到会话令牌后立刻删除含明文密码的登录文件（脚本自动感知本机 Spread AI 地址）
-     node scripts/manage-config.mjs auth login --login-file "$env:TEMP/spread-ai-login.properties" --session-file "$env:TEMP/spread-ai-session.json" --delete-login-file
+     # 1. 先建登录占位模板，让用户填好保存后再执行登录（只登录 1 次并自动删登录文件）
+     node scripts/manage-config.mjs secret init --template login
+     # 用户回复填好后：
+     node scripts/manage-config.mjs auth login --login-file "$env:TEMP/spread-ai-onboarding/spread-ai-login.properties" --session-file "$env:TEMP/spread-ai-onboarding/spread-ai-session.json" --delete-login-file
      # 2. 单次调用完成 14 项只读环境体检
-     node scripts/manage-config.mjs env inspect --session-file "$env:TEMP/spread-ai-session.json"
+     node scripts/manage-config.mjs env inspect --session-file "$env:TEMP/spread-ai-onboarding/spread-ai-session.json"
      ```
-   - 后续所有 `manage-config.mjs` 命令统一传 `--session-file "$env:TEMP/spread-ai-session.json"`；全部收尾后执行：
+   - 后续所有 `manage-config.mjs` 命令统一传 `--session-file "$env:TEMP/spread-ai-onboarding/spread-ai-session.json"`；全部收尾后执行：
      ```bash
-     node scripts/manage-config.mjs auth logout --session-file "$env:TEMP/spread-ai-session.json"
+     node scripts/manage-config.mjs auth logout --session-file "$env:TEMP/spread-ai-onboarding/spread-ai-session.json"
      ```
 
 ---
 
 ## 三、严格三层 8 步自底向上引导顺序（严禁倒置与平级乱选）
 
-### 阶段 0：鉴权登录、现状体检与开局初始化清单
-1. 用自然语言向用户索取 Spread AI 登录账号和密码，写入系统临时目录后执行 `auth login --delete-login-file` 与 `env inspect`。
+### 阶段 0：占位模板登录、现状体检与开局初始化清单
+1. 先用白话向用户说明为什么不直接在聊天里收密码，并调用 `secret init --template login` 在系统临时目录创建登录模板文件，请用户填好保存后回复「填好了」（若用户选界面引导模式则跳过写操作改用口头指导）；用户回复填好后执行 `auth login --delete-login-file` 与 `env inspect`（若返回 `placeholder_not_replaced` 则温柔提醒用户核对并保存后再试）。
 2. **向用户展示完整的「Spread AI 初始化配置清单」**（对照下列模板填入实际检查状态，每项说清**当前状态 + 一句话作用 + 依赖关系 + 是否可跳过**）：
 
 | 顺序 | 配置项 | 当前状态 | 一句话作用 | 依赖关系 | 建议级别 |
@@ -82,10 +92,11 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 
 #### Step 1 — LLM 模型、服务商与策略组（可选新增，已配好则先实测复用）
 - 对已有主力对话策略组跑一次 `llm-policy test --id <policy_id> --session-file <session>` 确认连通；询问是否需要再新增模型/服务商/策略组，不需要则沿用既有。
+- 如需新增服务商 API Key：**严禁在聊天中收取 Key**，先跑 `secret init --template provider-key` 让用户填写保存，再用 `{{secret:api_key}}` 配合 `--secrets-file ... --delete-secrets-file --delete-file` 创建服务商。
 
 #### Step 2 — 基础工具：统一图片生成工具（可选，不配则跳过）
 - 说明仅支持 GPT 生图，分两种方式：
-  1. **直连生图模型（`openai_images_generations`）**：无需通用对话模型，独立配置 `image-model`（`gpt-image-*`）→ `image-provider` → `image-policy` → `image-settings`。
+  1. **直连生图模型（`openai_images_generations`）**：无需通用对话模型，独立配置 `image-model`（`gpt-image-*`）→ `image-provider`（如用新 Key 同样走 `secret init --template provider-key`）→ `image-policy` → `image-settings`。
   2. **通过 GPT 模型内置生图工具（`openai_responses`）**：先查 `image-responses-models get`；若主 LLM 中已有 `gpt*` 模型元数据则**直接复用，禁止在 `image-model` 重复建**，仅补 `image-provider` → `image-policy` → `image-settings`。
 - 配置后必须执行 `image-settings test --session-file <session>` 验证生图及资源自动清理。
 
@@ -96,7 +107,7 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 #### Step 4 — 基础设施：阿里云 OSS 对象存储（非必选，用户不想配即跳过）
 - 先讲清用途（活跃会话传图/PDF 用公网 URL 替代大体积 Base64，降体积提速度并支持跨端传图；会话全部结束后自动清理云端 OSS 对象，本地预览不受影响；不配仍可正常用 Base64）。
 - **地域铁律**：若 LLM 服务商在中国大陆以外，OSS Bucket **务必选境外可访问地域（推荐香港 `cn-hongkong`）**。
-- 收集独立参数保存后执行 `object-storage test --session-file <session>` 实测（自动上传 1×1 测试图并清理）。
+- 先向用户询问 Region / Endpoint / Bucket / 公网前缀等非敏感参数，AccessKey 必须走 `secret init --template oss` 生成模板由用户本地填写（严禁在聊天消息索取 AK/SK），再在 JSON Payload 中用 `{{secret:access_key_id}}` / `{{secret:access_key_secret}}` 配合 `--secrets-file ... --delete-secrets-file --delete-file` 保存后执行 `object-storage test --session-file <session>` 实测。
 
 ### 第 2 层 — 知识库与生态 MCP 底座（Step 5~7，上层编排 Agent 的前置依赖）
 
@@ -117,7 +128,7 @@ allowed-tools: terminal_execute_command terminal_read_output file_read file_crea
 
 #### Step 7 — `lacp` 跨端 Agent 协作 MCP + 客户端设置（可选，推荐但可妥协跳过）
 - **先简洁讲用途，再问部署方式（严禁默认装本地！）**：用 2～3 句话说明 LACP 用于跨设备/跨应用 Agent 发现与通信，并非必须装在当前本机，随后明确询问用户选哪种方式：
-  1. **接入已有的云端/VPS LACP 服务**：用户直接提供云端 Registry 地址、MCP 地址与 API Key，跳过下载建站，直接配 Spread AI 的 `lacp` MCP 与客户端设置并实测；
+  1. **接入已有的云端/VPS LACP 服务**：用户提供云端 Registry 地址与 MCP 地址（API Key 务必走 `secret init --template lacp` 模板填写），跳过下载建站，直接配 Spread AI 的 `lacp` MCP 与客户端设置并实测；
   2. **部署到用户提供的 VPS 上**：用户提供 VPS 后在服务端部署，再将公网/域名地址接入 Spread AI；
   3. **用户不提供 VPS 且无现成远端服务时，才在本机安装部署**；
   4. **暂不需要跨端协作 → 妥协跳过**。

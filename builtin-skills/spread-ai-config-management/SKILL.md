@@ -58,11 +58,11 @@ flowchart TD
 ### 1. 入口与支持的资源/动作
 - **脚本入口**：`node scripts/manage-config.mjs <resource> <action> [options]`
 - **资源类型 (`<resource>`)**：
-  - 会话与一键体检：`auth` (`login`, `logout`)、`env` (`inspect`)
+  - 会话、体检与隐私模板：`auth` (`login`, `logout`)、`env` (`inspect`)、`secret` (`init`, `verify`, `clean`)
   - 通用与编排：`agent`, `prompt`, `mcp`, `tool`, `skill`, `skill-settings`, `skill-group`, `system-settings`
   - LLM 与生图：`llm-model`, `llm-provider`, `llm-policy`, `llm-metadata`, `image-model`, `image-provider`, `image-policy`, `image-settings`, `image-responses-models`
   - 工具与平台：`web-tools`, `object-storage`, `lacp-settings`, `lacp-status`
-- **操作动作 (`<action>`)**：`list`, `get`, `create`, `update`, `patch`, `delete`, `enable`, `disable`, `resolved`, `reorder`, `edit-content` (或 `edit`), `refresh`, `connect`, `test`, `inspect`, `tools`, `login`, `logout`
+- **操作动作 (`<action>`)**：`list`, `get`, `create`, `update`, `patch`, `delete`, `enable`, `disable`, `resolved`, `reorder`, `edit-content` (或 `edit`), `refresh`, `connect`, `test`, `inspect`, `tools`, `login`, `logout`, `init`, `verify`, `clean`
 - **本机地址自动发现（无需询问用户端口）**：未显式传入 `--runtime-url` 时，脚本依次读取环境变量 `SPREAD_AI_RUNTIME_URL`（服务端启动自动注入至子终端）、会话/登录文件中的 `runtime_url`，以及桌面端 `backend-state.json`（`SPREAD_AI_BACKEND_RUNTIME_DIR` 或 `%APPDATA%\spread-ai-web\backend-runtime\backend-state.json`），最终兜底 `http://127.0.0.1:8000`。
 
 ### 2. 身份认证与一次登录会话复用（防 429 与工作区零污染）
@@ -78,8 +78,18 @@ flowchart TD
   node scripts/manage-config.mjs auth logout --session-file "$env:TEMP/spread-ai-session.json"
   ```
 - **Token 解析兼容**：`--session-file`、`--token-file` 与 `--auth-file` 统一兼容纯文本裸 Token 与含 `access_token`/`token` 字段的 JSON 文件，避免误传引发 `401`。
+- **隐私零入聊与占位符注入（`secret` + `--secrets-file`）**：向用户收集任何敏感凭据（登录密码、API Key、OSS AK/SK、LACP Key、`.env` 密钥）时，**严禁让用户在聊天消息发送明文，也严禁 `file_read` 用户填写后的凭据文件**：
+  ```bash
+  # 1. 在系统临时目录创建占位符模板文件（可选 --template login|provider-key|oss|lacp|generic），把文件路径发给用户填好保存
+  node scripts/manage-config.mjs secret init --template provider-key
+  # 2. JSON Payload 中写 "{{secret:api_key}}" 占位符，提交时用 --secrets-file 注入并自动销毁
+  node scripts/manage-config.mjs llm-provider create --id <provider_id> --file <provider.json> --secrets-file "$env:TEMP/spread-ai-onboarding/provider-secret.properties" --delete-secrets-file --delete-file --session-file "$env:TEMP/spread-ai-onboarding/spread-ai-session.json"
+  # 3. 检查外部 .env（如 codebase-rag）就绪度但不读取明文：
+  node scripts/manage-config.mjs secret verify --file "<repo>/.env" --keys GEMINI_EMBED_KEY_1
+  ```
 - **安全红线**：
-  - 严禁通过命令行参数或 Query String 传递明文账号密码或 Token；
+  - 严禁通过命令行参数、Query String 或聊天对话传递明文账号密码、API Key 或 AccessKey；
+  - 严禁调用 `file_read` 读取用户填好后的凭据文件或 `.env` 文件，防止明文泄漏进 LLM 上下文与 Trace；
   - 严禁在任何日志、回复或用户工作区中留存明文凭据；
   - 开发环境若存在约定凭据文件（如 `<workspace-root>/账户密码.txt`），仍可通过 `--login-file <path>` 传入 `auth login`。
 

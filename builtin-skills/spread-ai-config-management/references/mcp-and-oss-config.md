@@ -25,11 +25,11 @@
    - `object_storage_bucket_name`: 用户自己的 Bucket 名称
    - `object_storage_public_base_url`: 公网访问前缀（通常为 `https://<bucket>.oss-<region>.aliyuncs.com/<prefix>`）
    - `object_storage_object_key_prefix`: 默认 `"agent-runtime/file-resource"`
-   - `object_storage_access_key_id` / `object_storage_access_key_secret`: RAM 子账号 AccessKey（仅更新其他字段时可省略不覆盖）
+   - `object_storage_access_key_id` / `object_storage_access_key_secret`: RAM 子账号 AccessKey（仅更新其他字段时可省略不覆盖；**新增/修改 AK/SK 时严禁让用户发进聊天框**，先跑 `secret init --template oss` 让用户填好保存，在 JSON Payload 中填 `"{{secret:access_key_id}}"` 与 `"{{secret:access_key_secret}}"`，提交时传 `--secrets-file <oss_secret> --delete-secrets-file --delete-file`）
    - `connect_timeout_seconds`: 建议不低于 `120`
    - `replace_base64_with_url`: 默认 `true`
    ```bash
-   node scripts/manage-config.mjs object-storage update --file <oss.json> --session-file <session>
+   node scripts/manage-config.mjs object-storage update --file <oss.json> --secrets-file <oss_secret> --delete-secrets-file --delete-file --session-file <session>
    ```
 
 ### 1.3 轻量连通性实测（必须执行）
@@ -103,8 +103,8 @@ LACP 跨设备/跨实例协作需要**两处配合**（如果用户跳过 LACP�
   node scripts/manage-config.mjs lacp-status get --session-file <session>
   ```
 - 保存并热重载 LACP 客户端（参考 `examples/lacp-settings.json`）：
-  - 注意：`enabled: true` 时，`registry_url` 和 `api_key` 均**必须非空**（若 LACP Registry 本地未强制校验 key，也需与 Registry 配置一致或按服务要求填入非空 key）。
+  - 注意：`enabled: true` 时，`registry_url` 和 `api_key` 均**必须非空**（若 LACP Registry 本地未强制校验 key，也需与 Registry 配置一致或按服务要求填入非空 key；如由用户输入已有远端 Key，务必通过 `secret init --template lacp` + `{{secret:api_key}}` + `--secrets-file` 注入，严禁在聊天消息收取明文）。
   ```bash
-  node scripts/manage-config.mjs lacp-settings update --file <lacp-settings.json> --session-file <session>
+  node scripts/manage-config.mjs lacp-settings update --file <lacp-settings.json> --secrets-file <lacp_secret> --delete-secrets-file --delete-file --session-file <session>
   ```
 - 核验结果：再次运行 `lacp-status get`，确认 `connected === true` 且 `last_error` 为空。

@@ -30,7 +30,7 @@ const RESOURCE_PATHS = Object.freeze({
   tool: "/api/tools/",
 })
 
-const RESOURCES = new Set([...Object.keys(RESOURCE_PATHS), "auth", "env"])
+const RESOURCES = new Set([...Object.keys(RESOURCE_PATHS), "auth", "env", "secret"])
 const REGISTRY_SAVE_RESOURCES = new Set(["llm-model", "llm-provider", "llm-policy", "image-model", "image-provider", "image-policy"])
 const RESOLVABLE_POLICY_RESOURCES = new Set(["llm-policy", "image-policy"])
 const READONLY_SINGLETON_RESOURCES = new Set(["llm-metadata", "image-responses-models", "lacp-status", "system-settings"])
@@ -71,7 +71,59 @@ const ACTIONS = new Set([
   "tools",
   "login",
   "logout",
+  "init",
+  "verify",
+  "clean",
 ])
+
+const SECRET_TEMPLATES = Object.freeze({
+  login: {
+    defaultFileName: "spread-ai-login.properties",
+    keys: ["username", "password"],
+    lines: [
+      "# Spread AI 本地登录凭据（填写后保存，不要发在聊天消息里）",
+      "username=<请填写安装Spread AI时设置的用户名>",
+      "password=<请填写安装Spread AI时设置的密码>",
+    ],
+  },
+  "provider-key": {
+    defaultFileName: "provider-secret.properties",
+    keys: ["api_key"],
+    lines: [
+      "# 服务商 API Key（填写后保存，不要发在聊天消息里）",
+      "api_key=<请填写服务商API_Key>",
+      "# 如有第二个备用 Key，可取消下面这行注释并填写：",
+      "# api_key_2=<可选备用Key>",
+    ],
+  },
+  oss: {
+    defaultFileName: "oss-secret.properties",
+    keys: ["access_key_id", "access_key_secret"],
+    lines: [
+      "# 阿里云 OSS 访问凭据（填写后保存，不要发在聊天消息里）",
+      "access_key_id=<请填写阿里云OSS_AccessKey_ID>",
+      "access_key_secret=<请填写阿里云OSS_AccessKey_Secret>",
+    ],
+  },
+  lacp: {
+    defaultFileName: "lacp-secret.properties",
+    keys: ["api_key"],
+    lines: [
+      "# LACP 协作服务 API Key（填写后保存，不要发在聊天消息里）",
+      "api_key=<请填写LACP_API_Key>",
+    ],
+  },
+  generic: {
+    defaultFileName: "secrets.properties",
+    keys: ["secret_value"],
+    lines: [
+      "# 敏感配置凭据（填写后保存，不要发在聊天消息里）",
+      "secret_value=<请替换为实际密钥>",
+    ],
+  },
+})
+
+const SECRET_PLACEHOLDER_PATTERN = /\{\{secret:([A-Za-z0-9_.-]+)\}\}/g
 
 class ConfigClientError extends Error {
   constructor(message, { status = null, exitCode = 1, code = null } = {}) {
@@ -113,6 +165,11 @@ function parseArgs(argv) {
     id: null,
     subPath: null,
     file: null,
+    template: null,
+    keys: null,
+    secretsFile: null,
+    deleteSecretsFile: false,
+    deleteFile: false,
     runtimeUrl: process.env.SPREAD_AI_RUNTIME_URL || null,
     sessionFile: null,
     deleteLoginFile: false,
@@ -137,6 +194,21 @@ function parseArgs(argv) {
         break
       case "--file":
         options.file = requireValue(argv, ++index, arg)
+        break
+      case "--template":
+        options.template = requireValue(argv, ++index, arg)
+        break
+      case "--keys":
+        options.keys = requireValue(argv, ++index, arg)
+        break
+      case "--secrets-file":
+        options.secretsFile = requireValue(argv, ++index, arg)
+        break
+      case "--delete-secrets-file":
+        options.deleteSecretsFile = true
+        break
+      case "--delete-file":
+        options.deleteFile = true
         break
       case "--runtime-url":
         options.runtimeUrl = requireValue(argv, ++index, arg)
@@ -202,23 +274,34 @@ function ensureSupportedNodeVersion() {
 function helpText() {
   return [
     "Usage: node scripts/manage-config.mjs <resource> <action> [options]",
-    "Resources: auth, env, agent, mcp, llm-model, llm-provider, llm-policy, llm-metadata, image-model, image-provider, image-policy, image-settings, image-responses-models, web-tools, object-storage, lacp-settings, lacp-status, system-settings, prompt, skill, skill-settings, skill-group, tool",
-    "Actions: list, get, create, update, patch, delete, enable, disable, resolved, reorder, edit-content (or edit), refresh, connect, test, inspect, tools, login, logout",
+    "Resources: auth, env, secret, agent, mcp, llm-model, llm-provider, llm-policy, llm-metadata, image-model, image-provider, image-policy, image-settings, image-responses-models, web-tools, object-storage, lacp-settings, lacp-status, system-settings, prompt, skill, skill-settings, skill-group, tool",
+    "Actions: list, get, create, update, patch, delete, enable, disable, resolved, reorder, edit-content (or edit), refresh, connect, test, inspect, tools, login, logout, init, verify, clean",
     "Session & inspect: auth login --login-file <path> [--session-file <path>] [--delete-login-file]; auth logout [--session-file <path>]; env inspect --session-file <path>",
+    "Secret templates: secret init --template <login|provider-key|oss|lacp|generic> [--file <path>]; secret verify --file <path> [--keys k1,k2]; secret clean --file <path>",
     "Read-only metadata: env inspect, skill list/get (plus skill refresh), tool list/get, llm-metadata, image-responses-models, lacp-status, system-settings. Tool execution is not exposed.",
-    "Options: --id <id> --sub-path <path> --file <path|-> --runtime-url <url> --session-file <path> --login-file <path> --delete-login-file --token-file <path> --token-stdin --auth-file <path>",
+    "Options: --id <id> --sub-path <path> --file <path|-> --template <type> --keys <k1,k2> --secrets-file <path> --delete-secrets-file --delete-file --runtime-url <url> --session-file <path> --login-file <path> --delete-login-file --token-file <path> --token-stdin --auth-file <path>",
     "Auth priority: explicit session/token sources first, then login properties file, then token/session environment fallbacks. Never pass passwords or tokens as command-line values.",
   ].join("\n")
 }
 
 async function execute(args) {
   const built = await buildRequest(args)
+  if (built.composite === "secret-init") {
+    return await executeSecretInit(args)
+  }
+  if (built.composite === "secret-verify") {
+    return await executeSecretVerify(args)
+  }
+  if (built.composite === "secret-clean") {
+    return await executeSecretClean(args)
+  }
   if (built.composite === "auth-login") {
     return await executeAuthLogin(args)
   }
   if (built.composite === "auth-logout") {
     return await executeAuthLogout(args)
   }
+  const secretValues = built.secretValues || []
   const { runtimeUrl, auth } = await resolveAuthAndUrl(args)
 
   try {
@@ -241,11 +324,19 @@ async function execute(args) {
     try {
       response = await fetch(url, init)
     } catch (error) {
-      throw new ConfigClientError(error instanceof Error ? error.message : String(error))
+      const msg = error instanceof Error ? error.message : String(error)
+      throw new ConfigClientError(redactSecrets(msg, secretValues))
     }
     const text = await response.text()
     if (!response.ok) {
-      throw configErrorFromResponse(text, response.statusText, response.status)
+      const err = configErrorFromResponse(text, response.statusText, response.status)
+      throw new ConfigClientError(redactSecrets(err.message, secretValues), { status: err.status, code: err.code })
+    }
+    if (args.deleteSecretsFile && args.secretsFile) {
+      await unlinkIfExists(args.secretsFile)
+    }
+    if (args.deleteFile && args.file && args.file !== "-") {
+      await unlinkIfExists(args.file)
     }
     if (!text.trim()) {
       if (method === "DELETE") {
@@ -337,6 +428,129 @@ async function executeEnvInspect(runtimeUrl, token) {
   return { runtime_url: runtimeUrl, sections }
 }
 
+async function unlinkIfExists(filePath) {
+  try {
+    await fs.unlink(path.resolve(filePath))
+    return true
+  } catch (error) {
+    if (!error || error.code === "ENOENT") {
+      return false
+    }
+    throw error
+  }
+}
+
+function defaultOnboardingTempDir() {
+  return path.join(os.tmpdir(), "spread-ai-onboarding")
+}
+
+function stripOptionalOuterQuotes(value) {
+  const trimmed = String(value ?? "").trim()
+  if (trimmed.length >= 2) {
+    const first = trimmed[0]
+    const last = trimmed[trimmed.length - 1]
+    if ((first === "\"" && last === "\"") || (first === "'" && last === "'")) {
+      return trimmed.slice(1, -1).trim()
+    }
+  }
+  return trimmed
+}
+
+function isPlaceholderValue(raw) {
+  const value = stripOptionalOuterQuotes(raw)
+  if (!value) {
+    return true
+  }
+  if (/^<[^>]+>$/.test(value)) {
+    return true
+  }
+  if (/^(请填写|替换为)/.test(value)) {
+    return true
+  }
+  if (/^(YOUR_|REPLACE_)/i.test(value)) {
+    return true
+  }
+  return false
+}
+
+function redactSecrets(text, secretValues) {
+  let output = String(text ?? "")
+  if (!Array.isArray(secretValues) || secretValues.length === 0) {
+    return output
+  }
+  for (const secret of secretValues) {
+    if (typeof secret === "string" && secret.length > 0) {
+      output = output.split(secret).join("***")
+    }
+  }
+  return output
+}
+
+async function executeSecretInit(args) {
+  const templateName = args.template || "generic"
+  const spec = SECRET_TEMPLATES[templateName]
+  if (!spec) {
+    throw new ConfigClientError(
+      `Unsupported secret template '${templateName}'. Supported templates: ${Object.keys(SECRET_TEMPLATES).join(", ")}.`,
+    )
+  }
+  const targetFile = path.resolve(args.file || path.join(defaultOnboardingTempDir(), spec.defaultFileName))
+  await fs.mkdir(path.dirname(targetFile), { recursive: true })
+  await fs.writeFile(targetFile, `${spec.lines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 })
+  return {
+    status: "created",
+    template: templateName,
+    file: targetFile,
+    keys: spec.keys,
+  }
+}
+
+async function executeSecretVerify(args) {
+  if (!args.file) {
+    throw new ConfigClientError("secret verify requires --file <path>.")
+  }
+  const targetFile = path.resolve(args.file)
+  const rawText = stripUtf8Bom(await readUtf8File(targetFile, "Secrets file not found"))
+  const parsed = parseProperties(rawText, "secrets file", { allowExportPrefix: true, stripQuotes: true })
+  const requestedKeys = args.keys
+    ? args.keys.split(",").map(item => item.trim()).filter(Boolean)
+    : Object.keys(parsed)
+  const keyStates = {}
+  for (const key of requestedKeys) {
+    if (!(key in parsed)) {
+      keyStates[key] = "missing"
+      continue
+    }
+    const val = String(parsed[key] ?? "").trim()
+    if (!val) {
+      keyStates[key] = "empty"
+    } else if (isPlaceholderValue(val)) {
+      keyStates[key] = "placeholder"
+    } else {
+      keyStates[key] = "filled"
+    }
+  }
+  const ready = requestedKeys.length > 0 && requestedKeys.every(key => keyStates[key] === "filled")
+  return {
+    file: targetFile,
+    ready,
+    keys: keyStates,
+  }
+}
+
+async function executeSecretClean(args) {
+  if (!args.file) {
+    throw new ConfigClientError("secret clean requires --file <path>.")
+  }
+  const targetFile = path.resolve(args.file)
+  const deleted = await unlinkIfExists(targetFile)
+  return {
+    status: "cleaned",
+    file: targetFile,
+    deleted,
+  }
+}
+
 function defaultSessionFilePath() {
   return path.join(os.tmpdir(), "spread-ai-session.json")
 }
@@ -424,6 +638,9 @@ async function executeAuthLogout(args) {
 
 async function buildRequest(args) {
   const { resource, action, id, subPath } = args
+  if (resource === "secret") {
+    return buildSecretRequest(args)
+  }
   if (resource === "auth") {
     return buildAuthRequest(args)
   }
@@ -431,16 +648,16 @@ async function buildRequest(args) {
     return buildEnvRequest(args)
   }
   if (resource === "image-settings") {
-    return buildImageSettingsRequest(args)
+    return await buildImageSettingsRequest(args)
   }
   if (READONLY_SINGLETON_RESOURCES.has(resource)) {
     return buildReadonlySingletonRequest(args)
   }
   if (UPDATABLE_SINGLETON_RESOURCES.has(resource)) {
-    return buildUpdatableSingletonRequest(args)
+    return await buildUpdatableSingletonRequest(args)
   }
   if (resource === "skill-group") {
-    return buildSkillGroupRequest(args)
+    return await buildSkillGroupRequest(args)
   }
   if (resource === "tool") {
     return buildToolReadRequest(args)
@@ -449,7 +666,7 @@ async function buildRequest(args) {
     if (id || subPath) {
       throw new ConfigClientError("skill refresh does not accept --id or --sub-path.")
     }
-    return { method: "POST", relativePath: "refresh", body: null }
+    return { method: "POST", relativePath: "refresh", body: null, secretValues: [] }
   }
   switch (action) {
     case "list":
@@ -457,10 +674,11 @@ async function buildRequest(args) {
         method: "GET",
         relativePath: id ? relativePath(id, subPath) : (resource.startsWith("image-") ? "" : "?summary=true"),
         body: null,
+        secretValues: [],
       }
     case "get":
       requireId(id, "get")
-      return { method: "GET", relativePath: relativePath(id, subPath), body: null }
+      return { method: "GET", relativePath: relativePath(id, subPath), body: null, secretValues: [] }
     case "create": {
       rejectSkillWrite(resource)
       let method = "POST"
@@ -468,46 +686,51 @@ async function buildRequest(args) {
         requireId(id, "Registry create/save")
         method = "PUT"
       }
-      return { method, relativePath: relativePath(id, subPath), body: await readPayload(args.file) }
+      const payloadData = await readPayload(args.file, args.secretsFile)
+      return { method, relativePath: relativePath(id, subPath), body: payloadData?.body ?? null, secretValues: payloadData?.secretValues ?? [] }
     }
-    case "update":
+    case "update": {
       rejectSkillWrite(resource)
       requireId(id, "update")
-      return { method: resource === "mcp" ? "PATCH" : "PUT", relativePath: relativePath(id, subPath), body: await readPayload(args.file) }
-    case "patch":
+      const payloadData = await readPayload(args.file, args.secretsFile)
+      return { method: resource === "mcp" ? "PATCH" : "PUT", relativePath: relativePath(id, subPath), body: payloadData?.body ?? null, secretValues: payloadData?.secretValues ?? [] }
+    }
+    case "patch": {
       rejectSkillWrite(resource)
       requireId(id, "patch")
-      return { method: "PATCH", relativePath: relativePath(id, subPath), body: await readPayload(args.file) }
+      const payloadData = await readPayload(args.file, args.secretsFile)
+      return { method: "PATCH", relativePath: relativePath(id, subPath), body: payloadData?.body ?? null, secretValues: payloadData?.secretValues ?? [] }
+    }
     case "delete":
       rejectSkillWrite(resource)
       requireId(id, "delete")
-      return { method: "DELETE", relativePath: relativePath(id, subPath), body: null }
+      return { method: "DELETE", relativePath: relativePath(id, subPath), body: null, secretValues: [] }
     case "enable":
       if (!["agent", "mcp"].includes(resource)) {
         throw new ConfigClientError("enable is only supported for agent and mcp.")
       }
       requireId(id, "enable")
-      return { method: "POST", relativePath: relativePath(id, "enable"), body: null }
+      return { method: "POST", relativePath: relativePath(id, "enable"), body: null, secretValues: [] }
     case "disable":
       if (!["agent", "mcp"].includes(resource)) {
         throw new ConfigClientError("disable is only supported for agent and mcp.")
       }
       requireId(id, "disable")
-      return { method: "POST", relativePath: relativePath(id, "disable"), body: null }
+      return { method: "POST", relativePath: relativePath(id, "disable"), body: null, secretValues: [] }
     case "connect":
       if (resource !== "mcp") {
         throw new ConfigClientError("connect is only supported for mcp.")
       }
       requireId(id, "connect")
-      return { method: "POST", relativePath: relativePath(id, "connect"), body: null }
+      return { method: "POST", relativePath: relativePath(id, "connect"), body: null, secretValues: [] }
     case "test":
       if (resource === "mcp") {
         requireId(id, "test")
-        return { method: "POST", basePath: "/api/mcp/", relativePath: relativePath(id, "test"), body: null }
+        return { method: "POST", basePath: "/api/mcp/", relativePath: relativePath(id, "test"), body: null, secretValues: [] }
       }
       if (resource === "llm-policy") {
         requireId(id, "test")
-        return { method: "POST", relativePath: relativePath(id, "test"), body: null }
+        return { method: "POST", relativePath: relativePath(id, "test"), body: null, secretValues: [] }
       }
       throw new ConfigClientError(`${resource} does not support test.`)
     case "inspect":
@@ -515,28 +738,30 @@ async function buildRequest(args) {
         throw new ConfigClientError("inspect is only supported for mcp.")
       }
       requireId(id, "inspect")
-      return { method: "GET", basePath: "/api/mcp/", relativePath: relativePath(id, "inspect"), body: null }
+      return { method: "GET", basePath: "/api/mcp/", relativePath: relativePath(id, "inspect"), body: null, secretValues: [] }
     case "tools":
       if (resource !== "mcp") {
         throw new ConfigClientError("tools is only supported for mcp.")
       }
       requireId(id, "tools")
-      return { method: "GET", basePath: "/api/mcp/", relativePath: relativePath(id, "tools"), body: null }
+      return { method: "GET", basePath: "/api/mcp/", relativePath: relativePath(id, "tools"), body: null, secretValues: [] }
     case "resolved":
       if (!RESOLVABLE_POLICY_RESOURCES.has(resource)) {
         throw new ConfigClientError("resolved is only supported for llm-policy and image-policy.")
       }
       requireId(id, "resolved")
-      return { method: "GET", relativePath: relativePath(id, "resolved"), body: null }
-    case "reorder":
+      return { method: "GET", relativePath: relativePath(id, "resolved"), body: null, secretValues: [] }
+    case "reorder": {
       rejectSkillWrite(resource)
       requireId(id, "reorder")
       if (!subPath) {
         throw new ConfigClientError("reorder requires --sub-path.")
       }
-      return { method: "POST", relativePath: relativePath(id, `${subPath.replace(/[\\/]+$/, "")}/reorder`), body: await readPayload(args.file) }
+      const payloadData = await readPayload(args.file, args.secretsFile)
+      return { method: "POST", relativePath: relativePath(id, `${subPath.replace(/[\\/]+$/, "")}/reorder`), body: payloadData?.body ?? null, secretValues: payloadData?.secretValues ?? [] }
+    }
     case "edit-content":
-    case "edit":
+    case "edit": {
       if (resource !== "prompt") {
         throw new ConfigClientError(`${action} is only supported for prompt.`)
       }
@@ -547,7 +772,9 @@ async function buildRequest(args) {
       if (subPath) {
         throw new ConfigClientError(`${action} does not support --sub-path.`)
       }
-      return { method: "POST", relativePath: relativePath(id, "content/edits"), body: await readPayload(args.file) }
+      const payloadData = await readPayload(args.file, args.secretsFile)
+      return { method: "POST", relativePath: relativePath(id, "content/edits"), body: payloadData?.body ?? null, secretValues: payloadData?.secretValues ?? [] }
+    }
     default:
       throw new ConfigClientError(`Unsupported action: ${action}`)
   }
@@ -561,11 +788,13 @@ async function buildImageSettingsRequest(args) {
   switch (action) {
     case "list":
     case "get":
-      return { method: "GET", relativePath: "", body: null }
-    case "update":
-      return { method: "PUT", relativePath: "", body: await readPayload(args.file) }
+      return { method: "GET", relativePath: "", body: null, secretValues: [] }
+    case "update": {
+      const payloadData = await readPayload(args.file, args.secretsFile)
+      return { method: "PUT", relativePath: "", body: payloadData?.body ?? null, secretValues: payloadData?.secretValues ?? [] }
+    }
     case "test":
-      return { method: "POST", basePath: "/api/image-generation/", relativePath: "test", body: null }
+      return { method: "POST", basePath: "/api/image-generation/", relativePath: "test", body: null, secretValues: [] }
     default:
       throw new ConfigClientError("image-settings supports only list, get, update, and test.")
   }
@@ -577,7 +806,7 @@ function buildReadonlySingletonRequest(args) {
     throw new ConfigClientError(`${resource} is a singleton and does not accept --id or --sub-path.`)
   }
   if (action === "list" || action === "get") {
-    return { method: "GET", relativePath: "", body: null }
+    return { method: "GET", relativePath: "", body: null, secretValues: [] }
   }
   throw new ConfigClientError(`${resource} is read-only and supports only list and get.`)
 }
@@ -590,15 +819,17 @@ async function buildUpdatableSingletonRequest(args) {
   switch (action) {
     case "list":
     case "get":
-      return { method: "GET", relativePath: "", body: null }
-    case "update":
+      return { method: "GET", relativePath: "", body: null, secretValues: [] }
+    case "update": {
       if (!args.file) {
         throw new ConfigClientError(`${resource} update requires --file.`)
       }
-      return { method: "PUT", relativePath: "", body: await readPayload(args.file) }
+      const payloadData = await readPayload(args.file, args.secretsFile)
+      return { method: "PUT", relativePath: "", body: payloadData?.body ?? null, secretValues: payloadData?.secretValues ?? [] }
+    }
     case "test":
       if (resource === "web-tools") {
-        return { method: "POST", basePath: "/api/web-tools/", relativePath: "test", body: null }
+        return { method: "POST", basePath: "/api/web-tools/", relativePath: "test", body: null, secretValues: [] }
       }
       if (resource === "object-storage") {
         return { composite: "object-storage-test" }
@@ -621,7 +852,24 @@ async function buildSkillGroupRequest(args) {
   if (!args.file) {
     throw new ConfigClientError(`skill-group ${action} requires --file.`)
   }
-  return { method: "PATCH", relativePath: relativePath(id, "group"), body: await readPayload(args.file) }
+  const payloadData = await readPayload(args.file, args.secretsFile)
+  return { method: "PATCH", relativePath: relativePath(id, "group"), body: payloadData?.body ?? null, secretValues: payloadData?.secretValues ?? [] }
+}
+
+function buildSecretRequest(args) {
+  if (args.id || args.subPath) {
+    throw new ConfigClientError("secret does not accept --id or --sub-path.")
+  }
+  if (args.action === "init") {
+    return { composite: "secret-init" }
+  }
+  if (args.action === "verify") {
+    return { composite: "secret-verify" }
+  }
+  if (args.action === "clean") {
+    return { composite: "secret-clean" }
+  }
+  throw new ConfigClientError("secret supports only init, verify, and clean.")
 }
 
 function buildAuthRequest(args) {
@@ -873,6 +1121,12 @@ async function readLoginProperties(filePath) {
   if (!username || !password) {
     throw new ConfigClientError("Login file must contain non-empty username and password fields.", { code: "auth_required", status: 401 })
   }
+  if (isPlaceholderValue(username) || isPlaceholderValue(password)) {
+    throw new ConfigClientError(
+      "Login file still contains unreplaced placeholder values. Ask the user to edit and save the file before logging in.",
+      { code: "placeholder_not_replaced", status: 400 },
+    )
+  }
   return {
     username,
     password,
@@ -882,7 +1136,7 @@ async function readLoginProperties(filePath) {
   }
 }
 
-function parseProperties(text, label) {
+function parseProperties(text, label, { allowExportPrefix = false, stripQuotes = false } = {}) {
   const result = {}
   const lines = text.split(/\r?\n/)
   for (let index = 0; index < lines.length; index += 1) {
@@ -891,15 +1145,19 @@ function parseProperties(text, label) {
     if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith(";")) {
       continue
     }
-    const separatorIndex = raw.indexOf("=")
+    const effective = allowExportPrefix && trimmed.startsWith("export ")
+      ? trimmed.slice("export ".length).trimStart()
+      : raw
+    const separatorIndex = effective.indexOf("=")
     if (separatorIndex <= 0) {
       throw new ConfigClientError(`Invalid ${label}: line ${index + 1} must use key=value syntax.`)
     }
-    const key = raw.slice(0, separatorIndex).trim()
+    const key = effective.slice(0, separatorIndex).trim()
     if (!key) {
       throw new ConfigClientError(`Invalid ${label}: line ${index + 1} has an empty key.`)
     }
-    result[key] = raw.slice(separatorIndex + 1).trim()
+    const rawVal = effective.slice(separatorIndex + 1).trim()
+    result[key] = stripQuotes ? stripOptionalOuterQuotes(rawVal) : rawVal
   }
   return result
 }
@@ -966,7 +1224,7 @@ async function fetchJson(url, init, networkErrorPrefix, { ignoreHttpError = fals
   return { status: response.status, text }
 }
 
-async function readPayload(filePath) {
+async function readPayload(filePath, secretsFile = null) {
   if (!filePath) {
     return null
   }
@@ -975,16 +1233,96 @@ async function readPayload(filePath) {
   if (!text.trim()) {
     throw new ConfigClientError("Payload file/stdin is empty.")
   }
+  let parsedValue
+  let isJson = false
   try {
-    JSON.parse(text)
-    return text
+    parsedValue = JSON.parse(text)
+    isJson = true
   } catch (jsonError) {
     try {
-      return JSON.stringify(parseSimpleYaml(text))
+      parsedValue = parseSimpleYaml(text)
     } catch (yamlError) {
       throw new ConfigClientError(`Payload must be UTF-8 JSON or supported YAML: ${jsonError.message}; ${yamlError.message}`)
     }
   }
+
+  const referencedKeys = collectSecretPlaceholders(parsedValue)
+  if (referencedKeys.size === 0) {
+    return {
+      body: isJson ? text : JSON.stringify(parsedValue),
+      secretValues: [],
+    }
+  }
+  if (!secretsFile) {
+    throw new ConfigClientError("Payload contains {{secret:...}} placeholders and requires --secrets-file.")
+  }
+  const secretsText = stripUtf8Bom(await readUtf8File(path.resolve(secretsFile), "Secrets file not found"))
+  const secretsMap = parseProperties(secretsText, "secrets file", { allowExportPrefix: true, stripQuotes: true })
+  const resolvedMap = {}
+  const secretValues = []
+  for (const key of referencedKeys) {
+    if (!(key in secretsMap)) {
+      throw new ConfigClientError(
+        `Secrets file is missing required key '${key}'. Ask the user to fill it before continuing.`,
+        { status: 400, code: "placeholder_not_replaced" },
+      )
+    }
+    const val = String(secretsMap[key] ?? "").trim()
+    if (isPlaceholderValue(val)) {
+      throw new ConfigClientError(
+        `Secrets file key '${key}' still contains an empty or unreplaced placeholder value. Ask the user to edit and save the file.`,
+        { status: 400, code: "placeholder_not_replaced" },
+      )
+    }
+    resolvedMap[key] = val
+    secretValues.push(val)
+  }
+  const injectedValue = injectSecretsIntoValue(parsedValue, resolvedMap)
+  return {
+    body: JSON.stringify(injectedValue),
+    secretValues,
+  }
+}
+
+function collectSecretPlaceholders(value, found = new Set()) {
+  if (typeof value === "string") {
+    SECRET_PLACEHOLDER_PATTERN.lastIndex = 0
+    let match
+    while ((match = SECRET_PLACEHOLDER_PATTERN.exec(value)) !== null) {
+      found.add(match[1])
+    }
+    return found
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectSecretPlaceholders(item, found)
+    }
+    return found
+  }
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) {
+      collectSecretPlaceholders(child, found)
+    }
+  }
+  return found
+}
+
+function injectSecretsIntoValue(value, resolvedMap) {
+  if (typeof value === "string") {
+    SECRET_PLACEHOLDER_PATTERN.lastIndex = 0
+    return value.replace(SECRET_PLACEHOLDER_PATTERN, (_full, key) => resolvedMap[key])
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => injectSecretsIntoValue(item, resolvedMap))
+  }
+  if (value && typeof value === "object") {
+    const out = {}
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = injectSecretsIntoValue(v, resolvedMap)
+    }
+    return out
+  }
+  return value
 }
 
 function parseSimpleYaml(text) {
