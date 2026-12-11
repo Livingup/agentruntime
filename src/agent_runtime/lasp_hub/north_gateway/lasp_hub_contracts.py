@@ -14,6 +14,9 @@ from agent_runtime.lasp_hub.models import (
 
 class LaspHubGateway(Protocol):
     async def get_discovery_descriptor(self, *, client_host: str | None = None) -> dict[str, Any]: ...
+    async def verify_api_key(
+        self, authorization_header: str | None, *, client_host: str | None = None,
+    ) -> bool: ...
     async def handle_ws_connection(self, websocket: Any) -> None: ...
     def is_runtime_ready(self) -> bool: ...
 
@@ -92,10 +95,12 @@ class LaspHubGateway(Protocol):
     async def upload_attachment(
         self,
         *,
-        kind: str,
+        kind: str | None = None,
         name: str,
         content_bytes: bytes,
         mime_type: str | None = None,
+        instance_id: str | None = None,
+        epoch: int | None = None,
     ) -> HubAttachmentRecord: ...
     async def read_attachment_content(
         self,

@@ -14,7 +14,11 @@ logger = logging.getLogger(__name__)
 _ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 
 
-def detect_attachment_kind(data: bytes, declared_kind: str, mime_type: str | None = None) -> tuple[str, str]:
+def detect_attachment_kind(
+    data: bytes,
+    declared_kind: str | None = None,
+    mime_type: str | None = None,
+) -> tuple[str, str]:
     """基于文件魔数验证附件真实类型，返回 (kind, resolved_mime_type)。"""
     if not data:
         raise ValueError("附件内容不能为空。")
@@ -31,8 +35,9 @@ def detect_attachment_kind(data: bytes, declared_kind: str, mime_type: str | Non
     else:
         raise ValueError("不支持或伪造的附件内容（仅支持 PDF 与常见图片格式）。")
 
-    if declared_kind != actual_kind:
-        raise ValueError(f"附件声明类型 ({declared_kind}) 与实际魔数类型 ({actual_kind}) 不匹配。")
+    clean_kind = (declared_kind or "").strip().lower()
+    if clean_kind and clean_kind != actual_kind:
+        raise ValueError(f"附件声明类型 ({clean_kind}) 与实际魔数类型 ({actual_kind}) 不匹配。")
     if mime_type:
         norm_mime = mime_type.split(";", 1)[0].strip().lower()
         if actual_kind == "pdf" and norm_mime != "application/pdf":

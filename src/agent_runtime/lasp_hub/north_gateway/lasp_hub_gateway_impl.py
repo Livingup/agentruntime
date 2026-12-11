@@ -23,6 +23,11 @@ class LaspHubGatewayImpl:
     async def get_discovery_descriptor(self, *, client_host: str | None = None) -> dict[str, Any]:
         return await self._service.get_discovery_descriptor(client_host=client_host)
 
+    async def verify_api_key(
+        self, authorization_header: str | None, *, client_host: str | None = None,
+    ) -> bool:
+        return await self._service.verify_api_key(authorization_header, client_host=client_host)
+
     async def handle_ws_connection(self, websocket: Any) -> None:
         await self._service.handle_ws_connection(websocket)
 
@@ -163,16 +168,20 @@ class LaspHubGatewayImpl:
     async def upload_attachment(
         self,
         *,
-        kind: str,
+        kind: str | None = None,
         name: str,
         content_bytes: bytes,
         mime_type: str | None = None,
+        instance_id: str | None = None,
+        epoch: int | None = None,
     ) -> HubAttachmentRecord:
         return await self._service.save_uploaded_attachment(
             kind=kind,
             name=name,
             content_bytes=content_bytes,
             mime_type=mime_type,
+            instance_id=instance_id,
+            epoch=epoch,
         )
 
     async def read_attachment_content(

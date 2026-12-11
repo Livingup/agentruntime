@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import base64
 import difflib
+import json
 import logging
+import re
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from agent_runtime.agent.agent_instance import AGENT_INSTANCE_STATUS_RUNNING, PendingUserMessageAttachment
 from agent_runtime.agent.agent_execution_engine import AgentExecutionEngine
@@ -48,6 +50,104 @@ logger = logging.getLogger(__name__)
 
 _MAX_ATTACHMENT_COUNT = 4
 _MAX_ATTACHMENT_TOTAL_BYTES = 2 * 1024 * 1024
+_MEDIA_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf"})
+_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*(?:<([^>\r\n]+)>|([^)\s]+))(?:\s+[\"'][^\"']*[\"'])?\s*\)")
+_HTML_IMG_SRC_RE = re.compile(r"""<img\b[^>]*?\bsrc=["']([^"'\r\n]+)["']""", re.IGNORECASE)
+
+
+def _normalize_local_media_target(raw_target: str) -> str | None:
+    target = (raw_target or "").strip()
+    if not target:
+        return None
+    if re.match(r"^(?:https?|data|blob|mailto|javascript):", target, re.IGNORECASE):
+        return None
+    if re.match(r"^file://", target, re.IGNORECASE):
+        parsed = urlparse(target)
+        path_str = unquote(parsed.path or "")
+        if re.match(r"^/[A-Za-z]:[/\\]", path_str):
+            path_str = path_str[1:]
+        candidate = path_str
+    elif re.match(r"^[A-Za-z]:[/\\]", target) or (target.startswith("/") and not target.startswith("//")):
+        candidate = target
+    else:
+        return None
+    if Path(candidate).suffix.lower() not in _MEDIA_EXTS:
+        return None
+    return candidate
+
+
+def extract_local_media_paths_from_text(text: str) -> list[str]:
+    """从 Markdown / HTML 文本中提取指向本地图片或 PDF 的绝对路径（按出现顺序去重）。"""
+    if not text:
+        return []
+    seen: set[str] = set()
+    result: list[str] = []
+    candidates: list[str] = []
+    for match in _MD_LINK_RE.finditer(text):
+        raw = match.group(1) or match.group(2) or ""
+        if raw:
+            candidates.append(raw)
+    for match in _HTML_IMG_SRC_RE.finditer(text):
+        raw = match.group(1) or ""
+        if raw:
+            candidates.append(raw)
+    for raw in candidates:
+        resolved = _normalize_local_media_target(raw)
+        if resolved and resolved not in seen:
+            seen.add(resolved)
+            result.append(resolved)
+    return result
+
+
+def _upload_attachment_to_hub_sync(
+    hub_origin: str,
+    api_key: str | None,
+    *,
+    kind: str,
+    name: str,
+    mime_type: str,
+    content_bytes: bytes,
+    instance_id: str | None,
+    epoch: int | None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    endpoint = f"{hub_origin.rstrip('/')}/lasp/files"
+    payload_obj: dict[str, Any] = {
+        "kind": kind,
+        "name": name,
+        "mime_type": mime_type,
+        "base64_content": base64.b64encode(content_bytes).decode("ascii"),
+    }
+    if instance_id:
+        payload_obj["instance_id"] = instance_id
+    if epoch is not None:
+        payload_obj["epoch"] = int(epoch)
+    body = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    with opener.open(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict) or not str(data.get("url") or "").strip():
+        raise ValueError("LASP Hub /lasp/files 返回缺少 url。")
+    return data
+
+
+def _read_bounded_local_media_sync(local_path: str, max_bytes: int) -> tuple[str, str, str, bytes] | None:
+    target = Path(local_path).expanduser()
+    if not target.is_file():
+        return None
+    size = target.stat().st_size
+    if size <= 0 or size > max_bytes:
+        return None
+    data = target.read_bytes()
+    actual_kind, actual_mime = detect_attachment_kind(data, None, None)
+    return actual_kind, actual_mime, target.name, data
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -394,12 +494,20 @@ class AgentRuntimeLaspBridge:
         except Exception:
             return False
 
-    async def resolve_attachments_for_hub(self, attachments: Sequence[Any]) -> list[dict[str, Any]]:
-        """将 REST 入站附件解析为 LASP Hub 可直接渲染的 object_storage_url 投影。
+    async def resolve_attachments_for_hub(
+        self,
+        attachments: Sequence[Any],
+        *,
+        hub_origin: str | None = None,
+        api_key: str | None = None,
+        instance_id: str | None = None,
+        epoch: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """将 REST 入站附件解析为 LASP Hub 可直接渲染的投影（优先 OSS URL，缺失时回退上传至 Hub /lasp/files）。
 
         仅当传入非空附件且已注入 file_resource_service_getter 时才尝试查询；无 getter 或 service
         未就绪时直接返回空列表（严禁回退到 standalone 服务，防止单测或离线环境误建库/OSS）。
-        单个附件缺少 URL 或批量查询异常均安全跳过，绝不抛错阻断 user_message 上行。
+        单个附件缺少 URL 或上传/查询异常均安全跳过，绝不抛错阻断 user_message 上行。
         """
         if not attachments or self._file_resource_service_getter is None:
             return []
@@ -434,13 +542,118 @@ class AgentRuntimeLaspBridge:
             logger.warning("LASP 附件元数据批量查询失败，已跳过附件上行。", exc_info=True)
             return []
         resolved: list[dict[str, Any]] = []
+        remaining_bytes = _MAX_ATTACHMENT_TOTAL_BYTES
         for (resource_id, base), resource in zip(indexed, resources or ()):
+            if len(resolved) >= _MAX_ATTACHMENT_COUNT:
+                break
+            if resource is None:
+                continue
             url = str(getattr(resource, "object_storage_url", None) or "").strip()
-            if resource is None or not url:
+            if url:
+                resolved.append({**base, "url": url})
+                continue
+            local_path = str(getattr(resource, "local_storage_path", None) or "").strip()
+            if not hub_origin or not local_path or remaining_bytes <= 0:
                 logger.warning("LASP 附件缺少 object_storage_url，已跳过: resource_id=%s", resource_id)
                 continue
-            resolved.append({**base, "url": url})
+            try:
+                loaded = await monitored_to_thread(
+                    _read_bounded_local_media_sync,
+                    local_path,
+                    remaining_bytes,
+                    caller="lasp_client.bridge",
+                    operation="read_local_attachment_for_hub",
+                    pool=BlockingPool.FILE_RESOURCE,
+                )
+                if loaded is None:
+                    continue
+                actual_kind, actual_mime, fallback_name, data = loaded
+                upload_name = str(base.get("name") or "").strip() or fallback_name
+                resp = await monitored_to_thread(
+                    _upload_attachment_to_hub_sync,
+                    hub_origin,
+                    api_key,
+                    kind=actual_kind,
+                    name=upload_name,
+                    mime_type=actual_mime,
+                    content_bytes=data,
+                    instance_id=instance_id,
+                    epoch=epoch,
+                    caller="lasp_client.bridge",
+                    operation="upload_attachment_to_hub",
+                    pool=BlockingPool.NETWORK,
+                )
+                remaining_bytes -= len(data)
+                resolved.append(
+                    {
+                        "kind": str(resp.get("kind") or actual_kind),
+                        "url": str(resp["url"]),
+                        "name": upload_name,
+                        "mime_type": str(resp.get("mime_type") or actual_mime),
+                    }
+                )
+            except Exception:
+                logger.debug("LASP 附件回退上传 Hub 失败，已跳过: resource_id=%s", resource_id, exc_info=True)
         return resolved
+
+    async def upload_local_media_from_text(
+        self,
+        text: str,
+        *,
+        hub_origin: str | None = None,
+        api_key: str | None = None,
+        instance_id: str | None = None,
+        epoch: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """从正文提取本地图片/PDF 路径并上传至 LASP Hub /lasp/files（未配置或失败时静默返回空列表）。"""
+        if not hub_origin or not text:
+            return []
+        paths = extract_local_media_paths_from_text(text)
+        if not paths:
+            return []
+        uploaded: list[dict[str, Any]] = []
+        remaining_bytes = _MAX_ATTACHMENT_TOTAL_BYTES
+        for path in paths:
+            if len(uploaded) >= _MAX_ATTACHMENT_COUNT or remaining_bytes <= 0:
+                break
+            try:
+                loaded = await monitored_to_thread(
+                    _read_bounded_local_media_sync,
+                    path,
+                    remaining_bytes,
+                    caller="lasp_client.bridge",
+                    operation="read_assistant_media_for_hub",
+                    pool=BlockingPool.FILE_RESOURCE,
+                )
+                if loaded is None:
+                    continue
+                actual_kind, actual_mime, file_name, data = loaded
+                resp = await monitored_to_thread(
+                    _upload_attachment_to_hub_sync,
+                    hub_origin,
+                    api_key,
+                    kind=actual_kind,
+                    name=file_name,
+                    mime_type=actual_mime,
+                    content_bytes=data,
+                    instance_id=instance_id,
+                    epoch=epoch,
+                    caller="lasp_client.bridge",
+                    operation="upload_assistant_media_to_hub",
+                    pool=BlockingPool.NETWORK,
+                )
+                remaining_bytes -= len(data)
+                uploaded.append(
+                    {
+                        "kind": str(resp.get("kind") or actual_kind),
+                        "url": str(resp["url"]),
+                        "name": str(resp.get("name") or file_name),
+                        "mime_type": str(resp.get("mime_type") or actual_mime),
+                    }
+                )
+            except Exception:
+                logger.debug("LASP 助手正文媒体上传 Hub 失败，已跳过: path=%s", path, exc_info=True)
+        return uploaded
 
     async def has_pending_human_messages(self, runtime_instance_id: str) -> bool | None:
         """探测实例等待队列中是否仍有尚未消费的人类消息。

@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import parse_qs, urlparse
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -88,6 +89,8 @@ _UNSET = object()
 LASP_PROTOCOL_NAME = "lasp"
 LASP_PROTOCOL_VERSION = "0.1"
 _LEADING_AT_TOKEN_RE = re.compile(r"^@([^\s]+)(?:\s+([\s\S]*))?\Z")
+_HUB_FILE_URL_PATH_RE = re.compile(r"^/lasp/files/([A-Za-z0-9_-]+)$")
+_HUB_API_ATTACHMENT_PATH_RE = re.compile(r"^/api/lasp-hub/attachments/([A-Za-z0-9_-]+)/content$")
 
 
 def _utc_now_iso() -> str:
@@ -1341,7 +1344,13 @@ class LaspHubService:
                 return updated_inst, None, False, resolved_interaction, None
 
             entry_id = f"uplink:{inst_id}:{epoch}:{seq}"
+            bind_att_ids: list[str] = []
             if kind == "user_message":
+                resolved_atts, bind_att_ids = self._resolve_uplink_attachments(
+                    payload.get("attachments"),
+                    inst_id=inst.instance_id,
+                    epoch=epoch,
+                )
                 group_msg = HubGroupMessage(
                     entry_id=entry_id,
                     role="user",
@@ -1357,17 +1366,18 @@ class LaspHubService:
                     nickname=inst.nickname,
                     epoch=epoch,
                     seq=seq,
-                    attachments=tuple(
-                        HubAttachmentRef.from_dict(item)
-                        for item in (payload.get("attachments") or ())
-                        if isinstance(item, dict) and item.get("url")
-                    ),
+                    attachments=resolved_atts,
                     text_format=normalize_hub_text_format(
                         payload.get("text_format"),
                         default="plain_text",
                     ),
                 )
             elif kind == "assistant_message":
+                resolved_atts, bind_att_ids = self._resolve_uplink_attachments(
+                    payload.get("attachments"),
+                    inst_id=inst.instance_id,
+                    epoch=epoch,
+                )
                 group_msg = HubGroupMessage(
                     entry_id=entry_id,
                     role="assistant",
@@ -1383,6 +1393,7 @@ class LaspHubService:
                     nickname=inst.nickname,
                     epoch=epoch,
                     seq=seq,
+                    attachments=resolved_atts,
                     text_format=normalize_hub_text_format(
                         payload.get("text_format"),
                         default="markdown",
@@ -1437,6 +1448,10 @@ class LaspHubService:
                 else:
                     inserted = self._store_repository.append_group_message(group_msg)
             self._store_repository.upsert_instance(updated_inst)
+            if bind_att_ids:
+                self._store_repository.bind_attachments_to_instance_epoch(
+                    bind_att_ids, inst.instance_id, epoch,
+                )
             return updated_inst, group_msg, inserted, resolved_interaction, None
 
         with observe_stage(ResourceStage.LASP_HUB_MESSAGE_INGEST):
@@ -2143,13 +2158,89 @@ class LaspHubService:
 
     # ── Composer Binary Routing & Snapshot REST Operations ────────
 
+    def _resolve_uplink_attachments(
+        self,
+        raw_attachments: Any,
+        *,
+        inst_id: str,
+        epoch: int,
+    ) -> tuple[tuple[HubAttachmentRef, ...], list[str]]:
+        """解析并鉴权客户端上行附件：Hub 托管附件归一为站内相对地址，外链仅放行 http(s)。"""
+        if not isinstance(raw_attachments, (list, tuple)):
+            return (), []
+        max_count = self._config_accessor().max_attachments_per_message
+        resolved: list[HubAttachmentRef] = []
+        bind_ids: list[str] = []
+        for item in raw_attachments:
+            if len(resolved) >= max_count:
+                break
+            if not isinstance(item, dict):
+                continue
+            raw_url = str(item.get("url") or "").strip()
+            raw_aid = str(item.get("attachment_id") or "").strip()
+            raw_kind = str(item.get("kind") or "").strip().lower()
+            raw_name = str(item.get("name") or "").strip() or None
+            raw_mime = str(item.get("mime_type") or "").strip() or None
+            if not raw_url and not raw_aid:
+                continue
+
+            parsed = urlparse(raw_url) if raw_url else None
+            path = parsed.path if parsed is not None else ""
+            hub_match = _HUB_FILE_URL_PATH_RE.match(path)
+            api_match = _HUB_API_ATTACHMENT_PATH_RE.match(path) if hub_match is None else None
+            matched_aid = (
+                hub_match.group(1)
+                if hub_match is not None
+                else (api_match.group(1) if api_match is not None else raw_aid)
+            )
+            if hub_match is not None or api_match is not None or raw_aid:
+                rec = self._store_repository.get_attachment(matched_aid)
+                if rec is None:
+                    continue
+                if rec.instance_id is not None and (rec.instance_id != inst_id or rec.epoch != epoch):
+                    continue
+                if hub_match is not None and parsed is not None:
+                    token = (parse_qs(parsed.query).get("token") or [""])[0].strip()
+                    if not token or not secrets.compare_digest(rec.access_token, token):
+                        continue
+                elif rec.instance_id != inst_id or rec.epoch != epoch:
+                    continue
+                resolved.append(
+                    HubAttachmentRef(
+                        kind=rec.kind,
+                        url=f"/api/lasp-hub/attachments/{rec.attachment_id}/content",
+                        name=raw_name or rec.name,
+                        mime_type=rec.mime_type,
+                        attachment_id=rec.attachment_id,
+                        size_bytes=rec.size_bytes,
+                    )
+                )
+                if rec.instance_id is None:
+                    bind_ids.append(rec.attachment_id)
+                continue
+
+            if parsed is not None and parsed.scheme in ("http", "https") and parsed.netloc:
+                if raw_kind not in ("image", "pdf"):
+                    continue
+                resolved.append(
+                    HubAttachmentRef(
+                        kind=raw_kind,  # type: ignore[arg-type]
+                        url=raw_url,
+                        name=raw_name,
+                        mime_type=raw_mime,
+                    )
+                )
+        return tuple(resolved), bind_ids
+
     async def save_uploaded_attachment(
         self,
         *,
-        kind: str,
+        kind: str | None = None,
         name: str,
         content_bytes: bytes,
         mime_type: str | None = None,
+        instance_id: str | None = None,
+        epoch: int | None = None,
     ) -> HubAttachmentRecord:
         config = self._config_accessor()
         if len(content_bytes) > config.max_attachment_total_bytes:
@@ -2157,8 +2248,25 @@ class LaspHubService:
                 f"单个附件大小超出上限 ({config.max_attachment_total_bytes} bytes)。"
             )
         actual_kind, actual_mime = detect_attachment_kind(
-            content_bytes, kind.strip().lower(), mime_type,
+            content_bytes,
+            (kind or "").strip().lower() or None,
+            mime_type,
         )
+        bound_instance_id: str | None = None
+        bound_epoch: int | None = None
+        clean_inst_id = (instance_id or "").strip()
+        if clean_inst_id:
+            inst = await self._db_call(
+                lambda: self._store_repository.get_instance(clean_inst_id),
+                operation="upload_attachment.get_instance",
+            )
+            if inst is None or inst.deleted:
+                raise ValueError("受管实例不存在或已删除。")
+            if epoch is not None and int(epoch) != inst.active_epoch:
+                raise ValueError("附件上传代际不匹配。")
+            bound_instance_id = inst.instance_id
+            bound_epoch = inst.active_epoch
+
         attachment_id = f"att-{uuid.uuid4().hex[:14]}"
         token = secrets.token_urlsafe(24)
         ext = Path(name).suffix if Path(name).suffix else (".pdf" if actual_kind == "pdf" else ".png")
@@ -2172,8 +2280,8 @@ class LaspHubService:
             mime_type=actual_mime,
             size_bytes=len(content_bytes),
             rel_path=rel_path,
-            instance_id=None,
-            epoch=None,
+            instance_id=bound_instance_id,
+            epoch=bound_epoch,
             created_at=_utc_now_iso(),
         )
         await self._db_call(

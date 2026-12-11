@@ -2449,7 +2449,13 @@ class LaspClient:
                     "resolved_summary": native_summary,
                 },
             )
-        safe_atts = await self._bridge.resolve_attachments_for_hub(attachments)
+        safe_atts = await self._bridge.resolve_attachments_for_hub(
+            attachments,
+            hub_origin=self._active_origin,
+            api_key=self._active_api_key,
+            instance_id=lasp_id,
+            epoch=rec.epoch,
+        )
         user_fmt = _normalize_lasp_text_format(meta.get("text_format"), default="plain_text")
         await self._emit_conversation_event(
             lasp_id,
@@ -2542,13 +2548,26 @@ class LaspClient:
                     self._pending_assistant_text[lasp_id] = None
                     self._pending_assistant_text_format[lasp_id] = None
                     self._last_lifecycle_emitted[lasp_id] = (text, norm_fmt)
+                assistant_atts: list[dict[str, Any]] = []
+                upload_fn = getattr(self._bridge, "upload_local_media_from_text", None)
+                if callable(upload_fn) and self._active_origin:
+                    assistant_atts = await upload_fn(
+                        text,
+                        hub_origin=self._active_origin,
+                        api_key=self._active_api_key,
+                        instance_id=lasp_id,
+                        epoch=rec.epoch,
+                    )
+                event_payload: dict[str, Any] = {
+                    "kind": "assistant_message",
+                    "source": "agent",
+                    "content": text,
+                    "text_format": norm_fmt,
+                }
+                if assistant_atts:
+                    event_payload["attachments"] = assistant_atts
                 await self._publish_runtime_frames(
-                    rec, on_accept=accepted_message, event={
-                        "kind": "assistant_message",
-                        "source": "agent",
-                        "content": text,
-                        "text_format": norm_fmt,
-                    },
+                    rec, on_accept=accepted_message, event=event_payload,
                 )
             return
 
@@ -2692,10 +2711,22 @@ class LaspClient:
                         break
             event = None
             if pending_text:
+                assistant_atts: list[dict[str, Any]] = []
+                upload_fn = getattr(self._bridge, "upload_local_media_from_text", None)
+                if callable(upload_fn) and self._active_origin:
+                    assistant_atts = await upload_fn(
+                        pending_text,
+                        hub_origin=self._active_origin,
+                        api_key=self._active_api_key,
+                        instance_id=lasp_id,
+                        epoch=rec.epoch,
+                    )
                 event = {
                     "kind": "assistant_message", "source": "agent", "content": pending_text,
                     "text_format": _normalize_lasp_text_format(pending_fmt, default="markdown"),
                 }
+                if assistant_atts:
+                    event["attachments"] = assistant_atts
             elif event_type == "agent.task.failed" and human_active and payload.get("failure_message"):
                 event = {
                     "kind": "assistant_message", "source": "agent", "content": f"[执行异常] {payload['failure_message']}",
