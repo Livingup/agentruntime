@@ -16,3 +16,11 @@ description: 打包、构建交付、部署发布、服务器与凭据安全运�
 - After installing packages on a shared production host, compare pre/post service PIDs, listeners, and active states because package hooks may restart or defer-restart unrelated services even when the requested package is narrowly scoped.
 - When learning, preserve only behavior-changing operational judgment that is not already mandated by higher-level instructions; avoid restating role prompts, lifecycle rules, project facts, logs, or AGENTS.md contents.
 - Before rebuilding a desktop installer package, back up only the previous installable Setup/installer artifact into a single last-known-good rollback slot and overwrite that slot on each rebuild so users can reinstall if the new package fails. Do not create timestamped historical backup chains, and do not treat full multi-file release archives as required unless the user asks. Product-specific Setup filename and backup path belong in project memory, not this general skill.
+
+## Delivery & Safety Checklist (select only items applicable to the current task)
+
+- [ ] **Operational Boundary Explicit**: Target service, host/port, data root, artifact path/version, process owner, and stop/rollback path are confirmed before touching production-like assets.
+- [ ] **Credential & Key Hygiene**: No secret is staged in shared/world-readable paths (e.g., `/tmp`); existing SSH keys, ACME clients, cron/systemd timers, and deploy hooks are inventoried before changes.
+- [ ] **Real Reload & Readiness Verified**: Distinguished source templates, installed runtime files, and in-process state; verified actual reload/restart behavior and post-deploy readiness rather than assuming hot-apply.
+- [ ] **Side-Effect & Network Verification**: Compared pre/post service PIDs and listeners after package installs; verified TLS via system root store with explicit SNI and public DNS independently of local proxy/TUN.
+- [ ] **Long-Term Operational Facts Synced**: Updated project operational memory (e.g., `.agent/05-ops-and-env/` or `06-test-env`) when long-term host, port, rollback slot, or runtime boundaries changed, without persisting one-off logs or credentials.
