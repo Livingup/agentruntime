@@ -97,6 +97,9 @@ flowchart TD
 
 ## 三、Agent 静态定义管理与级联编排规范
 
+> [!TIP]
+> **先设计再落盘**：新建、重构或评审 Agent 职责边界、提示词分层、记忆权限与动态防漏编排前，先读取并遵循 `spread-ai-agent-design` Skill 完成架构设计；本节仅负责将其通过 REST API 校验并持久化到系统。
+
 ### 1. 核心数据模型契约
 Agent 定义属于纯逻辑元数据定义，其 JSON Payload 必须严格遵循以下约定（参考 `examples/agent-definition.json` 与 `schemas/agent-definition.json`）：
 
