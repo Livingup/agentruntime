@@ -15,6 +15,7 @@ from agent_runtime.agent_definition.agent_definition import AgentDefinition
 from agent_runtime.communication.runtime_event_publisher import RuntimeCommunicationContext
 from agent_runtime.conversation_message.message.models import (
     Conversation,
+    CompactionMessage,
     ROLE_ASSISTANT,
     ROLE_USER,
     TextPart,
@@ -138,6 +139,102 @@ def test_llm_request_base_message_count_is_snapshot_before_assistant_tool_call()
         assert len(result.conversation.messages) == base_message_count + 1
 
     asyncio.run(run_case())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history', 'target_api', 'enabled', 'supports', 'expected'), [
+    ('native', 'openai_responses', False, False, 'extract'),
+    ('native', 'openai_responses', False, True, 'extract'),
+    ('native', 'openai_responses', True, False, 'extract'),
+    ('native', 'openai_chat_completions', False, False, 'extract'),
+    ('native', 'openai_responses', True, True, 'copy'),
+    ('outside', 'openai_responses', False, False, 'copy'),
+    ('local', 'openai_responses', False, False, 'copy'),
+    ('long', 'openai_responses', False, False, 'extract'),
+    ('exhausted', 'openai_responses', False, False, 'fail'),
+])
+async def test_seed_replays_or_extracts_actual_prefix(history, target_api, enabled, supports, expected):
+    from agent_runtime.focus_context.inner_brain_binding import get_t0_handler
+
+    native = CompactionMessage(content=(), source_provider=API_FORMAT_OPENAI_RESPONSES,
+                               raw={'type': 'compaction', 'encrypted_content': 'opaque-test-state'})
+    local = CompactionMessage(content=[TextPart('plain text summary')])
+    messages = [native, UserMessage(content=[TextPart('short')])]
+    if history == 'outside':
+        messages = [messages[1], native]
+    elif history == 'local':
+        messages[0] = local
+    elif history == 'long':
+        messages = [UserMessage(content=[TextPart('长' * 30000)])]
+    prefix = messages[:1] if history == 'outside' else messages
+    conversation = Conversation(id='parent', messages=messages, general_system_prompt_template_id='runtime.general')
+    repo = SimpleNamespace(get=AsyncMock(return_value=conversation), create=AsyncMock())
+    parent_model = SimpleNamespace(api_format=API_FORMAT_OPENAI_RESPONSES, support_openai_responses_compact=True)
+    child_model = SimpleNamespace(api_format=target_api, support_openai_responses_compact=supports)
+
+    def resolve(group_id):
+        is_parent = group_id == 'parent-policy'
+        return SimpleNamespace(enable_openai_responses_compact=is_parent or enabled, candidates=(
+            SimpleNamespace(resolved_model=parent_model if is_parent else child_model),
+        ))
+
+    async def send_prompt(request):
+        assert request.resolved_model is parent_model
+        assert request.conversation.messages[:len(prefix)] == prefix
+        content = [TextPart('no submission')] if history == 'exhausted' else [ToolUsePart(
+            name='submit_extracted_context', tool_use_id='extract',
+            input={'background_markdown': 'child background', 'retained_resource_ids': []},
+        )]
+        return LlmPromptResponse(
+            raw_response={}, assistant_message=AssistantMessage(content=content, source_provider=parent_model.api_format),
+            provider_id='p', binding_id='b', model_id='m', model_alias='m',
+        )
+
+    async def execute_tool(request):
+        assert request.tool_name == 'submit_extracted_context'
+        output = get_t0_handler().submit_extracted_context(**request.params)
+        return SimpleNamespace(success=True, output=output)
+
+    send = AsyncMock(side_effect=send_prompt)
+    engine = SimpleNamespace(
+        _llm_request_service=SimpleNamespace(send_prompt=send),
+        _tool_dispatcher=SimpleNamespace(_local_tool_gateway=SimpleNamespace(execute_tool=execute_tool)),
+        refresh_conversation_statistics=AsyncMock(),
+    )
+    runtime = SubagentRuntime(
+        runtime_gateway=None, agent_definition_gateway=None, event_publisher=None,
+        llm_registry_gateway=SimpleNamespace(resolve_execution_policy=resolve),
+        execution_engine=engine, conversation_repository=repo,
+    )
+    seed = runtime._seed_child_conversation_from_parent_prefix(
+        parent=SimpleNamespace(instance_id='p', conversation_id='parent', task_id='t',
+                               llm_policy_group_id='parent-policy', current_working_directory='.'),
+        parent_agent_name='parent', child_instance_id='c', child_thread_id='thread',
+        child_agent_definition_id='assistant', parent_conversation_id='parent',
+        conversation_history_copy_message_count=len(prefix), child_llm_selection={'llm_policy_group_id': 'target'},
+    )
+    if expected == 'fail':
+        with pytest.raises(ValueError, match='T0'):
+            await seed
+        assert send.await_count == 5
+        repo.create.assert_not_awaited()
+    else:
+        await seed
+        repo.create.assert_awaited_once()
+        child = repo.create.await_args.args[0]
+        assert isinstance(child.messages[-2], SystemMessage)
+        assert isinstance(child.messages[-1], AgentDefinitionMessage)
+        if expected == 'extract':
+            send.assert_awaited_once()
+            summary, = child.messages[:-2]
+            assert isinstance(summary, CompactionMessage) and summary.raw is None
+            assert 'child background' in summary.content[0].text
+            assert child.get_bound_provider() is None
+            assert child.state.focus_state['compaction_sources'][summary.message_id]['tier'] == 't0'
+        else:
+            send.assert_not_awaited()
+            assert child.messages[:-2] == prefix
+    assert conversation.messages == messages
 
 
 def test_seed_child_conversation_copies_parent_prefix_into_independent_conversation() -> None:

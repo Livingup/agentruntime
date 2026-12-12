@@ -33,6 +33,7 @@ from agent_runtime.conversation_message.message.models import (
 from agent_runtime.conversation_message.message.tool_result_output import (
     normalize_tool_result_output,
 )
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from agent_runtime.llm_client.llm_request_models import LlmPromptRequest
 from agent_runtime.llm_client.llm_request_service import accept_prompt_response
 from agent_runtime.prompt_template.runtime_templates import (
@@ -152,6 +153,22 @@ def render_t0_extractor_system_prompt(
     )
 
 
+def _reaches_t0_threshold(messages: Sequence[Message]) -> bool:
+    total = 0
+    for message in messages:
+        total += estimate_message_tokens(message)
+        if total >= T0_PARENT_CONTEXT_THRESHOLD_TOKENS:
+            return True
+    return False
+
+
+async def reaches_t0_threshold(messages: Sequence[Message]) -> bool:
+    return await monitored_to_thread(
+        _reaches_t0_threshold, tuple(messages), pool=BlockingPool.CPU_RENDER,
+        operation='t0.parent_history_threshold', caller='t0_extractor',
+    )
+
+
 async def run_t0_parent_context_extractor(
     *,
     parent_messages: Sequence[Message],
@@ -168,10 +185,10 @@ async def run_t0_parent_context_extractor(
     parent_agent_instance_id: str | None = None,
     parent_agent_name: str = '',
     subagent_instance_id: str = '',
+    force: bool = False,
 ) -> CompactionMessage | None:
-    """Run T0 context_extractor on forked parent_messages using parent Agent's model policy."""
-    total_tokens = sum(estimate_message_tokens(m) for m in parent_messages)
-    if total_tokens < T0_PARENT_CONTEXT_THRESHOLD_TOKENS:
+    """Use the parent model. A caller that has already decided to extract can bypass the size gate."""
+    if not force and not await reaches_t0_threshold(parent_messages):
         return None
 
     all_media_ids, _ = collect_media_parts_from_messages(parent_messages)

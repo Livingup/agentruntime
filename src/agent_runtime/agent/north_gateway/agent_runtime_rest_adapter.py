@@ -43,6 +43,7 @@ from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
 from agent_runtime.agent_definition.north_gateway.agent_definition_contracts import (
     AgentDefinitionNorthGateway,
 )
+from agent_runtime.agent.compaction_compatibility import has_openai_compaction, policy_supports_openai_compaction
 from agent_runtime.conversation_message.conversation_repository import ConversationRepository
 from agent_runtime.file_resource.north_gateway.resource_access_contracts import call_file_resource_async
 from agent_runtime.file_resource.shared_service import resolve_file_resource_service
@@ -468,7 +469,7 @@ def create_agent_runtime_router(
     async def switch_agent_instance_llm_policy(
         instance_id: str,
         body: SwitchAgentInstanceLlmPolicyBody,
-    ) -> AgentInstanceResponse:
+    ) -> AgentInstanceResponse | JSONResponse:
         if llm_registry_gateway is None:
             raise HTTPException(status_code=501, detail="LLM 注册网关未启用。")
         try:
@@ -506,63 +507,31 @@ def create_agent_runtime_router(
                 except Exception:
                     pass
 
-            if not is_task_terminal:
-                # AGENT_EXECUTION-12: 会话已有消息且当前策略开启云端压缩时，禁止切换至未开启云端压缩的策略组
-                if instance.llm_policy_group_id:
-                    try:
-                        current_policy = await monitored_to_thread(
-                            llm_registry_gateway.resolve_execution_policy,
-                            instance.llm_policy_group_id,
-                            operation="agent_runtime.switch_policy.resolve_current",
-                            caller="agent_runtime_rest_adapter.switch_agent_instance_llm_policy",
-                            pool=BlockingPool.DB_CORE,
-                        )
-                        if current_policy and getattr(current_policy, "enable_openai_responses_compact", False):
-                            target_policy = await monitored_to_thread(
-                                llm_registry_gateway.resolve_execution_policy,
-                                body.llm_policy_group_id,
-                                operation="agent_runtime.switch_policy.resolve_target",
-                                caller="agent_runtime_rest_adapter.switch_agent_instance_llm_policy",
-                                pool=BlockingPool.DB_CORE,
-                            )
-                            if target_policy and not getattr(target_policy, "enable_openai_responses_compact", False):
-                                if instance.conversation_id and conversation_repository is not None:
-                                    try:
-                                        conv = await conversation_repository.get(instance.conversation_id)
-                                        if conv and getattr(conv, "messages", None):
-                                            raise ValueError(
-                                                "当前会话已存在消息，且当前使用的是已开启 OpenAI Responses 云端上下文压缩的策略组。由于历史上下文中可能包含云端专有的压缩密文状态，不支持中途切换到未开启云端压缩的策略组。请清空当前会话消息后再切换，或切换到同样开启了云端压缩的策略组。"
-                                            )
-                                    except KeyError:
-                                        pass
-                    except ValueError as policy_err:
-                        if "当前会话已存在消息" in str(policy_err):
-                            raise
-
-                if instance.conversation_id and conversation_repository is not None:
-                    try:
-                        conversation = await conversation_repository.get(instance.conversation_id)
-                        bound = conversation.get_bound_provider()
-                        if bound:
-                            policy = await monitored_to_thread(
-                                llm_registry_gateway.resolve_execution_policy,
-                                body.llm_policy_group_id,
-                                operation="agent_runtime.switch_policy.resolve_bound",
-                                caller="agent_runtime_rest_adapter.switch_agent_instance_llm_policy",
-                                pool=BlockingPool.DB_CORE,
-                            )
-                            if not any(candidate.resolved_model.api_format == bound for candidate in policy.candidates):
-                                raise ValueError(f"Conversation is bound to native compaction protocol: {bound}")
-                    except KeyError:
-                        pass
-            llm_selection = await monitored_to_thread(
-                _resolve_llm_policy_group,
+            target_policy = await monitored_to_thread(
+                llm_registry_gateway.resolve_execution_policy,
                 body.llm_policy_group_id,
-                llm_registry_gateway,
                 operation="agent_runtime.switch_policy.resolve_selection",
                 caller="agent_runtime_rest_adapter.switch_agent_instance_llm_policy",
                 pool=BlockingPool.DB_CORE,
             )
+            llm_selection = _selection_from_policy(target_policy)
+            if not is_task_terminal and instance.conversation_id and conversation_repository is not None:
+                try:
+                    conversation = await conversation_repository.get(instance.conversation_id)
+                except KeyError:
+                    conversation = None
+                if conversation is not None:
+                    if has_openai_compaction(conversation.messages) and not policy_supports_openai_compaction(target_policy):
+                        return JSONResponse(status_code=400, content={
+                            "code": "openai_compaction_incompatible",
+                            "detail": (
+                                "当前会话已包含 OpenAI Responses 云端流内压缩消息，目标策略组不支持回放。"
+                                "请选择支持云端压缩的策略组，或在新会话中切换。"
+                            ),
+                        })
+                    bound = conversation.get_bound_provider()
+                    if bound and not any(c.resolved_model.api_format == bound for c in target_policy.candidates):
+                        raise ValueError(f"Conversation is bound to native compaction protocol: {bound}")
             updated = await call_runtime_gateway_async(
                 gateway,
                 "aswitch_agent_instance_llm_policy",
@@ -1202,9 +1171,12 @@ def _resolve_llm_policy_group(
     policy_group_id: str,
     llm_registry_gateway: LlmModelRegistryGateway,
 ) -> _LlmRuntimeSelection:
-    resolved = llm_registry_gateway.resolve_execution_policy(policy_group_id)
+    return _selection_from_policy(llm_registry_gateway.resolve_execution_policy(policy_group_id))
+
+
+def _selection_from_policy(resolved) -> _LlmRuntimeSelection:
     if not resolved.candidates:
-        raise ValueError(f"LLM 执行策略组没有可用候选项: {policy_group_id}")
+        raise ValueError(f"LLM 执行策略组没有可用候选项: {resolved.policy_group_id}")
     first = resolved.candidates[0]
     return _LlmRuntimeSelection(
         llm_provider_id=first.provider_id,

@@ -118,9 +118,6 @@ def test_split_last_turn_exceeds_30k_compresses_all():
     assert preserved == []
 
 
-from fastapi import HTTPException
-
-
 def test_split_caps_at_max_10_llm_requests():
     # 构造 14 次 LLM 交互，每轮 500 tokens，总量 7,000 tokens <= 30k
     # 规则：30k 区间内最多保留 10 次 LLM 请求
@@ -154,51 +151,28 @@ def test_split_token_limit_takes_precedence_when_tokens_exceed_30k():
     assert preserved[0].message_id == "a_5"
 
 
-def test_switch_policy_interception_logic():
-    # 模拟 switch_agent_instance_llm_policy 中的拦截逻辑
-    mock_llm_registry = MagicMock()
+def test_native_compaction_check_tracks_current_history_not_past_provider_use():
+    from agent_runtime.agent.compaction_compatibility import has_openai_compaction
 
-    old_policy = MagicMock()
-    old_policy.enable_openai_responses_compact = True
+    conversation = Conversation(id='now', general_system_prompt_template_id='runtime.general')
+    conversation.append_message(AssistantMessage(content=[TextPart('hello')], source_provider=PROVIDER_OPENAI))
+    assert not has_openai_compaction(conversation.messages)
+    conversation.append_message(CompactionMessage(
+        source_provider=PROVIDER_OPENAI, content=(), raw={'type': 'compaction', 'encrypted_content': 'test'},
+    ))
+    assert has_openai_compaction(conversation.messages)
+    conversation.messages[-1] = CompactionMessage(content=[TextPart('plain summary')])
+    assert not has_openai_compaction(conversation.messages)
 
-    new_policy = MagicMock()
-    new_policy.enable_openai_responses_compact = False
 
-    mock_llm_registry.resolve_execution_policy.side_effect = lambda pid: (
-        old_policy if pid == "old_compact" else new_policy
-    )
+def test_native_replay_checks_failover_models_too():
+    from agent_runtime.agent.compaction_compatibility import policy_supports_openai_compaction
 
-    # 1. 有消息且从开启切到未开启：必须抛出 400
-    has_messages = True
-    with pytest.raises(HTTPException) as exc_info:
-        if old_policy.enable_openai_responses_compact:
-            target_enabled = bool(new_policy.enable_openai_responses_compact)
-            if not target_enabled and has_messages:
-                raise HTTPException(
-                    status_code=400,
-                    detail="当前会话已存在消息，且当前使用的是已开启 OpenAI Responses 云端上下文压缩的策略组。由于历史上下文中可能包含云端专有的压缩密文状态，不支持中途切换到未开启云端压缩的策略组。请清空当前会话消息后再切换，或切换到同样开启了云端压缩的策略组。",
-                )
-    assert exc_info.value.status_code == 400
-
-    # 2. 消息为空时切换：允许
-    has_messages = False
-    allowed = True
-    if old_policy.enable_openai_responses_compact:
-        target_enabled = bool(new_policy.enable_openai_responses_compact)
-        if not target_enabled and has_messages:
-            allowed = False
-    assert allowed is True
-
-    # 3. 目标也是开启云端压缩的策略：允许
-    has_messages = True
-    another_compact_policy = MagicMock()
-    another_compact_policy.enable_openai_responses_compact = True
-    allowed = True
-    if old_policy.enable_openai_responses_compact:
-        target_enabled = bool(another_compact_policy.enable_openai_responses_compact)
-        if not target_enabled and has_messages:
-            allowed = False
-    assert allowed is True
+    models = [SimpleNamespace(api_format=PROVIDER_OPENAI, support_openai_responses_compact=supports)
+              for supports in (True, False)]
+    policy = SimpleNamespace(enable_openai_responses_compact=True,
+                             candidates=[SimpleNamespace(resolved_model=m) for m in models])
+    assert not policy_supports_openai_compaction(policy)
 
 
 @pytest.mark.parametrize(('roles', 'limit', 'budget', 'cut', 'max_counts'), [

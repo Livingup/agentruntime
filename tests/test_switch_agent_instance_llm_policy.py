@@ -6,7 +6,14 @@ from fastapi.testclient import TestClient
 
 from agent_runtime.agent.agent_instance import AgentInstance
 from agent_runtime.agent.north_gateway.agent_runtime_rest_adapter import create_agent_runtime_router
-from agent_runtime.conversation_message.message.models import Conversation, UserMessage, TextPart
+from agent_runtime.conversation_message.message.models import CompactionMessage, Conversation, UserMessage, TextPart
+
+
+def _native_compaction(content=()):
+    return CompactionMessage(
+        content=content, source_provider="openai_responses",
+        raw={"type": "compaction", "encrypted_content": "native-test-state"},
+    )
 
 
 def _make_candidate(api_format: str = "openai_responses"):
@@ -61,6 +68,7 @@ def _make_client(
         ),
         prefix="/api/agent-runtime",
     )
+    app.state.switch = gateway.switch_agent_instance_llm_policy
     return TestClient(app)
 
 
@@ -99,7 +107,18 @@ def test_switch_from_non_cloud_to_cloud_compaction_succeeds():
     assert resp.status_code == 200, resp.text
 
 
-def test_switch_from_cloud_to_non_cloud_with_messages_forbidden():
+@pytest.mark.parametrize('current_enabled', [True, False])
+@pytest.mark.parametrize(('message', 'target_enabled', 'api', 'supports', 'expected'), [
+    (UserMessage(content=[TextPart('compaction')]), False, 'openai_chat_completions', False, 200),
+    (CompactionMessage(content=[TextPart('local summary')]), False, 'openai_responses', False, 200),
+    (_native_compaction(), False, 'openai_responses', False, 400),
+    (_native_compaction(), False, 'openai_responses', True, 400),
+    (_native_compaction(), False, 'openai_chat_completions', False, 400),
+    (_native_compaction(), True, 'openai_responses', False, 400),
+    (_native_compaction([TextPart('fallback')]), False, 'openai_responses', False, 400),
+    (_native_compaction(), True, 'openai_responses', True, 200),
+])
+def test_switch_checks_actual_history_and_target(current_enabled, message, target_enabled, api, supports, expected):
     instance = AgentInstance(
         instance_id="inst-1",
         task_id="task-1",
@@ -112,27 +131,29 @@ def test_switch_from_cloud_to_non_cloud_with_messages_forbidden():
         trace_id="trace-1",
         llm_policy_group_id="cloud_group",
     )
-    current_policy = MagicMock(
-        enable_openai_responses_compact=True,
-        candidates=(_make_candidate("openai_responses"),),
-    )
+    current_policy = MagicMock(enable_openai_responses_compact=current_enabled)
+    candidate = _make_candidate(api)
+    candidate.resolved_model.support_openai_responses_compact = supports
     target_policy = MagicMock(
-        enable_openai_responses_compact=False,
-        candidates=(_make_candidate("openai_chat_completions"),),
+        policy_group_id='target_group', enable_openai_responses_compact=target_enabled,
+        candidates=(candidate,),
     )
     conv = Conversation(
-        id="conv-1",
-        messages=[UserMessage(content=[TextPart(text="hello")])],
-        general_system_prompt_template_id="tpl-1",
+        id='conv-1', messages=[message, UserMessage(content=[TextPart('later')])],
+        general_system_prompt_template_id='tpl-1',
     )
-
     client = _make_client(instance, current_policy, target_policy, conv)
-    resp = client.patch(
-        "/api/agent-runtime/instances/inst-1/llm-policy",
-        json={"llm_policy_group_id": "non_cloud_group"},
-    )
-    assert resp.status_code == 400
-    assert "当前会话已存在消息" in resp.text
+    resp = client.patch('/api/agent-runtime/instances/inst-1/llm-policy',
+                        json={'llm_policy_group_id': 'target_group'})
+    assert resp.status_code == expected, resp.text
+    if expected == 400:
+        assert resp.json()['code'] == 'openai_compaction_incompatible'
+        assert '云端流内压缩消息' in resp.json()['detail']
+        assert 'native-test-state' not in resp.text
+        client.app.state.switch.assert_not_called()
+    else:
+        client.app.state.switch.assert_called_once()
+        assert client.app.state.switch.call_args.kwargs['llm_policy_group_id'] == 'target_group'
 
 
 def test_switch_from_cloud_to_non_cloud_without_messages_succeeds():
@@ -194,7 +215,7 @@ def test_switch_from_cloud_to_non_cloud_when_task_is_terminal_succeeds():
     # 会话中虽然有历史消息，但关联任务已处于终态 (is_terminal = True)
     conv = Conversation(
         id="conv-1",
-        messages=[UserMessage(content=[TextPart(text="previous task message")])],
+        messages=[_native_compaction()],
         general_system_prompt_template_id="tpl-1",
     )
     terminal_task = MagicMock(task_id="task-1", is_terminal=True)

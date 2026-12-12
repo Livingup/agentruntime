@@ -9,6 +9,11 @@ from typing import TYPE_CHECKING, Any, Callable
 from uuid import uuid4
 
 from agent_runtime.agent.agent_instance import AGENT_INSTANCE_STATUS_RUNNING, PendingUserMessageAttachment
+from agent_runtime.agent.compaction_compatibility import (
+    has_openai_compaction,
+    model_supports_openai_compaction,
+    policy_supports_openai_compaction,
+)
 from agent_runtime.agent.agent_task import AgentParentChildRelation, AgentTask
 from agent_runtime.agent.file_input_policy import (
     FileInputCandidate,
@@ -633,37 +638,30 @@ class SubagentRuntime:
         copied_messages = parent_conversation.messages[:conversation_history_copy_message_count]
         from agent_runtime.conversation_message.message.tool_pairing import ToolPairIndex
         ToolPairIndex(copied_messages)
+        native_history = has_openai_compaction(copied_messages)
+        require_extraction = native_history and not await self._child_supports_openai_compaction(child_llm_selection)
         t0_compaction_msg = await self._maybe_extract_t0_parent_context(
+            native_history=native_history,
+            require_extraction=require_extraction,
             parent=parent,
             parent_conversation=parent_conversation,
             copied_messages=copied_messages,
             child_agent_definition_id=child_agent_definition_id,
-            child_definition=child_definition,
+            child_definition=resolved_child_definition,
             initial_message=initial_message,
             parent_agent_name=parent_agent_name,
             child_instance_id=child_instance_id,
         )
+        if require_extraction and (t0_compaction_msg is None or t0_compaction_msg.raw is not None):
+            raise ValueError(
+                "子 Agent 不支持父会话中的 OpenAI 云端流内压缩消息，T0 未能生成可继承的明文摘要。"
+            )
         if t0_compaction_msg is not None:
-            # 设计：T0 摘要作为子 Agent 的第 1 条消息，整体替换父系历史（含父系 Agent 定义）
+            # T0 摘要整体替换父系历史（含父系 Agent 定义）。
             child_conversation.append_message(t0_compaction_msg)
             copied_messages = []
         for message in copied_messages:
             child_conversation.append_message(deepcopy(message))
-        bound = child_conversation.get_bound_provider()
-        if bound:
-            if child_llm_selection is None:
-                raise ValueError("A child model selection is required for native compaction history")
-            policy_id = child_llm_selection.get("llm_policy_group_id")
-            if policy_id:
-                policy = await self._read_catalog(self._llm_registry_gateway.resolve_execution_policy, policy_id)
-                models = tuple(candidate.resolved_model for candidate in policy.candidates)
-            else:
-                model = await self._read_catalog(self._llm_registry_gateway.resolve_provider_model,
-                                                 child_llm_selection["llm_provider_id"],
-                                                 child_llm_selection["llm_model_binding_id"])
-                models = (model,)
-            if not any(model.api_format == bound for model in models):
-                raise ValueError(f"Child policy cannot replay native compaction protocol: {bound}")
         boundary_message = _build_parent_history_boundary_message(
             parent_agent_name=parent_agent_name,
             parent_instance_id=parent.instance_id,
@@ -712,9 +710,24 @@ class SubagentRuntime:
         )
         return SeededConversationId(child_conversation.id, boundary_message.message_id)
 
+    async def _child_supports_openai_compaction(self, selection: dict[str, str | None] | None) -> bool:
+        if selection is None:
+            raise ValueError("A child model selection is required for native compaction history")
+        policy_id = selection.get("llm_policy_group_id")
+        if policy_id:
+            policy = await self._read_catalog(self._llm_registry_gateway.resolve_execution_policy, policy_id)
+            return policy_supports_openai_compaction(policy)
+        model = await self._read_catalog(
+            self._llm_registry_gateway.resolve_provider_model,
+            selection["llm_provider_id"], selection["llm_model_binding_id"],
+        )
+        return model_supports_openai_compaction(model)
+
     async def _maybe_extract_t0_parent_context(
         self,
         *,
+        native_history: bool,
+        require_extraction: bool,
         parent: Any,
         parent_conversation: Any,
         copied_messages: list[Message],
@@ -724,14 +737,11 @@ class SubagentRuntime:
         parent_agent_name: str = '',
         child_instance_id: str = '',
     ):
-        if not copied_messages or parent_conversation.get_bound_provider():
+        if not copied_messages:
             return None
-        from agent_runtime.conversation_message.message.context_token_estimator import estimate_message_tokens
-        from agent_runtime.focus_context.t0_extractor import (
-            T0_PARENT_CONTEXT_THRESHOLD_TOKENS,
-            run_t0_parent_context_extractor,
-        )
-        if sum(estimate_message_tokens(m) for m in copied_messages) < T0_PARENT_CONTEXT_THRESHOLD_TOKENS:
+        from agent_runtime.focus_context.t0_extractor import reaches_t0_threshold, run_t0_parent_context_extractor
+
+        if not require_extraction and not await reaches_t0_threshold(copied_messages):
             return None
         llm_service = getattr(self._execution_engine, "_llm_request_service", None)
         dispatcher = getattr(self._execution_engine, "_tool_dispatcher", None)
@@ -741,13 +751,20 @@ class SubagentRuntime:
         parent_policy_id = getattr(parent, "llm_policy_group_id", None)
         if parent_policy_id:
             policy = await self._read_catalog(self._llm_registry_gateway.resolve_execution_policy, parent_policy_id)
-            if not policy.candidates:
-                return None
-            resolved_model = policy.candidates[0].resolved_model
+            parent_models = (candidate.resolved_model for candidate in policy.candidates)
         else:
-            resolved_model = await self._read_catalog(self._llm_registry_gateway.resolve_provider_model,
-                                                      parent.llm_provider_id, parent.llm_model_binding_id)
+            parent_models = (await self._read_catalog(
+                self._llm_registry_gateway.resolve_provider_model,
+                parent.llm_provider_id, parent.llm_model_binding_id,
+            ),)
+        resolved_model = next((
+            model for model in parent_models
+            if not native_history or model_supports_openai_compaction(model)
+        ), None)
+        if resolved_model is None:
+            return None
         return await run_t0_parent_context_extractor(
+            force=True,
             parent_messages=copied_messages,
             parent_tool_ids=parent_conversation.tool_ids,
             parent_general_system_prompt_template_id=parent_conversation.general_system_prompt_template_id,
