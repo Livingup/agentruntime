@@ -651,3 +651,130 @@ async def test_digest_exposes_blockers_and_unbound_doing_leaf_conflict_filtering
     p4_unlocked = next(n for n in d3.tree if n.node_id == 'P4')
     assert p4_unlocked.blocked_by == () and 'P4' in {n.node_id for n in d3.ready_candidates}
     assert '挡:' not in d3.digest_markdown
+
+
+async def test_reopen_or_request_changes_auto_reopens_closed_track(task):
+    await task.write(charter())
+    await task.run('P1')
+    await task.write(m.CharterCommand(action='SET_TRACK_STATUS', track_id='T1', track_status='ACCEPTED', rationale='done v1'))
+    assert next(tr for tr in (await task.service.digest(task.task)).tracks if tr.track_id == 'T1').status == 'ACCEPTED'
+
+    reopened = await task.plan(m.PlanOp(op_type='REOPEN', node_id='P1', reason='new bug found'))
+    assert any('Reopened track T1 from ACCEPTED to ACTIVE' in w for w in reopened.warnings)
+    assert next(tr for tr in (await task.service.digest(task.task)).tracks if tr.track_id == 'T1').status == 'ACTIVE'
+    assert any(e.event_type == 'TRACK_REOPENED' and e.entity_id == 'T1' for e in await task.service.events(task.task))
+
+    await task.run('P1')
+    await task.write(m.CharterCommand(action='SET_TRACK_STATUS', track_id='T1', track_status='ACCEPTED', rationale='done v2'))
+    req = await task.write(m.AdjudicateCommand(action='REQUEST_CHANGES', node_id='P1', reject_reason='regression found'))
+    assert any('Reopened track T1 from ACCEPTED to ACTIVE' in w for w in req.warnings)
+    assert next(tr for tr in (await task.service.digest(task.task)).tracks if tr.track_id == 'T1').status == 'ACTIVE'
+
+    t2 = await task.write(m.CharterCommand(
+        action='ADD_TRACK', title='Side task', objective='Side objective',
+        in_scope=('side',), acceptance_criteria=(m.AcceptanceCriterion('AC2', 'Side done', 'test'),), rationale='add T2',
+    ))
+    t2_root = t2.node_ids[0]
+    await task.write(m.CharterCommand(action='SET_TRACK_STATUS', track_id='T1', track_status='ACCEPTED', rationale='T1 finished'))
+    await task.write(m.CharterCommand(action='SET_TRACK_STATUS', track_id='T2', track_status='ABANDONED', rationale='pause T2'))
+    amended = await task.plan(m.PlanOp(op_type='AMEND', node_id=t2_root, status='TODO', reason='revive T2'))
+    assert any('Reopened track T2 from ABANDONED to ACTIVE' in w for w in amended.warnings)
+    tracks = {tr.track_id: tr.status for tr in (await task.service.digest(task.task)).tracks}
+    assert tracks == {'T1': 'ACCEPTED', 'T2': 'ACTIVE'}
+
+
+async def test_closable_solve_warnings_any_child_and_all_cancelled_children_parent(task):
+    await task.write(charter())
+    await task.plan(create(name='keep child'), create(name='drop child'))
+    await task.run('P2')
+    await task.plan(m.PlanOp(op_type='ABANDON', node_id='P3', abandon_reason='not needed'))
+
+    d_all = await task.service.digest(task.task)
+    p1_all = next(n for n in d_all.tree if n.node_id == 'P1')
+    assert p1_all.can_close and '[可收口]' in d_all.digest_markdown
+    close_all = await task.write(m.AdjudicateCommand(action='CLOSE_PARENT', node_id='P1', resolution_summary='P2 solved, P3 dropped'))
+    assert not any('Unfinished child' in w for w in close_all.warnings)
+
+    await task.plan(
+        m.PlanOp(op_type='REOPEN', node_id='P1', reason='try options'),
+        m.PlanOp(
+            op_type='SPLIT', node_id='P1', strategy_summary='race approaches', completion_rule='ANY_CHILD',
+            children=(m.NodeDraft(statement='option A', temp_ref='$a'), m.NodeDraft(statement='option B', temp_ref='$b')),
+        ),
+    )
+    await task.run('P4')
+    d_any = await task.service.digest(task.task)
+    p1_any = next(n for n in d_any.tree if n.node_id == 'P1')
+    assert p1_any.can_close and '[可收口]' in d_any.digest_markdown
+    close_any = await task.write(m.AdjudicateCommand(action='CLOSE_PARENT', node_id='P1', resolution_summary='option A won'))
+    assert not any('Unfinished child' in w for w in close_any.warnings)
+    assert await task.state('P5') == 'CANCELLED'
+
+    roots = await task.plan(
+        m.PlanOp(op_type='CREATE', track_id='T1', statement='empty parent', owned_paths=('src/lock',), temp_ref='$empty'),
+        m.PlanOp(op_type='CREATE', track_id='T1', statement='overlapping sibling', owned_paths=('src/lock/sub',), temp_ref='$sib'),
+        m.PlanOp(op_type='CREATE', parent_node_id='$empty', statement='cancelled sub', temp_ref='$kid'),
+        m.PlanOp(op_type='ABANDON', node_id='$kid', abandon_reason='drop only child'),
+    )
+    empty_id, sib_id = roots.ref_map['$empty'], roots.ref_map['$sib']
+    d_empty = await task.service.digest(task.task)
+    empty_brief = next(n for n in d_empty.tree if n.node_id == empty_id)
+    assert empty_brief.empty_children and not empty_brief.can_close
+    assert '[子项已全取消]' in d_empty.digest_markdown
+    assert sib_id in {n.node_id for n in d_empty.ready_candidates}
+    bind_sib = await task.write(m.BindCommand(
+        action='BIND', node_id=sib_id, role='EXECUTE', agent_definition_id='worker', owned_paths=('src/lock/sub',),
+    ))
+    assert not any('Conflict' in w for w in bind_sib.warnings)
+
+
+async def test_turn_digest_smart_folding_auto_unfold_and_query_consistency(task):
+    await task.write(charter())
+    created = await task.plan(
+        create(name='done 1'), create(name='done 2'), create(name='done 3'),
+        create(name='drop 4'), create(name='todo 5'),
+    )
+    c1, c2, c3, c4, c5 = created.node_ids
+    for nid in (c1, c2, c3):
+        await task.run(nid)
+    await task.plan(m.PlanOp(op_type='ABANDON', node_id=c4, abandon_reason='obsolete'))
+
+    d1 = await task.service.digest(task.task)
+    tree_ids = {n.node_id for n in d1.tree}
+    assert tree_ids == {'P1', c5}
+    p1 = next(n for n in d1.tree if n.node_id == 'P1')
+    assert p1.folded_done_children == 3 and p1.folded_cancelled_children == 1
+    assert d1.folded_done_count == 3 and d1.folded_cancelled_count == 1
+    assert '(已折:3完成,1取消)' in d1.digest_markdown
+    assert '… 已自动折叠 3 个已完成、1 个已取消 节点' in d1.digest_markdown
+    assert len(await task.service.list_nodes(task.task, limit=50)) == 6
+    assert len((await task.inspect('P1')).children) == 5
+
+    # Cancelled non-sole parallel root folds; cancelled sole root stays visible.
+    alt_root = (await task.plan(m.PlanOp(op_type='CREATE', track_id='T1', statement='alt root'))).node_ids[0]
+    await task.plan(m.PlanOp(op_type='ABANDON', node_id=alt_root, abandon_reason='discard alt root'))
+    t2 = await task.write(m.CharterCommand(
+        action='ADD_TRACK', title='Sole abandoned track', objective='Drop me',
+        in_scope=('x',), acceptance_criteria=(m.AcceptanceCriterion('AC_T2', 'Done', 'test'),), rationale='add T2',
+    ))
+    t2_root = t2.node_ids[0]
+    await task.plan(m.PlanOp(op_type='ABANDON', node_id=t2_root, abandon_reason='drop T2 sole root'))
+    d2 = await task.service.digest(task.task)
+    d2_ids = {n.node_id for n in d2.tree}
+    assert alt_root not in d2_ids and t2_root in d2_ids and d2.folded_cancelled_count == 2
+
+    # REOPEN unfolds immediately and drops clean DONE batch below 3.
+    await task.plan(m.PlanOp(op_type='REOPEN', node_id=c1, reason='rework c1'))
+    d3 = await task.service.digest(task.task)
+    assert {c1, c2, c3, c5}.issubset({n.node_id for n in d3.tree})
+    assert d3.folded_done_count == 0
+
+    # Re-solving c1 with a VERIFIED claim folds the 3 DONE children again; invalidating that claim unfolds c1 via needs_recheck.
+    settled = await task.run(c1, claims_to_record=(m.ClaimDraft(claim_type='FACT', status='VERIFIED', statement='c1 claim'),))
+    cid = settled.claim_ids[0]
+    d4 = await task.service.digest(task.task)
+    assert c1 not in {n.node_id for n in d4.tree} and d4.folded_done_count == 3
+    await task.write(m.AdjudicateCommand(action='MANAGE_CLAIM', claim_op='INVALIDATE', claim_id=cid, rationale='stale evidence'))
+    d5 = await task.service.digest(task.task)
+    assert c1 in {n.node_id for n in d5.tree} and d5.folded_done_count == 0
+    assert any(n.node_id == c1 and n.needs_recheck for n in d5.tree)

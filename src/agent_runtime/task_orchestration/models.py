@@ -274,6 +274,9 @@ class NodeBrief:
     can_close: bool = False
     blocked_by: Ids = ()
     track_id: str = 'T1'
+    folded_done_children: int = 0
+    folded_cancelled_children: int = 0
+    empty_children: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +325,8 @@ class TurnDigest:
     tracks: tuple[TrackBrief, ...] = ()
     frontier: tuple[NodeBrief, ...] = ()
     truncated_node_count: int = 0
+    folded_done_count: int = 0
+    folded_cancelled_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

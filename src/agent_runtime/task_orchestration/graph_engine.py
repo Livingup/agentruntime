@@ -198,9 +198,9 @@ class Graph:
             created: m.Ids = ()
             if c.create_initial_root:
                 root = self.allocate('P')
-                aid = self.new_approach(root, 'Default approach', 'ALL_CHILDREN')
-                self.nodes[root] = m.Node(root, None, aid, 0, (), 'GOAL', objective, '', '', (), (), 100,
+                self.nodes[root] = m.Node(root, None, None, 0, (), 'GOAL', objective, '', '', (), (), 100,
                                           'TODO', self.now, self.now, track_id=tid)
+                self.new_approach(root, 'Default approach', 'ALL_CHILDREN')
                 self.versioned.add(root)
                 created = (root,)
             self.event('TRACK_ADDED', tid, c.rationale, created)
@@ -326,6 +326,14 @@ class Graph:
         for fid in ids:
             lookup(self.artifacts, fid, 'artifact')
 
+    def _ensure_track_active(self, tid: str, reason: str):
+        tr = self.tracks.get(tid)
+        if tr is not None and tr.status != 'ACTIVE':
+            self.warnings.append(f'Reopened track {tid} from {tr.status} to ACTIVE ({reason})')
+            self.tracks[tid] = replace(tr, status='ACTIVE', status_reason=f'reopened: {reason}',
+                                       version=tr.version + 1, updated_at=self.now)
+            self.event('TRACK_REOPENED', tid, reason)
+
     def create_node(self, parent, draft, refs, *, track_id: str | None = None):
         required(draft.statement, 'statement')
         self.check_claims(draft.assumed_claim_ids or (), usable=True)
@@ -334,12 +342,10 @@ class Graph:
         nid = self.allocate('P')
         if parent is None:
             tid = required(track_id, 'track_id')
-            tr = self.track(tid)
-            if tr.status != 'ACTIVE':
-                self.warnings.append(f'Reopened track {tid} from {tr.status} to ACTIVE for new parallel root')
-                self.tracks[tid] = replace(tr, status='ACTIVE', status_reason='reopened by parallel root creation',
-                                           version=tr.version + 1, updated_at=self.now)
-            aid = self.new_approach(nid, 'Default approach', 'ALL_CHILDREN')
+            self.track(tid)
+            self._ensure_track_active(tid, 'new parallel root')
+            self.new_approach(nid, 'Default approach', 'ALL_CHILDREN')
+            aid = None
             parent_nid, depth, ancestor_path = None, 0, ()
             kind = draft.kind or 'GOAL'
             priority = draft.priority or 100
@@ -354,6 +360,7 @@ class Graph:
                 self.warnings.append(f'Parent node {parent.node_id} still has running assignment(s): {", ".join(active)}')
             if self.node(parent.node_id).status != 'DOING':
                 self.set_status(parent.node_id, 'DOING')
+            self._ensure_track_active(tid, f'child {nid} created under {parent.node_id}')
             route = self.active_approach(parent.node_id)
             aid = route.approach_id if route else self.new_approach(parent.node_id, 'Default approach', 'ALL_CHILDREN')
             parent_nid, depth, ancestor_path = parent.node_id, parent.depth + 1, parent.ancestor_path + (parent.node_id,)
@@ -468,6 +475,7 @@ class Graph:
         self.update_node(nid, status=status, manual_block=status == 'BLOCKED')
         if status not in {'TODO', 'DOING'}:
             return
+        self._ensure_track_active(node.track_id, f'{nid} -> {status}')
         self.update_node(nid, merged_into_node_id=None)
         chain = (*node.ancestor_path, nid)
         for k in chain:
@@ -688,10 +696,18 @@ class Graph:
             and active_routes.get(n.parent_node_id)
             and n.approach_id == active_routes[n.parent_node_id].approach_id
         }
+        empty_children_parents = {
+            n.parent_node_id
+            for n in self.nodes.values()
+            if n.status in m.RETIRED
+            and active_routes.get(n.parent_node_id)
+            and n.approach_id == active_routes[n.parent_node_id].approach_id
+        } - parents
         running_ids = {r.node_id for r in running}
         doing_leaves = [
             n for n in self.nodes.values()
             if n.status == 'DOING' and n.node_id not in parents and n.node_id not in running_ids and n.node_id != nid
+            and not (n.node_id in empty_children_parents and not n.assignee_instance_id)
         ]
         others = running_ids | {n.node_id for n in doing_leaves}
         if nid in running_ids:
@@ -888,9 +904,12 @@ class Graph:
     def solve(self, nid, summary):
         if self.blocked_by_edge(self.node(nid)):
             self.warnings.append(f'{nid} is still blocked by an upstream dependency')
-        for child in self.nodes.values():
-            if child.parent_node_id == nid and child.status != 'DONE':
-                self.warnings.append(f'Unfinished child {child.node_id} ({child.status}) under {nid}')
+        route = self.active_approach(nid)
+        live_children = self.route_children(nid)
+        if not (route and route.completion_rule == 'ANY_CHILD' and any(ch.status == 'DONE' for ch in live_children)):
+            for child in live_children:
+                if child.status != 'DONE':
+                    self.warnings.append(f'Unfinished child {child.node_id} ({child.status}) under {nid}')
         for run in self.running():
             if nid == run.node_id or nid in self.node(run.node_id).ancestor_path:
                 self.warnings.append(f'Running assignment {run.assignment_id} on {run.node_id} while closing {nid}')
@@ -1082,24 +1101,96 @@ class Graph:
     def digest(self):
         running = self.running()
         nodes = sorted(self.nodes.values(), key=lambda n: (-n.priority, int(n.node_id[1:])))
-        active = {a.approach_id for a in self.approaches.values() if a.status == 'ACTIVE'}
-        parents = {n.parent_node_id for n in nodes if n.approach_id in active and n.status not in m.RETIRED}
-        unfinished_parents = {n.parent_node_id for n in nodes if n.approach_id in active and n.status != 'DONE'}
-        closable = parents - unfinished_parents
+        active_routes = {a.approach_id: a for a in self.approaches.values() if a.status == 'ACTIVE'}
+        active = set(active_routes.keys())
+        route_kids_by_parent = defaultdict(list)
+        for n in nodes:
+            if n.parent_node_id and n.approach_id in active_routes:
+                route_kids_by_parent[n.parent_node_id].append(n)
+        parents = set()
+        closable = set()
+        empty_children_parents = set()
+        for pid, kids in route_kids_by_parent.items():
+            live_kids = [c for c in kids if c.status not in m.RETIRED]
+            if not live_kids:
+                empty_children_parents.add(pid)
+                continue
+            parents.add(pid)
+            route = active_routes[kids[0].approach_id]
+            if route.completion_rule == 'ANY_CHILD':
+                if any(c.status == 'DONE' for c in live_kids):
+                    closable.add(pid)
+            elif all(c.status == 'DONE' for c in live_kids):
+                closable.add(pid)
         threshold = self.charter.guardrails.max_attempts_before_circuit_break
         active_blockers = defaultdict(list)
         for e in sorted(self.edges.values(), key=lambda edge: int(edge.from_node_id[1:])):
             if e.relation == 'BLOCKS' and e.status == 'ACTIVE':
                 active_blockers[e.to_node_id].append(e.from_node_id)
+        running_ids = {r.node_id for r in running}
+        track_rank_order = {'ACTIVE': 0, 'ACCEPTED': 1, 'ABANDONED': 2}
+        ordered_tracks = sorted(self.tracks.values(), key=lambda tr: (track_rank_order.get(tr.status, 9), int(tr.track_id[1:])))
+        track_order = {tr.track_id: idx for idx, tr in enumerate(ordered_tracks)}
+        multi_track = len(ordered_tracks) > 1
+        visible_pool = [
+            n for n in nodes
+            if (not n.parent_node_id or not n.approach_id or n.approach_id in active)
+            and not any(self.node(k).status in m.TERMINAL for k in n.ancestor_path)
+        ]
+        def show_in_tree(n: m.Node) -> bool:
+            if n.depth > 2:
+                return False
+            tr = self.tracks.get(n.track_id)
+            if multi_track and tr and tr.status != 'ACTIVE' and n.depth > 0 and not n.needs_recheck and n.node_id not in running_ids:
+                return False
+            return True
+        tree_candidates = [n for n in visible_pool if show_in_tree(n)]
+        running_branches = {k for r in running for k in (*self.node(r.node_id).ancestor_path, r.node_id)}
+        recheck_branches = {k for x in nodes if x.needs_recheck for k in (*x.ancestor_path, x.node_id)}
+        def is_protected(n: m.Node) -> bool:
+            return n.needs_recheck or n.awaiting_verification or n.node_id in running_branches or n.node_id in recheck_branches
+        live_root_tracks = {n.track_id for n in tree_candidates if n.parent_node_id is None and n.status != 'CANCELLED'}
+        folded_ids: set[str] = set()
+        folded_done_by_parent: dict[str, int] = defaultdict(int)
+        folded_cancelled_by_parent: dict[str, int] = defaultdict(int)
+        folded_done_total = 0
+        folded_cancelled_total = 0
+        done_siblings: dict[str, list[m.Node]] = defaultdict(list)
+        for n in tree_candidates:
+            if is_protected(n):
+                continue
+            if n.status == 'CANCELLED':
+                if n.parent_node_id is not None:
+                    folded_ids.add(n.node_id)
+                    folded_cancelled_by_parent[n.parent_node_id] += 1
+                    folded_cancelled_total += 1
+                elif n.track_id in live_root_tracks:
+                    folded_ids.add(n.node_id)
+                    folded_cancelled_total += 1
+            elif n.parent_node_id is not None and n.status == 'DONE':
+                done_siblings[n.parent_node_id].append(n)
+        for pid, done_kids in done_siblings.items():
+            if len(done_kids) >= 3:
+                for c in done_kids:
+                    folded_ids.add(c.node_id)
+                folded_done_by_parent[pid] += len(done_kids)
+                folded_done_total += len(done_kids)
         def brief(n):
             text = n.resolution_summary if n.status == 'DONE' and n.resolution_summary else n.statement
             blockers = unique(src for target in (*n.ancestor_path, n.node_id) for src in active_blockers.get(target, ()))[:4]
             return m.NodeBrief(n.node_id, n.parent_node_id, n.depth, n.status, n.priority, text[:96], n.owned_paths[:3],
                                revision=n.revision, needs_recheck=n.needs_recheck, awaiting_verification=n.awaiting_verification,
                                assignee_instance_id=n.assignee_instance_id, assignee_definition_id=n.assignee_definition_id,
-                               can_close=n.status == 'DOING' and n.node_id in closable, blocked_by=blockers, track_id=n.track_id)
-        running_ids = {r.node_id for r in running}
-        active_doing_leaves = [n for n in nodes if n.status == 'DOING' and n.node_id not in parents]
+                               can_close=n.status == 'DOING' and n.node_id in closable, blocked_by=blockers, track_id=n.track_id,
+                               folded_done_children=folded_done_by_parent.get(n.node_id, 0),
+                               folded_cancelled_children=folded_cancelled_by_parent.get(n.node_id, 0),
+                               empty_children=n.status == 'DOING' and n.node_id in empty_children_parents and n.node_id not in running_ids)
+        active_doing_leaves = [
+            n for n in nodes
+            if n.status == 'DOING'
+            and n.node_id not in parents
+            and not (n.node_id in empty_children_parents and n.node_id not in running_ids and not n.assignee_instance_id)
+        ]
         busy = running_ids | {n.node_id for n in active_doing_leaves}
         unavailable = busy.copy()
         for e in self.edges.values():
@@ -1112,9 +1203,6 @@ class Graph:
             *(path for run in running if run.role == 'EXECUTE' for path in run.owned_paths),
             *(path for n in active_doing_leaves if n.node_id not in running_ids for path in n.owned_paths),
         ))
-        track_rank_order = {'ACTIVE': 0, 'ACCEPTED': 1, 'ABANDONED': 2}
-        ordered_tracks = sorted(self.tracks.values(), key=lambda tr: (track_rank_order.get(tr.status, 9), int(tr.track_id[1:])))
-        track_order = {tr.track_id: idx for idx, tr in enumerate(ordered_tracks)}
         ready = tuple(islice((brief(n) for n in sorted(nodes, key=lambda n: (track_order.get(n.track_id, 99), -n.priority, int(n.node_id[1:])))
                               if n.status == 'TODO' and n.node_id not in parents
                               and n.node_id not in unavailable and n.attempt_count < threshold
@@ -1125,22 +1213,9 @@ class Graph:
         pending_steer = tuple(islice((run_ref(r) for r in running if self.nodes[r.node_id].amended_event_seq > r.last_synced_event_seq), m.MAX_PARALLEL_RUNS))
         inbox = m.Inbox((), impacts, tuple(islice((n.node_id for n in nodes if n.attempt_count >= threshold and n.status not in m.TERMINAL), 15)), pending_steer)
 
-        visible_pool = [
-            n for n in nodes
-            if (not n.approach_id or n.approach_id in active)
-            and not any(self.node(k).status in m.TERMINAL for k in n.ancestor_path)
-        ]
-        multi_track = len(ordered_tracks) > 1
-        def show_in_tree(n: m.Node) -> bool:
-            if n.depth > 2:
-                return False
-            tr = self.tracks.get(n.track_id)
-            if multi_track and tr and tr.status != 'ACTIVE' and n.depth > 0 and not n.needs_recheck and n.node_id not in running_ids:
-                return False
-            return True
         tree = tuple(islice((
             brief(n) for n in sorted(
-                (n for n in visible_pool if show_in_tree(n)),
+                (n for n in tree_candidates if n.node_id not in folded_ids),
                 key=lambda n: (n.status in m.RETIRED, track_order.get(n.track_id, 99), n.depth, int(n.node_id[1:])),
             )
         ), 24))
@@ -1212,7 +1287,8 @@ class Graph:
                             running=tuple(run_ref(r) for r in running[:m.MAX_PARALLEL_RUNS]), running_total=len(running),
                             max_parallel_runs=self.charter.guardrails.max_parallel_runs, worker_profiles=profiles,
                             unmet_acceptance=unmet_acceptance, hard_invariants=hard_invariants, active_claims=active_claims,
-                            tracks=track_briefs, frontier=frontier, truncated_node_count=truncated_node_count)
+                            tracks=track_briefs, frontier=frontier, truncated_node_count=truncated_node_count,
+                            folded_done_count=folded_done_total, folded_cancelled_count=folded_cancelled_total)
 
 
 def _format_dispatch_brief(n: m.NodeBrief) -> str:
@@ -1266,7 +1342,23 @@ def render_digest(d: m.TurnDigest, awaiting: tuple[m.RunRef, ...]) -> m.TurnDige
     tree_lines = ['## Tree (depth ≤ 2)']
     for n in d.tree:
         tags = _node_line_tags(n, include_track=multi_track and n.parent_node_id is None)
-        tree_lines.append('  ' * n.depth + f'- {n.node_id} [{" ".join(tags)}] {n.statement}' + (' [可收口]' if n.can_close else ''))
+        fold_parts = []
+        if n.folded_done_children:
+            fold_parts.append(f'{n.folded_done_children}完成')
+        if n.folded_cancelled_children:
+            fold_parts.append(f'{n.folded_cancelled_children}取消')
+        fold_suffix = f' (已折:{",".join(fold_parts)})' if fold_parts else ''
+        state_suffix = ' [可收口]' if n.can_close else (' [子项已全取消]' if n.empty_children else '')
+        tree_lines.append('  ' * n.depth + f'- {n.node_id} [{" ".join(tags)}] {n.statement}{fold_suffix}{state_suffix}')
+    folded_parts: list[str] = []
+    if d.folded_done_count:
+        folded_parts.append(f'{d.folded_done_count} 个已完成')
+    if d.folded_cancelled_count:
+        folded_parts.append(f'{d.folded_cancelled_count} 个已取消')
+    folded_hint_lines = (
+        [f'… 已自动折叠 {"、".join(folded_parts)} 节点（状态变更时自动展开；完整列表可调 list_nodes / inspect_node）']
+        if folded_parts else []
+    )
     frontier_lines: list[str] = []
     if d.frontier:
         frontier_lines.append('## Deep Active Frontier (depth > 2)')
@@ -1275,7 +1367,7 @@ def render_digest(d: m.TurnDigest, awaiting: tuple[m.RunRef, ...]) -> m.TurnDige
             frontier_lines.append(f'- [{n.track_id} d{n.depth}] {n.node_id} [{" ".join(tags)}] {n.statement}')
     core_lines = [*header_lines, *track_lines, *tree_lines]
     core_bytes = len('\n'.join(core_lines).encode('utf-8'))
-    hint_reserve = 180 if (d.truncated_node_count > 0 or d.frontier) else 32
+    hint_reserve = 280 if (d.truncated_node_count > 0 or d.frontier or folded_hint_lines) else 32
     kept_frontier: list[str] = []
     trimmed_frontier = 0
     if frontier_lines:
@@ -1302,7 +1394,7 @@ def render_digest(d: m.TurnDigest, awaiting: tuple[m.RunRef, ...]) -> m.TurnDige
         [f'… 另有 {total_truncated} 个活跃节点未展开；请调用 orchestration_get_digest(mode="inspect_node", node_id=...) 或 list_nodes(track_id=...) 下钻']
         if total_truncated > 0 else []
     )
-    base_bytes = len('\n'.join((*core_lines, *kept_frontier, *truncation_lines)).encode('utf-8'))
+    base_bytes = len('\n'.join((*core_lines, *kept_frontier, *truncation_lines, *folded_hint_lines)).encode('utf-8'))
     remaining = max(0, 6000 - base_bytes - 32)
     extra_sections: list[str] = []
     unmet_lines = tuple(
@@ -1333,7 +1425,7 @@ def render_digest(d: m.TurnDigest, awaiting: tuple[m.RunRef, ...]) -> m.TurnDige
             extra_sections.append(title)
             extra_sections.extend(kept)
             remaining -= used
-    lines = [*header_lines, *track_lines, *extra_sections, *tree_lines, *kept_frontier, *truncation_lines]
+    lines = [*header_lines, *track_lines, *extra_sections, *tree_lines, *kept_frontier, *truncation_lines, *folded_hint_lines]
     # UTF-8 byte ceiling is conservative even for byte-fallback tokenizers.
     text = '\n'.join(lines).encode('utf-8')[:6000].decode('utf-8', errors='ignore')
     return replace(d, inbox_alerts=inbox, digest_markdown=text)
