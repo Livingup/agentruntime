@@ -280,11 +280,11 @@ project-root/
        - **仅路线失败换办法**：`PIVOT_APPROACH`（废弃当前路线并记 `PITFALL`，原目标保留重算新方案）；
        - **目标或分支本身不再适用需要放弃**：用 `ABANDON`（或整任务 `SET_TRACK_STATUS(track_status="ABANDONED")`；含任意根节点均可安全放弃且保留历史），**严禁对含未终结子节点或仍在途工单的节点用 `AMEND` / `REVISE` 裸设 `status="CANCELLED"`**！每次 `ABANDON` 后必须检查被置为 `WAIVED` 的出向 `BLOCKS` 边与受影响下游（解除阻塞不等于已取得上游成果，必要时维持阻塞或指定替代输入），以及同步 `AMEND` 本 `Track` 的 `acceptance_criteria`（取消一种做法不能自动删掉用户原本的验收要求）；
        - **已结目标被新证据推翻**：用 `REOPEN`（或带新缺陷证据的 `REQUEST_CHANGES`），同步失效关联旧 `Claim` 并复核被标 `needs_recheck` 的下游；
-       - **仅同 `Track` 内重复建模同一交付物**：`MERGE`（严禁跨 `Track` 归并）；**真实前置依赖增删**：`LINK` / `UNLINK`；
+       - **仅同 `Track` 内重复建模同一交付物**：`MERGE`（严禁跨 `Track` 归并）；**节点挂错父节点或错归 `Track`**：不移动原节点，直接在正确位置新建节点（带明文背景与依赖）并对原节点调 `ABANDON`（同轨重复则 `MERGE`）；**真实前置依赖增删**：`LINK` / `UNLINK`；
      - 及时处理 `impacted_running_assignments` 与 `pending_steer_assignments`：补充新背景发 `[SYNC_INFO]` 后调 `MARK_SYNCED`；局部调边界发 `[STEER]` 后调 `MARK_SYNCED`；前提崩塌需停在途工单时，发 `[CANCEL]` 并用 `orchestration_bind_assignment(action="CANCEL")`（若仅账本取消而子实例仍在池中运行，务必发消息告知其停手，必要时 `end_subagent` 防止继续占写资源或回传迟到结果）。
   4. **排雷、折叠与滚动拟定下一批问题**：
      - 遇到带 `needs_recheck`、`BLOCKED` 或触发熔断的节点，先查 `orchestration_search` 历史 `PITFALL` 防踩重坑再调整路线；触及 `HARD` 红线或连续熔断向用户升级；
-     - 已拆解且全部子节点收敛为 `DONE / CANCELLED` 的父节点，核对结果与本任务证据无缺口后调 `CLOSE_PARENT` 浓缩折叠；
+     - 标有 `[可收口]` 的父节点（`ALL_CHILDREN` 活跃子项全 `DONE` 且可含旁路 `CANCELLED`，或 `ANY_CHILD` 至少 1 项 `DONE`），核对结果与本任务证据无缺口后调 `CLOSE_PARENT` 收口；若父节点标有 `[子项已全取消]`（活跃子项已全被取消、无 `DONE` 成果），不得直接按完成收口，应按目标需要选择 `PIVOT_APPROACH` / 补建新子项 / `REOPEN` 退回 `TODO` 或 `ABANDON` 放弃；白板视图会自动折叠 `CANCELLED` 及批量干净 `DONE` 同级子节点（状态变更时自动展开），无须仅为精简视图而过早关闭父节点；
      - 滚动拟定/拆解下一批高优 `TODO` 节点前先 `orchestration_search` 查重。
   5. **子实例池管理与清晰派单**：
      - 默认保留热实例，按“事件阶段窗口 + 软上限 LRU”管理子实例池（严禁子任务刚完就立刻 `end_subagent`）：用 `list_subagents` 对照上下文亲和度优先复用；① **必保留窗**：未完成独立验收或未交付用户确认前禁止释放执行实例；② **软池候选（建议空闲上限 2～3 个）**：验收通过但对应任务尚未收敛期间保留候选，超限时按 LRU 优先淘汰一次性只读探查实例（如 `Scout`）；③ **仅在 5 类信号出现时强制 `end_subagent`**：前提推翻/换路线、同源连续返工失败 ≥2 次或长历史明显退化、一次性重噪声广域探查结论已落白板 `Claim`、领域无关且无后续交集、全会话终局收敛前统一清理；

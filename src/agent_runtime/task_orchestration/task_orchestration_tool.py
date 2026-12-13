@@ -319,7 +319,7 @@ class TaskOrchestrationTools:
         value = await self.service.apply(required(ctx.task_id, 'task_id'), required(ctx.agent_instance_id, 'agent_instance_id'), command)
         return BaseToolResult(output=asdict(value))
 
-    @tool(name='orchestration_manage_charter', description='Initialize or amend this task’s charter, acceptance criteria and guardrails.', **TOOL)
+    @tool(name='orchestration_manage_charter', description='Initialize/amend task charter, add independent business tracks (ADD_TRACK), or update track status (SET_TRACK_STATUS).', **TOOL)
     async def manage_charter(self, request: OrchestrationManageCharterRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
         return await self._write(request, ctx)
 
@@ -331,11 +331,11 @@ class TaskOrchestrationTools:
     async def bind_assignment(self, request: OrchestrationBindAssignmentRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
         return await self._write(request, ctx)
 
-    @tool(name='orchestration_adjudicate', description='Settle an assignment, record or invalidate knowledge, or close a ready parent with verified evidence.', **TOOL)
+    @tool(name='orchestration_adjudicate', description='Settle an assignment, request rework (REQUEST_CHANGES), record/invalidate claims, or close a ready parent with verified evidence.', **TOOL)
     async def adjudicate(self, request: OrchestrationAdjudicateRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
         return await self._write(request, ctx)
 
-    @tool(name='orchestration_get_digest', description='Get a bounded turn digest with live alerts, inspect one macro node, or filter its immediate children.', **TOOL)
+    @tool(name='orchestration_get_digest', description='Get a bounded turn digest with live alerts and auto-folding, inspect one macro node, or list/filter nodes by track, parent, status or scope.', **TOOL)
     async def get_digest(self, request: OrchestrationGetDigestRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
         task = required(ctx.task_id, 'task_id')
         if request.mode == 'list_nodes':
