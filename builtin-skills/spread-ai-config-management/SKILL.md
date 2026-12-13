@@ -45,7 +45,7 @@ flowchart TD
    - **管辖对象**：本地安装与自定义扩展的 Skill 技能包。
    - **操作途径**：**纯文件系统操作，不走 HTTP 写入接口**。
    - **工作方式**：管家 Agent 通过命令查询系统配置的 Skill 根目录（`skills_dir`），直接使用文件工具在磁盘上创建或维护 `<skills_dir>/<skill-name>/SKILL.md`，最后调用 `skill list` 验证 Runtime 自动扫描识别。
-   - **内置包与引导资源联动同步是例外**：维护 `spread-ai-config-management` 或 `spread-ai-onboarding-guide` 时，须先在 Runtime 仓库 `builtin-skills/` 发布源合并有效差异、修改并跑通 `tests/test_builtin_config_skill_payload.py`，再同步至用户指定的本地安装副本并核对哈希（绝不让安装器自动覆盖已有目录）；改动 `spread-ai-onboarding-guide/resources/skills/` 内置的 15 个核心 Skill 或线上三大编排核心模板（`scout`、`problem-worker-core`、`task-orchestrator-core` 及共用基座片段）时，同样须同步更新对应引导包资源与 `references/orchestration-blueprints.md` 双副本，保持新装出厂蓝图与线上一致。
+   - **维护本内置包是例外**：先在 Runtime 仓库 `builtin-skills/spread-ai-config-management/` 合并有效差异、修改和验证，再向用户指定的本地副本同步发布文件并核对内容；不要只改安装副本，也不要让安装器自动覆盖已有目录。
 3. **系统排错与日志诊断（只读）**：
    - **管辖对象**：后端错误与 Runtime 性能日志、模型请求留痕、执行循环与任务 Trace、Electron 网络与前端渲染性能、会话工具报错。当前水位用已有诊断接口，过去的卡顿用对应时段的日志。
    - **操作途径**：**直接使用终端命令和只读文件工具走文件系统分析**，无需通过 `manage-config.mjs` 绕弯。
