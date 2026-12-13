@@ -46,6 +46,7 @@ class AcceptanceCriterionInput(Input):
     id: Key
     description: Text
     verification_method: Text
+    owner_node_id: Key | None = None
 
 
 class CharterGuardrailsInput(Input):
@@ -56,15 +57,42 @@ class CharterGuardrailsInput(Input):
 
 
 class OrchestrationManageCharterRequest(_WriteRequest):
-    action: Literal['INIT', 'AMEND']
-    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=m.MAX_CHARTER_TITLE)]
-    objective: NonBlank
-    in_scope: list[NonBlank] = Field(min_length=1)
-    out_of_scope: list[NonBlank] = Field(default_factory=list)
-    invariants: list[CharterInvariantInput] = Field(default_factory=list)
-    acceptance_criteria: list[AcceptanceCriterionInput] = Field(min_length=1)
-    guardrails: CharterGuardrailsInput
+    action: Literal['INIT', 'AMEND', 'ADD_TRACK', 'SET_TRACK_STATUS'] = Field(
+        description='INIT: initialize T1 charter & P1; ADD_TRACK: add independent business task T2..; '
+                    'AMEND: update target track (default T1) or global guardrails/invariants; '
+                    'SET_TRACK_STATUS: mark track ACCEPTED / ABANDONED / ACTIVE.'
+    )
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=m.MAX_CHARTER_TITLE)] | None = None
+    objective: NonBlank | None = None
+    in_scope: list[NonBlank] | None = Field(default=None, min_length=1)
+    out_of_scope: list[NonBlank] | None = None
+    invariants: list[CharterInvariantInput] | None = None
+    global_invariants: list[CharterInvariantInput] | None = None
+    acceptance_criteria: list[AcceptanceCriterionInput] | None = Field(default=None, min_length=1)
+    guardrails: CharterGuardrailsInput | None = None
+    track_id: Key | None = None
+    track_status: m.TrackStatus | None = None
+    create_initial_root: bool = True
     rationale: NonBlank
+
+    @model_validator(mode='after')
+    def check_action(self):
+        if self.action in {'INIT', 'ADD_TRACK'}:
+            required(self.title, 'title')
+            required(self.objective, 'objective')
+            if not self.in_scope:
+                raise ValueError('in_scope is required')
+            if not self.acceptance_criteria:
+                raise ValueError('acceptance_criteria is required')
+        elif self.action == 'SET_TRACK_STATUS':
+            required(self.track_id, 'track_id')
+            required(self.track_status, 'track_status')
+        elif not any(v is not None for v in (
+            self.title, self.objective, self.in_scope, self.out_of_scope,
+            self.invariants, self.global_invariants, self.acceptance_criteria, self.guardrails,
+        )):
+            raise ValueError('AMEND requires at least one updated charter/track field')
+        return self
 
 
 class NodeInput(Input):
@@ -95,11 +123,14 @@ class PlanMutationOpInput(NodeInput):
     invalidate_verification: bool = False
     invalidate_claim_ids: list[Key] = Field(default_factory=list)
     op_type: Literal['CREATE', 'SPLIT', 'AMEND', 'LINK', 'UNLINK', 'PIVOT_APPROACH', 'ABANDON', 'MERGE', 'REOPEN', 'REVISE'] = Field(
-        description='CREATE: parent_node_id + statement; SPLIT: node_id + children; AMEND/REVISE: node_id + patch or reason; '
+        description='CREATE: (parent_node_id for child OR track_id for parallel root) + statement; '
+                    'SPLIT: node_id + children; AMEND/REVISE: node_id + patch or reason; '
                     'LINK/UNLINK: from_node_id, to_node_id, relation (UNLINK also accepts edge_id); '
-                    'PIVOT_APPROACH: node_id + abandon_reason; MERGE: node_id + target_node_id; ABANDON/REOPEN: node_id.')
+                    'PIVOT_APPROACH: node_id + abandon_reason; MERGE: node_id + target_node_id (same track); '
+                    'ABANDON: cascade-retire node/subtree; REOPEN: reopen node to TODO.')
     node_id: Key | None = None
     parent_node_id: Key | None = None
+    track_id: Key | None = None
     target_node_id: Key | None = None
     from_node_id: Key | None = None
     to_node_id: Key | None = None
@@ -115,7 +146,8 @@ class PlanMutationOpInput(NodeInput):
     @model_validator(mode='after')
     def check_operation(self):
         if self.op_type == 'CREATE':
-            required(self.parent_node_id, 'parent_node_id')
+            if not (self.parent_node_id or self.track_id):
+                raise ValueError('CREATE requires parent_node_id (child) or track_id (parallel root)')
             required(self.statement, 'statement')
         elif self.op_type in {'LINK', 'UNLINK'}:
             if self.op_type == 'LINK' or not self.edge_id:
@@ -240,6 +272,7 @@ class OrchestrationAdjudicateRequest(_WriteRequest):
 class OrchestrationGetDigestRequest(_ReadRequest):
     mode: Literal['turn_digest', 'inspect_node', 'list_nodes'] = 'turn_digest'
     node_id: Key | None = Field(default=None, description='inspect_node 必填；list_nodes 中可用于按父节点过滤。')
+    track_id: Key | None = Field(default=None, description='list_nodes 中可用于按所属业务任务 track_id（如 T1/T2）过滤。')
     children_depth: int = Field(default=1, ge=0, le=3, description='inspect_node 展开子节点的深度。')
     statuses: list[Key] = Field(default_factory=list, description='list_nodes 按节点状态过滤。')
     scope_tag: Key | None = Field(default=None, description='list_nodes 精确匹配领域标签。')
@@ -306,7 +339,7 @@ class TaskOrchestrationTools:
     async def get_digest(self, request: OrchestrationGetDigestRequest, ctx: ToolRuntimeContext) -> BaseToolResult:
         task = required(ctx.task_id, 'task_id')
         if request.mode == 'list_nodes':
-            nodes = await self.service.list_nodes(task, request.node_id, tuple(request.statuses), request.scope_tag, request.limit)
+            nodes = await self.service.list_nodes(task, request.node_id, tuple(request.statuses), request.scope_tag, request.limit, request.track_id)
             return BaseToolResult(output={'nodes': [asdict(n) for n in nodes]})
         if request.mode == 'inspect_node':
             try:

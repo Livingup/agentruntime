@@ -65,8 +65,9 @@ class EntityTable:
                                           for a, c in zip(self.attrs, self.cols)) + ')'
 
 
-CHARTER = EntityTable('task_charters', m.TaskCharter, 'task_id', 'in_scope out_of_scope invariants acceptance_criteria guardrails')
+CHARTER = EntityTable('task_charters', m.TaskCharter, 'task_id', 'in_scope out_of_scope invariants acceptance_criteria guardrails global_invariants')
 TABLES = {
+    'tracks': EntityTable('task_tracks', m.TaskTrack, 'track_id', 'in_scope out_of_scope invariants acceptance_criteria'),
     'nodes': EntityTable('problem_nodes', m.Node, 'node_id', 'ancestor_path scope_tags owned_paths assumed_claim_ids output_claim_ids output_artifact_ids',
                          ('CHECK(priority BETWEEN 1 AND 100)',)),
     'approaches': EntityTable('problem_approaches', m.Approach, 'approach_id'),
@@ -79,7 +80,8 @@ TABLES = {
 DIGEST = TypeAdapter(m.TurnDigest)
 NODES = TABLES['nodes']
 INDEXES = {
-    'problem_nodes': ('status,priority DESC', 'parent_node_id', 'depth'),
+    'task_tracks': ('status',),
+    'problem_nodes': ('status,priority DESC', 'parent_node_id', 'depth', 'track_id,status'),
     'problem_approaches': ('node_id,status',),
     'dependency_edges': ('from_node_id,status', 'to_node_id,status'),
     'knowledge_claims': ('status,claim_type',),
@@ -95,6 +97,7 @@ _NODE_COLUMNS = {
     'awaiting_verification': 'INTEGER NOT NULL DEFAULT 0',
     'assignee_instance_id': 'TEXT',
     'assignee_definition_id': 'TEXT',
+    'track_id': "TEXT NOT NULL DEFAULT 'T1'",
 }
 _OLD_STATUS = {
     'PENDING': 'TODO', 'READY': 'TODO', 'NEEDS_RECHECK': 'TODO',
@@ -127,7 +130,10 @@ def _migrate_v2(conn):
     legacy = bool(_LEGACY_CHECK.search(ddl[NODES.name])) or not _V2_CHECK.search(ddl[NODES.name])
     mapped_status = 'CASE status ' + ' '.join(f"WHEN '{k}' THEN '{v}'" for k, v in _OLD_STATUS.items()) + ' ELSE status END'
     if legacy:
-        expr = {c: ('NULL' if c.startswith('assignee_') else '1' if c == 'revision' else '0') for c in missing}
+        expr = {
+            c: ("'T1'" if c == 'track_id' else 'NULL' if c.startswith('assignee_') else '1' if c == 'revision' else '0')
+            for c in missing
+        }
         expr['status'] = mapped_status
         for flag, old in (('needs_recheck', 'NEEDS_RECHECK'), ('awaiting_verification', 'VERIFYING')):
             expr[flag] = f"CASE WHEN status='{old}' THEN 1 ELSE {expr.get(flag, flag)} END"
@@ -160,6 +166,34 @@ def _migrate_v2(conn):
             conn.execute('DELETE FROM orchestration_digests WHERE task_id=?', (task,))
 
 
+def _migrate_v3_charter_and_tracks(conn) -> bool:
+    changed = False
+    charter_cols = {r[1] for r in conn.execute('PRAGMA table_info(task_charters)')}
+    if 'global_invariants_json' not in charter_cols:
+        conn.execute("ALTER TABLE task_charters ADD COLUMN global_invariants_json TEXT NOT NULL DEFAULT '[]'")
+        changed = True
+    missing_tracks = conn.execute(
+        '''SELECT c.task_id,c.title,c.objective,c.in_scope_json,c.out_of_scope_json,
+                  c.invariants_json,c.acceptance_criteria_json,c.version,c.created_at,c.updated_at
+           FROM task_charters c
+           WHERE NOT EXISTS (SELECT 1 FROM task_tracks t WHERE t.task_id=c.task_id)'''
+    ).fetchall()
+    for row in missing_tracks:
+        tid = row[0]
+        conn.execute(
+            '''INSERT INTO task_tracks(task_id,track_id,title,objective,in_scope_json,out_of_scope_json,
+                                       invariants_json,acceptance_criteria_json,status,status_reason,version,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (tid, 'T1', row[1], row[2], row[3], row[4], row[5], row[6], 'ACTIVE', '', row[7], row[8], row[9]),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_id_counters(task_id,entity_prefix,next_val) VALUES(?,'T',2) ON CONFLICT(task_id,entity_prefix) DO NOTHING",
+            (tid,),
+        )
+        changed = True
+    return changed
+
+
 def _init_task_orchestration_schema(conn: sqlite3.Connection):
     # Works both inside the shared engine schema transaction and on a standalone
     # sqlite3 connection (legacy sqlite3 transaction control does not wrap DDL).
@@ -185,7 +219,15 @@ def _ensure_schema(conn):
         conn.execute('''UPDATE knowledge_claims SET status_event_seq=coalesce((
             SELECT max(e.seq) FROM orchestration_events e WHERE e.task_id=knowledge_claims.task_id
             AND e.entity_id=knowledge_claims.claim_id AND e.event_type='CLAIM_'||knowledge_claims.status),verified_seq)''')
+    v3_changed = _migrate_v3_charter_and_tracks(conn)
     _migrate_v2(conn)
+    if v3_changed:
+        for task, in conn.execute('SELECT task_id FROM orchestration_digests').fetchall():
+            graph = _load_graph(conn, task, '', '', 0)
+            if graph.charter is not None:
+                conn.execute('UPDATE orchestration_digests SET payload=? WHERE task_id=?', (DIGEST.dump_json(graph.digest()).decode(), task))
+            else:
+                conn.execute('DELETE FROM orchestration_digests WHERE task_id=?', (task,))
     for name, indexes in INDEXES.items():
         for i, cols in enumerate(indexes):
             conn.execute(f'CREATE INDEX IF NOT EXISTS ix_{name}_{i} ON {name}(task_id,{cols})')
@@ -233,6 +275,10 @@ def _load_graph(conn, task, actor, now, seq):
         for row in conn.execute(f'SELECT {table.select} FROM {table.name} WHERE task_id=?', (task,)):
             item = table.load(row)
             entries[getattr(item, table.pk)] = item
+    if g.charter is not None and not g.tracks:
+        g.tracks['T1'] = m.TaskTrack('T1', g.charter.title, g.charter.objective, g.charter.in_scope, g.charter.out_of_scope,
+                                     g.charter.invariants, g.charter.acceptance_criteria, 'ACTIVE', '', g.charter.version,
+                                     g.charter.created_at, g.charter.updated_at)
     return g
 
 
@@ -318,11 +364,14 @@ class SqliteTaskOrchestrationRepository:
             raise KeyError(task_id)
         return tuple(m.Event(*r[:5], tuple(json.loads(r[5])), r[6]) for r in rows if r[0] is not None)
 
-    async def list_nodes(self, task_id, parent_node_id, statuses, scope_tag, limit):
+    async def list_nodes(self, task_id, parent_node_id, statuses, scope_tag, limit, track_id=None):
         terms, args = ['task_id=?'], [task_id]
         if parent_node_id is not None:
             terms.append('parent_node_id=?')
             args.append(parent_node_id)
+        if track_id is not None:
+            terms.append('track_id=?')
+            args.append(track_id)
         if statuses:
             terms.append('status IN (SELECT value FROM json_each(?))')
             args.append(dumps(statuses))

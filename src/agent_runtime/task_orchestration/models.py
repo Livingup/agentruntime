@@ -6,6 +6,7 @@ from typing import Literal
 
 NodeKind = Literal['GOAL', 'INVESTIGATION', 'DESIGN', 'IMPLEMENTATION', 'DIAGNOSIS', 'VERIFICATION', 'MEMORY_SYNC', 'DECISION']
 NodeStatus = Literal['TODO', 'DOING', 'BLOCKED', 'DONE', 'CANCELLED']
+TrackStatus = Literal['ACTIVE', 'ACCEPTED', 'ABANDONED']
 Relation = Literal['BLOCKS', 'SOFT_REQUIRES', 'CONFLICTS_WITH']
 CompletionRule = Literal['ALL_CHILDREN', 'ANY_CHILD']
 ClaimKind = Literal['FACT', 'DECISION', 'HYPOTHESIS', 'PITFALL']
@@ -38,6 +39,8 @@ class AcceptanceCriterion:
     verification_method: str
     status: Literal['UNMET', 'MET'] = 'UNMET'
     evidence_claim_ids: Ids = ()
+    track_id: str = 'T1'
+    owner_node_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +49,22 @@ class Guardrails:
     max_problem_depth: int = 6
     max_attempts_before_circuit_break: int = 3
     escalation_triggers: Ids = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TaskTrack:
+    track_id: str
+    title: str
+    objective: str
+    in_scope: Ids
+    out_of_scope: Ids = ()
+    invariants: tuple[CharterInvariant, ...] = ()
+    acceptance_criteria: tuple[AcceptanceCriterion, ...] = ()
+    status: TrackStatus = 'ACTIVE'
+    status_reason: str = ''
+    version: int = 1
+    created_at: str = ''
+    updated_at: str = ''
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +80,7 @@ class TaskCharter:
     guardrails: Guardrails
     created_at: str
     updated_at: str
+    global_invariants: tuple[CharterInvariant, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +114,7 @@ class Node:
     awaiting_verification: bool = False
     assignee_instance_id: str | None = None
     assignee_definition_id: str | None = None
+    track_id: str = 'T1'
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +253,8 @@ class ClaimBrief:
 class CriterionBrief:
     id: str
     description: str
+    track_id: str = 'T1'
+    owner_node_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +273,21 @@ class NodeBrief:
     assignee_definition_id: str | None = None
     can_close: bool = False
     blocked_by: Ids = ()
+    track_id: str = 'T1'
+
+
+@dataclass(frozen=True, slots=True)
+class TrackBrief:
+    track_id: str
+    title: str
+    objective: str
+    status: TrackStatus
+    version: int
+    acceptance_met: int
+    acceptance_total: int
+    root_node_ids: Ids = ()
+    active_node_count: int = 0
+    hidden_node_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +319,9 @@ class TurnDigest:
     hard_invariants: tuple[str, ...] = ()
     active_claims: tuple[ClaimBrief, ...] = ()
     running_total: int | None = None
+    tracks: tuple[TrackBrief, ...] = ()
+    frontier: tuple[NodeBrief, ...] = ()
+    truncated_node_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,19 +374,24 @@ class WriteResult:
     warnings: tuple[str, ...] = ()
     cancelled_assignment_ids: Ids = ()
     invalidated_claim_ids: Ids = ()
+    track_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CharterCommand:
-    action: Literal['INIT', 'AMEND']
-    title: str
-    objective: str
-    in_scope: Ids
-    out_of_scope: Ids
-    invariants: tuple[CharterInvariant, ...]
-    acceptance_criteria: tuple[AcceptanceCriterion, ...]
-    guardrails: Guardrails
+    action: Literal['INIT', 'AMEND', 'ADD_TRACK', 'SET_TRACK_STATUS']
     rationale: str
+    title: str | None = None
+    objective: str | None = None
+    in_scope: Ids | None = None
+    out_of_scope: Ids | None = None
+    invariants: tuple[CharterInvariant, ...] | None = None
+    acceptance_criteria: tuple[AcceptanceCriterion, ...] | None = None
+    guardrails: Guardrails | None = None
+    track_id: str | None = None
+    track_status: TrackStatus | None = None
+    global_invariants: tuple[CharterInvariant, ...] | None = None
+    create_initial_root: bool = True
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -389,6 +435,7 @@ class PlanOp(NodeDraft):
     invalidate_claim_ids: Ids = ()
     # The wire adapter distinguishes explicit null from an omitted assignee.
     clear_assignee_fields: tuple[Literal['assignee_instance_id', 'assignee_definition_id'], ...] = ()
+    track_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

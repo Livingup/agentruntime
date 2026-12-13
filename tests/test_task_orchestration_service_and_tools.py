@@ -157,7 +157,7 @@ async def test_tool_execution_schema_and_explicit_permissions(tmp_path):
     for t in tools:
         assert not t.always_enabled and t.category == 'business' and tuple(t.allowed_loop_decisions) == ('continue',)
         schemas = gateway.get_tool(t.tool_name).schemas
-        assert len(schemas) == 6
+        assert len(schemas) == 5
         for schema in schemas.values():
             text = json.dumps(schema)
             assert '"task_id"' not in text and '"agent_instance_id"' not in text and '"problem_id"' in text
@@ -217,7 +217,7 @@ def test_role_editor_http_catalog_and_all_six_wire_contracts():
     app.include_router(create_local_tool_router(LocalToolFactory.create()), prefix='/api/tools')
     prefix = ['call_id', 'problem_id', 'type']
     required_fields = {'get_digest': [], 'search': ['query', 'scopes'],
-                       'manage_charter': ['action', 'title', 'objective', 'in_scope', 'acceptance_criteria', 'guardrails', 'rationale'],
+                       'manage_charter': ['action', 'rationale'],
                        'mutate_plan': ['ops', 'rationale'], 'bind_assignment': ['action'], 'adjudicate': ['action']}
     with TestClient(app) as client:
         catalog = client.get('/api/tools/')
@@ -228,7 +228,7 @@ def test_role_editor_http_catalog_and_all_six_wire_contracts():
         assert all(t['category'] == 'business' and not t['always_enabled'] and t['allowed_loop_decisions'] == ['continue'] for t in group)
         for name in sorted(names):
             detail = client.get('/api/tools/' + name).json()
-            assert detail['public'] and len(detail['schemas']) == 6
+            assert detail['public'] and len(detail['schemas']) == 5
             for wire in detail['schemas'].values():
                 fn = wire.get('function', wire)
                 params = next(fn[k] for k in ('parameters', 'parametersJsonSchema', 'input_schema') if k in fn)
@@ -242,8 +242,12 @@ def test_role_editor_http_catalog_and_all_six_wire_contracts():
                     assert not {'claim_action', 'evidence_claim_ids', 'result_summary'}.intersection(props)
                 if suffix == 'manage_charter':
                     props = params['properties']
-                    assert props['title']['maxLength'] == 200
+                    title_schema = props['title']
+                    title_variants = title_schema.get('anyOf') or [title_schema]
+                    assert any(v.get('maxLength') == 200 for v in title_variants if isinstance(v, dict))
                     gs = props['guardrails']
+                    if 'anyOf' in gs:
+                        gs = next(v for v in gs['anyOf'] if isinstance(v, dict) and (v.get('type') == 'object' or '$ref' in v))
                     if '$ref' in gs:
                         gs = params['$defs'][gs['$ref'].split('/')[-1]]
                     assert [gs['properties'][k]['maximum'] for k in ('max_parallel_runs', 'max_problem_depth', 'max_attempts_before_circuit_break')] == [32, 12, 10]
@@ -457,3 +461,50 @@ async def test_five_state_partial_schema_only_adds_missing_columns(tmp_path):
         storage._init_task_orchestration_schema(conn)
         assert page == conn.execute("SELECT rootpage FROM sqlite_master WHERE name='problem_nodes'").fetchone()
         assert conn.execute('SELECT revision,needs_recheck,status FROM problem_nodes').fetchone() == (1, 0, 'TODO')
+
+
+@pytest.mark.asyncio
+async def test_v2_to_v3_sqlite_migration_atomic_idempotent_and_restart_reload(tmp_path):
+    service = TaskOrchestrationFactory.create(data_dir_accessor=lambda: tmp_path)
+    await service.apply('T', 'owner', replace(
+        charter(),
+        invariants=(m.CharterInvariant('I1', 'T1 only rule', 'HARD'),),
+        acceptance_criteria=(m.AcceptanceCriterion('AC1', 'T1 done', 'pytest'),),
+    ))
+    await service.apply('T', 'owner', m.PlanCommand(ops=(m.PlanOp(op_type='CREATE', parent_node_id='P1', statement='Old v2 child'),), rationale='seed'))
+    path = tmp_path / 'task_orchestration.db'
+    # Downgrade DB back to a genuine v2 schema (without task_tracks, global_invariants_json, problem_nodes.track_id, or 'T' counter).
+    with sqlite3.connect(path) as conn:
+        conn.execute('PRAGMA foreign_keys=ON')
+        conn.execute('DROP INDEX IF EXISTS ix_problem_nodes_3')
+        conn.execute('DROP INDEX IF EXISTS ix_task_tracks_0')
+        conn.execute('DROP TABLE task_tracks')
+        conn.execute('ALTER TABLE task_charters DROP COLUMN global_invariants_json')
+        conn.execute('ALTER TABLE problem_nodes DROP COLUMN track_id')
+        conn.execute("DELETE FROM orchestration_id_counters WHERE entity_prefix='T'")
+        conn.commit()
+        # Rollback check on authorizer failure
+        conn.set_authorizer(lambda op, table, *_: sqlite3.SQLITE_DENY if (op, table) == (sqlite3.SQLITE_UPDATE, 'orchestration_digests') else sqlite3.SQLITE_OK)
+        with pytest.raises(sqlite3.DatabaseError):
+            storage._init_task_orchestration_schema(conn)
+        conn.set_authorizer(None)
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='task_tracks'").fetchone()
+        # Idempotent migration
+        for _ in range(2):
+            storage._init_task_orchestration_schema(conn)
+        assert list(conn.execute('PRAGMA foreign_key_check')) == []
+        assert conn.execute("SELECT track_id,status FROM task_tracks WHERE task_id='T'").fetchall() == [('T1', 'ACTIVE')]
+        assert conn.execute("SELECT DISTINCT track_id FROM problem_nodes WHERE task_id='T'").fetchall() == [('T1',)]
+        assert conn.execute("SELECT next_val FROM orchestration_id_counters WHERE task_id='T' AND entity_prefix='T'").fetchone() == (2,)
+    # Simulate process restart with fresh service instance
+    restarted = TaskOrchestrationFactory.create(data_dir_accessor=lambda: tmp_path)
+    d1 = await restarted.digest('T')
+    assert len(d1.tracks) == 1 and d1.tracks[0].track_id == 'T1' and d1.tracks[0].root_node_ids == ('P1',)
+    t2 = await restarted.apply('T', 'owner', m.CharterCommand(
+        action='ADD_TRACK', title='Second track', objective='Independent T2',
+        in_scope=('t2',), acceptance_criteria=(m.AcceptanceCriterion('AC2', 'T2 done', 'test'),), rationale='after restart',
+    ))
+    assert t2.track_id == 'T2'
+    wo_t2 = (await restarted.apply('T', 'owner', m.BindCommand(action='BIND', node_id=t2.node_ids[0], role='EXECUTE', agent_definition_id='problem-worker'))).work_order_markdown
+    assert 'Independent T2' in wo_t2 and 'T1 only rule' not in wo_t2 and 'AC1' not in wo_t2
+    assert {n.node_id for n in await restarted.list_nodes('T', track_id='T2')} == {t2.node_ids[0]}

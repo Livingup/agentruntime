@@ -471,8 +471,8 @@ def test_bundled_orchestration_skills_install_cleanly_and_do_not_leak_before_ins
     discovered_ids = {s.skill_id for s in repo.list_all()}
     assert expected_bundled | {BUILTIN_CONFIG_MANAGEMENT_SKILL_ID, BUILTIN_ONBOARDING_GUIDE_SKILL_ID} <= discovered_ids
 
-    # Also validate blueprint Scout and problem-worker skill_ids are all satisfied.
-    required_by_blueprints = expected_bundled - {'Scout', 'task-orchestrator'} | {'spread-ai-config-management'}
+    # Also validate blueprint Scout, problem-worker and task-orchestrator skill_ids are all satisfied.
+    required_by_blueprints = expected_bundled - {'Scout'} | {'spread-ai-config-management'}
     assert required_by_blueprints <= discovered_ids
 
 

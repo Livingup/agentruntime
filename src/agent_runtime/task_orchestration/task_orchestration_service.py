@@ -60,10 +60,10 @@ class TaskOrchestrationService:
             raise ValueError('children_depth must be in [0,3]')
         return await self._repository.inspect(required(task_id, 'task_id'), required(node_id, 'node_id'), children_depth)
 
-    async def list_nodes(self, task_id, parent_node_id=None, statuses=(), scope_tag=None, limit=20) -> tuple[m.Node, ...]:
+    async def list_nodes(self, task_id, parent_node_id=None, statuses=(), scope_tag=None, limit=20, track_id=None) -> tuple[m.Node, ...]:
         if not 1 <= limit <= 100 or set(statuses) - set(get_args(m.NodeStatus)):
             raise ValueError('Invalid node filters or limit')
-        return await self._repository.list_nodes(required(task_id, 'task_id'), parent_node_id, statuses, scope_tag, limit)
+        return await self._repository.list_nodes(required(task_id, 'task_id'), parent_node_id, statuses, scope_tag, limit, track_id)
 
     async def search(self, task_id, query, scopes, statuses=(), scope_tag=None, limit=10) -> tuple[m.SearchHit, ...]:
         if not 1 <= limit <= 50 or not scopes or set(scopes) - {'NODE', 'CLAIM', 'ARTIFACT'} or len(query) > 500:

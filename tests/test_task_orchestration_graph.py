@@ -364,7 +364,6 @@ async def test_cas_cycle_unknown_entity_and_root_protection_rollback_entire_batc
         (replace(revise, invalidate_claim_ids=('C404',)), 'Unknown claim'),
         (m.PlanOp(op_type='AMEND', node_id='P404', reason='missing'), 'Unknown node'),
         (link('P3', 'P2'), '[Cc]ycle'),
-        (m.PlanOp(op_type='ABANDON', node_id='P1'), 'root'),
         (m.PlanOp(op_type='MERGE', node_id='P1', target_node_id='P2'), 'root'),
     ]:
         with pytest.raises(ValueError, match=error):
@@ -376,10 +375,154 @@ async def test_cas_cycle_unknown_entity_and_root_protection_rollback_entire_batc
         assert not await task.service.events(task.task, watermark)
         assert not await task.service.search(task.task, 'ghost', ('NODE',))
     assert (await task.plan(create())).node_ids == ('P4',)
+    # Multi-root / track invariants: CREATE needs parent or track_id; bare CANCELLED with children/run fails atomically;
+    # cross-track MERGE and sole-root MERGE roll back cleanly.
+    await task.write(m.CharterCommand(action='ADD_TRACK', title='Side track', objective='Fix tag',
+        in_scope=('tag',), acceptance_criteria=(m.AcceptanceCriterion('AC2', 'Fixed', 'test'),), rationale='track 2'))
+    await task.plan(create(name='child of P2', temp_ref='$ch'))
+    await task.plan(m.PlanOp(op_type='CREATE', parent_node_id='P2', statement='active child'))
+    running_p3 = (await task.write(m.BindCommand(action='BIND', node_id='P3', role='EXECUTE', agent_definition_id='worker'))).assignment
+    for bad in (
+        m.PlanOp(op_type='CREATE', statement='missing parent and track'),
+        m.PlanOp(op_type='AMEND', node_id='P2', status='CANCELLED'),
+        m.PlanOp(op_type='REVISE', node_id='P3', status='CANCELLED'),
+        m.PlanOp(op_type='MERGE', node_id='P2', target_node_id='P5'),
+        m.PlanOp(op_type='MERGE', node_id='P5', target_node_id='P2'),
+    ):
+        with pytest.raises(ValueError):
+            await task.plan(create(name='ghost'), bad)
+        assert not await task.service.search(task.task, 'ghost', ('NODE',))
+    # Root P1 run CAN be cancelled and root P1 CAN be abandoned cleanly without crashing.
     root_run = (await task.write(m.BindCommand(action='BIND', node_id='P1', role='EXECUTE', agent_definition_id='root-worker'))).assignment
-    with pytest.raises(ValueError, match='root'):
-        await task.write(m.BindCommand(action='CANCEL', assignment_id=root_run.assignment_id, reason='stop'))
-    assert (await task.inspect('P1')).assignments[-1] == root_run
+    cancelled_root = await task.write(m.BindCommand(action='CANCEL', assignment_id=root_run.assignment_id, reason='stop root run'))
+    assert cancelled_root.assignment.status == 'CANCELLED'
+    abandoned_p1 = await task.plan(m.PlanOp(op_type='ABANDON', node_id='P1', abandon_reason='user cancelled T1'))
+    assert running_p3.assignment_id in abandoned_p1.cancelled_assignment_ids or await task.state('P1') == 'CANCELLED'
+    assert await task.state('P1') == 'CANCELLED' and await task.state('P5') == 'TODO'
+
+
+async def test_multitrack_acceptance_parallel_roots_abandon_guards_and_stale_receipts(task):
+    # Track A (T1): original installer delivered and accepted independently.
+    await task.write(replace(
+        charter(title='Installer v1.0', objective='Build v1.0 installer'),
+        global_invariants=(m.CharterInvariant('G1', 'Preserve UTF-8 outputs', 'HARD'),),
+        invariants=(m.CharterInvariant('T1_RULE', 'Keep v1.0 tag layout', 'HARD'),),
+        acceptance_criteria=(m.AcceptanceCriterion('AC_A', 'v1.0 installer passes smoke test', 'pytest'),),
+    ))
+    await task.plan(create(name='Package v1.0'))
+    await task.run('P2', claims_to_record=(m.ClaimDraft(claim_type='FACT', status='VERIFIED', statement='v1.0 smoke passed'),))
+    await task.write(m.AdjudicateCommand(action='CLOSE_PARENT', node_id='P1', resolution_summary='v1.0 shipped',
+                                         promoted_claim_ids=('C1',), mark_acceptance_criteria_ids=('AC_A',)))
+    await task.write(m.CharterCommand(action='SET_TRACK_STATUS', track_id='T1', track_status='ACCEPTED', rationale='User accepted A'))
+
+    # Track B (T2): tag margin fix with TWO parallel root goals. Adding T2 does not reopen T1.
+    add_b = await task.write(m.CharterCommand(
+        action='ADD_TRACK', title='Label margin fix', objective='Fix print label margin',
+        in_scope=('labels',), out_of_scope=('installer',),
+        invariants=(m.CharterInvariant('T2_RULE', 'Margin >= 4mm', 'HARD'),),
+        acceptance_criteria=(m.AcceptanceCriterion('AC_B', 'Label margin fixed', 'visual'),),
+        rationale='New independent task B',
+    ))
+    assert add_b.track_id == 'T2' and add_b.node_ids == ('P3',)
+    add_b_root2 = await task.plan(m.PlanOp(op_type='CREATE', track_id='T2', statement='Add margin regression test', priority=80))
+    p4 = add_b_root2.node_ids[0]
+    assert (await task.inspect(p4)).node.depth == 0 and (await task.inspect(p4)).node.parent_node_id is None
+    assert (await task.inspect(p4)).node.track_id == 'T2'
+    assert await task.state('P1') == 'DONE'
+
+    # Work order for T2 must isolate from T1 objective/invariants/criteria while retaining global HARD G1.
+    r2 = (await task.write(m.BindCommand(action='BIND', node_id='P3', role='EXECUTE', agent_definition_id='problem-worker', child_agent_instance_id='wb'))).assignment
+    assert '[T2] Label margin fix' in r2.work_order_markdown
+    assert 'G1: Preserve UTF-8 outputs' in r2.work_order_markdown and 'T2_RULE' in r2.work_order_markdown
+    assert 'AC_B' in r2.work_order_markdown
+    assert 'v1.0 installer' not in r2.work_order_markdown and 'T1_RULE' not in r2.work_order_markdown and 'AC_A' not in r2.work_order_markdown
+
+    # Cross-track acceptance must reject A's criterion or A's VERIFIED claim C1 on T2 node P3.
+    with pytest.raises(ValueError, match='belongs to T1'):
+        await task.write(m.AdjudicateCommand(action='CLOSE_PARENT', node_id='P3', resolution_summary='wrong track', mark_acceptance_criteria_ids=('AC_A',)))
+    cross_claim = await task.write(m.AdjudicateCommand(action='CLOSE_PARENT', node_id='P3', resolution_summary='try C1',
+                                                       promoted_claim_ids=('C1',), mark_acceptance_criteria_ids=('AC_B',)))
+    assert any('Ignored cross-track claim' in w for w in cross_claim.warnings) and any('缺少 VERIFIED 证据' in w for w in cross_claim.warnings)
+    await task.plan(m.PlanOp(op_type='REOPEN', node_id='P3'))
+    r2 = (await task.write(m.BindCommand(action='BIND', node_id='P3', role='EXECUTE', agent_definition_id='problem-worker', child_agent_instance_id='wb'))).assignment
+    settled_b = await task.write(m.AdjudicateCommand(
+        action='SETTLE_ASSIGNMENT', assignment_id=r2.assignment_id, verdict='SOLVED', resolution_summary='margin fixed',
+        artifacts_to_record=(m.ArtifactDraft(kind='CODE_DIFF', uri='diff:tag', summary='margin fix'),),
+        claims_to_record=(m.ClaimDraft(claim_type='FACT', status='VERIFIED', statement='margin patch verified', evidence_artifact_ids=('F1',)),),
+    ))
+    c2 = settled_b.claim_ids[0]
+
+    # Track C (T3): v1.1 package explicitly depends ONLY on T2's necessary output P3 -> P5.
+    add_c = await task.write(m.CharterCommand(
+        action='ADD_TRACK', title='Installer v1.1', objective='Build v1.1 including margin fix',
+        in_scope=('installer-v1.1',), acceptance_criteria=(m.AcceptanceCriterion('AC_C', 'v1.1 passes', 'pytest'),),
+        rationale='New task C depends on B fix',
+    ))
+    p5 = add_c.node_ids[0]
+    await task.plan(link('P3', p5, 'BLOCKS'))
+    r_c = (await task.write(m.BindCommand(action='BIND', node_id=p5, role='EXECUTE', agent_definition_id='problem-worker',
+                                          child_agent_instance_id='wc', claim_ids=(c2,), artifact_ids=('F1',)))).assignment
+    assert f'[跨任务前置引用:T2] {c2}' in r_c.work_order_markdown and '[跨任务前置引用:T2] F1' in r_c.work_order_markdown
+
+    # Counterexample invalidates T2's P3: T3's P5 becomes needs_recheck, T1 stays completely unchanged!
+    await task.write(m.AdjudicateCommand(action='REQUEST_CHANGES', node_id='P3', reject_reason='margin fails at 300dpi'))
+    assert (await task.inspect(p5)).node.needs_recheck
+    t1_digest = await task.service.digest(task.task)
+    t1_brief = next(tr for tr in t1_digest.tracks if tr.track_id == 'T1')
+    assert (t1_brief.status, t1_brief.acceptance_met, t1_brief.acceptance_total) == ('ACCEPTED', 1, 1)
+    assert await task.state('P1') == 'DONE'
+
+    # Split P4 into P6/P7; running R_p6 must prevent bare CANCELLED and ABANDON cancels cleanly without leaving orphan runs.
+    split_p4 = await task.plan(m.PlanOp(op_type='SPLIT', node_id=p4, children=(m.NodeDraft(statement='extra test'), m.NodeDraft(statement='cleanup'))))
+    p6 = split_p4.node_ids[0]
+    r_p6 = (await task.write(m.BindCommand(action='BIND', node_id=p6, role='EXECUTE', agent_definition_id='problem-worker', child_agent_instance_id='w6'))).assignment
+    with pytest.raises(ValueError, match='ABANDON'):
+        await task.plan(m.PlanOp(op_type='AMEND', node_id=p4, status='CANCELLED'))
+    await task.plan(m.PlanOp(op_type='ABANDON', node_id=p4, abandon_reason='drop optional regression'))
+    assert await task.state(p4) == await task.state(p6) == 'CANCELLED'
+    # Stale receipt on cancelled R_p6 must be ignored!
+    for verdict in ('SOLVED', 'PARTIAL'):
+        stale = await task.write(m.AdjudicateCommand(action='SETTLE_ASSIGNMENT', assignment_id=r_p6.assignment_id, verdict=verdict, resolution_summary='late'))
+        assert any('stale receipt ignored' in w for w in stale.warnings)
+        assert await task.state(p6) == 'CANCELLED'
+
+    # Abandon T2's P3 while R_p3 is running and blocking P5 -> R_p3 cancelled, BLOCKS WAIVED, P5 dirty, stale R_p3 cannot unlock/light AC_B.
+    await task.plan(m.PlanOp(op_type='REOPEN', node_id=p5))
+    await task.plan(link('P3', p5, 'BLOCKS'))
+    r_p3 = (await task.write(m.BindCommand(action='BIND', node_id='P3', role='EXECUTE', agent_definition_id='problem-worker', child_agent_instance_id='wb2'))).assignment
+    await task.write(m.CharterCommand(action='SET_TRACK_STATUS', track_id='T2', track_status='ABANDONED', rationale='B cancelled'))
+    assert await task.state('P3') == 'CANCELLED' and (await task.inspect(p5)).node.needs_recheck
+    stale_p3 = await task.write(m.AdjudicateCommand(action='SETTLE_ASSIGNMENT', assignment_id=r_p3.assignment_id, verdict='SOLVED',
+                                                    claims_to_record=(m.ClaimDraft(claim_type='FACT', status='VERIFIED', statement='late B'),),
+                                                    mark_acceptance_criteria_ids=('AC_B',)))
+    assert any('stale receipt ignored' in w for w in stale_p3.warnings)
+    assert await task.state('P3') == 'CANCELLED' and next(tr for tr in (await task.service.digest(task.task)).tracks if tr.track_id == 'T2').acceptance_met == 0
+
+
+async def test_deep_active_frontier_truncation_and_track_list_filter(task):
+    await task.write(charter(title='A', objective='Done track A', acceptance_criteria=(m.AcceptanceCriterion('ACA', 'Done A', 'test'),)))
+    await task.plan(create(name='A step'))
+    await task.run('P2', claims_to_record=(m.ClaimDraft(claim_type='FACT', status='VERIFIED', statement='ok'),))
+    await task.write(m.AdjudicateCommand(action='CLOSE_PARENT', node_id='P1', resolution_summary='A done',
+                                         promoted_claim_ids=('C1',), mark_acceptance_criteria_ids=('ACA',)))
+    await task.write(m.CharterCommand(action='SET_TRACK_STATUS', track_id='T1', track_status='ACCEPTED', rationale='done'))
+
+    add_b = await task.write(m.CharterCommand(action='ADD_TRACK', title='Deep B', objective='Deep chain B',
+                                              in_scope=('b',), acceptance_criteria=(m.AcceptanceCriterion('ACB', 'Done B', 'test'),), rationale='B'))
+    parent = add_b.node_ids[0]
+    deep_ids = []
+    for depth in range(1, 6):
+        res = await task.plan(create(parent=parent, name=f'Deep node d{depth}'))
+        parent = res.node_ids[0]
+        deep_ids.append(parent)
+    await task.plan(*(create(parent=add_b.node_ids[0], name=f'Wide leaf {i}') for i in range(28)))
+    d = await task.service.digest(task.task)
+    assert len(d.digest_markdown.encode('utf-8')) <= 6000
+    assert '## Tracks' in d.digest_markdown and '## Deep Active Frontier (depth > 2)' in d.digest_markdown
+    assert any(b.node_id == deep_ids[-1] for b in d.frontier)
+    assert d.truncated_node_count > 0 and 'list_nodes(track_id=...)' in d.digest_markdown
+    t2_nodes = await task.service.list_nodes(task.task, track_id='T2', limit=50)
+    assert all(n.track_id == 'T2' for n in t2_nodes) and len(t2_nodes) == 34
 
 
 async def test_steer_restart_and_reopen_retains_running_then_drops_it(task):

@@ -855,6 +855,7 @@ class LogsManagementService:
             "dependency_edges",
             "problem_approaches",
             "problem_nodes",
+            "task_tracks",
         )
 
         def _tx(conn: sqlite3.Connection) -> int:
@@ -2602,6 +2603,7 @@ class LogsManagementService:
             "dependency_edges",
             "problem_approaches",
             "problem_nodes",
+            "task_tracks",
         )
 
         def _tx(conn: sqlite3.Connection) -> int:

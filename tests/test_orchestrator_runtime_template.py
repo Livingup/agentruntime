@@ -197,7 +197,8 @@ async def test_orchestrator_template_renders_clean_instructions_three_perspectiv
     assert '{{dedicated_memory_file}}' not in resolved.instructions
     assert '总架构师' not in resolved.instructions
     for token in ('TODO / DOING / BLOCKED / DONE / CANCELLED', 'assignee_instance_id', 'REVISE',
-                  'REQUEST_CHANGES', 'warnings', '不必派工单', '绝不新建垃圾返工节点'):
+                  'REQUEST_CHANGES', 'warnings', '不必派工单', '绝不新建垃圾返工节点',
+                  'ADD_TRACK', 'SET_TRACK_STATUS', 'ABANDON', '{{dedicated_skill_file}}'):
         assert token in resolved.instructions
     assert 'ORCH_CORE' in resolved.agent_definitions['task-orchestrator']
     assert '中枢大脑专用' not in resolved.agent_definitions['task-orchestrator']

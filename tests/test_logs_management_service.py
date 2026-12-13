@@ -1085,6 +1085,7 @@ def test_task_orchestration_and_orchestrator_logs_cleanup_and_dual_watermark(tmp
     with _connect(orch_db) as conn:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("CREATE TABLE task_charters (task_id TEXT PRIMARY KEY, goal TEXT NOT NULL)")
+        conn.execute("CREATE TABLE task_tracks (task_id TEXT NOT NULL REFERENCES task_charters(task_id), track_id TEXT NOT NULL, PRIMARY KEY(task_id, track_id))")
         conn.execute("CREATE TABLE problem_nodes (task_id TEXT NOT NULL REFERENCES task_charters(task_id), node_id TEXT NOT NULL, PRIMARY KEY(task_id, node_id))")
         conn.execute("CREATE TABLE orchestration_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL)")
         conn.execute("CREATE TABLE orchestration_digests (task_id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
@@ -1097,6 +1098,7 @@ def test_task_orchestration_and_orchestrator_logs_cleanup_and_dual_watermark(tmp
 
         for tid in ("task-completed", "task-cancelled", "task-active"):
             conn.execute("INSERT INTO task_charters VALUES (?, ?)", (tid, "goal"))
+            conn.execute("INSERT INTO task_tracks VALUES (?, 'T1')", (tid,))
             conn.execute("INSERT INTO problem_nodes VALUES (?, ?)", (tid, f"node-{tid}"))
             conn.execute("INSERT INTO orchestration_events (task_id) VALUES (?)", (tid,))
             conn.execute("INSERT INTO orchestration_digests VALUES (?, '{}')", (tid,))
@@ -1157,6 +1159,8 @@ def test_task_orchestration_and_orchestrator_logs_cleanup_and_dual_watermark(tmp
     with _connect(orch_db) as conn:
         rem_charters = {r[0] for r in conn.execute("SELECT task_id FROM task_charters").fetchall()}
         assert rem_charters == {"task-cancelled", "task-active"}
+        rem_tracks = {r[0] for r in conn.execute("SELECT task_id FROM task_tracks").fetchall()}
+        assert rem_tracks == {"task-cancelled", "task-active"}
         rem_nodes = {r[0] for r in conn.execute("SELECT task_id FROM problem_nodes").fetchall()}
         assert rem_nodes == {"task-cancelled", "task-active"}
         rem_events = {r[0] for r in conn.execute("SELECT task_id FROM orchestration_events").fetchall()}
