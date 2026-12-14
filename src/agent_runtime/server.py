@@ -1511,6 +1511,11 @@ def create_app(
     @app.middleware("http")
     async def runtime_security_headers_middleware(request, call_next):
         response = await call_next(request)
+        if request.url.path.startswith("/api/agent-runtime/"):
+            # Use the stream's generation even for handled errors such as a missing interaction card.
+            boot_id = getattr(communication_gateway, "runtime_boot_id", None)
+            if boot_id:
+                response.headers["X-Runtime-Boot-Id"] = str(boot_id)
         for header_name, header_value in _runtime_security_response_headers().items():
             response.headers.setdefault(header_name, header_value)
         return response
