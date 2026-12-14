@@ -36,8 +36,6 @@ from agent_runtime.communication.north_gateway.communication_contracts import (
     CreateCommunicationStreamRequest,
     call_communication_gateway_async,
 )
-from agent_runtime.file_resource.north_gateway.resource_access_contracts import call_file_resource_async
-from agent_runtime.file_resource.shared_service import resolve_file_resource_service
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 from agent_runtime.scene.north_gateway.scene_contracts import SceneGateway, read_scene_async
 
@@ -68,17 +66,16 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         self._communication_gateway = communication_gateway
         self._lifecycle_observer: AgentInstanceLifecycleObserver | None = None
         self._extra_lifecycle_observers: list[AgentInstanceLifecycleObserver] = []
-        self._file_resource_service_getter = file_resource_service_getter
         self._scene_cleanup: set[asyncio.Task] = set()
 
-    def _schedule_scene_cleanup(self, task_id: str, conversation_ids: list[str]) -> None:
-        worker = _delete_task_terminals(task_id, conversation_ids, self._file_resource_service_getter)
+    def _schedule_scene_cleanup(self, task_id: str) -> None:
+        worker = _delete_task_terminals(task_id)
         if worker is not None:
             self._scene_cleanup.add(worker)
             worker.add_done_callback(self._scene_cleanup.discard)
 
     async def adrain_scene_cleanup(self) -> None:
-        # Producers are already stopped by lifespan. Do not cancel an admitted OSS/SQL effect.
+        # Producers are already stopped by lifespan. Join admitted terminal cleanup.
         while pending := [task for task in self._scene_cleanup if not task.done()]:
             await asyncio.wait(pending)
 
@@ -634,17 +631,14 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         for task in tasks:
             if task.is_terminal:
                 continue
-            task_conversation_ids: list[str] = []
             for instance_id in task.agent_instance_ids:
                 try:
-                    instance = self._service.get_agent_instance(instance_id)
+                    self._service.get_agent_instance(instance_id)
                 except KeyError:
                     continue
-                if instance.conversation_id:
-                    task_conversation_ids.append(instance.conversation_id)
                 self._service.cancel_agent_instance(instance_id)
                 cancelled_instance_count += 1
-            self._schedule_scene_cleanup(task.task_id, task_conversation_ids)
+            self._schedule_scene_cleanup(task.task_id)
             self._service.cancel_task(task.task_id)
             cancelled_task_count += 1
 
@@ -1024,17 +1018,14 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         for task in tasks:
             if task.is_terminal:
                 continue
-            task_conversation_ids: list[str] = []
             for instance_id in task.agent_instance_ids:
                 try:
-                    instance = await self._service.aget_agent_instance(instance_id)
+                    await self._service.aget_agent_instance(instance_id)
                 except KeyError:
                     continue
-                if instance.conversation_id:
-                    task_conversation_ids.append(instance.conversation_id)
                 await self._service.acancel_agent_instance(instance_id)
                 cancelled_instance_count += 1
-            self._schedule_scene_cleanup(task.task_id, task_conversation_ids)
+            self._schedule_scene_cleanup(task.task_id)
             await self._service.acancel_task(task.task_id)
             cancelled_task_count += 1
 
@@ -1052,10 +1043,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         )
 
 
-def _delete_task_terminals(
-    task_id: str, conversation_ids: list[str] | None = None,
-    file_resource_service_getter: Callable[[], Any] | None = None,
-) -> asyncio.Task | None:
+def _delete_task_terminals(task_id: str) -> asyncio.Task | None:
     async def delete() -> None:
         try:
             from agent_runtime.terminal.terminal_factory import TerminalFactory
@@ -1087,12 +1075,6 @@ def _delete_task_terminals(
                 },
             )
             logger.exception("Scene detach 清理任务终端失败: task_id=%s", task_id)
-        if conversation_ids:
-            try:
-                service = await resolve_file_resource_service(file_resource_service_getter, caller='scene_detach')
-                await call_file_resource_async(service, 'release_conversations_resources', conversation_ids, caller='scene_detach')
-            except Exception:
-                logger.warning("Scene detach 清理任务会话 OSS 资源失败: task_id=%s", task_id, exc_info=True)
 
     try:
         asyncio.get_running_loop()

@@ -576,6 +576,15 @@ def create_app(
     agent_runtime_gateway.add_task_terminal_listener(
         logs_management_service.enqueue_task_terminal_nowait
     )
+    from agent_runtime.file_resource.reclamation import FileResourceReclaimer
+
+    async def _is_terminal_task(task_id: str) -> bool:
+        return (await agent_runtime_gateway.aget_task(task_id)).is_terminal
+
+    resource_reclaimer = FileResourceReclaimer(
+        current_resources, _is_terminal_task, conversation_repository.task_for_conversation,
+    )
+    agent_runtime_gateway.add_task_terminal_listener(resource_reclaimer.notify)
     terminal_gateway = TerminalFactory.create(
         agent_runtime_gateway=agent_runtime_gateway,
         sqlite_engine=sqlite_engine,
@@ -816,6 +825,7 @@ def create_app(
 
         if runtime_stopping:
             return
+        resource_reclaimer.start()
         service = agent_execution_engine.focus_context_service
         if service is not focus_recovery_engine:
             focus_recovery_engine = service
@@ -1063,6 +1073,7 @@ def create_app(
             yield
         finally:
             runtime_stopping = True
+            resource_reclaimer.stop()
             shutdown_started_at = time.perf_counter()
             if activation_check is not None:
                 with suppress(Exception, asyncio.CancelledError):
@@ -1169,6 +1180,7 @@ def create_app(
                 logger.exception("MCP gateway 关闭失败。")
             await upload_task_service.aclose()
             await agent_runtime_gateway.adrain_scene_cleanup()
+            await resource_reclaimer.aclose()
             await event_loop_monitor.stop()
             runtime_network_monitor.stop()
             with suppress(Exception, asyncio.CancelledError):

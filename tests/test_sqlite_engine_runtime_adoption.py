@@ -944,9 +944,11 @@ def test_sqlite_conversation_repository_hot_tier_and_file_io_adoption(tmp_path: 
             assert await repo.list_by_agent_instance("inst-1c") == ["conv-1c"]
             assert len(await repo.list_metadata()) == 1
 
-            # FileIo Telemetry observed point_write ops from conversation_repository.
+            # File I/O accounts bytes per conversation bucket, unlike the SQLite caller.
             fio_snap = fio.telemetry.snapshot()
-            assert any(c.caller_id == "conversation_repository" for c in fio_snap.top_callers_by_bytes)
+            caller = repo._fio_ctx("conv-1c").caller_id
+            assert caller.startswith("conversation_repository:")
+            assert any(c.caller_id == caller and c.total_bytes > 0 for c in fio_snap.top_callers_by_bytes)
 
             # SQLite write failure leaves both messages_log and active messages.jsonl untouched.
             log_snapshot_before_fail = log_path.read_text(encoding="utf-8")

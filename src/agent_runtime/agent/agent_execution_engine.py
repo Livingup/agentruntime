@@ -5280,15 +5280,8 @@ class AgentExecutionEngine:
                 logger.info("Agent 任务终态清理终端完成: task_id=%s terminal_count=%s", task_id, len(deleted))
         except Exception:
             logger.exception("Agent 任务终态清理终端失败: task_id=%s", task_id)
-        await self._release_task_file_resources(task_id)
-
-    async def _release_task_file_resources(self, task_id: str) -> None:
-        try:
-            conversation_ids = await self._conversation_repository.list_by_task(task_id)
-            if conversation_ids:
-                await self._release_conversations_file_resources(conversation_ids)
-        except Exception:
-            logger.exception("Agent 任务终态清理会话 OSS 资源失败: task_id=%s", task_id)
+        # Only committed task state authorizes file reclamation. Failure calls this
+        # helper before that commit; neither path may wait for cloud storage.
 
     async def _release_conversations_file_resources(self, conversation_ids: list[str] | set[str]) -> None:
         valid_cids = [cid.strip() for cid in conversation_ids if isinstance(cid, str) and cid.strip()]
@@ -5296,9 +5289,7 @@ class AgentExecutionEngine:
             return
         try:
             service = await resolve_file_resource_service(self._file_resource_service_getter, caller='agent_execution')
-            evicted = await call_file_resource_async(service, 'release_conversations_resources', valid_cids, caller='agent_execution')
-            if evicted:
-                logger.info('会话终态释放 OSS 文件资源完成: conversation_count=%s evicted_resource_count=%s', len(valid_cids), len(evicted))
+            await call_file_resource_async(service, 'release_conversations_resources', valid_cids, caller='agent_execution')
         except Exception:
             logger.warning("会话终态释放 OSS 文件资源失败: conversation_ids=%s", valid_cids, exc_info=True)
 
