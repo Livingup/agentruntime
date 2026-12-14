@@ -99,6 +99,7 @@ class ResourceOperationGates:
 
     def __init__(self) -> None:
         self._gates: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
+        self.uncertain_bindings: dict[str, set[str]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
 
     def get(self, kind: str, key: str) -> asyncio.Lock:
@@ -154,6 +155,12 @@ class FileResourceService:
         # 防止单次请求处理过多资源导致内存或 I/O 压力过大。
         self._batch_limit = batch_limit
         self._operation_gates = operation_gates if operation_gates is not None else ResourceOperationGates()
+        self._managed = operation_gates is not None and hasattr(archive_repository, 'arequest_release')
+
+    def _safe_access(self, row: FileResourceArchive, *, base64_content: str) -> FileResourceAccessResult:
+        if row.resource_id in self._operation_gates.uncertain_bindings:
+            row = row.with_object_storage_url('')
+        return self._to_access_result(row, base64_content=base64_content)
 
     def _gate(self, kind: str, key: str) -> asyncio.Lock:
         return self._operation_gates.get(kind, key)
@@ -168,7 +175,7 @@ class FileResourceService:
     async def aget_resource_metadata_batch(self, resource_ids: list[str]) -> list[FileResourceAccessResult | None]:
         self._assert_valid_batch_size(len(resource_ids))
         rows = [await self._archive('get_archive_by_id', rid) for rid in resource_ids]
-        return [self._to_access_result(row, base64_content='') if row else None for row in rows]
+        return [self._safe_access(row, base64_content='') if row else None for row in rows]
 
     async def _aget_content(self, lookup: str, keys: list[str]) -> list[FileResourceAccessResult | None]:
         self._assert_valid_batch_size(len(keys))
@@ -181,7 +188,7 @@ class FileResourceService:
                 content = await self._local_storage.aread_resource_content(row.local_storage_path)
                 encoded = await monitored_to_thread(_encode_resource, content, caller='file_resource',
                                                     operation='resource.encode', pool=BlockingPool.CPU_RENDER)
-                results.append(self._to_access_result(row, base64_content=encoded))
+                results.append(self._safe_access(row, base64_content=encoded))
         return results
 
     async def aget_resource_content(self, resource_id: str) -> tuple[bytes, str] | None:
@@ -205,7 +212,8 @@ class FileResourceService:
     async def aget_resources_by_object_storage_urls(self, urls: list[str]) -> list[FileResourceAccessResult | None]:
         return await self._aget_content('get_archive_by_object_storage_url', urls)
 
-    async def abind_conversation_resources(self, conversation_id: str, resource_ids: list[str] | set[str]) -> None:
+    async def abind_conversation_resources(self, conversation_id: str, resource_ids: list[str] | set[str],
+                                           task_id: str = '') -> None:
         ids = sorted({v.strip() for v in resource_ids if isinstance(v, str) and v.strip()})
         if not ids or not (conversation_id or '').strip():
             return
@@ -213,7 +221,64 @@ class FileResourceService:
         async with AsyncExitStack() as stack:
             for rid in ids:
                 await stack.enter_async_context(self._gate('resource', rid))
-            await _finish_effect(self._archive('bind_conversation_resources', conversation_id, ids))
+            uncertain = self._operation_gates.uncertain_bindings
+            try:
+                if task_id and hasattr(self._archive_repository, 'abind_task_resources'):
+                    await _finish_effect(self._archive('bind_task_resources', conversation_id, ids, task_id))
+                else:
+                    await _finish_effect(self._archive('bind_conversation_resources', conversation_id, ids))
+            except BaseException:
+                for rid in ids:
+                    uncertain.setdefault(rid, set()).add(conversation_id)
+                raise
+            for rid in ids:
+                if rid in uncertain:
+                    uncertain[rid].discard(conversation_id)
+                    if not uncertain[rid]:
+                        del uncertain[rid]
+
+    async def areclamation_page(self, cursor: int, limit: int):
+        return await self._archive('binding_page', cursor, limit)
+
+    async def ahandoff_releases(self, rows, owners, now: float):
+        return await self._archive('handoff', rows, owners, now)
+
+    async def adue_evictions(self, now: float, limit: int):
+        return await self._archive('due_versions', now, limit)
+
+    async def aevict_version(self, rid: str, target: str) -> None:
+        import time
+
+        token = uuid.uuid4().hex
+        async with self._gate('resource', rid):
+            attempts = await _finish_effect(self._archive('claim_version', rid, target, token, time.time()))
+        if not attempts:
+            return
+        error = due = None
+        try:
+            # Never fall back to a mutable resource ID for a deferred effect.
+            await _finish_effect(monitored_to_thread(
+                self._object_storage_gateway.delete_resource_version, rid, target,
+                caller='file_resource', operation='resource.evict_version', pool=BlockingPool.NETWORK,
+            ))
+        except Exception as exc:
+            error = type(exc).__name__
+            transient = (getattr(exc, 'status', None) in (408, 429, 500, 502, 503, 504)
+                         or isinstance(exc, (TimeoutError, ConnectionError))
+                         or error == 'RequestError')
+            if attempts < 6 and transient:
+                due = time.time() + 5 * 2 ** (attempts - 1)
+            logger.warning('OSS 回收未完成 resource_id=%s attempt=%d error=%s retry_at=%s',
+                           rid, attempts, error, due)
+        await self._archive('settle_version', rid, target, token, error, due)
+
+    def _delete_version(self, rid: str, url: str) -> None:
+        delete = getattr(self._object_storage_gateway, 'delete_resource_version', None)
+        if delete is not None:
+            delete(rid, url)
+        else:
+            # Legacy single-process embedders without versioned storage.
+            self._object_storage_gateway.delete_resource_content(rid)
 
     async def arelease_conversation_resources(self, conversation_id: str) -> list[str]:
         return await self.arelease_conversations_resources([conversation_id])
@@ -223,7 +288,10 @@ class FileResourceService:
             candidates: dict[str, None] = {}
             for cid in conversation_ids:
                 if cid and cid.strip():
-                    candidates.update(dict.fromkeys(await self._archive('unbind_conversation', cid)))
+                    if self._managed:
+                        await self._archive('request_release', cid.strip())
+                    else:
+                        candidates.update(dict.fromkeys(await self._archive('unbind_conversation', cid)))
             return [rid for rid in candidates if await self.arelease_unreferenced_resource_object_storage(rid)]
 
         return await _finish_effect(release())
@@ -243,7 +311,7 @@ class FileResourceService:
     async def _evict_object(self, row: FileResourceArchive) -> bool:
         rid = row.resource_id
         try:
-            await monitored_to_thread(self._object_storage_gateway.delete_resource_content, rid,
+            await monitored_to_thread(self._delete_version, rid, row.object_storage_url,
                                       caller='file_resource', operation='resource.evict_object', pool=BlockingPool.NETWORK)
         except Exception:
             logger.warning('清理无关联会话资源的 OSS 对象失败: resource_id=%s', rid, exc_info=True)
@@ -293,9 +361,11 @@ class FileResourceService:
             return bool(checker())
         return True
 
-    def _rollback_oss_object_best_effort(self, resource_id: str) -> None:
+    def _rollback_oss_object_best_effort(self, resource_id: str, url: str = '') -> None:
+        if not url and hasattr(self._object_storage_gateway, 'delete_resource_version'):
+            return
         try:
-            self._object_storage_gateway.delete_resource_content(resource_id)
+            self._delete_version(resource_id, url)
         except ObjectStorageConfigurationError:
             pass
         except Exception:
@@ -420,7 +490,7 @@ class FileResourceService:
             if remove_object:
                 await monitored_to_thread(
                     self._rollback_oss_object_best_effort,
-                    rid,
+                    rid, uploaded_url,
                     caller='file_resource',
                     operation='resource.rollback_object',
                     pool=BlockingPool.NETWORK,
@@ -845,6 +915,7 @@ class FileResourceService:
 
         # OSS 上传（尽力而为，仅取消时清理本地缓存）
         resource_id = str(uuid.uuid4())
+        uploaded_url = ''
         try:
             uploaded_url, storage_status, degraded_reason = self._upload_object_storage_best_effort_sync(
                 resource_id=resource_id,
@@ -857,7 +928,7 @@ class FileResourceService:
         except FileResourceCancelledError:
             if local_result.created:
                 self._local_storage.delete_resource_content(local_result.local_storage_path)
-            self._rollback_oss_object_best_effort(resource_id)
+            self._rollback_oss_object_best_effort(resource_id, uploaded_url)
             raise
 
         self._emit_progress(progress_callback, "archiving", "正在创建资源档案。", 95)
@@ -954,7 +1025,7 @@ class FileResourceService:
         # 最后删 OSS（仅存在对象存储 URL 时清理，未配置时幂等跳过）
         if (archive.object_storage_url or "").strip():
             try:
-                self._object_storage_gateway.delete_resource_content(resource_id)
+                self._delete_version(resource_id, archive.object_storage_url)
             except ObjectStorageConfigurationError:
                 logger.info("删除资源时 OSS 未配置，跳过对象清理: resource_id=%s", resource_id)
             except Exception:
@@ -989,7 +1060,7 @@ class FileResourceService:
             self._ensure_not_cancelled(cancel_checker)
         except FileResourceCancelledError:
             if uploaded_url:
-                self._rollback_oss_object_best_effort(existing.resource_id)
+                self._rollback_oss_object_best_effort(existing.resource_id, uploaded_url)
             raise
         if not uploaded_url:
             return existing, storage_status, degraded_reason
@@ -1001,7 +1072,7 @@ class FileResourceService:
         if archive is None or not archive.object_storage_url:
             return False
         try:
-            self._object_storage_gateway.delete_resource_content(resource_id)
+            self._delete_version(resource_id, archive.object_storage_url)
         except Exception:
             logger.warning("清理无关联会话资源的 OSS 对象失败: resource_id=%s", resource_id, exc_info=True)
             return False

@@ -655,16 +655,24 @@ class SqliteConversationRepository:
             except Exception:
                 pass
 
-    async def _bind_conversation_file_resources_async(self, conv: Conversation) -> None:
+    async def _bind_conversation_file_resources_async(self, conv: Conversation, task_id: str) -> None:
         ids = conversation_resource_ids(conv)
         if ids:
-            await self._touch_resource_bindings('bind_conversation_resources', conv.id, ids)
+            await self._touch_resource_bindings('bind_conversation_resources', conv.id, ids, task_id)
 
     async def _touch_resource_bindings(self, operation: str, conversation_id: str, *args: Any) -> None:
         try:
             service = await resolve_file_resource_service(self._file_resource_service_getter, caller='conversation_repository')
             if service is not None:
+                if operation == 'bind_conversation_resources' and not hasattr(service, 'areclamation_page'):
+                    args = args[:1]
                 await call_file_resource_async(service, operation, conversation_id, *args, caller='conversation_repository')
+                # Binding runs outside the conversation lock. A delete can have
+                # committed and released its references before this late bind.
+                if (operation == 'bind_conversation_resources' and len(args) == 2
+                        and await self._get_task_id_async(conversation_id) is None):
+                    await call_file_resource_async(service, 'release_conversation_resources', conversation_id,
+                                                   caller='conversation_repository')
         except Exception as exc:
             # Ancillary bookkeeping is not part of the conversation transaction. Do not hide cancellation.
             logging.getLogger(__name__).warning('会话资源引用更新失败: operation=%s conversation_id=%s error_type=%s',
@@ -991,7 +999,7 @@ class SqliteConversationRepository:
                     await self._delete_messages_file_async(task_id, conversation_id)
             raise
 
-    async def _save_unlocked(self, conv: Conversation) -> None:
+    async def _save_unlocked(self, conv: Conversation) -> str:
         assert self._db is not None
         await self._ensure_initialized()
         task_id = await self._get_task_id_async(conv.id)
@@ -1002,6 +1010,7 @@ class SqliteConversationRepository:
         await _finish_commit(self._persist_prepared(
             'conversation.save', lambda conn: _exec_save_metadata(conn, conv), messages, prepared,
         ))
+        return task_id
 
     # ── Public async Repository API ─────────────────────────────────────────
 
@@ -1049,7 +1058,7 @@ class SqliteConversationRepository:
                         agent_instance_id=agent_instance_id,
                     ), messages, prepared, creating=True,
                 ))
-            await self._bind_conversation_file_resources_async(conv)
+            await self._bind_conversation_file_resources_async(conv, task_id)
             return
 
         await monitored_to_thread(
@@ -1134,8 +1143,8 @@ class SqliteConversationRepository:
     async def save(self, conv: Conversation) -> None:
         if self._db is not None:
             async with self._conversation_lock(conv.id).write_lock():
-                await self._save_unlocked(conv)
-            await self._bind_conversation_file_resources_async(conv)
+                task_id = await self._save_unlocked(conv)
+            await self._bind_conversation_file_resources_async(conv, task_id)
             return
 
         await monitored_to_thread(
@@ -1201,8 +1210,8 @@ class SqliteConversationRepository:
             async with self._conversation_lock(conversation_id).write_lock():
                 conv = await self._get_unlocked(conversation_id)
                 conv.append_message(msg)
-                await self._save_unlocked(conv)
-            await self._bind_conversation_file_resources_async(conv)
+                task_id = await self._save_unlocked(conv)
+            await self._bind_conversation_file_resources_async(conv, task_id)
             return
 
         await monitored_to_thread(
@@ -1445,6 +1454,17 @@ class SqliteConversationRepository:
             ctx=self._sql_ctx(operation),
         )
         return [str(row[0]) for row in res.rows]
+
+    async def task_for_conversation(self, conversation_id: str) -> str | None:
+        if self._db is not None:
+            await self._ensure_initialized()
+            return await self._get_task_id_async(conversation_id)
+
+        def lookup():
+            with self._lock:
+                return self._get_task_id(conversation_id)
+        return await monitored_to_thread(lookup, operation='conversation.owner',
+                                         caller='SqliteConversationRepository', pool=BlockingPool.DB_CORE)
 
     async def list_by_task(self, task_id: str) -> list[str]:
         if self._db is not None:

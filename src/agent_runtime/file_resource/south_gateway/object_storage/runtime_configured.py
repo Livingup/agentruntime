@@ -85,10 +85,13 @@ class RuntimeConfiguredObjectStorageGateway(ObjectStorageGateway):
         )
 
     def delete_resource_content(self, resource_id: str) -> None:
-        gateway = self._create_gateway(require_credentials=False)
-        gateway.delete_resource_content(resource_id)
+        raise ValueError('Deletion requires the archived object version')
 
-    def _create_gateway(self, *, require_credentials: bool) -> ObjectStorageGateway:
+    def delete_resource_version(self, resource_id: str, url: str) -> None:
+        gateway = self._create_gateway(require_credentials=True, cleanup_only=True)
+        gateway.delete_resource_version(resource_id, url)
+
+    def _create_gateway(self, *, require_credentials: bool, cleanup_only: bool = False) -> AliyunOssObjectStorageGateway:
         settings = self._settings_repository.get_settings()
         provider = settings.gateway_provider.strip()
         if provider == "aliyun_oss":
@@ -102,6 +105,7 @@ class RuntimeConfiguredObjectStorageGateway(ObjectStorageGateway):
                 object_storage_access_key_id=settings.object_storage_access_key_id or "",
                 object_storage_access_key_secret=settings.object_storage_access_key_secret or "",
                 connect_timeout_seconds=settings.connect_timeout_seconds,
+                cleanup_only=cleanup_only,
             )
         raise ObjectStorageConfigurationError(f"不支持的对象存储服务商: {provider}")
 

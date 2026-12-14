@@ -50,6 +50,18 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         'ON file_resource_conversation_bindings(resource_id)',
     ):
         conn.execute(statement)
+    columns = {r[1] for r in conn.execute('PRAGMA table_info(file_resource_conversation_bindings)')}
+    if 'task_id' not in columns:
+        conn.execute("ALTER TABLE file_resource_conversation_bindings ADD COLUMN task_id TEXT NOT NULL DEFAULT ''")
+    if 'released' not in columns:
+        conn.execute('ALTER TABLE file_resource_conversation_bindings ADD COLUMN released INTEGER NOT NULL DEFAULT 0')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_resource_binding_task '
+                 'ON file_resource_conversation_bindings(task_id, conversation_id)')
+    conn.execute('''CREATE TABLE IF NOT EXISTS file_resource_evictions (
+        resource_id TEXT NOT NULL, target TEXT NOT NULL, created REAL NOT NULL,
+        due REAL, claim TEXT, attempts INTEGER NOT NULL DEFAULT 0, error TEXT,
+        retired INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(resource_id, target))''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_resource_eviction_due ON file_resource_evictions(due)')
 
 
 def _save(conn: sqlite3.Connection, archive: FileResourceArchive) -> None:
@@ -64,9 +76,61 @@ def _delete(conn: sqlite3.Connection, rid: str) -> None:
     conn.execute('DELETE FROM file_resource_conversation_bindings WHERE resource_id = ?', (rid,))
 
 
-def _bind(conn: sqlite3.Connection, cid: str, resource_ids: tuple[str, ...]) -> None:
-    conn.executemany('INSERT OR IGNORE INTO file_resource_conversation_bindings (conversation_id, resource_id) '
-                     'VALUES (?, ?)', ((cid, rid) for rid in resource_ids))
+def _bind(conn: sqlite3.Connection, cid: str, resource_ids: tuple[str, ...], task_id: str = '') -> None:
+    if task_id and conn.execute("SELECT 1 FROM file_resource_conversation_bindings "
+                                "WHERE conversation_id=? AND task_id NOT IN ('', ?) LIMIT 1",
+                                (cid, task_id)).fetchone():
+        raise ValueError('Conflicting conversation owner')
+    conn.executemany('''INSERT INTO file_resource_conversation_bindings(conversation_id, resource_id, task_id)
+        VALUES (?, ?, ?) ON CONFLICT(conversation_id, resource_id) DO UPDATE SET task_id=excluded.task_id
+        WHERE task_id='' AND excluded.task_id!='' ''', ((cid, rid, task_id) for rid in resource_ids))
+
+
+_QUEUE_LIMIT = 4096
+_CURRENT_URL = 'SELECT object_storage_url FROM file_resource_archives WHERE resource_id=?'
+
+
+def _handoff(conn, rows, now):
+    # Quarantined targets are retained for diagnosis, not work the dispatcher can drain.
+    depth, oldest, blocked = conn.execute('''
+        SELECT count(*), min(created), (SELECT count(*) FROM file_resource_evictions) - count(*)
+        FROM file_resource_evictions WHERE due IS NOT NULL
+    ''').fetchone()
+    for rowid, cid, rid, owner, released in rows:
+        if depth >= _QUEUE_LIMIT:
+            break
+        removed = conn.execute('''DELETE FROM file_resource_conversation_bindings
+            WHERE rowid=? AND conversation_id=? AND resource_id=? AND task_id=? AND released=?''',
+            (rowid, cid, rid, owner, released)).rowcount
+        if removed and not conn.execute(_HAS_BINDING, (rid,)).fetchone():
+            depth += conn.execute('''INSERT OR IGNORE INTO file_resource_evictions(resource_id,target,created,due)
+                SELECT resource_id,object_storage_url,?,? FROM file_resource_archives
+                WHERE resource_id=? AND object_storage_url!='' ''', (now, now, rid)).rowcount
+    return depth, now - (oldest or now), blocked, depth >= _QUEUE_LIMIT
+
+
+def _claim(conn, rid, target, token, now):
+    # A timed-out caller may still finish remotely. Leases only protect local settlement;
+    # remote retries are safe because the immutable key will never be uploaded again.
+    state = conn.execute('''SELECT retired,attempts FROM file_resource_evictions
+        WHERE resource_id=? AND target=? AND due<=?''', (rid, target, now)).fetchone()
+    if not state:
+        return None
+    current = conn.execute(_CURRENT_URL, (rid,)).fetchone()
+    if not state[0]:
+        if not current or current[0] != target or conn.execute(_HAS_BINDING, (rid,)).fetchone():
+            conn.execute('DELETE FROM file_resource_evictions WHERE resource_id=? AND target=?', (rid, target))
+            return None
+        conn.execute("UPDATE file_resource_archives SET object_storage_url='' "
+                     "WHERE resource_id=? AND object_storage_url=?", (rid, target))
+    elif current and current[0] == target:
+        # Fail closed if an old writer restored the exact URL, even after a lease expired.
+        conn.execute("UPDATE file_resource_evictions SET due=NULL,error='target_reactivated' "
+                     "WHERE resource_id=? AND target=?", (rid, target))
+        return None
+    conn.execute('''UPDATE file_resource_evictions SET retired=1, claim=?, due=?, attempts=attempts+1
+        WHERE resource_id=? AND target=?''', (token, now + 60, rid, target))
+    return state[1] + 1
 
 
 def _unbind(conn: sqlite3.Connection, cid: str) -> list[str]:
@@ -196,6 +260,61 @@ class SqliteFileResourceArchiveRepository:
         cid = (conversation_id or '').strip()
         if cid and (ids := _resource_ids(resource_ids)):
             await self._atx(lambda conn: _bind(conn, cid, ids), 'archive.bind')
+
+    async def abind_task_resources(self, cid, ids, task_id):
+        if not task_id or not cid:
+            raise ValueError('Task and conversation IDs are required')
+        resource_ids = _resource_ids(ids)
+        try:
+            await self._atx(lambda conn: _bind(conn, cid, resource_ids, task_id), 'archive.bind_task')
+        except sqlite3.OperationalError:
+            # Prefer a durable reference to an unprotected URL. Reconciliation obtains
+            # the missing owner from the committed conversation, also after restart.
+            await self._atx(lambda conn: _bind(conn, cid, resource_ids), 'archive.bind_reference')
+
+    async def arequest_release(self, cid):
+        def request(conn):
+            conn.execute('UPDATE file_resource_conversation_bindings SET released=1 WHERE conversation_id=?', (cid,))
+        await self._atx(request, 'archive.request_release')
+
+    async def _read_page(self, sql, params, operation):
+        if self._binding is None:
+            def read():
+                with self._lock:
+                    return self._connection_locked().execute(sql, params).fetchall()
+            return await monitored_to_thread(read, caller=_NAME, operation=operation, pool=BlockingPool.DB_CORE)
+        db = await self._binding.get()
+        return (await db.query_all(sql, params, ctx=CallContext(_NAME, operation))).rows
+
+    async def abinding_page(self, cursor, limit):
+        return await self._read_page('''SELECT rowid,conversation_id,resource_id,task_id,released
+            FROM file_resource_conversation_bindings WHERE rowid>? ORDER BY rowid LIMIT ?''',
+            (cursor, limit), 'archive.binding_page')
+
+    async def ahandoff(self, rows, owners, now):
+        def handoff(conn):
+            for cid, task_id in owners.items():
+                conn.execute("UPDATE file_resource_conversation_bindings SET task_id=? "
+                             "WHERE conversation_id=? AND task_id=''", (task_id, cid))
+            return _handoff(conn, rows, now)
+        return await self._atx(handoff, 'archive.handoff')
+
+    async def adue_versions(self, now, limit):
+        return await self._read_page('SELECT resource_id,target FROM file_resource_evictions '
+                                     'WHERE due<=? ORDER BY due LIMIT ?', (now, limit), 'archive.due')
+
+    async def aclaim_version(self, rid, target, token, now):
+        return await self._atx(lambda conn: _claim(conn, rid, target, token, now), 'archive.claim_version')
+
+    async def asettle_version(self, rid, target, token, error, due):
+        def settle(conn):
+            keys = rid, target, token
+            if error is None:
+                conn.execute('DELETE FROM file_resource_evictions WHERE resource_id=? AND target=? AND claim=?', keys)
+            else:
+                conn.execute('UPDATE file_resource_evictions SET claim=NULL,error=?,due=? '
+                             'WHERE resource_id=? AND target=? AND claim=?', (error, due, *keys))
+        await self._atx(settle, 'archive.settle_version')
 
     def unbind_conversation(self, conversation_id: str) -> list[str]:
         cid = (conversation_id or '').strip()

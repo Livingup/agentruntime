@@ -7,6 +7,11 @@ from __future__ import annotations
 
 from contextlib import suppress
 from math import ceil
+from hashlib import sha256
+import json
+import re
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from agent_runtime.file_resource.south_gateway.object_storage.contracts import (
     ObjectStorageGateway,
@@ -39,6 +44,8 @@ class AliyunOssObjectStorageGateway(ObjectStorageGateway):
         object_storage_access_key_id: str,
         object_storage_access_key_secret: str,
         connect_timeout_seconds: int = 60,
+        *,
+        cleanup_only: bool = False,
     ) -> None:
         # OSS 服务接入地址。用于建立统一文件资源服务到阿里云国际 OSS 的网络连接。
         self._object_storage_endpoint = object_storage_endpoint
@@ -56,7 +63,11 @@ class AliyunOssObjectStorageGateway(ObjectStorageGateway):
         self._object_storage_object_key_prefix = object_storage_object_key_prefix.strip("/")
 
         # OSS 连接超时时间，单位秒。用于控制南向网关建立连接时的等待上限。
-        self._connect_timeout_seconds = max(connect_timeout_seconds, _MIN_OSS_SOCKET_TIMEOUT_SECONDS)
+        self._cleanup_only = cleanup_only
+        self._connect_timeout_seconds = 10 if cleanup_only else max(connect_timeout_seconds, _MIN_OSS_SOCKET_TIMEOUT_SECONDS)
+        identity = (object_storage_endpoint, object_storage_region, object_storage_bucket_name,
+                    self._object_storage_object_key_prefix)
+        self._namespace = sha256(json.dumps(identity).encode()).hexdigest()
 
         # OSS Bucket 客户端实例。通过 oss2 SDK 初始化，用于执行实际的对象上传和删除操作。
         self._oss_bucket = self._create_oss_bucket(
@@ -75,13 +86,22 @@ class AliyunOssObjectStorageGateway(ObjectStorageGateway):
     ) -> UploadedObjectStorageResource:
         """上传统一文件资源内容到阿里云国际 OSS。
 
-        把资源二进制内容写入由对象键前缀和资源标识组成的固定对象路径，
-        同时为 OSS 对象写入 Content-Type，保证后续通过公网地址访问时具备正确媒体类型。
-        返回包含资源标识和对象存储访问地址的上传结果。
+        资源 ID 保持不变；同一内容每次重新上传都占用独立的云端版本。
         """
-
-        object_key = self._build_object_key(resource_id)
+        if self._cleanup_only:
+            raise RuntimeError('Deletion client cannot upload')
+        name = f'{resource_id}.{self._namespace}.{uuid4().hex}'
+        object_key = self._build_object_key(name)
         self._ensure_not_cancelled(cancel_checker)
+        try:
+            self._upload_version(object_key, resource_content, resource_mime_type, progress_callback, cancel_checker)
+        except Exception:
+            with suppress(Exception):
+                self._oss_bucket.delete_object(object_key)
+            raise
+        return UploadedObjectStorageResource(resource_id, self._build_public_url(name))
+
+    def _upload_version(self, object_key, resource_content, resource_mime_type, progress_callback, cancel_checker):
         if len(resource_content) >= _MULTIPART_UPLOAD_THRESHOLD_BYTES:
             self._multipart_upload_object(
                 object_key=object_key,
@@ -100,20 +120,32 @@ class AliyunOssObjectStorageGateway(ObjectStorageGateway):
             self._ensure_not_cancelled(cancel_checker)
             if progress_callback is not None:
                 progress_callback(len(resource_content), len(resource_content))
-        return UploadedObjectStorageResource(
-            resource_id=resource_id,
-            object_storage_url=self._build_public_url(resource_id),
-        )
+
+    def delete_resource_version(self, resource_id: str, url: str) -> None:
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', resource_id):
+            raise ValueError('Invalid resource identity')
+        name = url.rsplit('/', 1)[-1]
+        if not name or self._build_public_url(name) != url:
+            raise ValueError('Object public base changed')
+        if name == resource_id:
+            endpoint = urlsplit(self._object_storage_endpoint)
+            target = urlsplit(url)
+            host = endpoint.hostname or ''
+            if not (re.fullmatch(r'oss-[a-z0-9-]+\.aliyuncs\.com', host)
+                    and target.netloc == f'{self._object_storage_bucket_name}.{host}'
+                    and target.path == '/' + self._build_object_key(resource_id)
+                    and not target.query and not target.fragment):
+                raise ValueError('Unverified legacy object namespace')
+        elif not re.fullmatch(rf'{re.escape(resource_id)}\.{self._namespace}\.[0-9a-f]{{32}}', name):
+            raise ValueError('Object version or namespace mismatch')
+        try:
+            self._oss_bucket.delete_object(self._build_object_key(name))
+        except Exception as exc:
+            if getattr(exc, 'code', None) != 'NoSuchKey':
+                raise
 
     def delete_resource_content(self, resource_id: str) -> None:
-        """删除阿里云国际 OSS 中的统一文件资源内容。
-
-        删除语义基于统一文件资源自己的 resource_id，
-        而不是把桶、目录和对象名等厂商概念暴露给统一文件资源服务总编排层。
-        """
-
-        object_key = self._build_object_key(resource_id)
-        self._oss_bucket.delete_object(object_key)
+        raise ValueError('Deletion requires the archived object version')
 
     def _build_object_key(self, resource_id: str) -> str:
         """构建统一文件资源在 OSS 中的对象键。
