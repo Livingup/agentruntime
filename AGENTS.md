@@ -131,7 +131,11 @@ Skill 发现与元数据管理。扫描用户配置的 Skill 仓库目录，解�
 
 ### Agent 运行时实例与任务管理模块（agent）
 
-负责程序内部动态运行态管理和真正 Agent 执行循环。本模块不提供 REST/CLI 运行态管理接口，只作为程序内部调用入口。一个项目运行时支持无上限多个 task 并发；每个 task 支持无上限多个 Agent 实例并发；每个 task 必须且只能有一个根 Agent 实例入口，并在 task 内维护 Agent 实例父子关系树。核心领域模型包括 `AgentTask`（任务聚合根，字段含 `task_id`、`root_agent_instance_id`、`agent_instance_ids`、`parent_child_relations`、任务状态和时间戳）、`AgentInstance`（运行时实例，字段含 `instance_id`、`task_id`、`thread_id`、`agent_definition_id`、`llm_provider_id`、`llm_model_binding_id`、`conversation_id`、`trace_id`、实例状态和时间戳）、`AgentParentChildRelation`（同一 task 内父子实例关系边）。当前任务生命周期只保留 `unfinished` / `completed` / `failed` 三态，执行循环是否正在运行由 `AgentInstance` 的 `ready` / `running` 两态表达；pause 不会新增 Task 终态，而是让 Task 保持 unfinished、AgentInstance 回到 ready。父子树规则：唯一 root，root 不能有 parent，非 root 必须有且只有一个 parent，父子实例必须属于同一 task，禁止环，所有实例必须从 root 可达。运行态仓储接口为 `AgentRuntimeRepository`，基础设施实现包括线程安全内存仓储 `InMemoryAgentRuntimeRepository` 和 SQLite 共享仓储 `SqliteAgentRuntimeRepository`；`agent_runtime.repository_type=sqlite` 时 task、Agent 实例和父子关系写入 `agent_runtime.data_dir/agent_runtime.db`，开启 WAL，支持本机 FastAPI 多 worker / 多 Python 进程共享运行态。`AgentRuntimeFactory` 根据 ConfigRegistry 装配 memory/sqlite 仓储，并在单 Python 进程内复用同一网关。
+负责动态运行态管理和 Agent 执行循环，供进程内网关和 REST 适配器调用。一个项目运行时支持无上限多个 task 并发；每个 task 支持无上限多个 Agent 实例并发；每个 task 必须且只能有一个根 Agent 实例入口，并在 task 内维护 Agent 实例父子关系树。核心领域模型包括 `AgentTask`（任务聚合根，字段含 `task_id`、`root_agent_instance_id`、`agent_instance_ids`、`parent_child_relations`、任务状态和时间戳）、`AgentInstance`（运行时实例，字段含 `instance_id`、`task_id`、`thread_id`、`agent_definition_id`、`llm_provider_id`、`llm_model_binding_id`、`conversation_id`、`trace_id`、实例状态和时间戳）、`AgentParentChildRelation`（同一 task 内父子实例关系边）。
+
+`AgentTask` 仅有 `unfinished` / `completed` / `failed`；暂停不是任务终态。存活实例以运行库 `AgentInstance` 的 `idle` / `running` / `waiting` 为准，仅 `waiting` 携带 `waiting_reason`：`user_input` 必须对应有效待答，`external_event` 不表示等待用户。冷启动保留有效待答，失去执行载体的运行和外部等待回到空闲。查询、事件、工具和提交回执不得另造状态。
+
+父子树规则：唯一 root，root 不能有 parent，非 root 必须有且只有一个 parent，父子实例必须属于同一 task，禁止环，所有实例必须从 root 可达。运行态仓储接口为 `AgentRuntimeRepository`，基础设施实现包括线程安全内存仓储 `InMemoryAgentRuntimeRepository` 和 SQLite 共享仓储 `SqliteAgentRuntimeRepository`；`agent_runtime.repository_type=sqlite` 时 task、Agent 实例和父子关系写入 `agent_runtime.data_dir/agent_runtime.db`，开启 WAL，支持本机 FastAPI 多 worker / 多 Python 进程共享运行态。`AgentRuntimeFactory` 根据 ConfigRegistry 装配 memory/sqlite 仓储，并在单 Python 进程内复用同一网关。
 
 `AgentExecutionEngine` 创建 task 与根 Agent 实例，并创建或加载 Conversation。新会话持有通用模板与工具 ID，追加 `AgentDefinitionMessage` 和运行环境系统消息；Agent 提示词支持 `text` 与 `template_id` 片段，由请求时定义解析器结合当前权限和运行环境生成，不写入配置快照。
 

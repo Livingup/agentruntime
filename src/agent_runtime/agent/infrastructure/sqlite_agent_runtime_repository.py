@@ -14,13 +14,12 @@ from threading import RLock
 from typing import Any, TypeVar
 
 from agent_runtime.agent.agent_instance import (
-    AGENT_INSTANCE_STATUS_READY,
-    AGENT_INSTANCE_STATUS_RUNNING,
+    decode_instance_status,
     AgentInstance,
     PendingAgentUserMessage,
     PendingUserMessageAttachment,
 )
-from agent_runtime.agent.agent_runtime_repository import AgentRuntimeTx
+from agent_runtime.agent.agent_runtime_repository import AgentRuntimeTx, SceneInventory
 from agent_runtime.agent.agent_task import (
     AgentParentChildRelation,
     AgentTask,
@@ -69,7 +68,12 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         llm_policy_group_id        TEXT,
         conversation_id            TEXT,
         trace_id                   TEXT NOT NULL,
-        status                     TEXT NOT NULL,
+        status                     TEXT NOT NULL CHECK(status IN ('idle','running','waiting')),
+        waiting_reason             TEXT,
+        status_version             INTEGER NOT NULL DEFAULT 0 CHECK(status_version >= 0),
+        inventory_version          INTEGER NOT NULL DEFAULT 0 CHECK(inventory_version >= 0),
+        active_interaction_json    TEXT,
+        last_interaction_resolution_json TEXT,
         execution_substate         TEXT,
         pending_user_messages_json TEXT NOT NULL DEFAULT '[]',
         created_at                 TEXT NOT NULL,
@@ -78,7 +82,10 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         paused_at                  TEXT,
         finished_at                TEXT,
         failed_at                  TEXT,
-        failure_message            TEXT
+        failure_message            TEXT,
+        CHECK ((status <> 'waiting' AND waiting_reason IS NULL AND active_interaction_json IS NULL)
+            OR (status = 'waiting' AND waiting_reason IS 'user_input' AND active_interaction_json IS NOT NULL)
+            OR (status = 'waiting' AND waiting_reason IS 'external_event' AND active_interaction_json IS NULL))
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_agent_instances_task   ON agent_instances(task_id)",
@@ -118,9 +125,51 @@ SELECT instance_id, task_id, thread_id, current_working_directory, agent_definit
        llm_provider_id, llm_model_binding_id, llm_policy_group_id,
        conversation_id, trace_id,
        status, pending_user_messages_json, created_at, updated_at, started_at, paused_at,
-       finished_at, failed_at, failure_message, execution_substate
+       finished_at, failed_at, failure_message, execution_substate,
+       waiting_reason, status_version, inventory_version, active_interaction_json,
+       last_interaction_resolution_json
 FROM agent_instances
 """
+
+_BOUND_TASK = """
+    SELECT t.task_id, t.root_agent_instance_id, t.agent_instance_ids, t.status,
+           t.created_at, t.updated_at, t.started_at, t.paused_at, t.finished_at,
+           t.failed_at, t.failure_message, t.scene_id, root.inventory_version
+    FROM agent_tasks t JOIN agent_instances root
+        ON root.instance_id=t.root_agent_instance_id AND root.task_id=t.task_id
+    WHERE t.scene_id=?
+    ORDER BY (t.status='unfinished') DESC, t.created_at DESC LIMIT 1
+"""
+_INVENTORY_SQL = f"""
+WITH RECURSIVE bound AS ({_BOUND_TASK}), instances AS ({_INSTANCE_SELECT_SQL}),
+live(instance_id) AS (
+    SELECT root_agent_instance_id FROM bound
+    UNION
+    SELECT e.child_instance_id FROM live p
+    JOIN agent_parent_child_relations e ON e.parent_instance_id=p.instance_id AND e.released_at IS NULL
+    JOIN bound b ON b.task_id=e.task_id AND b.status='unfinished'
+    JOIN agent_instances c ON c.instance_id=e.child_instance_id AND c.task_id=b.task_id
+)
+SELECT i.*, b.task_id, b.root_agent_instance_id, '[]', b.status, b.created_at, b.updated_at,
+       b.started_at, b.paused_at, b.finished_at, b.failed_at, b.failure_message, b.scene_id,
+       e.relation_id, e.task_id, e.parent_instance_id, e.child_instance_id, e.created_at,
+       e.released_at, e.release_reason, e.released_by_instance_id
+FROM bound b JOIN instances i ON b.task_id=i.task_id JOIN live l ON l.instance_id=i.instance_id
+LEFT JOIN agent_parent_child_relations e ON e.task_id=i.task_id AND e.child_instance_id=i.instance_id
+    AND i.instance_id<>b.root_agent_instance_id AND e.released_at IS NULL
+ORDER BY i.created_at
+"""
+
+
+def _inventory_from_rows(scene_id: str, rows: Sequence[tuple]) -> SceneInventory:
+    if not rows:
+        return SceneInventory(scene_id)
+    instances = tuple(_row_to_instance(row) for row in rows)
+    relations = tuple(_relation_from_row(row[37:]) for row in rows if row[37] is not None)
+    root_id = rows[0][26]
+    ids = (root_id, *(i.instance_id for i in instances if i.instance_id != root_id))
+    task = _row_to_task(rows[0][25:37], relations, ids)
+    return SceneInventory.snapshot(scene_id, task, instances)
 
 _EMPTY_INBOX_SQL = _INSTANCE_SELECT_SQL + " WHERE instance_id = ? AND pending_user_messages_json = '[]'"
 
@@ -140,13 +189,22 @@ INSERT OR REPLACE INTO agent_parent_child_relations (
 """
 
 _SAVE_INSTANCE_SQL = """
-INSERT OR REPLACE INTO agent_instances (
+INSERT INTO agent_instances (
     instance_id, task_id, thread_id, current_working_directory, agent_definition_id,
     llm_provider_id, llm_model_binding_id, llm_policy_group_id,
     conversation_id, trace_id,
     status, execution_substate, pending_user_messages_json, created_at, updated_at, started_at, paused_at,
-    finished_at, failed_at, failure_message
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    finished_at, failed_at, failure_message, waiting_reason, status_version,
+    active_interaction_json, last_interaction_resolution_json, inventory_version
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+_UPDATE_INSTANCE_SQL = """
+UPDATE agent_instances SET task_id=?, thread_id=?, current_working_directory=?, agent_definition_id=?,
+    llm_provider_id=?, llm_model_binding_id=?, llm_policy_group_id=?, conversation_id=?, trace_id=?,
+    status=?, execution_substate=?, pending_user_messages_json=?, created_at=?, updated_at=?,
+    started_at=?, paused_at=?, finished_at=?, failed_at=?, failure_message=?, waiting_reason=?,
+    status_version=?, active_interaction_json=?, last_interaction_resolution_json=?
+WHERE instance_id=? AND status_version<=?
 """
 
 
@@ -159,6 +217,14 @@ def _init_agent_runtime_schema(conn: sqlite3.Connection) -> None:
         row[1]
         for row in conn.execute("PRAGMA table_info(agent_instances)").fetchall()
     }
+    for name, declaration in (
+        ("waiting_reason", "TEXT"), ("status_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("inventory_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("active_interaction_json", "TEXT"), ("last_interaction_resolution_json", "TEXT"),
+    ):
+        if name not in instance_columns:
+            conn.execute(f"ALTER TABLE agent_instances ADD COLUMN {name} {declaration}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_legacy ON agent_instances(instance_id) WHERE status_version=0")
     if "current_working_directory" not in instance_columns:
         conn.execute(
             "ALTER TABLE agent_instances "
@@ -192,6 +258,7 @@ def _init_agent_runtime_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_agent_tasks_scene ON agent_tasks(scene_id)"
     )
 
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_scene_time ON agent_tasks(scene_id, updated_at)")
     relation_columns = {
         row[1]
         for row in conn.execute("PRAGMA table_info(agent_parent_child_relations)").fetchall()
@@ -269,6 +336,8 @@ def _instance_save_params(instance: AgentInstance) -> tuple[Any, ...]:
         _optional_datetime_to_text(instance.finished_at),
         _optional_datetime_to_text(instance.failed_at),
         instance.failure_message,
+        instance.waiting_reason, instance.status_version, instance.active_interaction_json,
+        instance.last_interaction_resolution_json, instance.inventory_version,
     )
 
 
@@ -323,53 +392,79 @@ def _filter_task_relations_for_live_instances(
     )
 
 
-def _exec_reset_runtime_state(conn: sqlite3.Connection) -> int:
-    rows = conn.execute(
-        "SELECT DISTINCT task_id FROM agent_instances WHERE status = ?",
-        (AGENT_INSTANCE_STATUS_RUNNING,),
-    ).fetchall()
-    affected_task_ids = [str(row[0]) for row in rows]
-    if not affected_task_ids:
-        return 0
+_RECOVERY_SQL = """
+SELECT i.instance_id, i.task_id, i.conversation_id, i.status, t.root_agent_instance_id,
+       t.scene_id, t.status, t.created_at, i.status_version, root.task_id, edge.released_at, edge.relation_id
+FROM agent_instances i LEFT JOIN agent_tasks t ON t.task_id=i.task_id
+LEFT JOIN agent_instances root ON root.instance_id=t.root_agent_instance_id
+LEFT JOIN agent_parent_child_relations edge ON edge.task_id=i.task_id AND edge.child_instance_id=i.instance_id
+WHERE i.status_version=0 OR i.status='running' OR (i.status='waiting' AND i.waiting_reason='external_event')
+LIMIT 128
+"""
+
+
+def _recover_rows(conn: sqlite3.Connection, rows: Sequence[tuple], requests: dict[str, dict]) -> int:
     now = _datetime_to_text(datetime.now(timezone.utc))
-    instance_message = "AgentRuntime restarted; running execution carrier state was recovered."
+    message = "AgentRuntime restarted; running execution carrier state was recovered."
     total = 0
-    for chunk in _chunked(affected_task_ids):
-        placeholders = ",".join("?" for _ in chunk)
-        instance_result = conn.execute(
-            f"""
-            UPDATE agent_instances
-            SET status = ?,
-                updated_at = ?,
-                paused_at = ?,
-                failed_at = ?,
-                failure_message = ?
-            WHERE task_id IN ({placeholders})
-            """,
-            (
-                AGENT_INSTANCE_STATUS_READY,
-                now,
-                now,
-                now,
-                instance_message,
-                *chunk,
-            ),
-        )
-        task_result = conn.execute(
-            f"""
-            UPDATE agent_tasks
-            SET updated_at = ?,
-                paused_at = ?
-            WHERE task_id IN ({placeholders})
-            """,
-            (
-                now,
-                now,
-                *chunk,
-            ),
-        )
-        total += int(instance_result.rowcount or 0) + int(task_result.rowcount or 0)
+    clocks: dict[str, int] = {}
+    for iid, task, conversation, old, root, scene, state, _, version, bound_task, *_ in rows:
+        bound_root = root if task == bound_task else None
+        request = requests.get(iid) if not version and bound_root else None
+        running = old == 'running'
+        if request is not None:
+            bound = conn.execute(_BOUND_TASK, (scene,)).fetchone()
+            if not bound or bound[0] != task or bound[1] != root or bound[3] != 'unfinished':
+                request = None
+            else:
+                # 旧行可能保留已释放或失去父节点的历史租约。
+                node, seen = iid, set()
+                while node != root:
+                    parent = conn.execute('''
+                        SELECT e.parent_instance_id FROM agent_parent_child_relations e
+                        JOIN agent_instances p ON p.instance_id=e.parent_instance_id AND p.task_id=e.task_id
+                        WHERE e.task_id=? AND e.child_instance_id=? AND e.released_at IS NULL
+                    ''', (task, node)).fetchone()
+                    if not parent or node in seen:
+                        request = None
+                        break
+                    seen.add(node)
+                    node = parent[0]
+        if bound_root and root not in clocks:
+            clock = conn.execute(
+                'UPDATE agent_instances SET inventory_version=inventory_version+1 WHERE instance_id=? '
+                'RETURNING inventory_version', (root,),
+            ).fetchone()
+            if not clock:
+                raise ValueError('恢复实例时找不到 root。')
+            clocks[root] = clock[0]
+        changed = conn.execute("""
+            UPDATE agent_instances SET status=?, waiting_reason=?, active_interaction_json=?,
+                status_version=?, updated_at=?, paused_at=?,
+                failed_at=CASE WHEN ? THEN ? ELSE failed_at END,
+                failure_message=CASE WHEN ? THEN ? ELSE failure_message END
+            WHERE instance_id=? AND task_id=? AND conversation_id IS ? AND status_version=? AND status=?
+        """, ('waiting' if request else 'idle', 'user_input' if request else None,
+              json.dumps(request, ensure_ascii=False) if request else None,
+              clocks[root] if bound_root else version + 1, now, now,
+              running, now, running, message, iid, task, conversation, version, old))
+        if changed.rowcount != 1:
+            raise ValueError("恢复期间实例绑定变化。")
+        if request is not None:
+            _exec_get_agent_instance(conn, iid)
+        if running and state == 'unfinished':
+            conn.execute('UPDATE agent_tasks SET updated_at=?, paused_at=? WHERE task_id=?', (now, now, task))
+        total += 1
     return total
+
+
+def _legacy_scope(row: Sequence[Any]) -> tuple | None:
+    iid, task, conversation, old, root, scene, state, created, version, bound, released, edge = row
+    decode_instance_status(old, version)
+    if (not version and scene and task == bound and state == 'unfinished'
+            and (iid == root or (edge and released is None))):
+        return scene, iid, task, conversation, created, iid == root
+    return None
 
 
 def _exec_save_task(conn: sqlite3.Connection, task: AgentTask) -> None:
@@ -530,7 +625,10 @@ def _exec_list_tasks_by_scene_id(conn: sqlite3.Connection, scene_id: str) -> lis
 
 
 def _exec_save_agent_instance(conn: sqlite3.Connection, instance: AgentInstance) -> None:
-    conn.execute(_SAVE_INSTANCE_SQL, _instance_save_params(instance))
+    params = _instance_save_params(instance)
+    result = conn.execute(_UPDATE_INSTANCE_SQL, (*params[1:-1], instance.instance_id, instance.status_version))
+    if result.rowcount != 1:
+        raise ValueError("实例已释放或快照过期。")
 
 
 def _exec_get_agent_instance(conn: sqlite3.Connection, instance_id: str) -> AgentInstance | None:
@@ -604,6 +702,17 @@ class _SqliteConnectionAgentRuntimeTx:
     def save_agent_instance(self, instance: AgentInstance) -> None:
         _exec_save_agent_instance(self._conn, instance)
 
+    def insert_agent_instance(self, instance: AgentInstance) -> None:
+        self._conn.execute(_SAVE_INSTANCE_SQL, _instance_save_params(instance))
+
+    def set_inventory_version(self, root_id: str, version: int) -> None:
+        cursor = self._conn.execute(
+            "UPDATE agent_instances SET inventory_version=? WHERE instance_id=? AND inventory_version<?",
+            (version, root_id, version),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("root 已失效或清单版本过期。")
+
     def delete_agent_instance(self, instance_id: str) -> None:
         _exec_delete_agent_instance(self._conn, instance_id)
 
@@ -612,6 +721,9 @@ class _SqliteConnectionAgentRuntimeTx:
 
     def contains_agent_instance(self, instance_id: str) -> bool:
         return _exec_contains_agent_instance(self._conn, instance_id)
+
+    def has_bound_scene_root(self, scene_id: str) -> bool:
+        return self._conn.execute(f'SELECT 1 FROM ({_BOUND_TASK})', (scene_id,)).fetchone() is not None
 
     def list_tasks_by_scene_id(self, scene_id: str) -> list[AgentTask]:
         return _exec_list_tasks_by_scene_id(self._conn, scene_id)
@@ -814,8 +926,27 @@ class SqliteAgentRuntimeRepository:
 
         return self._run_sync_write(write)
 
-    def reset_runtime_state(self) -> int:
-        return self._run_sync_write(_exec_reset_runtime_state)
+    def reset_runtime_state(self, lookup: Callable[..., dict | None] | None = None) -> int:
+        total = 0
+        while True:
+            rows = self._run_sync_read(lambda conn: conn.execute(_RECOVERY_SQL).fetchall())
+            if not rows:
+                return total
+            requests = {}
+            for row in rows:
+                if scope := _legacy_scope(row):
+                    if lookup is None:
+                        raise RuntimeError('升级旧实例需要交互卡查询服务。')
+                    if request := lookup(*scope):
+                        requests[row[0]] = request
+            def recover(conn: sqlite3.Connection) -> int:
+                return _recover_rows(conn, rows, requests)
+            if self._db is not None:
+                count, receipt = self._db.write_transaction_sync(recover, ctx=self._ctx('recover_instances'))
+                self._record_write_receipt(receipt)
+                total += count
+            else:
+                total += self._run_sync_write(recover)
 
     def save_task(self, task: AgentTask) -> None:
         """保存或覆盖任务运行态，并同步该任务的父子关系树。"""
@@ -923,10 +1054,35 @@ class SqliteAgentRuntimeRepository:
             )
         return await asyncio.to_thread(self.run_write_transaction, operation, fn)
 
-    async def areset_runtime_state(self) -> int:
-        if self._db is not None:
-            return await self._run_write_tx("reset_runtime_state", _exec_reset_runtime_state)
-        return await asyncio.to_thread(self.reset_runtime_state)
+    async def areset_runtime_state(self, lookup: Callable | None = None) -> int:
+        total = 0
+        while True:
+            if self._db is not None:
+                await self._ensure_initialized()
+                result = await self._db.query_all(
+                    _RECOVERY_SQL, (), lane=ReadLane.FAST, min_write_epoch=self._min_epoch(),
+                    ctx=self._ctx('instance_recovery_candidates'),
+                )
+                rows = result.rows
+            else:
+                rows = await asyncio.to_thread(self._run_sync_read, lambda c: c.execute(_RECOVERY_SQL).fetchall())
+            if not rows:
+                return total
+            requests = {}
+            for row in rows:
+                if scope := _legacy_scope(row):
+                    if lookup is None:
+                        raise RuntimeError('升级旧实例需要交互卡查询服务。')
+                    if request := await lookup(*scope):
+                        requests[row[0]] = request
+
+            def recover(conn: sqlite3.Connection) -> int:
+                return _recover_rows(conn, rows, requests)
+
+            if self._db is not None:
+                total += await self._run_write_tx('recover_instances', recover)
+            else:
+                total += await asyncio.to_thread(self._run_sync_write, recover)
 
     async def asave_task(self, task: AgentTask) -> None:
         if self._db is not None:
@@ -936,11 +1092,7 @@ class SqliteAgentRuntimeRepository:
 
     async def asave_agent_instance(self, instance: AgentInstance) -> None:
         if self._db is not None:
-            await self._run_write_sql(
-                "save_agent_instance",
-                _SAVE_INSTANCE_SQL,
-                _instance_save_params(instance),
-            )
+            await self._run_write_tx("save_agent_instance", lambda conn: _exec_save_agent_instance(conn, instance))
             return
         await asyncio.to_thread(self.save_agent_instance, instance)
 
@@ -977,6 +1129,25 @@ class SqliteAgentRuntimeRepository:
             min_write_epoch=self._min_epoch(), ctx=self._ctx("drain_empty_inbox"),
         )
         return _row_to_instance(result.rows[0]) if result.rows else None
+
+    async def _scene_rows(self, sql: str, scene_id: str) -> Sequence[tuple]:
+        if self._db is None:
+            return await asyncio.to_thread(
+                self._run_sync_read, lambda conn: conn.execute(sql, (scene_id,)).fetchall(),
+            )
+        await self._ensure_initialized()
+        result = await self._db.query_all(
+            sql, (scene_id,), lane=ReadLane.FAST, min_write_epoch=self._min_epoch(),
+            ctx=self._ctx("scene_inventory"),
+        )
+        return result.rows
+
+    async def aget_scene_inventory(self, scene_id: str) -> SceneInventory:
+        return _inventory_from_rows(scene_id, await self._scene_rows(_INVENTORY_SQL, scene_id))
+
+    async def aget_scene_inventory_version(self, scene_id: str) -> int:
+        rows = await self._scene_rows(f"SELECT inventory_version FROM ({_BOUND_TASK})", scene_id)
+        return int(rows[0][0]) if rows else 0
 
     async def aget_agent_instance(self, instance_id: str) -> AgentInstance | None:
         if self._db is not None:
@@ -1217,7 +1388,9 @@ def _row_to_instance(row: sqlite3.Row | tuple) -> AgentInstance:
         llm_policy_group_id=row[7],
         conversation_id=row[8],
         trace_id=row[9],
-        status=row[10],
+        status=decode_instance_status(row[10], row[21]),
+        waiting_reason=row[20], status_version=row[21], inventory_version=row[22],
+        active_interaction_json=row[23], last_interaction_resolution_json=row[24],
         execution_substate=execution_substate,
         pending_user_messages=_pending_user_messages_from_json(row[11]),
         created_at=_text_to_datetime(row[12]),
@@ -1244,6 +1417,7 @@ def _pending_user_messages_to_json(messages: tuple[PendingAgentUserMessage, ...]
                 ],
                 "received_at": _datetime_to_text(message.received_at),
                 "metadata": message.metadata,
+                "in_delivery": message.in_delivery,
             }
             for message in messages
         ],
@@ -1273,6 +1447,7 @@ def _pending_user_messages_from_json(value: str | None) -> tuple[PendingAgentUse
                 attachments=attachments,
                 client_message_id=item.get("client_message_id"),
                 metadata=item.get("metadata") if isinstance(item.get("metadata"), dict) else {},
+                in_delivery=item.get('in_delivery') is True,
                 received_at=_text_to_datetime(item["received_at"]) if item.get("received_at") else None,
             )
         )

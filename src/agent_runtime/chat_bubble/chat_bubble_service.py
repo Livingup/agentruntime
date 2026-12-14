@@ -93,6 +93,11 @@ def _create_message_in_tx(tx: ChatBubbleRepository | ChatBubbleTx, candidate: Ch
     else:
         if identity.scene_id != candidate.scene_id:
             raise ValueError("Chat 气泡已存在且不属于指定 Scene。")
+        if identity.interaction_state == CHAT_BUBBLE_INTERACTION_STATE_ANSWERED or identity.selected_option_id:
+            current = tx.get_message(candidate.bubble_id)
+            if current is None or current.agent_instance_id != candidate.agent_instance_id:
+                raise ValueError('气泡实例身份已变化。')
+            return current
         match = getattr(tx, 'find_unchanged_create', None)
         if callable(match):
             unchanged = match(candidate)
@@ -124,6 +129,10 @@ def _patched_message(
         raise KeyError(f"Chat 气泡不存在: {bubble_id}")
     if current.scene_id != scene_id:
         raise ValueError("Chat 气泡不属于指定 Scene。")
+    if current.interaction_state == CHAT_BUBBLE_INTERACTION_STATE_ANSWERED or current.selected_option_id:
+        interaction_state = CHAT_BUBBLE_INTERACTION_STATE_ANSWERED
+        selected_option_id = current.selected_option_id
+        interaction_options = current.interaction_options
     actual_interaction_state = interaction_state
     if (
         actual_interaction_state is None
@@ -308,6 +317,44 @@ class ChatBubbleService:
             pool=BlockingPool.DB_TRACE_LOG,
             diagnostic_context={"scene_id": scene_id, "bubble_id": actual_bubble_id},
         )
+
+    async def aget_scoped_message(
+        self, scene_id: str, instance_id: str, bubble_id: str, *, legacy_root: bool = False,
+    ) -> ChatBubbleMessage | None:
+        _require_non_blank(bubble_id, 'bubble_id')
+        read = getattr(self._repository, 'aget_message', None)
+        if inspect.iscoroutinefunction(read):
+            message = await read(bubble_id)
+        else:
+            message = await monitored_to_thread(
+                self._repository.get_message, bubble_id, operation='chat_bubble_service.get_message',
+                caller='ChatBubbleService.aget_scoped_message', pool=BlockingPool.DB_TRACE_LOG,
+            )
+        if message is not None and (message.scene_id != scene_id or (
+            message.agent_instance_id != instance_id and not (legacy_root and message.agent_instance_id is None)
+        )):
+            raise ValueError('气泡不属于指定实例。')
+        return message
+
+    async def alegacy_interaction(
+        self, scene_id: str, instance_id: str, task_id: str, conversation_id: str | None,
+        task_created_at: str, is_root: bool,
+    ) -> dict[str, Any] | None:
+        """仅供运行库旧绑定升级。最新可见后继优先于任何更早的未答卡。"""
+        message = await self._repository.alast_visible_message(
+            scene_id, instance_id, task_id, conversation_id, task_created_at, is_root,
+        )
+        if (not message or message.role not in {'agent', 'assistant'} or message.selected_option_id
+                or message.interaction_state != CHAT_BUBBLE_INTERACTION_STATE_PENDING or not message.text.strip()):
+            return None
+        return {
+            'task_id': task_id, 'conversation_id': conversation_id, 'bubble_id': message.bubble_id,
+            'interaction_id': message.metadata.get('interaction_id') or f'legacy:{message.bubble_id}',
+            'question': {'text': message.text, 'text_format': message.text_format},
+            'options': [option.to_json() for option in message.interaction_options],
+            'allow_free_text': message.metadata.get('allow_free_text', True),
+            'created_at': message.created_at.isoformat(),
+        }
 
     def list_scene_messages(
         self,

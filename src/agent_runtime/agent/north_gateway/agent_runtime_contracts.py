@@ -16,6 +16,7 @@ from agent_runtime.agent.agent_instance import (
     PendingUserMessageAttachment,
 )
 from agent_runtime.agent.agent_task import AgentParentChildRelation, AgentTask
+from agent_runtime.agent.agent_runtime_repository import SceneInventory
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +121,7 @@ class DetachSceneRequest:
     """断开（detach）scene 的请求。
 
     由 SceneSessionRegistry 过期回调或前端显式关闭时触发。
-    detach 将 scene 下所有非终态 task 标记为 failed 结束，并把相关 instance 恢复为 ready。
+    显式 stop 将 scene 下非终态 task 标记为 failed，仍存活的实例恢复为 idle。
     """
 
     # 项目目录绝对路径。用于路由 SceneGateway。
@@ -134,7 +135,7 @@ class DetachSceneResponse:
     # 被归入失败结束的 task 数量。
     cancelled_task_count: int
 
-    # 被恢复为 ready 的 agent instance 数量。
+    # 取消涉及的 agent instance 数量。
     cancelled_instance_count: int
 
 
@@ -183,6 +184,27 @@ class CreateChildAgentInstanceRequest:
 
 class AgentRuntimeGateway(Protocol):
     """Agent 运行时任务与实例管理北向网关。"""
+
+    async def areset_runtime_state(self, lookup: Callable | None = None) -> int: ...
+
+    async def aget_scene_inventory(self, scene_id: str) -> SceneInventory: ...
+
+    async def aget_scene_inventory_version(self, scene_id: str) -> int: ...
+
+    async def acommit_execution_state(
+        self, instance_id: str, *, task_id: str, version: int, status: str,
+        request: dict | None = None, failure_message: str | None = None,
+        wake_conversation_id: str | None = None,
+    ) -> AgentInstance: ...
+
+    async def aaccept_instance_message(
+        self, instance_id: str, *, task_id: str, pending: PendingAgentUserMessage,
+        reply: dict | None, queued: bool,
+    ) -> tuple[AgentInstance, PendingAgentUserMessage, bool, bool]: ...
+
+    async def afinish_child_execution(
+        self, parent_id: str, instance_id: str, *, task_id: str, version: int, reason: str,
+    ) -> tuple[AgentTask, list[AgentInstance]]: ...
 
     def create_task_with_root_agent_instance(
         self,
@@ -290,13 +312,33 @@ class AgentRuntimeGateway(Protocol):
     def resume_task(self, task_id: str) -> AgentTask:
         """恢复不改变 Task 生命周期状态，仅保持未完成。"""
 
-    def complete_task(self, task_id: str) -> AgentTask:
+    async def aclaim_instance_inbox(
+        self, instance_id: str, *, claim: tuple[str, int],
+    ) -> AgentInstance: ...
+
+    async def adrain_agent_instance_user_messages(
+        self, instance_id: str, *, predicate: Callable[[PendingAgentUserMessage], bool] | None = None,
+        claim: tuple[str, int] | None = None,
+    ) -> tuple[AgentInstance, tuple[PendingAgentUserMessage, ...]]: ...
+
+    async def acomplete_task(self, task_id: str, *, expected_root_version: int | None = None) -> AgentTask: ...
+
+    async def acomplete_scene_task_and_reset_root_agent_instance(
+        self, task_id: str, root_instance_id: str, *, expected_root_version: int | None = None,
+    ) -> tuple[AgentTask, AgentInstance]: ...
+
+    async def afail_task(
+        self, task_id: str, failure_message: str, *, expected_root_version: int | None = None,
+    ) -> AgentTask: ...
+
+    def complete_task(self, task_id: str, *, expected_root_version: int | None = None) -> AgentTask:
         """显式标记任务完成。"""
 
     def complete_scene_task_and_reset_root_agent_instance(
         self,
         task_id: str,
         root_instance_id: str,
+        *, expected_root_version: int | None = None,
     ) -> tuple[AgentTask, AgentInstance]:
         """完成 Scene 当前 task，并把长期复用的 root agent instance 恢复为可接收新 task 的待命状态。"""
 
@@ -313,7 +355,7 @@ class AgentRuntimeGateway(Protocol):
     ) -> tuple[AgentTask, AgentInstance]:
         """当 Scene root agent instance 当前 task 已完成时，创建新 task 并复用同一个 root instance。"""
 
-    def fail_task(self, task_id: str, failure_message: str) -> AgentTask:
+    def fail_task(self, task_id: str, failure_message: str, *, expected_root_version: int | None = None) -> AgentTask:
         """标记任务失败。"""
 
     def cancel_task(self, task_id: str) -> AgentTask:
@@ -397,6 +439,7 @@ class AgentRuntimeGateway(Protocol):
         instance_id: str,
         *,
         predicate: Callable[[PendingAgentUserMessage], bool] | None = None,
+        claim: tuple[str, int] | None = None,
     ) -> tuple[AgentInstance, tuple[PendingAgentUserMessage, ...]]:
         """按 FIFO 顺序取出并清空 Agent 实例待处理用户消息队列。"""
         ...

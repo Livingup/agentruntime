@@ -11,7 +11,8 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from agent_runtime.agent.agent_runtime_repository import SceneInventory
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -121,6 +122,9 @@ class AgentInstanceResponse(BaseModel):
     conversation_id: str | None
     trace_id: str
     status: str
+    waiting_reason: str | None
+    status_version: str
+    interaction_id: str | None
     pending_user_message_count: int = 0
     pending_user_messages: list[PendingUserMessageResponse] = Field(default_factory=list)
     context_usage: dict[str, Any] | None = None
@@ -201,7 +205,14 @@ class CreateRootAgentInstanceResponse(BaseModel):
     root_agent_instance: AgentInstanceResponse
 
 
+class InteractionReply(BaseModel):
+    interaction_id: str = Field(min_length=1)
+    status_version: str = Field(pattern=r'^[1-9][0-9]*$')
+    selected_option_id: str | None = Field(default=None, min_length=1)
+
+
 class SendAgentInstanceMessageBody(BaseModel):
+    interaction_reply: InteractionReply | None = None
     user_message: str
     attachments: list[UserMessageAttachmentModel] = Field(default_factory=list)
     client_message_id: str | None = None
@@ -248,6 +259,8 @@ class AgentMessageSubmissionResponse(BaseModel):
     client_message_id: str | None = None
     queued_for_later: bool = False
     root_agent_instance: AgentInstanceResponse | None = None
+    agent_instance: AgentInstanceResponse
+    interaction_resolution: dict[str, Any] | None = None
     message_metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -314,7 +327,39 @@ class AgentParentChildRelationResponse(BaseModel):
     released: bool = False
 
 
-class AttachSceneResponseModel(BaseModel):
+class InventoryFields(BaseModel):
+    scene_id: str
+    task_id: str | None
+    root_agent_instance_id: str | None
+    inventory_version: str
+    parent_child_relations: list[AgentParentChildRelationResponse]
+    active_interactions: list[dict[str, Any]]
+    interaction_resolutions: list[dict[str, Any]]
+
+
+class InstanceStatusResponse(InventoryFields):
+    agent_instances: list[dict[str, Any]]
+
+
+def _inventory_fields(snapshot: SceneInventory) -> dict[str, Any]:
+    active, resolutions = [], []
+    for item in snapshot.agent_instances:
+        identity = dict(agent_instance_id=item.instance_id, task_id=item.task_id,
+                        status_version=str(item.status_version))
+        if request := item.active_interaction:
+            active.append({**request, **identity})
+        if resolution := item.resolution_fields():
+            resolutions.append({**resolution, **identity})
+    return dict(
+        scene_id=snapshot.scene_id, task_id=snapshot.task.task_id if snapshot.task else None,
+        root_agent_instance_id=snapshot.root.instance_id if snapshot.root else None,
+        inventory_version=str(snapshot.inventory_version), active_interactions=active,
+        interaction_resolutions=resolutions,
+        parent_child_relations=[_relation_response(edge) for edge in snapshot.parent_child_relations],
+    )
+
+
+class AttachSceneResponseModel(InventoryFields):
     """attach scene 响应。
 
     mode：resumed | created | recreated。resumed 表示复用 Scene 长期 root agent instance；
@@ -325,7 +370,6 @@ class AttachSceneResponseModel(BaseModel):
     task: AgentRuntimeTaskResponse
     root_agent_instance: AgentInstanceResponse
     agent_instances: list[AgentInstanceResponse] = Field(default_factory=list)
-    parent_child_relations: list[AgentParentChildRelationResponse] = Field(default_factory=list)
     communication_stream_id: str
     event_stream_url: str
     client_session_id: str | None = None
@@ -569,24 +613,27 @@ def create_agent_runtime_router(
                 request_overrides=body.request_overrides,
                 communication_stream_id=body.communication_stream_id,
                 client_message_id=body.client_message_id,
+                human_input=True,
+                interaction_reply=body.interaction_reply.model_dump() if body.interaction_reply else None,
                 message_metadata={
                     **{key: value for key, value in body.message_metadata.items()
-                       if key not in {"source_type", "local_agent", "remote_agent", "transport", "lacp"}},
+                       if key not in {'source_type', 'local_agent', 'remote_agent', 'transport', 'lacp',
+                                      'interaction_reply', 'interaction_resolution', 'lasp_origin', 'lasp_resolved_interaction_id'}} ,
                     "source_type": "user",
                 },
             )
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Agent 实例不存在: {instance_id}")
         except ValueError as e:
-            raise HTTPException(status_code=409, detail=str(e))
-        if user_message_observer is not None:
+            raise HTTPException(status_code=400, detail=str(e))
+        if user_message_observer is not None and not result.duplicate:
             await _observe_user_message(
                 user_message_observer,
                 runtime_instance_id=instance_id,
                 user_text=body.user_message.strip(),
                 client_message_id=body.client_message_id or getattr(result, "client_message_id", None),
                 attachments=tuple(_pending_attachment_from_model(item) for item in body.attachments),
-                message_metadata=dict(body.message_metadata),
+                message_metadata=dict(result.message_metadata),
                 submission_result=result,
             )
         return await _submission_response(result, conversation_repository, llm_registry_gateway)
@@ -718,6 +765,11 @@ def create_agent_runtime_router(
         except ValueError as e:
             raise HTTPException(status_code=409, detail=str(e))
 
+        snapshot = await gateway.aget_scene_inventory(scene_id)
+        if snapshot.root is None or snapshot.task is None:
+            raise HTTPException(status_code=409, detail='场景实例绑定已变化。')
+        instances = [await _instance_response(item, conversation_repository, llm_registry_gateway)
+                     for item in snapshot.agent_instances]
         # 注册 scene client session（心跳追踪）：同一 scene 可被多个前端设备同时 attach。
         client_session_id = body.client_session_id
         active_client_count = 0
@@ -734,75 +786,57 @@ def create_agent_runtime_router(
             )
             active_client_count = session_registry.active_client_count(scene_id)
 
-        parent_child_relations = await call_runtime_gateway_async(
-            gateway,
-            "alist_task_parent_child_relations",
-            "list_task_parent_child_relations",
-            response.task.task_id,
-        )
-        active_parent_child_relations = [
-            relation
-            for relation in parent_child_relations
-            if not relation.is_released
-        ]
-        active_instance_ids = {response.instance.instance_id} | {
-            relation.child_instance_id
-            for relation in active_parent_child_relations
-        }
-        task_instances = await call_runtime_gateway_async(
-            gateway,
-            "alist_task_agent_instances",
-            "list_task_agent_instances",
-            response.task.task_id,
-        )
-        agent_instances = [
-            instance
-            for instance in task_instances
-            if instance.instance_id in active_instance_ids
-        ]
         return AttachSceneResponseModel(
+            **_inventory_fields(snapshot),
             mode=response.mode,
-            task=_task_response(response.task),
-            root_agent_instance=await _instance_response(
-                response.instance,
-                conversation_repository,
-                llm_registry_gateway,
-            ),
-            agent_instances=[
-                await _instance_response(
-                    instance,
-                    conversation_repository,
-                    llm_registry_gateway,
-                )
-                for instance in agent_instances
-            ],
-            parent_child_relations=[
-                _relation_response(relation)
-                for relation in active_parent_child_relations
-            ],
+            task=_task_response(snapshot.task),
+            root_agent_instance=instances[0],
+            agent_instances=instances,
             communication_stream_id=response.communication_stream_id,
             event_stream_url=response.event_stream_url,
             client_session_id=client_session_id,
             active_client_count=active_client_count,
         )
 
-    @router.post("/scenes/{scene_id}/heartbeat", status_code=204)
-    def scene_heartbeat(
+    @router.get('/scenes/{scene_id}/instance-statuses', response_model=InstanceStatusResponse)
+    async def scene_instance_statuses(scene_id: str, workspace_path: str = Query(min_length=1)) -> InstanceStatusResponse:
+        if scene_gateway is None:
+            raise HTTPException(status_code=501, detail='Scene 网关未启用。')
+        try:
+            scene = await read_scene_async(scene_gateway, workspace_path, scene_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail='Scene 不存在。') from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if scene.status == 'archived':
+            raise HTTPException(status_code=409, detail='Scene 已归档。')
+        snapshot = await gateway.aget_scene_inventory(scene_id)
+        return InstanceStatusResponse(
+            **_inventory_fields(snapshot),
+            agent_instances=[dict(instance_id=item.instance_id, task_id=item.task_id,
+                                  agent_definition_id=item.agent_definition_id, **item.status_fields())
+                             for item in snapshot.agent_instances],
+        )
+
+    @router.post('/scenes/{scene_id}/heartbeat', status_code=204)
+    async def scene_heartbeat(
         scene_id: str,
         client_session_id: str | None = Query(default=None),
-    ) -> None:
+    ) -> Response:
         """前端定期发送的 scene 心跳，用于维持 session 活跃状态。
 
         前端应以 stale_timeout / 3 的间隔（默认约 40s）调用本接口。
         返回 204 表示心跳成功；404 表示 session 不存在，前端应重新 attach。
         """
-        if session_registry is None:
-            return
-        if not session_registry.heartbeat(scene_id, client_session_id=client_session_id):
-            raise HTTPException(
-                status_code=404,
-                detail=f"Scene session 不存在，请重新 attach: {scene_id}",
-            )
+        if session_registry is not None and not session_registry.heartbeat(scene_id, client_session_id=client_session_id):
+            raise HTTPException(status_code=404, detail=f'Scene session 不存在，请重新 attach: {scene_id}')
+        response = Response(status_code=204)
+        try:
+            version = await gateway.aget_scene_inventory_version(scene_id)
+            response.headers['X-Instance-Inventory-Version'] = str(version)
+        except Exception:
+            logger.warning('instance_inventory.heartbeat_unavailable')
+        return response
 
     @router.post("/scenes/{scene_id}/detach", status_code=200)
     def detach_scene(
@@ -874,6 +908,30 @@ def create_agent_runtime_router(
         if result.outcome == "running_agents":
             return JSONResponse(status_code=409, content=response.model_dump(mode="json"))
         return response
+
+    @router.get('/scenes/{scene_id}/chat-bubbles/{bubble_id}', response_model=ChatBubbleMessageResponse)
+    async def get_scene_chat_bubble(
+        scene_id: str, bubble_id: str, agent_instance_id: str = Query(min_length=1),
+    ) -> ChatBubbleMessageResponse:
+        if chat_bubble_service is None:
+            raise HTTPException(status_code=501, detail='Chat Bubble 服务未启用。')
+        snapshot = await gateway.aget_scene_inventory(scene_id)
+        item = next((i for i in snapshot.agent_instances if i.instance_id == agent_instance_id), None)
+        if not item:
+            raise HTTPException(status_code=409, detail='目标实例已失效。')
+        try:
+            message = await chat_bubble_service.aget_scoped_message(
+                scene_id, agent_instance_id, bubble_id,
+                legacy_root=snapshot.root == item and any(
+                    record and record.get('bubble_id') == bubble_id
+                    for record in (item.active_interaction, item.last_interaction_resolution)
+                ),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if message is None:
+            raise HTTPException(status_code=404, detail='chat_bubble_not_found')
+        return _chat_bubble_response(message)
 
     @router.get("/scenes/{scene_id}/chat-bubbles", response_model=ListChatBubbleMessagesResponse)
     async def list_scene_chat_bubbles(
@@ -1257,7 +1315,7 @@ async def _instance_response(
         llm_model_binding_id=instance.llm_model_binding_id,
         conversation_id=instance.conversation_id,
         trace_id=instance.trace_id,
-        status=instance.status,
+        **instance.status_fields(),
         pending_user_message_count=len(instance.pending_user_messages),
         pending_user_messages=[
             _pending_user_message_response(message)
@@ -1542,6 +1600,7 @@ async def _submission_response(
     conversation_repository: ConversationRepository | None = None,
     llm_registry_gateway: LlmModelRegistryGateway | None = None,
 ) -> AgentMessageSubmissionResponse:
+    target = await _instance_response(result.instance, conversation_repository, llm_registry_gateway)
     return AgentMessageSubmissionResponse(
         status=result.status,
         task_id=result.task_id,
@@ -1553,11 +1612,9 @@ async def _submission_response(
         client_message_id=result.client_message_id,
         queued_for_later=result.queued_for_later,
         message_metadata=result.message_metadata,
-        root_agent_instance=await _instance_response(
-            result.instance,
-            conversation_repository,
-            llm_registry_gateway,
-        ),
+        root_agent_instance=target,
+        agent_instance=target,
+        interaction_resolution=result.interaction_resolution,
     )
 
 

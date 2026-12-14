@@ -1026,6 +1026,9 @@ def create_app(
             None,
         )
         try:
+            recovered = await agent_runtime_gateway.areset_runtime_state(chat_bubble_service.alegacy_interaction)
+            if recovered:
+                logger.info('Runtime instance state recovered: count=%s', recovered)
             execution_loop_logger.start()
             event_loop_monitor.start()
             await perf_monitor.start()
@@ -1520,7 +1523,7 @@ def create_app(
         allow_origin_regex=_runtime_cors_allow_origin_regex(),
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Network-Trace-Id"],
-        expose_headers=["x-network-trace-id"],
+        expose_headers=["x-network-trace-id", "X-Instance-Inventory-Version", "X-Runtime-Boot-Id"],
         allow_credentials=False,
     )
 

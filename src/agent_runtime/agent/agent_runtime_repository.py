@@ -2,10 +2,52 @@
 """Agent 运行时任务与实例仓储接口。"""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Protocol
 
 from agent_runtime.agent.agent_instance import AgentInstance
-from agent_runtime.agent.agent_task import AgentTask
+from agent_runtime.agent.agent_task import AgentParentChildRelation, AgentTask
+
+
+@dataclass(frozen=True, slots=True)
+class SceneInventory:
+    scene_id: str
+    task: AgentTask | None = None
+    agent_instances: tuple[AgentInstance, ...] = ()
+    parent_child_relations: tuple[AgentParentChildRelation, ...] = ()
+
+    @property
+    def root(self) -> AgentInstance | None:
+        return self.agent_instances[0] if self.agent_instances else None
+
+    @property
+    def inventory_version(self) -> int:
+        return self.root.inventory_version if self.root else 0
+
+    @classmethod
+    def snapshot(
+        cls, scene_id: str, task: AgentTask, instances: tuple[AgentInstance, ...],
+    ) -> SceneInventory:
+        by_id = {i.instance_id: i for i in instances if i.task_id == task.task_id}
+        root = by_id.get(task.root_agent_instance_id)
+        if root is None or task.scene_id != scene_id:
+            raise ValueError("场景绑定已变化。")
+        children: dict[str, list[AgentParentChildRelation]] = {}
+        for edge in task.parent_child_relations:
+            if not task.is_terminal and not edge.is_released and edge.child_instance_id in by_id:
+                children.setdefault(edge.parent_instance_id, []).append(edge)
+        live = [root]
+        edges = []
+        seen = {root.instance_id}
+        for parent in live:
+            for edge in children.get(parent.instance_id, ()):
+                if edge.child_instance_id not in seen:
+                    edges.append(edge)
+                    seen.add(edge.child_instance_id)
+                    live.append(by_id[edge.child_instance_id])
+        if any(not 0 < item.status_version <= root.inventory_version for item in live):
+            raise ValueError('场景状态水位尚未初始化。')
+        return cls(scene_id, task, tuple(live), tuple(edges))
 
 
 class AgentRuntimeTx(Protocol):
@@ -21,7 +63,13 @@ class AgentRuntimeTx(Protocol):
         """在当前事务内按 instance_id 获取 Agent 实例运行态。"""
 
     def save_agent_instance(self, instance: AgentInstance) -> None:
-        """在当前事务内保存或覆盖 Agent 实例运行态。"""
+        """更新事务中新读的实例；不存在则拒绝。"""
+
+    def insert_agent_instance(self, instance: AgentInstance) -> None:
+        """仅供创建路径。"""
+
+    def set_inventory_version(self, root_id: str, version: int) -> None:
+        """只写 root 水位，不改 root 状态。"""
 
     def delete_agent_instance(self, instance_id: str) -> None:
         """在当前事务内删除一次性 Agent 实例。"""
@@ -31,6 +79,9 @@ class AgentRuntimeTx(Protocol):
 
     def contains_agent_instance(self, instance_id: str) -> bool:
         """在当前事务内判断 Agent 实例是否存在。"""
+
+    def has_bound_scene_root(self, scene_id: str) -> bool:
+        """在首次创建的写事务中检查是否已有绑定的根实例。"""
 
     def list_tasks_by_scene_id(self, scene_id: str) -> list[AgentTask]:
         """在当前事务内列出指定 scene 下的全部任务，按 created_at 倒序。"""
@@ -53,7 +104,7 @@ class AgentRuntimeRepository(Protocol):
         """列出当前仓储中的全部任务。"""
 
     def save_agent_instance(self, instance: AgentInstance) -> None:
-        """保存或覆盖 Agent 实例运行态。"""
+        """只更新已有的实例；创建须使用事务的 insert_agent_instance。"""
 
     def get_agent_instance(self, instance_id: str) -> AgentInstance | None:
         """按 instance_id 获取 Agent 实例运行态。"""
@@ -75,8 +126,13 @@ class AgentRuntimeRepository(Protocol):
         没有任何任务时返回空列表，不抛错。
         """
 
-    def reset_runtime_state(self) -> int:
-        ...
+    async def aget_scene_inventory(self, scene_id: str) -> SceneInventory: ...
+
+    async def aget_scene_inventory_version(self, scene_id: str) -> int: ...
+
+    async def areset_runtime_state(self, lookup=None) -> int: ...
+
+    def reset_runtime_state(self) -> int: ...
 
     def contains_task(self, task_id: str) -> bool:
         """判断任务是否存在。"""

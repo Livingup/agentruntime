@@ -2,13 +2,19 @@
 """Agent 运行时任务与实例管理领域服务。"""
 from __future__ import annotations
 
+import asyncio
 import inspect
+from dataclasses import dataclass, replace
 import logging
 from collections.abc import Sequence
 from threading import RLock
 from typing import Any, Callable, Protocol, TypeVar, runtime_checkable
 from uuid import uuid4
 
+from agent_runtime.communication.runtime_event_publisher import (
+    RuntimeCommunicationContext, RuntimeEventNotAccepted, RuntimeEventPublisher,
+)
+from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 from agent_runtime.agent.agent_instance import (
     AGENT_INSTANCE_STATUS_READY,
     AGENT_INSTANCE_STATUS_RUNNING,
@@ -21,6 +27,7 @@ from agent_runtime.agent.agent_instance import (
 from agent_runtime.agent.agent_runtime_repository import (
     AgentRuntimeRepository,
     AgentRuntimeTx,
+    SceneInventory,
 )
 from agent_runtime.agent.agent_task import (
     AGENT_TASK_STATUS_COMPLETED,
@@ -70,6 +77,80 @@ class AgentInstanceLifecycleObserver(Protocol):
         ...
 
 
+class SceneRootAlreadyBound(ValueError):
+    """并发创建已经为场景绑定 root，attach 应重读胜出的绑定。"""
+
+
+@dataclass(frozen=True, slots=True)
+class _StatusChange:
+    scene_id: str
+    root_id: str
+    instance: AgentInstance
+    version: int
+    removed: bool = False
+
+
+class _StateTx:
+    """事务内变更集。只在 writer 中使用；不向外发送事件。"""
+
+    def __init__(self, tx: AgentRuntimeTx) -> None:
+        self.tx = tx
+        self.changes: list[_StatusChange] = []
+        self.clock: dict[str, int] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.tx, name)
+
+    def version(self, task: AgentTask) -> int:
+        root_id = task.root_agent_instance_id
+        if root_id not in self.clock:
+            root = self.tx.get_agent_instance(root_id)
+            if not root or root.inventory_version < root.status_version or not root.status_version:
+                raise ValueError('root 实例已失效或尚未完成升级。')
+            if root.task_id != task.task_id:
+                old = self.tx.get_task(root.task_id)
+                if not old or not old.is_terminal or not old.scene_id or old.scene_id != task.scene_id:
+                    raise ValueError('root 所属任务已变化。')
+            version = root.inventory_version + 1
+            self.clock[root_id] = version
+            self.tx.set_inventory_version(root_id, version)
+        return self.clock[root_id]
+
+    def commit(self, task: AgentTask, instance: AgentInstance, *, create: bool = False) -> AgentInstance:
+        root_id = task.root_agent_instance_id
+        before = None if create else self.tx.get_agent_instance(instance.instance_id)
+        if not create and (not before or before.status_version != instance.status_version):
+            raise ValueError("实例已失效或状态版本过期。")
+        if task.task_id != instance.task_id:
+            raise ValueError("任务与实例不匹配。")
+        if before and (before.task_id, before.status, before.waiting_reason, before.active_interaction_json) == (
+            instance.task_id, instance.status, instance.waiting_reason, instance.active_interaction_json,
+        ):
+            if root_id in self.clock and instance.instance_id == root_id:
+                instance = replace(instance, inventory_version=self.clock[root_id])
+            if instance != before:
+                self.tx.save_agent_instance(instance)
+            return instance
+        is_root = instance.instance_id == root_id
+        version = 1 if create and is_root else self.version(task)
+        updated = replace(instance, status_version=version, inventory_version=version if is_root else 0)
+        if create:
+            self.tx.insert_agent_instance(updated)
+        else:
+            self.tx.save_agent_instance(updated)
+        if task.scene_id:
+            self.changes.append(_StatusChange(task.scene_id, root_id, updated, version))
+        return updated
+
+    def remove(self, task: AgentTask, instance: AgentInstance) -> None:
+        if task.task_id != instance.task_id or task.root_agent_instance_id == instance.instance_id:
+            raise ValueError("无效的子实例归属。")
+        version = self.version(task)
+        self.tx.delete_agent_instance(instance.instance_id)
+        if task.scene_id:
+            self.changes.append(_StatusChange(task.scene_id, task.root_agent_instance_id, instance, version, True))
+
+
 class AgentRuntimeService:
     """Agent 任务与实例运行态领域服务。
 
@@ -87,6 +168,10 @@ class AgentRuntimeService:
     ) -> None:
         # Agent 运行态仓储。该仓储保存任务、实例和任务内父子关系树的当前事实。
         self._repository = repository
+        self._status_publisher: RuntimeEventPublisher | None = None
+        self._event_loop: asyncio.AbstractEventLoop | None = None
+        self._notifications: set[asyncio.Task] = set()
+        self._ensure_scene_stream: Callable | None = None
 
         # 同步路径/内存退路服务级操作锁；禁止跨越 await 持有。
         self._lock = RLock()
@@ -177,17 +262,93 @@ class AgentRuntimeService:
 
     # ── 仓储调度原语（同步 tx + 异步 HotDatabaseWriter tx） ────────────────
 
+    def set_status_publisher(self, publisher: RuntimeEventPublisher, ensure_scene_stream: Callable) -> None:
+        self._status_publisher = publisher
+        self._ensure_scene_stream = ensure_scene_stream
+
+    def _schedule_notifications(self, changes: tuple[_StatusChange, ...]) -> None:
+        coro = self._publish_changes(changes)
+        try:
+            worker = get_runtime_task_registry().create_task(
+                coro, task_name='instance-status-notify', owner_type='agent_runtime',
+                owner_id=changes[0].root_id, task_class='instance_status_notification',
+            )
+        except Exception:
+            coro.close()
+            logger.exception('agent.instance.notification_schedule_failed')
+            return
+        self._notifications.add(worker)
+        worker.add_done_callback(self._notifications.discard)
+
+    async def adrain_notifications(self) -> None:
+        await asyncio.sleep(0)
+        while self._notifications:
+            await asyncio.gather(*tuple(self._notifications), return_exceptions=True)
+
+    async def _publish_changes(self, changes: tuple[_StatusChange, ...]) -> None:
+        publisher = self._status_publisher
+        if not publisher:
+            return
+        for change in changes:
+            instance = change.instance
+            scope = dict(scene_id=change.scene_id, task_id=instance.task_id,
+                         agent_instance_id=instance.instance_id, root_agent_instance_id=change.root_id)
+            context = RuntimeCommunicationContext(
+                stream_id=f'stream-scene-{change.scene_id}', actor_type='agent_instance',
+                actor_id=instance.instance_id, trace_id=instance.trace_id, metadata=scope,
+            )
+            payload = dict(scope, status_version=str(change.version), agent_definition_id=instance.agent_definition_id)
+            if change.removed:
+                payload['released'] = True
+            else:
+                payload.update(instance.status_fields())
+                payload['interaction_resolution'] = instance.resolution_fields()
+            event = 'agent.instance.removed' if change.removed else 'agent.instance.status_changed'
+            try:
+                try:
+                    if change.version == 1 and self._ensure_scene_stream is not None:
+                        await self._ensure_scene_stream(
+                            stream_id=context.stream_id, scene_id=change.scene_id,
+                            workspace_path=instance.current_working_directory,
+                            task_id=instance.task_id, instance=instance,
+                        )
+                    await publisher.publish(context, event, payload, source='agent_runtime')
+                except RuntimeEventNotAccepted as exc:
+                    if not await exc.retry():
+                        logger.warning('agent.instance.notification_not_accepted')
+            except Exception:
+                logger.exception('agent.instance.notification_failed')
+
+    @staticmethod
+    def _collect(tx: AgentRuntimeTx, fn: Callable) -> tuple[Any, tuple[_StatusChange, ...]]:
+        state = _StateTx(tx)
+        result = fn(state)
+        return result, tuple(state.changes)
+
     def _run_write_tx(
         self,
         operation: str,
         fn: Callable[[AgentRuntimeTx], _T],
     ) -> _T:
         run_tx = getattr(self._repository, "run_write_transaction", None)
-        if callable(run_tx):
-            with self._lock:
-                return run_tx(operation, fn)
         with self._lock:
-            return fn(self._repository)
+            if callable(run_tx):
+                result, changes = run_tx(operation, lambda tx: self._collect(tx, fn))
+            else:
+                result, changes = self._collect(self._repository, fn)
+        if changes and self._status_publisher:
+            loop = self._event_loop
+            if not loop:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    logger.warning('agent.instance.notification_no_runtime_loop')
+                    return result
+            try:
+                loop.call_soon_threadsafe(self._schedule_notifications, changes)
+            except RuntimeError:
+                logger.warning('agent.instance.notification_runtime_closed')
+        return result
 
     async def _arun_write_tx(
         self,
@@ -195,10 +356,111 @@ class AgentRuntimeService:
         fn: Callable[[AgentRuntimeTx], _T],
     ) -> _T:
         arun_tx = getattr(self._repository, "arun_write_transaction", None)
+        self._event_loop = asyncio.get_running_loop()
         if inspect.iscoroutinefunction(arun_tx):
-            return await arun_tx(operation, fn)
-        with self._lock:
-            return fn(self._repository)
+            result, changes = await arun_tx(operation, lambda tx: self._collect(tx, fn))
+        else:
+            with self._lock:
+                result, changes = self._collect(self._repository, fn)
+        if changes:
+            await self._publish_changes(changes)
+        return result
+
+    async def aget_scene_inventory(self, scene_id: str) -> SceneInventory:
+        _require_non_blank(scene_id, 'scene_id')
+        return await self._repository.aget_scene_inventory(scene_id)
+
+    async def aget_scene_inventory_version(self, scene_id: str) -> int:
+        read = getattr(self._repository, 'aget_scene_inventory_version', None)
+        if read:
+            return await read(scene_id)
+        return (await self.aget_scene_inventory(scene_id)).inventory_version
+
+    def _active_task(self, tx: AgentRuntimeTx, instance: AgentInstance) -> AgentTask:
+        task = self._get_required_task_tx(tx, instance.task_id)
+        if task.is_terminal:
+            raise ValueError('任务已结束。')
+        current = instance
+        visited = set()
+        while current.instance_id != task.root_agent_instance_id:
+            edge = task.child_relation_of(current.instance_id)
+            if edge is None or edge.is_released or current.instance_id in visited:
+                raise ValueError('实例已释放或关系无效。')
+            visited.add(current.instance_id)
+            current = self._get_required_instance_tx(tx, edge.parent_instance_id)
+            if current.task_id != task.task_id:
+                raise ValueError('父实例所属任务已变化。')
+        return task
+
+    async def acommit_execution_state(
+        self, instance_id: str, *, task_id: str, version: int, status: str,
+        request: dict | None = None, failure_message: str | None = None,
+        wake_conversation_id: str | None = None,
+    ) -> AgentInstance:
+        def commit(tx: _StateTx) -> AgentInstance:
+            instance = self._get_required_instance_tx(tx, instance_id)
+            if instance.task_id != task_id or version != instance.status_version:
+                raise ValueError('执行已换代。')
+            task = self._active_task(tx, instance)
+            if instance.waiting_reason == 'user_input':
+                raise ValueError('缺少当前交互的回答。')
+            if wake_conversation_id is not None and (
+                instance.conversation_id != wake_conversation_id or instance.waiting_reason != 'external_event'
+            ):
+                raise ValueError('定时唤醒已失效。')
+            if status == 'running':
+                if instance.status == 'running':
+                    raise ValueError('已有执行占用实例。')
+                tx.save_task(task.mark_started())
+            elif instance.status != 'running':
+                raise ValueError('执行已结束。')
+            elif not failure_message:
+                tx.save_task(task.transition_to(AGENT_TASK_STATUS_UNFINISHED))
+            if request:
+                updated = instance.request_input(request, tx.version(task))
+            else:
+                updated = instance.transition_to(
+                    status, waiting_reason='external_event' if status == 'waiting' else None,
+                    failure_message=failure_message,
+                )
+            return tx.commit(task, updated)
+        return await self._arun_write_tx('commit_execution_state', commit)
+
+    async def aaccept_instance_message(
+        self, instance_id: str, *, task_id: str, pending: PendingAgentUserMessage,
+        reply: dict | None, queued: bool,
+    ) -> tuple[AgentInstance, PendingAgentUserMessage, bool, bool]:
+        def accept(tx: _StateTx) -> tuple[AgentInstance, PendingAgentUserMessage, bool, bool]:
+            instance = self._get_required_instance_tx(tx, instance_id)
+            if instance.task_id != task_id:
+                raise ValueError('消息所属的任务已变化。')
+            resolution = None
+            if reply is not None:
+                resolution, duplicate = instance.answer_resolution(pending, reply)
+                if duplicate:
+                    return instance, replace(pending, message_id=resolution['pending_message_id']), False, True
+            task = self._active_task(tx, instance)
+            if pending.client_message_id:
+                if (instance.last_interaction_resolution or {}).get('client_message_id') == pending.client_message_id:
+                    raise ValueError('该消息标识已经用于交互回答。')
+                for existing in instance.pending_user_messages:
+                    if existing.client_message_id == pending.client_message_id:
+                        if reply or existing.user_text != pending.user_text or existing.attachments != pending.attachments:
+                            raise ValueError('重复提交标识。')
+                        return instance, existing, True, True
+            if queued != (instance.status == 'running'):
+                raise ValueError('执行状态已变化，请刷新后重试。')
+            defer = queued or (instance.waiting_reason == 'user_input' and reply is None)
+            updated = instance.enqueue_user_message(pending)
+            if defer:
+                tx.save_agent_instance(updated)
+                return updated, pending, True, False
+            if updated.execution_substate == EXECUTION_SUBSTATE_NOTE_UPDATE:
+                updated = updated.exit_note_update()
+            updated = updated.transition_to('running', resolution=resolution)
+            tx.save_task(task.mark_started())
+            return tx.commit(task, updated), pending, False, False
+        return await self._arun_write_tx('accept_instance_message', accept)
 
     async def _repo_read_async(self, async_name: str, sync_name: str, *args: Any) -> Any:
         fn = getattr(self._repository, async_name, None)
@@ -228,6 +490,8 @@ class AgentRuntimeService:
         if tx.contains_task(actual_task_id):
             raise ValueError(f"Agent 任务已存在: {actual_task_id}")
         _require_non_blank(actual_root_instance_id, "instance_id")
+        if scene_id and tx.has_bound_scene_root(scene_id):
+            raise SceneRootAlreadyBound('场景已有绑定的 root 实例。')
         if tx.contains_agent_instance(actual_root_instance_id):
             raise ValueError(f"Agent 实例已存在: {actual_root_instance_id}")
         root_instance = AgentInstance(
@@ -249,8 +513,7 @@ class AgentRuntimeService:
             scene_id=scene_id,
         )
         tx.save_task(task)
-        tx.save_agent_instance(root_instance)
-        return task, root_instance
+        return task, tx.commit(task, root_instance, create=True)
 
     def _do_create_child_agent_instance(
         self,
@@ -273,6 +536,7 @@ class AgentRuntimeService:
         parent_instance = self._get_required_instance_tx(tx, parent_instance_id)
         if parent_instance.task_id != task_id:
             raise ValueError("父 Agent 实例不属于指定任务。")
+        self._active_task(tx, parent_instance)
         _require_non_blank(actual_child_instance_id, "instance_id")
         if tx.contains_agent_instance(actual_child_instance_id):
             raise ValueError(f"Agent 实例已存在: {actual_child_instance_id}")
@@ -295,8 +559,7 @@ class AgentRuntimeService:
         )
         relation = updated_task.parent_child_relations[-1]
         tx.save_task(updated_task)
-        tx.save_agent_instance(child_instance)
-        return updated_task, child_instance, relation
+        return updated_task, tx.commit(updated_task, child_instance, create=True), relation
 
     def _do_release_child_agent_instance(
         self,
@@ -305,6 +568,7 @@ class AgentRuntimeService:
         child_instance_id: str,
         *,
         reason: str,
+        finishing: tuple[str, int] | None = None,
     ) -> tuple[AgentTask, list[AgentInstance]]:
         parent_instance = self._get_required_instance_tx(tx, parent_instance_id)
         child_instance = self._get_required_instance_tx(tx, child_instance_id)
@@ -319,6 +583,15 @@ class AgentRuntimeService:
         if relation.is_released:
             raise ValueError(f"子 Agent 已释放: {child_instance_id}")
         release_instance_ids = self._collect_unreleased_child_tree(task, child_instance_id)
+        if finishing is not None:
+            if finishing != (child_instance.task_id, child_instance.status_version) or child_instance.status != 'running':
+                raise ValueError('子执行已换代。')
+        self._active_task(tx, child_instance)
+        for iid in release_instance_ids:
+            if finishing is not None and iid == child_instance_id:
+                continue
+            if self._get_required_instance_tx(tx, iid).status == 'running':
+                raise ValueError('不能释放执行中的子 Agent。')
         updated_task = task.release_child_tree(
             child_instance_id,
             released_by_instance_id=parent_instance_id,
@@ -341,6 +614,8 @@ class AgentRuntimeService:
             for relation in task.parent_child_relations
             if not relation.is_released
         )
+        if any(self._get_required_instance_tx(tx, iid).status == 'running' for iid in release_instance_ids):
+            raise ValueError('不能释放执行中的子 Agent。')
         updated_task = task.release_all_children(
             released_by_instance_id=None,
             reason=reason,
@@ -362,10 +637,13 @@ class AgentRuntimeService:
         tx: AgentRuntimeTx,
         task_id: str,
         root_instance_id: str,
+        *, expected_root_version: int | None = None,
     ) -> tuple[AgentTask, AgentInstance, list[AgentInstance]]:
         task = self._get_required_task_tx(tx, task_id)
         instance = self._get_required_instance_tx(tx, root_instance_id)
         self._ensure_scene_root_instance(task, instance)
+        if expected_root_version is not None and (task.is_terminal or instance.status_version != expected_root_version):
+            raise ValueError('任务已结束或 root 已换代。')
         updated_task = task.transition_to(AGENT_TASK_STATUS_COMPLETED).release_all_children(
             released_by_instance_id=None,
             reason="scene_task_completed",
@@ -380,8 +658,7 @@ class AgentRuntimeService:
         )
         updated_instance = instance.reset_for_next_scene_task()
         tx.save_task(updated_task)
-        tx.save_agent_instance(updated_instance)
-        return updated_task, updated_instance, released_instances
+        return updated_task, tx.commit(updated_task, updated_instance), released_instances
 
     def _do_reset_scene_root_agent_instance_for_next_task(
         self,
@@ -395,8 +672,7 @@ class AgentRuntimeService:
         if not task.is_terminal:
             raise ValueError(f"Scene task 尚未结束，不能重置 root agent instance: {task_id}")
         updated_instance = instance.reset_for_next_scene_task()
-        tx.save_agent_instance(updated_instance)
-        return updated_instance
+        return tx.commit(task, updated_instance)
 
     def _do_prepare_scene_root_agent_instance_for_new_task(
         self,
@@ -426,8 +702,7 @@ class AgentRuntimeService:
             trace_id=new_trace_id,
         )
         tx.save_task(next_task)
-        tx.save_agent_instance(updated_instance)
-        return next_task, updated_instance, previous_task
+        return next_task, tx.commit(next_task, updated_instance), previous_task
 
     def _do_bind_agent_instance_conversation(
         self,
@@ -481,8 +756,10 @@ class AgentRuntimeService:
         tx: AgentRuntimeTx,
         instance_id: str,
         predicate: Callable[[PendingAgentUserMessage], bool] | None,
+        claim: tuple[str, int] | None = None,
     ) -> tuple[AgentInstance, tuple[PendingAgentUserMessage, ...]]:
         instance = self._get_required_instance_tx(tx, instance_id)
+        self._check_inbox_claim(instance, claim)
         updated, drained_messages = instance.drain_pending_user_messages(predicate=predicate)
         if drained_messages:
             tx.save_agent_instance(updated)
@@ -525,8 +802,13 @@ class AgentRuntimeService:
         target_status: AgentTaskStatus,
         *,
         failure_message: str | None = None,
+        expected_root_version: int | None = None,
     ) -> tuple[AgentTask, list[AgentInstance]]:
         task = self._get_required_task_tx(tx, task_id)
+        if expected_root_version is not None:
+            current = self._get_required_instance_tx(tx, task.root_agent_instance_id)
+            if task.is_terminal or current.task_id != task_id or current.status_version != expected_root_version:
+                raise ValueError('任务已结束或 root 已换代。')
         cleaned_failure_message = failure_message.strip() if failure_message is not None else None
         updated = task.transition_to(
             target_status,
@@ -549,6 +831,10 @@ class AgentRuntimeService:
                 reason=release_reason,
             )
             released_instances = self._delete_released_agent_instances_tx(tx, release_instance_ids)
+            root = self._get_required_instance_tx(tx, task.root_agent_instance_id)
+            if root.task_id != task_id:
+                raise ValueError('root 已绑定其他任务。')
+            tx.commit(task, root.transition_to('idle', failure_message=cleaned_failure_message))
         tx.save_task(updated)
         return updated, released_instances
 
@@ -562,12 +848,15 @@ class AgentRuntimeService:
     ) -> AgentInstance:
         instance = self._get_required_instance_tx(tx, instance_id)
         cleaned_failure_message = failure_message.strip() if failure_message is not None else None
-        updated = instance.transition_to(
-            target_status,
-            failure_message=cleaned_failure_message,
-        )
-        tx.save_agent_instance(updated)
-        return updated
+        task = self._get_required_task_tx(tx, instance.task_id)
+        if instance.waiting_reason == 'user_input':
+            if target_status == 'running':
+                raise ValueError('当前交互尚未回答。')
+            return instance
+        if target_status == 'running':
+            self._active_task(tx, instance)
+        updated = instance.transition_to(target_status, failure_message=cleaned_failure_message)
+        return tx.commit(task, updated)
 
     # ── 同步公开 API ──────────────────────────────────────────────────────────
 
@@ -823,22 +1112,21 @@ class AgentRuntimeService:
         """确认任务仍处于未完成生命周期状态。"""
         return self._transition_task(task_id, AGENT_TASK_STATUS_UNFINISHED)
 
-    def complete_task(self, task_id: str) -> AgentTask:
+    def complete_task(self, task_id: str, *, expected_root_version: int | None = None) -> AgentTask:
         """显式标记任务完成。任务完成不由单个实例完成自动推导。"""
-        return self._transition_task(task_id, AGENT_TASK_STATUS_COMPLETED)
+        return self._transition_task(task_id, AGENT_TASK_STATUS_COMPLETED, expected_root_version=expected_root_version)
 
     def complete_scene_task_and_reset_root_agent_instance(
         self,
         task_id: str,
         root_instance_id: str,
+        *, expected_root_version: int | None = None,
     ) -> tuple[AgentTask, AgentInstance]:
         """完成 Scene 当前 task，并把长期复用的 root agent instance 恢复为待命状态。"""
         updated_task, updated_instance, released_instances = self._run_write_tx(
             "complete_scene_task_and_reset_root_agent_instance",
             lambda tx: self._do_complete_scene_task_and_reset_root_agent_instance(
-                tx,
-                task_id,
-                root_instance_id,
+                tx, task_id, root_instance_id, expected_root_version=expected_root_version,
             ),
         )
         self._notify_instances_released([instance.instance_id for instance in released_instances])
@@ -882,12 +1170,13 @@ class AgentRuntimeService:
             )
         return next_task, updated_instance
 
-    def fail_task(self, task_id: str, failure_message: str) -> AgentTask:
+    def fail_task(
+        self, task_id: str, failure_message: str, *, expected_root_version: int | None = None,
+    ) -> AgentTask:
         """标记任务失败。"""
         return self._transition_task(
-            task_id,
-            AGENT_TASK_STATUS_FAILED,
-            failure_message=failure_message,
+            task_id, AGENT_TASK_STATUS_FAILED, failure_message=failure_message,
+            expected_root_version=expected_root_version,
         )
 
     def cancel_task(self, task_id: str) -> AgentTask:
@@ -1032,16 +1321,18 @@ class AgentRuntimeService:
         instance_id: str,
         *,
         predicate: Callable[[PendingAgentUserMessage], bool] | None = None,
+        claim: tuple[str, int] | None = None,
     ) -> tuple[AgentInstance, tuple[PendingAgentUserMessage, ...]]:
         """按 FIFO 顺序取出并清空 Agent 实例待处理用户消息队列。"""
         read_empty = getattr(self._repository, "get_empty_inbox_instance", None)
         if callable(read_empty):
             empty = read_empty(instance_id)
             if empty is not None:
+                self._check_inbox_claim(empty, claim)
                 return empty, ()
         return self._run_write_tx(
             "drain_agent_instance_user_messages",
-            lambda tx: self._do_drain_agent_instance_user_messages(tx, instance_id, predicate),
+            lambda tx: self._do_drain_agent_instance_user_messages(tx, instance_id, predicate, claim),
         )
 
     def remove_agent_instance_user_message(
@@ -1076,8 +1367,9 @@ class AgentRuntimeService:
 
     # ── 异步公开 API（无 RLock 持锁跨越 await；提交后在事件循环触发观察者） ────
 
-    async def areset_runtime_state(self) -> int:
-        return await self._repo_read_async("areset_runtime_state", "reset_runtime_state")
+    async def areset_runtime_state(self, lookup: Callable | None = None) -> int:
+        self._event_loop = asyncio.get_running_loop()
+        return await self._repository.areset_runtime_state(lookup)
 
     async def acreate_task_with_root_agent_instance(
         self,
@@ -1265,6 +1557,17 @@ class AgentRuntimeService:
         child_ids = task.unreleased_children_of(parent_instance_id)
         return [await self._aget_required_instance(child_id) for child_id in child_ids]
 
+    async def afinish_child_execution(
+        self, parent_id: str, instance_id: str, *, task_id: str, version: int, reason: str,
+    ) -> tuple[AgentTask, list[AgentInstance]]:
+        task, released = await self._arun_write_tx(
+            'finish_child_execution', lambda tx: self._do_release_child_agent_instance(
+                tx, parent_id, instance_id, reason=reason, finishing=(task_id, version),
+            ),
+        )
+        self._notify_instances_released([item.instance_id for item in released])
+        return task, released
+
     async def arelease_child_agent_instance(
         self,
         parent_instance_id: str,
@@ -1320,20 +1623,21 @@ class AgentRuntimeService:
     async def aresume_task(self, task_id: str) -> AgentTask:
         return await self._atransition_task(task_id, AGENT_TASK_STATUS_UNFINISHED)
 
-    async def acomplete_task(self, task_id: str) -> AgentTask:
-        return await self._atransition_task(task_id, AGENT_TASK_STATUS_COMPLETED)
+    async def acomplete_task(self, task_id: str, *, expected_root_version: int | None = None) -> AgentTask:
+        return await self._atransition_task(
+            task_id, AGENT_TASK_STATUS_COMPLETED, expected_root_version=expected_root_version,
+        )
 
     async def acomplete_scene_task_and_reset_root_agent_instance(
         self,
         task_id: str,
         root_instance_id: str,
+        *, expected_root_version: int | None = None,
     ) -> tuple[AgentTask, AgentInstance]:
         updated_task, updated_instance, released_instances = await self._arun_write_tx(
             "complete_scene_task_and_reset_root_agent_instance",
             lambda tx: self._do_complete_scene_task_and_reset_root_agent_instance(
-                tx,
-                task_id,
-                root_instance_id,
+                tx, task_id, root_instance_id, expected_root_version=expected_root_version,
             ),
         )
         self._notify_instances_released([instance.instance_id for instance in released_instances])
@@ -1375,11 +1679,12 @@ class AgentRuntimeService:
             )
         return next_task, updated_instance
 
-    async def afail_task(self, task_id: str, failure_message: str) -> AgentTask:
+    async def afail_task(
+        self, task_id: str, failure_message: str, *, expected_root_version: int | None = None,
+    ) -> AgentTask:
         return await self._atransition_task(
-            task_id,
-            AGENT_TASK_STATUS_FAILED,
-            failure_message=failure_message,
+            task_id, AGENT_TASK_STATUS_FAILED, failure_message=failure_message,
+            expected_root_version=expected_root_version,
         )
 
     async def acancel_task(self, task_id: str) -> AgentTask:
@@ -1486,20 +1791,50 @@ class AgentRuntimeService:
             lambda tx: self._do_enqueue_agent_instance_user_message(tx, instance_id, pending_message),
         )
 
+    @staticmethod
+    def _check_inbox_claim(instance: AgentInstance, claim: tuple[str, int] | None) -> None:
+        if claim is not None and (instance.status != 'running' or (instance.task_id, instance.status_version) != claim):
+            raise ValueError('执行已失效，不能消费当前来信。')
+
+    async def aclaim_instance_inbox(
+        self, instance_id: str, *, claim: tuple[str, int],
+    ) -> AgentInstance:
+        """认领本轮 FIFO，不提前删除。会话写入成功后由原 drain 按消息 ID 确认。"""
+        read_empty = getattr(self._repository, 'aget_empty_inbox_instance', None)
+        if inspect.iscoroutinefunction(read_empty):
+            empty = await read_empty(instance_id)
+            if empty is not None:
+                self._check_inbox_claim(empty, claim)
+                return empty
+
+        def reserve(tx: AgentRuntimeTx) -> AgentInstance:
+            instance = self._get_required_instance_tx(tx, instance_id)
+            self._check_inbox_claim(instance, claim)
+            if all(message.in_delivery for message in instance.pending_user_messages):
+                return instance
+            messages = tuple(replace(m, in_delivery=True) for m in instance.pending_user_messages)
+            updated = replace(instance, pending_user_messages=messages)
+            tx.save_agent_instance(updated)
+            return updated
+
+        return await self._arun_write_tx('claim_instance_inbox', reserve)
+
     async def adrain_agent_instance_user_messages(
         self,
         instance_id: str,
         *,
         predicate: Callable[[PendingAgentUserMessage], bool] | None = None,
+        claim: tuple[str, int] | None = None,
     ) -> tuple[AgentInstance, tuple[PendingAgentUserMessage, ...]]:
         read_empty = getattr(self._repository, "aget_empty_inbox_instance", None)
         if inspect.iscoroutinefunction(read_empty):
             empty = await read_empty(instance_id)
             if empty is not None:
+                self._check_inbox_claim(empty, claim)
                 return empty, ()
         return await self._arun_write_tx(
             "drain_agent_instance_user_messages",
-            lambda tx: self._do_drain_agent_instance_user_messages(tx, instance_id, predicate),
+            lambda tx: self._do_drain_agent_instance_user_messages(tx, instance_id, predicate, claim),
         )
 
     async def aremove_agent_instance_user_message(
@@ -1540,15 +1875,14 @@ class AgentRuntimeService:
         target_status: AgentTaskStatus,
         *,
         failure_message: str | None = None,
+        expected_root_version: int | None = None,
     ) -> AgentTask:
         """执行任务状态流转并保存。"""
         updated, released_instances = self._run_write_tx(
             f"transition_task:{target_status}",
             lambda tx: self._do_transition_task(
-                tx,
-                task_id,
-                target_status,
-                failure_message=failure_message,
+                tx, task_id, target_status, failure_message=failure_message,
+                expected_root_version=expected_root_version,
             ),
         )
         self._notify_instances_released([instance.instance_id for instance in released_instances])
@@ -1561,14 +1895,13 @@ class AgentRuntimeService:
         target_status: AgentTaskStatus,
         *,
         failure_message: str | None = None,
+        expected_root_version: int | None = None,
     ) -> AgentTask:
         updated, released_instances = await self._arun_write_tx(
             f"transition_task:{target_status}",
             lambda tx: self._do_transition_task(
-                tx,
-                task_id,
-                target_status,
-                failure_message=failure_message,
+                tx, task_id, target_status, failure_message=failure_message,
+                expected_root_version=expected_root_version,
             ),
         )
         self._notify_instances_released([instance.instance_id for instance in released_instances])
@@ -1683,11 +2016,14 @@ class AgentRuntimeService:
     ) -> list[AgentInstance]:
         """在当前事务内删除已释放的一次性子 Agent 实例，并返回删除前快照供提交后发布事件。"""
         released_instances: list[AgentInstance] = []
+        task = None
         for instance_id in instance_ids:
             instance = tx.get_agent_instance(instance_id)
             if instance is None:
                 continue
-            tx.delete_agent_instance(instance_id)
+            if task is None:
+                task = self._get_required_task_tx(tx, instance.task_id)
+            tx.remove(task, instance)
             released_instances.append(instance)
         return released_instances
 
@@ -1695,7 +2031,7 @@ class AgentRuntimeService:
         """校验实例是指定 Scene task 的 root agent instance。"""
         if task.scene_id is None:
             raise ValueError(f"任务未绑定 Scene，不能按 Scene root agent instance 复用: {task.task_id}")
-        if task.root_agent_instance_id != instance.instance_id:
+        if task.task_id != instance.task_id or task.root_agent_instance_id != instance.instance_id:
             raise ValueError(
                 f"Agent 实例不是 Scene task 的 root instance: "
                 f"task_id={task.task_id} root={task.root_agent_instance_id} instance={instance.instance_id}"

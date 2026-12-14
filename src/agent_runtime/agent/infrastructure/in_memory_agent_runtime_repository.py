@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from threading import RLock
 from typing import TypeVar
 
@@ -10,6 +11,7 @@ from agent_runtime.agent.agent_instance import AgentInstance
 from agent_runtime.agent.agent_runtime_repository import (
     AgentRuntimeRepository,
     AgentRuntimeTx,
+    SceneInventory,
 )
 from agent_runtime.agent.agent_task import AgentTask
 
@@ -52,10 +54,26 @@ class InMemoryAgentRuntimeRepository(AgentRuntimeRepository):
         with self._lock:
             return sorted(self._tasks.values(), key=lambda item: item.created_at)
 
+    def insert_agent_instance(self, instance: AgentInstance) -> None:
+        with self._lock:
+            if instance.instance_id in self._instances:
+                raise ValueError('实例已存在。')
+            self._instances[instance.instance_id] = instance
+            self._instances_by_thread.setdefault(instance.thread_id, set()).add(instance.instance_id)
+
+    def set_inventory_version(self, root_id: str, version: int) -> None:
+        with self._lock:
+            root = self._instances[root_id]
+            if version <= root.inventory_version:
+                raise ValueError('清单水位过期。')
+            self._instances[root_id] = replace(root, inventory_version=version)
+
     def save_agent_instance(self, instance: AgentInstance) -> None:
-        """保存或覆盖 Agent 实例运行态，并维护线程索引。"""
         with self._lock:
             old = self._instances.get(instance.instance_id)
+            if old is None or old.status_version > instance.status_version:
+                raise ValueError('实例已释放或快照过期。')
+            instance = replace(instance, inventory_version=old.inventory_version)
             if old is not None and old.thread_id != instance.thread_id:
                 old_bucket = self._instances_by_thread.get(old.thread_id)
                 if old_bucket is not None:
@@ -93,7 +111,7 @@ class InMemoryAgentRuntimeRepository(AgentRuntimeRepository):
             instances: list[AgentInstance] = []
             for instance_id in task.agent_instance_ids:
                 instance = self._instances.get(instance_id)
-                if instance is not None:
+                if instance is not None and instance.task_id == task_id:
                     instances.append(instance)
             return instances
 
@@ -114,8 +132,31 @@ class InMemoryAgentRuntimeRepository(AgentRuntimeRepository):
             tasks = [task for task in self._tasks.values() if task.scene_id == scene_id]
             return sorted(tasks, key=lambda item: item.created_at, reverse=True)
 
+    def has_bound_scene_root(self, scene_id: str) -> bool:
+        with self._lock:
+            return any(
+                task.scene_id == scene_id and (root := self._instances.get(task.root_agent_instance_id))
+                and root.task_id == task.task_id for task in self._tasks.values()
+            )
+
     def reset_runtime_state(self) -> int:
-        return 0
+        # 内存仓没有跨进程遗留行；同一仓在宿主生命周期之间复用时也只结算失效的执行。
+        with self._lock:
+            clocks: dict[str, int] = {}
+            count = 0
+            for item in tuple(self._instances.values()):
+                if item.status != 'running' and item.waiting_reason != 'external_event':
+                    continue
+                task = self._tasks[item.task_id]
+                root_id = task.root_agent_instance_id
+                if root_id not in clocks:
+                    clocks[root_id] = self._instances[root_id].inventory_version + 1
+                    self.set_inventory_version(root_id, clocks[root_id])
+                reason = 'AgentRuntime restarted.' if item.status == 'running' else None
+                idle = item.transition_to('idle', failure_message=reason)
+                self.save_agent_instance(replace(idle, status_version=clocks[root_id]))
+                count += 1
+            return count
 
     def contains_task(self, task_id: str) -> bool:
         """判断任务是否存在。"""
@@ -138,7 +179,15 @@ class InMemoryAgentRuntimeRepository(AgentRuntimeRepository):
         """在服务级仓储锁内执行一次原子读写操作。"""
         del operation
         with self._lock:
-            return fn(self)
+            tasks, instances = self._tasks.copy(), self._instances.copy()
+            try:
+                return fn(self)
+            except BaseException:
+                self._tasks, self._instances = tasks, instances
+                self._instances_by_thread.clear()
+                for item in instances.values():
+                    self._instances_by_thread.setdefault(item.thread_id, set()).add(item.instance_id)
+                raise
 
     async def arun_write_transaction(
         self,
@@ -175,7 +224,20 @@ class InMemoryAgentRuntimeRepository(AgentRuntimeRepository):
     async def alist_tasks_by_scene_id(self, scene_id: str) -> list[AgentTask]:
         return self.list_tasks_by_scene_id(scene_id)
 
-    async def areset_runtime_state(self) -> int:
+    async def aget_scene_inventory(self, scene_id: str) -> SceneInventory:
+        with self._lock:
+            tasks = self.list_tasks_by_scene_id(scene_id)
+            for task in sorted(tasks, key=lambda t: t.is_terminal):
+                root = self._instances.get(task.root_agent_instance_id)
+                if root and root.task_id == task.task_id:
+                    instances = tuple(self.list_agent_instances_by_task(task.task_id))
+                    return SceneInventory.snapshot(scene_id, task, instances)
+            return SceneInventory(scene_id)
+
+    async def aget_scene_inventory_version(self, scene_id: str) -> int:
+        return (await self.aget_scene_inventory(scene_id)).inventory_version
+
+    async def areset_runtime_state(self, lookup=None) -> int:
         return self.reset_runtime_state()
 
     async def acontains_task(self, task_id: str) -> bool:

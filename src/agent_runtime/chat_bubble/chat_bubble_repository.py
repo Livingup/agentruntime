@@ -37,6 +37,12 @@ class ChatBubbleRepository(Protocol):
     def get_message(self, bubble_id: str) -> ChatBubbleMessage | None:
         """按气泡 ID 查询消息气泡。"""
 
+    async def alast_visible_message(
+        self, scene_id: str, instance_id: str, task_id: str, conversation_id: str | None,
+        task_created_at: str, is_root: bool,
+    ) -> ChatBubbleMessage | None:
+        """取当前绑定下最后一条有效可见消息，包含非交互后继。"""
+
     def list_scene_messages(
         self,
         scene_id: str,

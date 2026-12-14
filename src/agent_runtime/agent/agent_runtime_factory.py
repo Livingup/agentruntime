@@ -73,9 +73,6 @@ class AgentRuntimeFactory:
                 or engine_closed
             ):
                 repository = cls._create_repository(config, sqlite_engine=sqlite_engine)
-                reset_count = repository.reset_runtime_state()
-                if reset_count:
-                    logger.warning("Agent 运行态启动恢复已重置过期执行状态: reset_count=%s", reset_count)
                 service = AgentRuntimeService(repository)
                 cls._gateway = AgentRuntimeGatewayImpl(
                     service,

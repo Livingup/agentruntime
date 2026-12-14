@@ -7,7 +7,10 @@ Agent 静态模板数据由 agent_definition 模块维护，本文件中的 Agen
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field, replace
+from uuid import NAMESPACE_URL, uuid5
 from datetime import datetime, timezone
 from typing import Any, Callable, Final, TypeAlias
 
@@ -16,13 +19,16 @@ from agent_runtime.input_modality import INPUT_MODALITY_IMAGE, INPUT_MODALITY_PD
 AgentInstanceStatus: TypeAlias = str
 
 # Agent 实例当前没有执行循环在跑，可以接收用户消息并按需启动执行。
-AGENT_INSTANCE_STATUS_READY: Final[str] = "ready"
+AGENT_INSTANCE_STATUS_IDLE: Final[str] = "idle"
+AGENT_INSTANCE_STATUS_WAITING: Final[str] = "waiting"
+AGENT_INSTANCE_STATUS_READY: Final[str] = AGENT_INSTANCE_STATUS_IDLE  # 兼容内部导入
 
 # Agent 实例当前正在执行循环。此时仍接收用户消息，但只进入待处理消息队列。
 AGENT_INSTANCE_STATUS_RUNNING: Final[str] = "running"
 
 AGENT_INSTANCE_STATUSES: Final[frozenset[str]] = frozenset({
-    AGENT_INSTANCE_STATUS_READY,
+    AGENT_INSTANCE_STATUS_IDLE,
+    AGENT_INSTANCE_STATUS_WAITING,
     AGENT_INSTANCE_STATUS_RUNNING,
 })
 
@@ -30,6 +36,7 @@ AGENT_INSTANCE_STATUSES: Final[frozenset[str]] = frozenset({
 EXECUTION_SUBSTATE_NOTE_UPDATE: Final[str] = "note_update"
 
 _LEGACY_READY_INSTANCE_STATUSES: Final[frozenset[str]] = frozenset({
+    "ready",
     "created",
     "paused",
     "completed",
@@ -38,13 +45,12 @@ _LEGACY_READY_INSTANCE_STATUSES: Final[frozenset[str]] = frozenset({
 })
 
 
-def _normalize_instance_status(status: str) -> str:
-    """把历史实例生命周期态归一化为当前执行载体两态。"""
-    if status in AGENT_INSTANCE_STATUSES:
-        return status
-    if status in _LEGACY_READY_INSTANCE_STATUSES:
-        return AGENT_INSTANCE_STATUS_READY
-    raise ValueError(f"未知 Agent 实例状态: {status}")
+def decode_instance_status(status: str, version: int) -> str:
+    if version == 0 and status in _LEGACY_READY_INSTANCE_STATUSES:
+        return AGENT_INSTANCE_STATUS_IDLE
+    if status not in AGENT_INSTANCE_STATUSES:
+        raise ValueError(f"未知 Agent 实例状态: {status}")
+    return status
 
 
 def _utc_now() -> datetime:
@@ -109,6 +115,9 @@ class PendingAgentUserMessage:
     # 后端接收消息的时间，用于审计与 FIFO 排序辅助。
     received_at: datetime = None  # type: ignore[assignment]
 
+    # 写入会话前在运行库认领。保存成功才按消息 ID 从 FIFO 移除。
+    in_delivery: bool = False
+
     def __post_init__(self) -> None:
         """校验待处理用户消息的业务字段。"""
         _require_non_blank(self.message_id, "message_id")
@@ -134,8 +143,7 @@ class PendingAgentUserMessage:
 class AgentInstance:
     """Agent 运行时实例。
 
-    AgentInstance 表示可执行的 Agent 运行主体。它的主状态只表达执行载体是否正在运行：
-    ready 表示当前可接收输入并可启动执行；running 表示执行循环正在进行。普通子实例仍然
+    AgentInstance 表示可执行的 Agent 运行主体，区分空闲、执行与阻塞。普通子实例
     隶属于单个 task；Scene 绑定的 root agent instance 是长期复用的主 Agent 运行主体，
     可以在同一个 Scene 下依次承载多个 task。
     """
@@ -170,8 +178,7 @@ class AgentInstance:
 
     llm_policy_group_id: str | None = None
 
-    # 当前实例执行载体状态。ready 可接收输入，running 表示执行循环正在进行。
-    status: AgentInstanceStatus = AGENT_INSTANCE_STATUS_READY
+    status: AgentInstanceStatus = AGENT_INSTANCE_STATUS_IDLE
 
     # 当前实例执行子状态。None 表示普通业务执行态；"note_update" 表示正在执行 Note 上下文压缩更新。
     execution_substate: str | None = None
@@ -189,7 +196,7 @@ class AgentInstance:
     # 首次进入 running 的时间。
     started_at: datetime | None = None
 
-    # 最近一次进入 ready 的时间。
+    # 最近一次停止执行的时间。
     paused_at: datetime | None = None
 
     # 保留字段：实例作为执行载体不再进入 completed/cancelled 主状态，历史数据和审计仍可读取该时间。
@@ -200,6 +207,39 @@ class AgentInstance:
 
     # 最近一次执行失败或中断原因摘要，仅作审计快照，不代表实例进入 failed 主状态。
     failure_message: str | None = None
+
+    waiting_reason: str | None = None
+    status_version: int = 1
+    inventory_version: int = 0
+    active_interaction_json: str | None = field(default=None, repr=False)
+    last_interaction_resolution_json: str | None = field(default=None, repr=False)
+
+    @property
+    def active_interaction(self) -> dict[str, Any] | None:
+        return None if self.active_interaction_json is None else json.loads(self.active_interaction_json)
+
+    @property
+    def last_interaction_resolution(self) -> dict[str, Any] | None:
+        if self.last_interaction_resolution_json is None:
+            return None
+        return json.loads(self.last_interaction_resolution_json)
+
+    def status_fields(self) -> dict[str, Any]:
+        if self.status_version <= 0:
+            raise ValueError("实例状态尚未初始化。")
+        return {
+            "status": self.status, "waiting_reason": self.waiting_reason,
+            "status_version": str(self.status_version),
+            "interaction_id": (self.active_interaction or {}).get("interaction_id"),
+        }
+
+    def resolution_fields(self) -> dict[str, Any] | None:
+        resolution = self.last_interaction_resolution
+        if resolution is None:
+            return None
+        return {key: resolution.get(key) for key in (
+            "interaction_id", "bubble_id", "kind", "client_message_id", "selected_option_id",
+        )}
 
     def __post_init__(self) -> None:
         """校验 Agent 实例运行态事实的完整性。"""
@@ -215,9 +255,46 @@ class AgentInstance:
         _require_non_blank(self.trace_id, "trace_id")
         if self.conversation_id is not None:
             _require_non_blank(self.conversation_id, "conversation_id")
-        normalized_status = _normalize_instance_status(self.status)
-        if normalized_status != self.status:
-            object.__setattr__(self, "status", normalized_status)
+        if any(type(v) is not int or v < 0 for v in (self.inventory_version, self.status_version)):
+            raise ValueError("状态版本无效。")
+        if self.status not in AGENT_INSTANCE_STATUSES:
+            raise ValueError("实例状态无效。")
+        if self.status == AGENT_INSTANCE_STATUS_WAITING:
+            if self.waiting_reason not in {"user_input", "external_event"}:
+                raise ValueError("等待状态必须提供有效的等待原因。")
+        elif self.waiting_reason is not None:
+            raise ValueError("非等待状态不能带等待原因。")
+        active = self.active_interaction
+        if self.waiting_reason == "user_input":
+            if not isinstance(active, dict) or active.get("task_id") != self.task_id:
+                raise ValueError("缺少当前任务的交互请求。")
+            if active.get("conversation_id") != self.conversation_id:
+                raise ValueError("交互请求与当前会话不匹配。")
+            _require_non_blank(active.get("bubble_id"), "bubble_id")
+            _require_non_blank(active.get("interaction_id"), "interaction_id")
+            question = active.get('question')
+            if not isinstance(question, dict) or not isinstance(question.get('text'), str) or not question['text'].strip():
+                raise ValueError('交互问题不能为空。')
+            if not isinstance(active.get('options'), list) or type(active.get('allow_free_text')) is not bool:
+                raise ValueError('交互回复设置不合法。')
+            seen: set[str] = set()
+            for option in active['options']:
+                if not isinstance(option, dict):
+                    raise ValueError('交互选项不合法。')
+                _require_non_blank(option.get('id'), 'option.id')
+                _require_non_blank(option.get('label'), 'option.label')
+                if option['id'] in seen:
+                    raise ValueError('交互选项重复。')
+                seen.add(option['id'])
+            if not active['allow_free_text'] and not seen:
+                raise ValueError('交互问题缺少回答方式。')
+        elif self.active_interaction_json is not None:
+            raise ValueError("只有等待用户的实例才能带活动交互。")
+        resolution = self.last_interaction_resolution
+        if resolution is not None and (
+            resolution.get("task_id") != self.task_id or resolution.get("kind") not in {"answered", "superseded"}
+        ):
+            raise ValueError("交互结算与当前任务不匹配。")
         for pending_message in self.pending_user_messages:
             if not isinstance(pending_message, PendingAgentUserMessage):
                 raise ValueError("pending_user_messages 必须由 PendingAgentUserMessage 组成。")
@@ -234,7 +311,7 @@ class AgentInstance:
 
     @property
     def is_terminal(self) -> bool:
-        """实例是否已经进入终态。当前 AgentInstance 两态模型下实例没有终态。"""
+        """实例本身没有终态。"""
         return False
 
     def bind_conversation(
@@ -280,9 +357,8 @@ class AgentInstance:
         """
         now = at or _utc_now()
         return replace(
-            self,
+            self.transition_to(AGENT_INSTANCE_STATUS_IDLE, at=now),
             conversation_id=None,
-            status=AGENT_INSTANCE_STATUS_READY,
             updated_at=now,
             started_at=None,
             paused_at=now,
@@ -317,7 +393,10 @@ class AgentInstance:
             thread_id=thread_id,
             conversation_id=None,
             trace_id=trace_id,
-            status=AGENT_INSTANCE_STATUS_READY,
+            status=AGENT_INSTANCE_STATUS_IDLE,
+            waiting_reason=None,
+            active_interaction_json=None,
+            last_interaction_resolution_json=None,
             updated_at=now,
             started_at=None,
             paused_at=now,
@@ -353,7 +432,7 @@ class AgentInstance:
     ) -> "AgentInstance":
         """把用户发来的消息追加到待处理队列末尾。
 
-        所有用户消息统一先进入队列；running 时不打断当前执行循环，ready 时由执行引擎
+        所有用户消息统一先进入队列；running 时不打断当前执行循环，idle 时由执行引擎
         启动执行后在循环边界消费。
         """
         if not isinstance(pending_message, PendingAgentUserMessage):
@@ -417,7 +496,8 @@ class AgentInstance:
             ),
             None,
         )
-        if removed_message is None:
+        if (removed_message is None or removed_message.in_delivery
+                or (self.last_interaction_resolution or {}).get('pending_message_id') == message_id):
             return self, None
         return replace(
             self,
@@ -429,22 +509,75 @@ class AgentInstance:
             updated_at=at or _utc_now(),
         ), removed_message
 
+    def request_input(self, request: dict[str, Any], version: int) -> AgentInstance:
+        identity = [self.task_id, self.instance_id, request["interaction_id"], str(version)]
+        bubble_id = uuid5(NAMESPACE_URL, json.dumps(identity, separators=(",", ":")))
+        active = {
+            "task_id": self.task_id, "conversation_id": self.conversation_id,
+            "interaction_id": request["interaction_id"], "bubble_id": str(bubble_id),
+            "question": request["question"], "options": request.get("options") or [],
+            "allow_free_text": request.get("allow_free_text", True),
+            "created_at": _utc_now().isoformat(),
+        }
+        return self.transition_to(
+            AGENT_INSTANCE_STATUS_WAITING, waiting_reason="user_input", active_interaction=active,
+        )
+
+    def answer_resolution(
+        self, message: PendingAgentUserMessage, reply: dict[str, Any],
+    ) -> tuple[dict[str, Any], bool]:
+        """仅受理事务调用；返回受理凭证及是否重复，正文不进入凭证。"""
+        selected = reply.get("selected_option_id")
+        identity = [self.task_id, self.instance_id, reply.get("interaction_id"), reply.get("status_version")]
+        data = [*identity, selected, message.user_text, [a.resource_id for a in message.attachments]]
+        digest = hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
+        previous = self.last_interaction_resolution
+        if message.client_message_id and previous and previous.get("client_message_id") == message.client_message_id:
+            if previous.get("request_digest") != digest:
+                raise ValueError("该提交标识已用于不同的回答。")
+            return previous, True
+        active = self.active_interaction
+        if not active or reply.get("interaction_id") != active["interaction_id"] or (
+            reply.get("status_version") != str(self.status_version)
+        ):
+            raise ValueError("该交互请求已失效，请刷新后重试。")
+        if selected is not None:
+            if not any(item.get("id") == selected for item in active["options"]):
+                raise ValueError("选项不属于当前问题。")
+        elif not active["allow_free_text"]:
+            raise ValueError("当前问题不接受自定义回复。")
+        return {
+            "task_id": self.task_id, "interaction_id": active["interaction_id"],
+            "bubble_id": active["bubble_id"], "client_message_id": message.client_message_id,
+            "selected_option_id": selected, "kind": "answered", "request_digest": digest,
+            "pending_message_id": message.message_id, "request_version": str(self.status_version),
+        }, False
+
     def transition_to(
         self,
         target_status: AgentInstanceStatus,
         *,
+        waiting_reason: str | None = None,
+        active_interaction: dict[str, Any] | None = None,
+        resolution: dict[str, Any] | None = None,
         failure_message: str | None = None,
         at: datetime | None = None,
     ) -> "AgentInstance":
-        """按 ready/running 两态切换执行载体状态。
-
-        AgentInstance 不再表达 completed/failed/cancelled 终态；任务是否结束由 AgentTask 表达。
-        执行异常或 fail_task 只会把实例恢复到 ready，并把 failure_message 作为最近错误审计。
-        """
-        target_status = _normalize_instance_status(target_status)
+        """状态和当前阻塞同步变更，非回答失效只记 superseded。"""
+        previous = self.active_interaction
+        if previous and previous != active_interaction and resolution is None:
+            resolution = {
+                "kind": "superseded", "task_id": self.task_id,
+                "interaction_id": previous["interaction_id"], "bubble_id": previous["bubble_id"],
+                "request_version": str(self.status_version),
+            }
         now = at or _utc_now()
         values: dict[str, object] = {
-            "status": target_status,
+            "status": target_status, "waiting_reason": waiting_reason,
+            "active_interaction_json": json.dumps(active_interaction, ensure_ascii=False) if active_interaction else None,
+            "last_interaction_resolution_json": (
+                json.dumps(resolution, ensure_ascii=False) if resolution else self.last_interaction_resolution_json
+            ),
             "updated_at": now,
         }
         if target_status == AGENT_INSTANCE_STATUS_RUNNING:
@@ -457,7 +590,8 @@ class AgentInstance:
                     raise ValueError("failure_message 不能是空白字符串。")
                 values["failed_at"] = now
                 values["failure_message"] = cleaned_failure_message
-        if target_status == self.status and failure_message is None:
+        if (target_status == self.status and waiting_reason == self.waiting_reason
+                and previous == active_interaction and failure_message is None and resolution is None):
             return self
         return replace(self, **values)
 

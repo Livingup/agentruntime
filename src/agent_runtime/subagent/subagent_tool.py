@@ -113,7 +113,11 @@ async def send_agent_message(request: SendAgentMessageRequest, ctx: ToolRuntimeC
 
 @tool(
     name="get_agent_status",
-    description="查询当前 Agent 自身、未释放直接父 Agent 或未释放直接子 Agent 的公开状态：running / paused / ended。",
+    description=(
+        "查询自身、未释放直接父 Agent 或直接子 Agent 的 status 和 status_version。"
+        "status 为 idle、running 或 waiting；仅 waiting 有 waiting_reason：user_input 等待用户答复，"
+        "external_event 等待外部事件或定时唤醒。任务结果与释放关系不属于实例状态。"
+    ),
     execution_mode="blocking",
     blocking_pool=BlockingPool.DB_CORE,
     blocking_operation="tool.subagent.get_agent_status",

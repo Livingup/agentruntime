@@ -16,10 +16,13 @@ def _safe_runtime_task_label(value: str | None, *, max_length: int = 80) -> str:
     return (safe.strip("-._") or "unknown")[:max_length]
 
 
-from agent_runtime.agent.agent_instance import AgentInstance
+from agent_runtime.agent.agent_instance import AgentInstance, PendingAgentUserMessage
+from agent_runtime.agent.agent_runtime_repository import SceneInventory
+from agent_runtime.communication.runtime_event_publisher import CommunicationRuntimeEventPublisher
 from agent_runtime.agent.agent_runtime_service import (
     AgentInstanceLifecycleObserver,
     AgentRuntimeService,
+    SceneRootAlreadyBound,
 )
 from agent_runtime.agent.agent_task import AgentParentChildRelation, AgentTask
 from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
@@ -64,6 +67,11 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         # project.workspace_path，并校验 scene 与 workspace 归属；conversation_id 按 task 维度管理。
         self._scene_gateway = scene_gateway
         self._communication_gateway = communication_gateway
+        self._file_resource_service_getter = file_resource_service_getter
+        if communication_gateway is not None:
+            service.set_status_publisher(
+                CommunicationRuntimeEventPublisher(communication_gateway), self._aensure_scene_communication_stream,
+            )
         self._lifecycle_observer: AgentInstanceLifecycleObserver | None = None
         self._extra_lifecycle_observers: list[AgentInstanceLifecycleObserver] = []
         self._scene_cleanup: set[asyncio.Task] = set()
@@ -78,6 +86,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         # Producers are already stopped by lifespan. Join admitted terminal cleanup.
         while pending := [task for task in self._scene_cleanup if not task.done()]:
             await asyncio.wait(pending)
+        await self._service.adrain_notifications()
 
     def set_file_resource_service_getter(self, getter: Callable[[], Any]) -> None:
         self._file_resource_service_getter = getter
@@ -254,19 +263,19 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         """恢复不改变 Task 生命周期状态，仅保持未完成。"""
         return self._service.resume_task(task_id)
 
-    def complete_task(self, task_id: str) -> AgentTask:
+    def complete_task(self, task_id: str, *, expected_root_version: int | None = None) -> AgentTask:
         """显式标记任务完成。"""
-        return self._service.complete_task(task_id)
+        return self._service.complete_task(task_id, expected_root_version=expected_root_version)
 
     def complete_scene_task_and_reset_root_agent_instance(
         self,
         task_id: str,
         root_instance_id: str,
+        *, expected_root_version: int | None = None,
     ) -> tuple[AgentTask, AgentInstance]:
         """完成 Scene 当前 task，并把长期复用的 root agent instance 恢复为待命状态。"""
         return self._service.complete_scene_task_and_reset_root_agent_instance(
-            task_id,
-            root_instance_id,
+            task_id, root_instance_id, expected_root_version=expected_root_version,
         )
 
     def reset_scene_root_agent_instance_for_next_task(
@@ -287,9 +296,11 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         """为下一条用户消息创建新的 Scene task，并复用同一个 root agent instance。"""
         return self._service.prepare_scene_root_agent_instance_for_new_task(root_instance_id)
 
-    def fail_task(self, task_id: str, failure_message: str) -> AgentTask:
+    def fail_task(
+        self, task_id: str, failure_message: str, *, expected_root_version: int | None = None,
+    ) -> AgentTask:
         """标记任务失败。"""
-        return self._service.fail_task(task_id, failure_message)
+        return self._service.fail_task(task_id, failure_message, expected_root_version=expected_root_version)
 
     def cancel_task(self, task_id: str) -> AgentTask:
         """取消任务。"""
@@ -300,7 +311,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         return self._service.start_agent_instance(instance_id)
 
     def pause_agent_instance(self, instance_id: str) -> AgentInstance:
-        """将 Agent 实例执行载体恢复为 ready。"""
+        """无待答阻塞时将实例恢复为 idle。"""
         return self._service.pause_agent_instance(instance_id)
 
     def resume_agent_instance(self, instance_id: str) -> AgentInstance:
@@ -308,7 +319,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         return self._service.resume_agent_instance(instance_id)
 
     def complete_agent_instance(self, instance_id: str) -> AgentInstance:
-        """任务结束后将 Agent 实例执行载体恢复为 ready。"""
+        """无待答阻塞时将实例恢复为 idle。"""
         return self._service.complete_agent_instance(instance_id)
 
     def fail_agent_instance(
@@ -316,7 +327,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         instance_id: str,
         failure_message: str,
     ) -> AgentInstance:
-        """记录最近失败原因并将 Agent 实例执行载体恢复为 ready。"""
+        """无待答阻塞时记录失败原因并恢复为 idle。"""
         return self._service.fail_agent_instance(instance_id, failure_message)
 
     def interrupt_agent_instance(
@@ -324,11 +335,11 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         instance_id: str,
         interruption_message: str,
     ) -> AgentInstance:
-        """记录技术性执行中断并将 Agent 实例执行载体恢复为 ready。"""
+        """无待答阻塞时记录技术性中断并恢复为 idle。"""
         return self._service.interrupt_agent_instance(instance_id, interruption_message)
 
     def cancel_agent_instance(self, instance_id: str) -> AgentInstance:
-        """取消当前实例执行并恢复为 ready。"""
+        """取消当前执行，不结算用户待答。"""
         return self._service.cancel_agent_instance(instance_id)
 
     def bind_agent_instance_conversation(
@@ -387,10 +398,11 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         self,
         instance_id: str,
         *,
-        predicate: Callable[[Any], bool] | None = None,
+        predicate: Callable[[PendingAgentUserMessage], bool] | None = None,
+        claim: tuple[str, int] | None = None,
     ):
         """按 FIFO 顺序取出并清空 Agent 实例待处理用户消息队列。"""
-        return self._service.drain_agent_instance_user_messages(instance_id, predicate=predicate)
+        return self._service.drain_agent_instance_user_messages(instance_id, predicate=predicate, claim=claim)
 
     def remove_agent_instance_user_message(
         self,
@@ -469,11 +481,6 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         last = self._service.get_last_root_agent_instance_by_scene(scene_id)
         if last is not None:
             task, instance = last
-            if task.is_terminal:
-                instance = self._service.reset_scene_root_agent_instance_for_next_task(
-                    task.task_id,
-                    instance.instance_id,
-                )
             self._ensure_scene_communication_stream(
                 stream_id=stream_id,
                 scene_id=scene_id,
@@ -503,16 +510,24 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
 
         # 4. 创建首个 task + root instance；conversation_id 留空，由第一次用户消息创建独立 conversation。
         new_thread_id = f"thread-{uuid4()}"
-        task, instance = self._service.create_task_with_root_agent_instance(
-            thread_id=new_thread_id,
-            current_working_directory=workspace_path,
-            agent_definition_id=scene.bound_agent_definition_id,
-            llm_provider_id=llm_provider_id,
-            llm_model_binding_id=llm_model_binding_id,
-            llm_policy_group_id=llm_policy_group_id,
-            conversation_id=None,
-            scene_id=scene_id,
-        )
+        try:
+            task, instance = self._service.create_task_with_root_agent_instance(
+                thread_id=new_thread_id,
+                current_working_directory=workspace_path,
+                agent_definition_id=scene.bound_agent_definition_id,
+                llm_provider_id=llm_provider_id,
+                llm_model_binding_id=llm_model_binding_id,
+                llm_policy_group_id=llm_policy_group_id,
+                conversation_id=None,
+                scene_id=scene_id,
+            )
+        except SceneRootAlreadyBound:
+            bound = self._service.get_last_root_agent_instance_by_scene(scene_id)
+            if not bound or bound[0].task_id != bound[1].task_id:
+                raise
+            task, instance = bound
+            mode = 'resumed'
+            self._notify_instance_activated(instance)
 
         # 5. Scene 通信流按 scene 维度复用；conversation_id 按 task 维度由执行引擎创建，
         #    不再回写到 scene 形成跨 task 的对话上下文复用。
@@ -574,7 +589,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         stream_id: str,
         scene_id: str,
         workspace_path: str,
-        task: AgentTask,
+        task_id: str,
         instance: AgentInstance,
     ) -> None:
         if self._communication_gateway is None:
@@ -601,7 +616,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
                     metadata={
                         "scene_id": scene_id,
                         "workspace_path": workspace_path,
-                        "task_id": task.task_id,
+                        "task_id": task_id,
                         "thread_id": instance.thread_id,
                         "agent_instance_id": instance.instance_id,
                         "agent_definition_id": instance.agent_definition_id,
@@ -617,7 +632,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         scene_id: str,
         request: DetachSceneRequest,
     ) -> DetachSceneResponse:
-        """断开 scene，将其下未结束 task 标记为失败结束，并让关联 instance 回到 ready。
+        """显式停止 scene，将其下未结束 task 标记为失败结束，并让保留的 root 回到 idle。
 
         遍历 scene 下全部 task（按 created_at DESC），对每个未结束 task：
         - 取消该 task 下全部 instance 的当前执行载体；
@@ -636,7 +651,6 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
                     self._service.get_agent_instance(instance_id)
                 except KeyError:
                     continue
-                self._service.cancel_agent_instance(instance_id)
                 cancelled_instance_count += 1
             self._schedule_scene_cleanup(task.task_id)
             self._service.cancel_task(task.task_id)
@@ -763,17 +777,14 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
     async def aresume_task(self, task_id: str) -> AgentTask:
         return await self._service.aresume_task(task_id)
 
-    async def acomplete_task(self, task_id: str) -> AgentTask:
-        return await self._service.acomplete_task(task_id)
+    async def acomplete_task(self, task_id: str, *, expected_root_version: int | None = None) -> AgentTask:
+        return await self._service.acomplete_task(task_id, expected_root_version=expected_root_version)
 
     async def acomplete_scene_task_and_reset_root_agent_instance(
-        self,
-        task_id: str,
-        root_instance_id: str,
+        self, task_id: str, root_instance_id: str, *, expected_root_version: int | None = None,
     ) -> tuple[AgentTask, AgentInstance]:
         return await self._service.acomplete_scene_task_and_reset_root_agent_instance(
-            task_id,
-            root_instance_id,
+            task_id, root_instance_id, expected_root_version=expected_root_version,
         )
 
     async def areset_scene_root_agent_instance_for_next_task(
@@ -794,8 +805,10 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
             root_instance_id,
         )
 
-    async def afail_task(self, task_id: str, failure_message: str) -> AgentTask:
-        return await self._service.afail_task(task_id, failure_message)
+    async def afail_task(
+        self, task_id: str, failure_message: str, *, expected_root_version: int | None = None,
+    ) -> AgentTask:
+        return await self._service.afail_task(task_id, failure_message, expected_root_version=expected_root_version)
 
     async def acancel_task(self, task_id: str) -> AgentTask:
         return await self._service.acancel_task(task_id)
@@ -878,15 +891,20 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
             metadata=metadata,
         )
 
+    async def aclaim_instance_inbox(
+        self, instance_id: str, *, claim: tuple[str, int],
+    ) -> AgentInstance:
+        return await self._service.aclaim_instance_inbox(instance_id, claim=claim)
+
     async def adrain_agent_instance_user_messages(
         self,
         instance_id: str,
         *,
         predicate: Callable[[Any], bool] | None = None,
+        claim: tuple[str, int] | None = None,
     ):
         return await self._service.adrain_agent_instance_user_messages(
-            instance_id,
-            predicate=predicate,
+            instance_id, predicate=predicate, claim=claim,
         )
 
     async def aremove_agent_instance_user_message(
@@ -911,8 +929,39 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
             llm_model_binding_id=llm_model_binding_id,
         )
 
-    async def areset_runtime_state(self) -> int:
-        return await self._service.areset_runtime_state()
+    async def areset_runtime_state(self, lookup: Callable | None = None) -> int:
+        return await self._service.areset_runtime_state(lookup)
+
+    async def aget_scene_inventory(self, scene_id: str) -> SceneInventory:
+        return await self._service.aget_scene_inventory(scene_id)
+
+    async def aget_scene_inventory_version(self, scene_id: str) -> int:
+        return await self._service.aget_scene_inventory_version(scene_id)
+
+    async def acommit_execution_state(
+        self, instance_id: str, *, task_id: str, version: int, status: str,
+        request: dict | None = None, failure_message: str | None = None,
+        wake_conversation_id: str | None = None,
+    ) -> AgentInstance:
+        return await self._service.acommit_execution_state(
+            instance_id, task_id=task_id, version=version, status=status, request=request,
+            failure_message=failure_message, wake_conversation_id=wake_conversation_id,
+        )
+
+    async def aaccept_instance_message(
+        self, instance_id: str, *, task_id: str, pending: PendingAgentUserMessage,
+        reply: dict | None, queued: bool,
+    ) -> tuple[AgentInstance, PendingAgentUserMessage, bool, bool]:
+        return await self._service.aaccept_instance_message(
+            instance_id, task_id=task_id, pending=pending, reply=reply, queued=queued,
+        )
+
+    async def afinish_child_execution(
+        self, parent_id: str, instance_id: str, *, task_id: str, version: int, reason: str,
+    ) -> tuple[AgentTask, list[AgentInstance]]:
+        return await self._service.afinish_child_execution(
+            parent_id, instance_id, task_id=task_id, version=version, reason=reason,
+        )
 
     async def aattach_scene(
         self,
@@ -932,38 +981,14 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         stream_id = f"stream-scene-{scene_id}"
         event_stream_url = f"/api/communication/streams/{stream_id}/events"
 
-        active = await self._service.aget_active_root_agent_instance_by_scene(scene_id)
-        if active is not None:
-            task, instance = active
+        inventory = await self._service.aget_scene_inventory(scene_id)
+        task, instance = inventory.task, inventory.root
+        if task is not None and instance is not None:
             await self._aensure_scene_communication_stream(
                 stream_id=stream_id,
                 scene_id=scene_id,
                 workspace_path=workspace_path,
-                task=task,
-                instance=instance,
-            )
-            self._notify_instance_activated(instance)
-            return AttachSceneResponse(
-                mode="resumed",
-                task=task,
-                instance=instance,
-                communication_stream_id=stream_id,
-                event_stream_url=event_stream_url,
-            )
-
-        last = await self._service.aget_last_root_agent_instance_by_scene(scene_id)
-        if last is not None:
-            task, instance = last
-            if task.is_terminal:
-                instance = await self._service.areset_scene_root_agent_instance_for_next_task(
-                    task.task_id,
-                    instance.instance_id,
-                )
-            await self._aensure_scene_communication_stream(
-                stream_id=stream_id,
-                scene_id=scene_id,
-                workspace_path=workspace_path,
-                task=task,
+                task_id=task.task_id,
                 instance=instance,
             )
             self._notify_instance_activated(instance)
@@ -981,25 +1006,34 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
                 f" provider 与 model binding: {scene_id}"
             )
         new_thread_id = f"thread-{uuid4()}"
-        task, instance = await self._service.acreate_task_with_root_agent_instance(
-            thread_id=new_thread_id,
-            current_working_directory=workspace_path,
-            agent_definition_id=scene.bound_agent_definition_id,
-            llm_provider_id=request.fallback_llm_provider_id,
-            llm_model_binding_id=request.fallback_llm_model_binding_id,
-            llm_policy_group_id=request.fallback_llm_policy_group_id,
-            conversation_id=None,
-            scene_id=scene_id,
-        )
+        mode = 'created'
+        try:
+            task, instance = await self._service.acreate_task_with_root_agent_instance(
+                thread_id=new_thread_id,
+                current_working_directory=workspace_path,
+                agent_definition_id=scene.bound_agent_definition_id,
+                llm_provider_id=request.fallback_llm_provider_id,
+                llm_model_binding_id=request.fallback_llm_model_binding_id,
+                llm_policy_group_id=request.fallback_llm_policy_group_id,
+                conversation_id=None,
+                scene_id=scene_id,
+            )
+        except SceneRootAlreadyBound:
+            inventory = await self._service.aget_scene_inventory(scene_id)
+            task, instance = inventory.task, inventory.root
+            if task is None or instance is None:
+                raise
+            mode = 'resumed'
+            self._notify_instance_activated(instance)
         await self._aensure_scene_communication_stream(
             stream_id=stream_id,
             scene_id=scene_id,
             workspace_path=workspace_path,
-            task=task,
+            task_id=task.task_id,
             instance=instance,
         )
         return AttachSceneResponse(
-            mode="created",
+            mode=mode,
             task=task,
             instance=instance,
             communication_stream_id=stream_id,
@@ -1023,7 +1057,6 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
                     await self._service.aget_agent_instance(instance_id)
                 except KeyError:
                     continue
-                await self._service.acancel_agent_instance(instance_id)
                 cancelled_instance_count += 1
             self._schedule_scene_cleanup(task.task_id)
             await self._service.acancel_task(task.task_id)

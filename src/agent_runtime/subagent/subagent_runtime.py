@@ -372,17 +372,13 @@ class SubagentRuntime:
             raise PermissionError("只能查询当前 Agent 自身或直接父子 Agent 的状态。")
         relation = task.child_relation_of(target.instance_id)
         released = bool(relation and relation.is_released)
-        if task.is_terminal or released:
-            public_status = "ended"
-        elif target.status == AGENT_INSTANCE_STATUS_RUNNING:
-            public_status = "running"
-        else:
-            public_status = "paused"
+        if released:
+            raise PermissionError('不能查询已释放的实例。')
         return {
             "agent_instance_id": target.instance_id,
             "agent_definition_id": target.agent_definition_id,
             "task_id": target.task_id,
-            "status": public_status,
+            **target.status_fields(),
             "runtime_status": target.status,
             "released": released,
             "release_reason": relation.release_reason if relation else None,
@@ -395,7 +391,7 @@ class SubagentRuntime:
                 "child_agent_instance_id": child.instance_id,
                 "child_agent_definition_id": child.agent_definition_id,
                 "task_id": child.task_id,
-                "status": "running" if child.status == AGENT_INSTANCE_STATUS_RUNNING else "paused",
+                **child.status_fields(),
                 "runtime_status": child.status,
             }
             for child in children
@@ -929,7 +925,7 @@ class SubagentRuntime:
                     "llm_model_binding_id": child.llm_model_binding_id,
                     "conversation_id": child.conversation_id,
                     "trace_id": child.trace_id,
-                    "status": child.status,
+                    **child.status_fields(),
                     "pending_user_message_count": len(child.pending_user_messages),
                     "pending_user_messages": [],
                     "context_usage": None,

@@ -213,6 +213,7 @@ class AgentTaskCompletionCoordinator:
         *,
         task_id: str,
         root_instance_id: str,
+        execution_version: int,
         trace_path: Path,
         communication_context: RuntimeCommunicationContext,
         tool_results: Sequence[BaseToolResult],
@@ -242,6 +243,9 @@ class AgentTaskCompletionCoordinator:
                 "get_agent_instance",
                 root_instance_id,
             )
+            if (root_instance.task_id != task_id or root_instance.status_version != execution_version
+                    or root_instance.status != AGENT_INSTANCE_STATUS_RUNNING):
+                return False
             return await self._complete_root_task(
                 task=task,
                 root_instance=root_instance,
@@ -299,19 +303,15 @@ class AgentTaskCompletionCoordinator:
                 "complete_scene_task_and_reset_root_agent_instance",
                 current_task.task_id,
                 root_instance.instance_id,
+                expected_root_version=root_instance.status_version,
             )
         else:
-            await call_runtime_gateway_async(
-                self._runtime_gateway,
-                "acomplete_agent_instance",
-                "complete_agent_instance",
-                root_instance.instance_id,
-            )
             await call_runtime_gateway_async(
                 self._runtime_gateway,
                 "acomplete_task",
                 "complete_task",
                 current_task.task_id,
+                expected_root_version=root_instance.status_version,
             )
 
         # The store has committed, even if a later teardown/publish fails. A rejected or

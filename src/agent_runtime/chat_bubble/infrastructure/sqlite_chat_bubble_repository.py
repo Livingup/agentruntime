@@ -110,7 +110,8 @@ ON CONFLICT(bubble_id) DO UPDATE SET
 
 _GET_MESSAGE_SQL = f"SELECT {_SELECT_COLUMNS} FROM chat_bubble_messages WHERE bubble_id = ?"
 _NEXT_SORT_ORDER_SQL = "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM chat_bubble_messages WHERE scene_id = ?"
-_IDENTITY_SQL = "SELECT scene_id, sort_order, selected_option_id, created_at FROM chat_bubble_messages WHERE bubble_id = ?"
+_IDENTITY_SQL = ('SELECT scene_id, sort_order, selected_option_id, created_at, interaction_state '
+                 'FROM chat_bubble_messages WHERE bubble_id = ?')
 _MATCH_CREATE_SQL = """
 SELECT sort_order, selected_option_id, created_at, updated_at, interaction_options_json, metadata_json
 FROM chat_bubble_messages WHERE bubble_id = ? AND scene_id = ? AND agent_instance_id IS ?
@@ -127,6 +128,7 @@ class _CreateIdentity:
     sort_order: int
     selected_option_id: str | None
     created_at: datetime
+    interaction_state: str
 
 
 def _match_params(m: ChatBubbleMessage) -> tuple[Any, ...]:
@@ -243,7 +245,7 @@ class _SqliteConnectionChatBubbleTx:
 
     def get_create_identity(self, bubble_id: str) -> _CreateIdentity | None:
         row = self._conn.execute(_IDENTITY_SQL, (bubble_id,)).fetchone()
-        return _CreateIdentity(row[0], row[1], row[2], _text_to_datetime(row[3])) if row else None
+        return _CreateIdentity(row[0], row[1], row[2], _text_to_datetime(row[3]), row[4]) if row else None
 
     def find_unchanged_create(self, message: ChatBubbleMessage) -> ChatBubbleMessage | None:
         return _matched_create(message, self._conn.execute(_MATCH_CREATE_SQL, _match_params(message)).fetchone())
@@ -578,6 +580,38 @@ class SqliteChatBubbleRepository:
             pool=BlockingPool.DB_TRACE_LOG,
             diagnostic_context={"bubble_id": bubble_id},
         )
+
+    async def alast_visible_message(
+        self, scene_id: str, instance_id: str, task_id: str, conversation_id: str | None,
+        task_created_at: str, is_root: bool,
+    ) -> ChatBubbleMessage | None:
+        """仅在冷启动升级旧实例时查询，不能先筛 pending 再找最新。"""
+        sql = f'''
+            SELECT {_SELECT_COLUMNS} FROM chat_bubble_messages
+            WHERE scene_id = ? AND agent_instance_id IS ?
+              AND (task_id = ? OR (task_id IS NULL AND julianday(created_at) >= julianday(?)))
+              AND (conversation_id IS NULL OR conversation_id = ?)
+              AND (agent_instance_id IS NOT NULL
+                   OR (conversation_id IS NOT NULL AND conversation_id = ?)
+                   OR json_extract(metadata_json, '$.agent_instance_id') = ?
+                   OR (task_id = ? AND json_extract(metadata_json, '$.is_root') = 1))
+              AND status IN ('accepted','completed')
+              AND role IN ('agent','assistant','user','local_agent','remote_agent')
+              AND COALESCE(json_extract(metadata_json, '$.queued_for_later'), 0) NOT IN (1, 'true')
+              AND COALESCE(json_extract(metadata_json, '$.kind'), '') NOT IN ('timeline','execution_timeline')
+              AND COALESCE(json_extract(metadata_json, '$.type'), '') NOT IN ('timeline','execution_timeline')
+              AND json_type(metadata_json, '$.timeline') IS NULL
+            ORDER BY sort_order DESC, created_at DESC, bubble_id DESC LIMIT 1
+        '''
+        latest = None
+        for scope in ((instance_id, None) if is_root else (instance_id,)):
+            params = (scene_id, scope, task_id, task_created_at, conversation_id, conversation_id, instance_id, task_id)
+            row = await self._apreflight_row(sql, params, 'chat_bubble.legacy_latest_visible')
+            if row is not None:
+                item = _row_to_message(row)
+                if latest is None or (item.sort_order, item.created_at) > (latest.sort_order, latest.created_at):
+                    latest = item
+        return latest
 
     async def alist_scene_messages(
         self,

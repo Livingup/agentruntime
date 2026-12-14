@@ -834,6 +834,8 @@ class AgentRuntimeLaspBridge:
                 client_message_id=client_msg_id,
                 attachments=pending_atts,
                 message_metadata=metadata,
+                human_input=True,
+                expected_interaction_id=pending_interaction_id,
             )
         except KeyError as exc:
             raise LaspRpcError("INSTANCE_NOT_FOUND", f"底层 AgentInstance 不存在: {runtime_instance_id}") from exc

@@ -165,9 +165,9 @@ def message_user(request: MessageUserRequest) -> BaseToolResult:
             text_format=request.text_format,
             channel=request.channel,
             metadata={
+                **request.metadata,
                 "action": request.action,
                 "options": [opt.model_dump(mode="json") for opt in request.options],
-                **request.metadata,
             },
         ),
         metadata={"lifecycle_action": request.action},
@@ -180,7 +180,8 @@ _PAUSE_TASK_KNOWN_RESULT_GUIDANCE = (
     "等待已知的委派任务结果（本地子 Agent、远程 Agent 或明确的异步作业）时，"
     "必须使用大于 0 的有限检查点超时，并按任务复杂度选择时长；不要使用 -1，"
     "也不要假设完成通知绝对可靠。检查点到期仍未收到结果时，应先检查子/远程 Agent "
-    "或异步作业状态；若对方处于 paused 或持续静默，主动询问是否已经完成，并请求"
+    "或异步作业状态；本地实例 waiting/user_input 只能由用户答复。若对方空闲、等待外部事件"
+    "或持续静默，主动询问是否已经完成，并请求"
     "进度、阻塞点和预计完成时间，避免系统永久卡住。"
 )
 _PAUSE_TASK_COMPLETED_UPSTREAM_GUIDANCE = (
