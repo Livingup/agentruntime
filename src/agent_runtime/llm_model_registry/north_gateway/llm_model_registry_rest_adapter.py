@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Awaitable, Callable
 
 from fastapi import APIRouter, HTTPException
@@ -990,13 +991,9 @@ def _provider_with_models(
     provider: LlmProviderDefinition,
     models: tuple[LlmProviderModelBinding, ...],
 ) -> LlmProviderDefinition:
-    return LlmProviderDefinition(
-        provider_id=provider.provider_id,
-        group=provider.group,
-        api_base_url=provider.api_base_url,
+    return replace(
+        provider,
         custom_headers=dict(provider.custom_headers),
-        api_keys=provider.api_keys,
-        retry=provider.retry,
         models=models,
     )
 
@@ -1077,15 +1074,7 @@ def _policy_with_candidates(
     policy: LlmExecutionPolicy,
     candidates: tuple[LlmExecutionPolicyCandidate, ...],
 ) -> LlmExecutionPolicy:
-    return LlmExecutionPolicy(
-        policy_group_id=policy.policy_group_id,
-        name=policy.name,
-        description=policy.description,
-        group=policy.group,
-        enabled=policy.enabled,
-        unsupported_input_modality_strategy=policy.unsupported_input_modality_strategy,
-        candidates=candidates,
-    )
+    return replace(policy, candidates=candidates)
 
 
 def _get_policy_candidate(
