@@ -922,16 +922,16 @@ def create_agent_runtime_router(
         try:
             message = await chat_bubble_service.aget_scoped_message(
                 scene_id, agent_instance_id, bubble_id,
-                legacy_root=snapshot.root == item and any(
-                    record and record.get('bubble_id') == bubble_id
-                    for record in (item.active_interaction, item.last_interaction_resolution)
-                ),
+                legacy_root=snapshot.root == item and _root_card(item, bubble_id) is not None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if message is None:
             raise HTTPException(status_code=404, detail='chat_bubble_not_found')
-        return _chat_bubble_response(message)
+        response = _chat_bubble_response(message, legacy_root=snapshot.root)
+        if response.agent_instance_id != agent_instance_id:
+            raise HTTPException(status_code=409, detail='交互气泡归属不匹配。')
+        return response
 
     @router.get("/scenes/{scene_id}/chat-bubbles", response_model=ListChatBubbleMessagesResponse)
     async def list_scene_chat_bubbles(
@@ -988,6 +988,29 @@ def create_agent_runtime_router(
         if chat_bubble_service is None:
             raise HTTPException(status_code=501, detail="Chat Bubble 服务未启用。")
         try:
+            # Outbox replay sends the full card, even when only the answer was patched.
+            if body.bubble_id and body.agent_instance_id and body.interaction_state in {'pending', 'answered'}:
+                try:
+                    original = await chat_bubble_service.aget_scoped_message(
+                        scene_id, body.agent_instance_id, body.bubble_id, legacy_root=True,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+                if original is not None and original.agent_instance_id is None:
+                    root = (await gateway.aget_scene_inventory(scene_id)).root
+                    legacy = _chat_bubble_response(original, legacy_root=root)
+                    if (legacy.agent_instance_id != body.agent_instance_id
+                            or body.task_id not in (None, legacy.task_id)
+                            or body.conversation_id not in (None, root.conversation_id)
+                            or body.metadata.get('interaction_id') not in (None, '', legacy.metadata['interaction_id'])):
+                        raise HTTPException(status_code=409, detail='交互气泡归属不匹配。')
+                    if body.interaction_state == 'pending' or legacy.interaction_state == 'answered':
+                        return legacy
+                    return await patch_scene_chat_bubble(
+                        scene_id, body.bubble_id, PatchChatBubbleMessageBody(
+                            interaction_state='answered', selected_option_id=body.selected_option_id,
+                        ),
+                    )
             acreate_fn = getattr(chat_bubble_service, "acreate_message", None)
             if inspect.iscoroutinefunction(acreate_fn):
                 message = await acreate_fn(
@@ -1091,6 +1114,9 @@ def create_agent_runtime_router(
             raise HTTPException(status_code=404, detail=str(e))
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
+        if message.agent_instance_id is None and message.interaction_state in {'pending', 'answered'}:
+            root = (await gateway.aget_scene_inventory(scene_id)).root
+            return _chat_bubble_response(message, legacy_root=root)
         return _chat_bubble_response(message)
 
     @router.delete("/scenes/{scene_id}/chat-bubbles/{bubble_id}", status_code=204)
@@ -1528,8 +1554,17 @@ def _interaction_options_tuple(
     )
 
 
-def _chat_bubble_response(message: ChatBubbleMessage) -> ChatBubbleMessageResponse:
-    return ChatBubbleMessageResponse(
+def _root_card(root: AgentInstance, bubble_id: str) -> dict[str, Any] | None:
+    for card in (root.active_interaction, root.last_interaction_resolution):
+        if card and card.get('bubble_id') == bubble_id and card.get('task_id') == root.task_id:
+            return card
+    return None
+
+
+def _chat_bubble_response(
+    message: ChatBubbleMessage, *, legacy_root: AgentInstance | None = None,
+) -> ChatBubbleMessageResponse:
+    response = ChatBubbleMessageResponse(
         bubble_id=message.bubble_id,
         scene_id=message.scene_id,
         agent_instance_id=message.agent_instance_id,
@@ -1554,6 +1589,21 @@ def _chat_bubble_response(message: ChatBubbleMessage) -> ChatBubbleMessageRespon
         updated_at=_datetime_text(message.updated_at),
         metadata=message.metadata,
     )
+    # Only the runtime's imported request or receipt can identify an ownerless legacy card.
+    if (legacy_root is not None and message.agent_instance_id is None
+            and message.role in {'agent', 'assistant'}
+            and message.task_id in (None, legacy_root.task_id)
+            and message.conversation_id in (None, legacy_root.conversation_id)
+            and message.metadata.get('agent_instance_id') in (None, legacy_root.instance_id)
+            and message.metadata.get('task_id') in (None, legacy_root.task_id)):
+        card = _root_card(legacy_root, message.bubble_id)
+        if card and message.metadata.get('interaction_id') in (None, '', card['interaction_id']):
+            response.agent_instance_id = legacy_root.instance_id
+            response.task_id = legacy_root.task_id
+            response.metadata = {**response.metadata, 'interaction_id': card['interaction_id']}
+            if 'allow_free_text' in card:
+                response.metadata['allow_free_text'] = card['allow_free_text']
+    return response
 
 
 def _execution_response(result: AgentExecutionResult) -> AgentExecutionResponse:
