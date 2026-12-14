@@ -32,6 +32,7 @@ from agent_runtime.infrastructure.runtime_task_registry import RuntimeTaskRegist
 from agent_runtime.mcp.mcp_client.mcp_service_definition import (
     MCP_DEFAULT_CALL_QUEUE_TIMEOUT_SECONDS,
     MCP_DEFAULT_HTTP_MAX_CONCURRENT_CALLS,
+    MCP_DEFAULT_IDLE_TIMEOUT_SECONDS,
     MCP_LIFECYCLE_MODE_ON_DEMAND,
     MCP_LIFECYCLE_MODE_PERSISTENT,
     McpServiceDefinition,
@@ -161,7 +162,7 @@ class _ManagedConnection:
         definition: McpServiceDefinition | None = None,
         transport_fingerprint: str = "",
         lifecycle_mode: str = MCP_LIFECYCLE_MODE_PERSISTENT,
-        idle_timeout_seconds: int = 300,
+        idle_timeout_seconds: int = MCP_DEFAULT_IDLE_TIMEOUT_SECONDS,
         last_activity_at: float | None = None,
     ) -> None:
         self.session = session
@@ -313,6 +314,8 @@ class _ConnectionRuntimeState:
     last_connected_at: float | None = None
     last_disconnected_at: float | None = None
     reconnect_task: asyncio.Task | None = None
+    wake_task: asyncio.Task[McpServiceCapabilities] | None = None
+    pending_policy: McpServiceDefinition | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -445,6 +448,10 @@ class McpSessionManager:
             conn.definition = definition
             conn.lifecycle_mode = definition.lifecycle_mode
             conn.idle_timeout_seconds = definition.idle_timeout_seconds
+        else:
+            state = self._runtime_states.get(definition.service_id)
+            if state is not None and state.wake_task is not None and not state.wake_task.done():
+                state.pending_policy = definition
 
     def needs_transport_reconnect(self, definition: McpServiceDefinition) -> bool:
         """判断当前已连接会话的传输配置指纹是否已过期（如修改了 command/url/env/headers）。"""
@@ -455,8 +462,11 @@ class McpSessionManager:
 
     async def mark_idle(self, service_id: str) -> None:
         """标记服务进入按需休眠态（取消后台重连，但不破坏既有连接）。"""
-        await self.cancel_reconnect(service_id)
         state = self._state(service_id)
+        if (state.status == MCP_CONNECTION_STATUS_FAILED and state.reconnect_task is None
+                and (state.next_retry_at or 0) > time.time()):
+            return
+        await self.cancel_reconnect(service_id)
         if self.is_connected(service_id) or state.lock.locked():
             return
         state.status = MCP_CONNECTION_STATUS_IDLE
@@ -505,11 +515,52 @@ class McpSessionManager:
             ConnectionError: 连接或初始化失败。
         """
         self.configure_service_policy(definition)
-        return await self._connect(definition, status=MCP_CONNECTION_STATUS_CONNECTING)
+        sid = definition.service_id
+        if definition.lifecycle_mode != MCP_LIFECYCLE_MODE_ON_DEMAND or self.is_connected(sid):
+            return await self._connect(definition, status=MCP_CONNECTION_STATUS_CONNECTING)
+
+        # 在同一事件循环内先发布任务再让出控制权。仅共享握手，业务调用仍独立排队。
+        state = self._state(sid)
+        task = state.wake_task
+        if task is None or task.done():
+            if state.status == MCP_CONNECTION_STATUS_FAILED and (state.next_retry_at or 0) > time.time():
+                raise ConnectionError(state.last_error or f"MCP 服务 '{sid}' 处于冷却期")
+            state.pending_policy = definition
+            task = self._tasks.create_task(
+                self._connect(definition, status=MCP_CONNECTION_STATUS_CONNECTING),
+                task_name=f"mcp-wake-{sid}", owner_type="mcp_session_manager",
+                owner_id=sid, task_class="on_demand_wake",
+                diagnostic_context={"service_id": sid},
+            )
+            state.wake_task = task
+
+            def clear_wake(done: asyncio.Task[McpServiceCapabilities]) -> None:
+                if state.wake_task is done:
+                    state.wake_task = None
+                    state.pending_policy = None
+                if not done.cancelled():
+                    done.exception()  # 所有等待者已取消时，也要收取异常。
+
+            task.add_done_callback(clear_wake)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if caller is not None and caller.cancelling():
+                raise
+            raise ConnectionError(f"MCP 服务 '{sid}' 的唤醒已停止") from None
+
+    async def _stop_wake(self, service_id: str) -> None:
+        task = self._state(service_id).wake_task
+        if task is None or task.done():
+            return
+        self._tasks.cancel(task, message="mcp wake stopped", diagnostic_context={"service_id": service_id})
+        await asyncio.gather(task, return_exceptions=True)
 
     async def disconnect(self, service_id: str) -> None:
         """断开指定服务的连接。"""
         await self.cancel_reconnect(service_id)
+        await self._stop_wake(service_id)
         self._fail_service_waiters(service_id, ConnectionError(f"MCP 服务 '{service_id}' 已断开连接"))
         state = self._state(service_id)
         async with state.lock:
@@ -538,6 +589,7 @@ class McpSessionManager:
     async def mark_disabled(self, service_id: str) -> None:
         """标记服务禁用并停止重连。"""
         await self.cancel_reconnect(service_id)
+        await self._stop_wake(service_id)
         self._fail_service_waiters(service_id, ValueError(f"MCP 服务 '{service_id}' 已禁用"))
         state = self._state(service_id)
         async with state.lock:
@@ -590,7 +642,7 @@ class McpSessionManager:
         if not definition.enabled:
             state.status = MCP_CONNECTION_STATUS_DISABLED
             return
-        if self.is_connected(definition.service_id):
+        if definition.lifecycle_mode == MCP_LIFECYCLE_MODE_ON_DEMAND or self.is_connected(definition.service_id):
             return
         if state.reconnect_task is not None and not state.reconnect_task.done():
             return
@@ -1069,7 +1121,7 @@ class McpSessionManager:
                     idle_timeout_seconds=definition.idle_timeout_seconds,
                     last_activity_at=time.monotonic(),
                 )
-                self.configure_service_policy(definition)
+                self.configure_service_policy(state.pending_policy or definition)
                 state.status = MCP_CONNECTION_STATUS_CONNECTED
                 state.last_error = None
                 state.retry_attempt = 0
@@ -2059,7 +2111,7 @@ class McpSessionManager:
         now_mono = time.monotonic()
         for service_id, conn in list(self._connections.items()):
             lifecycle_mode = getattr(conn, "lifecycle_mode", MCP_LIFECYCLE_MODE_PERSISTENT)
-            idle_timeout = getattr(conn, "idle_timeout_seconds", 300)
+            idle_timeout = getattr(conn, "idle_timeout_seconds", MCP_DEFAULT_IDLE_TIMEOUT_SECONDS)
             if lifecycle_mode != MCP_LIFECYCLE_MODE_ON_DEMAND or idle_timeout <= 0:
                 continue
             gate = self._call_gates.get(service_id)
@@ -2077,7 +2129,7 @@ class McpSessionManager:
                 if current is not conn:
                     continue
                 cur_mode = getattr(current, "lifecycle_mode", MCP_LIFECYCLE_MODE_PERSISTENT)
-                cur_timeout = getattr(current, "idle_timeout_seconds", 300)
+                cur_timeout = getattr(current, "idle_timeout_seconds", MCP_DEFAULT_IDLE_TIMEOUT_SECONDS)
                 if cur_mode != MCP_LIFECYCLE_MODE_ON_DEMAND or cur_timeout <= 0:
                     continue
                 current_gate = self._call_gates.get(service_id)

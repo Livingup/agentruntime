@@ -248,7 +248,8 @@ class McpClientGatewayImpl:
         )
         kwargs = self._build_update_kwargs(update, current_transport=current_transport)
         self._service.update_service(service_id, **kwargs)
-        self._remove_metadata_snapshot(service_id)
+        if kwargs.keys() - {"lifecycle_mode", "idle_timeout_seconds"}:
+            self._remove_metadata_snapshot(service_id)
 
     async def aupdate_service(self, service_id: str, update: McpServiceUpdateRequest) -> None:
         """异步部分更新 MCP 服务配置。"""
@@ -268,7 +269,9 @@ class McpClientGatewayImpl:
                 caller="mcp.gateway",
                 pool=BlockingPool.DB_CORE,
             )
-        await self._aremove_metadata_snapshot(service_id)
+        # 休眠服务不会主动刷新，单独切换模式或调整空闲阈值不应清除能力快照。
+        if kwargs.keys() - {"lifecycle_mode", "idle_timeout_seconds"}:
+            await self._aremove_metadata_snapshot(service_id)
 
     def _build_update_kwargs(
         self,

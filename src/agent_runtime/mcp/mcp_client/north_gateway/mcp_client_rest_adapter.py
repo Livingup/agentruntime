@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+from agent_runtime.mcp.mcp_client.mcp_service_definition import MCP_DEFAULT_IDLE_TIMEOUT_SECONDS
 from agent_runtime.mcp.mcp_client.mcp_transport_config import MCP_SECRET_MASK
 from agent_runtime.mcp.mcp_client.mcp_value_objects import McpCallConcurrencyError
 from agent_runtime.mcp.mcp_client.north_gateway.mcp_client_contracts import (
@@ -42,7 +43,7 @@ class McpServiceSummaryResponse(BaseModel):
     next_retry_at: float | None = None
     group: str = "default"
     lifecycle_mode: str = "persistent"
-    idle_timeout_seconds: int = 300
+    idle_timeout_seconds: int = MCP_DEFAULT_IDLE_TIMEOUT_SECONDS
     max_concurrent_calls: int | None = None
     effective_max_concurrent_calls: int = 16
     call_queue_timeout_seconds: float | None = None
@@ -69,7 +70,7 @@ class McpServiceInfoResponse(BaseModel):
     group: str = "default"
     usage_guide: str | None = None
     lifecycle_mode: str = "persistent"
-    idle_timeout_seconds: int = 300
+    idle_timeout_seconds: int = MCP_DEFAULT_IDLE_TIMEOUT_SECONDS
     max_concurrent_calls: int | None = None
     effective_max_concurrent_calls: int = 16
     call_queue_timeout_seconds: float | None = None
@@ -89,7 +90,7 @@ class McpServiceAddBody(BaseModel):
     group: str = "default"
     usage_guide: str | None = None
     lifecycle_mode: str = "persistent"
-    idle_timeout_seconds: int = 300
+    idle_timeout_seconds: int = MCP_DEFAULT_IDLE_TIMEOUT_SECONDS
     max_concurrent_calls: int | None = None
     call_queue_timeout_seconds: float | None = None
 

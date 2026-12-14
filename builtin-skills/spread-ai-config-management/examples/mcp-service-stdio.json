@@ -5,7 +5,6 @@
   "enabled": true,
   "group": "default",
   "lifecycle_mode": "on_demand",
-  "idle_timeout_seconds": 300,
   "max_concurrent_calls": 4,
   "call_queue_timeout_seconds": 30.0,
   "transport": {

@@ -7,6 +7,9 @@ import json
 import math
 import time
 from types import SimpleNamespace
+import sys
+
+import httpx
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -35,6 +38,7 @@ from agent_runtime.mcp.mcp_client.mcp_metadata_cache import (
 )
 from agent_runtime.mcp.mcp_client.mcp_metadata_refresh_manager import McpMetadataRefreshManager
 from agent_runtime.mcp.mcp_client.mcp_service_definition import (
+    MCP_DEFAULT_IDLE_TIMEOUT_SECONDS,
     MCP_LIFECYCLE_MODE_ON_DEMAND,
     MCP_LIFECYCLE_MODE_PERSISTENT,
     McpServiceDefinition,
@@ -51,7 +55,10 @@ from agent_runtime.mcp.mcp_client.mcp_value_objects import (
     McpServiceCapabilities,
 )
 from agent_runtime.mcp.mcp_client.north_gateway.mcp_client_gateway_impl import McpClientGatewayImpl
-from agent_runtime.mcp.mcp_client.north_gateway.mcp_client_rest_adapter import create_mcp_router
+from agent_runtime.mcp.mcp_client.north_gateway.mcp_client_rest_adapter import (
+    create_mcp_config_router,
+    create_mcp_router,
+)
 from agent_runtime.mcp.mcp_client.standalone import open_mcp_session
 from agent_runtime.mcp.mcp_meta_tools import mcp_meta_tools
 
@@ -61,7 +68,7 @@ def _stdio_def(
     *,
     enabled: bool = True,
     lifecycle_mode: str = MCP_LIFECYCLE_MODE_PERSISTENT,
-    idle_timeout_seconds: int = 300,
+    idle_timeout_seconds: int = MCP_DEFAULT_IDLE_TIMEOUT_SECONDS,
     max_concurrent_calls: int | None = None,
     call_queue_timeout_seconds: float | None = None,
     command: str = "fixture-cmd",
@@ -89,7 +96,10 @@ def test_service_definition_governance_defaults_validation_and_roundtrip(tmp_pat
     assert http.effective_max_concurrent_calls == 16
     assert stdio.effective_call_queue_timeout_seconds == 30.0
     assert stdio.lifecycle_mode == MCP_LIFECYCLE_MODE_PERSISTENT
-    assert stdio.idle_timeout_seconds == 300
+    assert stdio.idle_timeout_seconds == http.idle_timeout_seconds == 1800
+    assert McpServiceDefinition.from_dict(stdio.service_id, stdio.to_dict()).idle_timeout_seconds == 1800
+    saved = _stdio_def(idle_timeout_seconds=300)
+    assert McpServiceDefinition.from_dict(saved.service_id, saved.to_dict()).idle_timeout_seconds == 300
 
     # 默认字段精简序列化
     raw_default = stdio.to_dict()
@@ -383,6 +393,144 @@ def test_rest_429_and_meta_tool_error_on_mcp_concurrency_exceeded(tmp_path):
         mcp_meta_tools._gateway = previous_gateway
 
 
+@pytest.mark.asyncio
+async def test_card_patch_and_real_stdio_wake(tmp_path):
+    repo = YamlMcpServiceRepository(lambda: str(tmp_path / 'services'))
+    manager = McpSessionManager(observe_host_metrics=False)
+    service = McpClientService(repo, manager)
+    registry = McpMetadataRegistry()
+    snapshots = JsonMcpMetadataSnapshotRepository(lambda: str(tmp_path / 'metadata'))
+    refresh = McpMetadataRefreshManager(service=service, registry=registry, snapshot_repository=snapshots)
+    gateway = McpClientGatewayImpl(service, manager, metadata_registry=registry,
+                                   snapshot_repository=snapshots, metadata_refresh_manager=refresh)
+    app = FastAPI()
+    app.include_router(create_mcp_config_router(gateway), prefix='/api/mcp-config')
+    app.include_router(create_mcp_router(gateway), prefix='/api/mcp')
+    # 在子进程入口计数，而不是只验证最终连接数。
+    launches = tmp_path / 'launches.txt'
+    program = '''
+import os, sys
+with open(sys.argv[1], 'a') as marker:
+    print(os.getpid(), file=marker)
+from mcp.server.fastmcp import FastMCP
+server = FastMCP('isolated')
+@server.tool()
+def echo(value: int) -> int:
+    return value
+server.run(transport='stdio')
+'''
+    sid = 'isolated-stdio'
+    cfg = f'/api/mcp-config/{sid}'
+    tool = f'/api/mcp/{sid}/call-tool'
+    payload = {'service_id': sid, 'name': 'Isolated', 'enabled': False,
+               'transport': {'type': 'stdio', 'command': sys.executable,
+                             'args': ['-u', '-c', program, str(launches)]}}
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            (await client.post('/api/mcp-config/', json=payload)).raise_for_status()
+            before = (await client.get(cfg)).json()
+            assert before['lifecycle_mode'] == 'persistent' and before['idle_timeout_seconds'] == 1800
+            (await client.patch(cfg, json={'lifecycle_mode': 'on_demand'})).raise_for_status()
+            after = (await client.get(cfg)).json()
+            assert not after['enabled'] and after['transport'] == before['transport']
+            (await client.post(cfg + '/enable')).raise_for_status()
+            await gateway.connect_all_enabled()
+            await refresh.refresh_once()
+            assert not launches.exists() and (await client.get(cfg)).json()['connection_status'] == 'idle'
+
+            async def invoke(value):
+                response = await client.post(tool, json={'tool_name': 'echo', 'arguments': {'value': value}})
+                result = response.raise_for_status().json()
+                assert not result['is_error'] and result['structured_content']['result'] == value
+
+            await asyncio.gather(*(invoke(i) for i in range(8)))
+            assert len(launches.read_text().splitlines()) == 1
+            await refresh.refresh_service(sid)
+            assert [t.name for t in await gateway.list_tools(sid)] == ['echo']
+            (await client.patch(cfg, json={'lifecycle_mode': 'persistent'})).raise_for_status()
+            conn = manager._connections[sid]
+            conn.last_activity_at -= 1801
+            assert await manager.reap_idle_connections_once() == []
+            (await client.patch(cfg, json={'lifecycle_mode': 'on_demand'})).raise_for_status()
+            assert await manager.reap_idle_connections_once() == [sid]
+            assert [t.name for t in await gateway.list_tools(sid)] == ['echo']
+            assert len(launches.read_text().splitlines()) == 1
+            await asyncio.gather(invoke(8), invoke(9))
+            assert len(launches.read_text().splitlines()) == 2
+            (await client.patch(cfg, json={'idle_timeout_seconds': 300})).raise_for_status()
+            for mode in ('persistent', 'on_demand'):
+                (await client.patch(cfg, json={'lifecycle_mode': mode})).raise_for_status()
+                assert (await client.get(cfg)).json()['idle_timeout_seconds'] == 300
+    finally:
+        await gateway.shutdown()
+    assert not manager.is_connected(sid)
+
+
+@pytest.mark.asyncio
+async def test_shared_wake_owner_and_cancellation(monkeypatch):
+    manager = McpSessionManager(observe_host_metrics=False)
+    definition = _stdio_def(lifecycle_mode=MCP_LIFECYCLE_MODE_ON_DEMAND)
+    sid = definition.service_id
+    started, release = asyncio.Event(), asyncio.Event()
+    launches = 0
+    fail = False
+
+    async def owner(definition, close_event, ready_future, **kwargs):
+        nonlocal launches
+        launches += 1
+        started.set()
+        await release.wait()
+        if fail:
+            ready_future.set_exception(ConnectionError("handshake failed"))
+            return
+        caps = McpServiceCapabilities(supports_tools=True, server_name=sid, server_version="1")
+        ready_future.set_result((SimpleNamespace(), caps))
+        await close_event.wait()
+
+    monkeypatch.setattr(manager, "_connection_owner", owner)
+    try:
+        first = asyncio.create_task(manager.connect(definition))
+        await asyncio.wait_for(started.wait(), 2)
+        peers = [asyncio.create_task(manager.connect(definition)) for _ in range(15)]
+        await asyncio.sleep(0)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(*peers), 3)
+        assert launches == 1 and all(result is results[0] for result in results)
+        conn = manager._connections[sid]
+        conn.last_activity_at = time.monotonic() - 1790
+        assert await manager.reap_idle_connections_once() == []
+        conn.last_activity_at -= 20
+        assert await manager.reap_idle_connections_once() == [sid]
+
+        fail = True
+        errors = await asyncio.gather(*(manager.connect(definition) for _ in range(16)), return_exceptions=True)
+        assert all(isinstance(error, ConnectionError) and 'handshake failed' in str(error) for error in errors)
+        assert launches == 2 and manager.get_connection_status(sid).retry_attempt == 1
+        await manager.mark_idle(sid)
+        with pytest.raises(ConnectionError):
+            await manager.connect(definition)
+        assert launches == 2
+
+        manager._state(sid).next_retry_at = time.time() - 1
+        fail = False
+        started.clear()
+        release.clear()
+        waiting = asyncio.create_task(manager.connect(definition))
+        await asyncio.wait_for(started.wait(), 2)
+        release.set()
+        await manager.mark_disabled(sid)
+        with pytest.raises(ConnectionError):
+            await waiting
+        assert launches == 3 and not manager.is_connected(sid)
+        assert manager._state(sid).wake_task is None
+    finally:
+        release.set()
+        await manager.disconnect_all()
+
+
 def test_on_demand_lifecycle_singleflight_idle_reap_cache_preserve_and_cooldown(tmp_path, monkeypatch):
     async def scenario():
         repo = YamlMcpServiceRepository(lambda: str(tmp_path))
@@ -468,13 +616,14 @@ def test_on_demand_lifecycle_singleflight_idle_reap_cache_preserve_and_cooldown(
             assert "heavy-browser" not in connect_calls
             assert registry.get_snapshot("heavy-browser") is None
 
-            # 3. 多并发首次调用 Singleflight 仅唤醒 1 次（真实 _connect 状态锁）
+            # 3. 并发首次调用只向 _connect 提交一次唤醒。
             r1, r2 = await asyncio.gather(
                 service.call_tool("heavy-browser", "ping1", {}),
                 service.call_tool("heavy-browser", "ping2", {}),
             )
             assert r1.structured_content == {"ok": "ping1"}
             assert r2.structured_content == {"ok": "ping2"}
+            assert connect_calls.count("heavy-browser") == 1
             assert manager.is_connected("heavy-browser")
 
             # 刷新元数据并落盘，随后检验空闲回收保留缓存

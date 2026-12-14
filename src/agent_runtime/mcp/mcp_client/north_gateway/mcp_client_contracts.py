@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from agent_runtime.mcp.mcp_client.mcp_service_definition import MCP_DEFAULT_IDLE_TIMEOUT_SECONDS
+
 
 # ══════════════════════════════════════════
 # DTO — 北向网关数据传输对象
@@ -34,7 +36,7 @@ class McpServiceSummary:
     group: str = "default"
     """服务分组标签。"""
     lifecycle_mode: str = "persistent"
-    idle_timeout_seconds: int = 300
+    idle_timeout_seconds: int = MCP_DEFAULT_IDLE_TIMEOUT_SECONDS
     max_concurrent_calls: int | None = None
     effective_max_concurrent_calls: int = 16
     call_queue_timeout_seconds: float | None = None
@@ -64,7 +66,7 @@ class McpServiceInfo:
     """服务分组标签。"""
     usage_guide: str | None = None
     lifecycle_mode: str = "persistent"
-    idle_timeout_seconds: int = 300
+    idle_timeout_seconds: int = MCP_DEFAULT_IDLE_TIMEOUT_SECONDS
     max_concurrent_calls: int | None = None
     effective_max_concurrent_calls: int = 16
     call_queue_timeout_seconds: float | None = None
@@ -87,7 +89,7 @@ class McpServiceAddRequest:
     """服务分组标签。"""
     usage_guide: str | None = None
     lifecycle_mode: str = "persistent"
-    idle_timeout_seconds: int = 300
+    idle_timeout_seconds: int = MCP_DEFAULT_IDLE_TIMEOUT_SECONDS
     max_concurrent_calls: int | None = None
     call_queue_timeout_seconds: float | None = None
 
