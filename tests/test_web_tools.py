@@ -263,12 +263,13 @@ def test_render_html_document_batch_groups_query_and_results():
     html_content = _render_html_document("web_search", req, batch_data)
 
     # 1. Header has summary count, not detached query list
-    assert "Completed 2/2 queries" in html_content
+    assert '<div class="web-doc-meta">Completed 2/2 queries</div>' in html_content
     assert "<dt>Query</dt>" not in html_content
+    assert "style=" not in html_content
 
     # 2. Item 1 has its query as header and its summary text right below
     assert "<h2>1. Donald Trump official biography</h2>" in html_content
-    assert "<p style=\"white-space: pre-wrap;\">Donald Trump was born in New York...</p>" in html_content
+    assert '<div class="web-doc-markdown"><p>Donald Trump was born in New York...</p></div>' in html_content
     assert "45th and 47th President" in html_content
 
     # 3. Item 2 has its query as header, its summary text, and its portrait image right below
@@ -469,4 +470,180 @@ async def test_web_tools_service_executes_deepseek_direct_with_key_rotation(monk
     assert "Python Downloads" in fetch_res.data["summary"]
     assert fetch_res.data["images"][0]["url"] == "https://www.python.org/logo.png"
     assert calls[-1][0] == "https://api.deepseek.com/v1/tools/fetch"
+
+
+def test_render_html_document_renders_markdown_blocks_safely() -> None:
+    from agent_runtime.web_tools.markdown_renderer import render_markdown_blocks
+
+    # Exact Doc-to-LoRA pattern: headings immediately following paragraphs without blank lines,
+    # bare URLs, hashtags, underscore identifiers, GFM tables, lists, blockquotes, fenced code, and XSS
+    doc_to_lora_markdown = (
+        "# Doc-to-LoRA: Learning to Instantly Internalize Contexts\n"
+        "Rujikorn Charakorn · Edoardo Cetin\n"
+        "### Abstract\n"
+        "Code is at https://github.com/SakanaAI/doc-to-lora.\n"
+        "Support #GivingTuesday on [Wikipedia (2026)](https://en.wikipedia.org/wiki/Doc_(demo)).\n"
+        "Identifiers like web_search, set_adapter, doc_to_lora, A_{s} keep underscores.\n"
+        "### Lay Summary\n"
+        "#### Details\n"
+        "###### Deep Heading\n"
+        "- **Item 1** and *Item 2*\n"
+        "- [x] Verified task\n"
+        "1. First ordered\n"
+        "> Quoted *evidence* with `inline_code`\n\n"
+        "| Method | Score |\n"
+        "| :--- | ---: |\n"
+        "| D2L | 99.1 |\n\n"
+        "```python\n"
+        "def run_eval(x):\n"
+        "    return x < 10\n"
+        "```\n"
+        "<script>alert(1)</script> [bad](javascript:alert(1))\n"
+    )
+    rendered = render_markdown_blocks(doc_to_lora_markdown, heading_level_offset=2)
+    assert "<h3>Doc-to-LoRA: Learning to Instantly Internalize Contexts</h3>" in rendered
+    assert "<h5>Abstract</h5>" in rendered
+    assert "<h5>Lay Summary</h5>" in rendered
+    assert "<h6>Details</h6>" in rendered
+    assert "<h6>Deep Heading</h6>" in rendered
+    assert '<a href="https://github.com/SakanaAI/doc-to-lora" target="_blank" rel="noopener noreferrer">https://github.com/SakanaAI/doc-to-lora</a>.' in rendered
+    assert '<a href="https://en.wikipedia.org/wiki/Doc_(demo)" target="_blank" rel="noopener noreferrer">Wikipedia (2026)</a>' in rendered
+    assert "#GivingTuesday" in rendered
+    assert "<h1>GivingTuesday" not in rendered
+    assert "<h3>GivingTuesday" not in rendered
+    assert "web_search" in rendered and "<em>search" not in rendered
+    assert "set_adapter" in rendered
+    assert "doc_to_lora" in rendered
+    assert "A_{s}" in rendered
+    assert "<ul>" in rendered and "<li><strong>Item 1</strong> and <em>Item 2</em></li>" in rendered
+    assert "<li>☑ Verified task</li>" in rendered
+    assert "<input" not in rendered
+    assert "<ol>" in rendered and "<li>First ordered</li>" in rendered
+    assert "<blockquote><p>Quoted <em>evidence</em> with <code>inline_code</code></p></blockquote>" in rendered
+    assert '<table><thead><tr><th align="left">Method</th><th align="right">Score</th></tr></thead>' in rendered
+    assert '<pre><code class="language-python">def run_eval(x):\n    return x &lt; 10</code></pre>' in rendered
+    assert "<script>" not in rendered and "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
+    assert "javascript:" not in rendered
+
+    batch_data = {
+        "items": [
+            {
+                "target": "Doc-to-LoRA query",
+                "success": True,
+                "summary": "# Doc-to-LoRA\n### Abstract\nPaper summary.\n\n---\n\n### Second Source\nMore details.",
+                "images": [],
+                "key_points": ["**Key** fact with `web_search`"],
+            },
+            {
+                "target": "Failed query",
+                "success": False,
+                "error_message": "HTTP 404",
+            },
+        ],
+        "batch": {"requested_count": 2, "success_count": 1},
+        "results": [{"title": "arXiv", "url": "https://arxiv.org/abs/2602.15902", "snippet": "### Snippet\n**Bold** text"}],
+        "citations": [],
+    }
+    req = WebSearchRequest(query="Doc-to-LoRA query", additional_queries=("Failed query",))
+    doc_html = _render_html_document("web_search", req, batch_data)
+    assert "style=" not in doc_html
+    assert '<div class="web-doc-meta">Completed 1/2 queries</div>' in doc_html
+    assert '<div class="web-doc-markdown">' in doc_html
+    assert "<h3>Doc-to-LoRA</h3>" in doc_html
+    assert "<h5>Abstract</h5>" in doc_html
+    assert "<hr />" in doc_html
+    assert '<p class="web-doc-error">Failed: HTTP 404</p>' in doc_html
+    assert "<strong>Key</strong> fact with <code>web_search</code>" in doc_html
+    assert "<h6>Snippet</h6>" in doc_html
+    assert "<strong>Bold</strong> text" in doc_html
+
+
+@pytest.mark.asyncio
+async def test_deepseek_direct_multi_results_separated_by_hr(monkeypatch) -> None:
+    class _FakeResp:
+        status_code = 200
+        text = "{}"
+
+        def json(self) -> dict:
+            return {
+                "results": [
+                    {
+                        "title": "Result 1",
+                        "url": "https://arxiv.org/abs/2602.15902",
+                        "summary": "# Paper 1\n### Abstract\nFirst abstract.",
+                    },
+                    {
+                        "title": "Result 2",
+                        "url": "https://github.com/SakanaAI/doc-to-lora",
+                        "summary": "# Paper 2\n### Abstract\nSecond abstract.",
+                    },
+                ]
+            }
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, *, json: dict, headers: dict):
+            return _FakeResp()
+
+    async def _fake_ssl(**kwargs):
+        return True
+
+    monkeypatch.setattr("agent_runtime.web_tools.service.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("agent_runtime.web_tools.service.get_shared_httpx_ssl_context", _fake_ssl)
+
+    resolved = ResolvedLlmProviderModel(
+        provider_id="deepseek",
+        binding_id="deepseek-chat",
+        model_id="deepseek-v4-flash",
+        model_alias="deepseek-chat",
+        api_format=API_FORMAT_OPENAI_CHAT_COMPLETIONS,
+        sdk_platform="openai",
+        api_base_url="https://api.deepseek.com",
+        api_keys=(LlmApiKey(key="good-key", name="k1"),),
+        custom_headers={},
+        retry=LlmRetryPolicy(),
+        tool_choice=None,
+        thinking=None,
+        custom_request_params=None,
+        context_window=128000,
+        max_output_tokens=8192,
+        compression_threshold=100000,
+        supports_tool_calling=True,
+        supports_structured_output=False,
+        supported_input_modalities=("text",),
+    )
+    settings_repo = MagicMock()
+    settings_repo.get_settings.return_value = WebToolsRuntimeSettings(
+        candidates=(
+            WebToolPolicyCandidate(
+                id="web_ds",
+                provider_id="deepseek",
+                model_binding_id="deepseek-chat",
+                enabled=True,
+                protocol_id=WEB_PROTOCOL_DEEPSEEK_DIRECT,
+            ),
+        )
+    )
+    reg_gw = MagicMock()
+    reg_gw.resolve_provider_model.return_value = resolved
+    svc = WebToolsService(
+        settings_repository=settings_repo,
+        llm_registry_gateway=reg_gw,
+        llm_request_service=MagicMock(),
+    )
+
+    res = await svc.web_search(WebSearchRequest(query="Doc-to-LoRA", max_results=3))
+    assert "\n\n---\n\n" in res.data["summary"]
+    assert "<hr />" in res.content
+    assert "<h3>Paper 1</h3>" in res.content
+    assert "<h3>Paper 2</h3>" in res.content
+    assert "style=" not in res.content
 

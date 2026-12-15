@@ -31,6 +31,7 @@ from agent_runtime.web_tools.adapters import (
     list_official_web_protocols,
     resolve_official_web_protocol,
 )
+from agent_runtime.web_tools.markdown_renderer import render_markdown_blocks, render_markdown_inline
 from agent_runtime.web_tools.models import (
     ReadUrlContextRequest,
     WebSearchRequest,
@@ -929,7 +930,7 @@ def _render_html_document(
             "<article>",
             "<header>",
             f"<h1>{html.escape(title)}</h1>",
-            f'<div style="font-size:12px;color:#64748b;margin-top:4px;">Completed {success_count}/{total_count} {unit}</div>',
+            f'<div class="web-doc-meta">Completed {success_count}/{total_count} {unit}</div>',
             "</header>",
         ]
 
@@ -946,7 +947,9 @@ def _render_html_document(
             if item_success:
                 item_summary = str(item.get("summary") or "").strip()
                 if item_summary:
-                    item_sections.append(f'<p style="white-space: pre-wrap;">{html.escape(item_summary)}</p>')
+                    rendered_summary = _render_markdown_summary(item_summary)
+                    if rendered_summary:
+                        item_sections.append(rendered_summary)
                 item_key_points = item.get("key_points") if isinstance(item.get("key_points"), list) else []
                 if item_key_points:
                     item_sections.append(_render_text_list(item_key_points))
@@ -960,7 +963,7 @@ def _render_html_document(
                         item_sections.append(rendered_imgs)
             else:
                 error_msg = str(item.get("error_message") or "Failed.")
-                item_sections.append(f'<p style="color:#ef4444;">Failed: {html.escape(error_msg)}</p>')
+                item_sections.append(f'<p class="web-doc-error">Failed: {html.escape(error_msg)}</p>')
             item_sections.append("</section>")
             sections.extend(item_sections)
 
@@ -997,14 +1000,16 @@ def _render_html_document(
         "</header>",
     ]
     if summary:
-        sections.extend(
-            [
-                "<section>",
-                "<h2>Summary</h2>",
-                f'<p style="white-space: pre-wrap;">{html.escape(summary)}{reference_markers}</p>',
-                "</section>",
-            ]
-        )
+        rendered_summary = _render_markdown_summary(summary, reference_markers)
+        if rendered_summary:
+            sections.extend(
+                [
+                    "<section>",
+                    "<h2>Summary</h2>",
+                    rendered_summary,
+                    "</section>",
+                ]
+            )
     if images:
         rendered_images = _render_images(images)
         if rendered_images:
@@ -1048,16 +1053,30 @@ def _render_images(images: list[Any]) -> str:
             else html.escape(title)
         )
         rendered.append(
-            f'<figure style="margin:8px 0;display:inline-block;max-width:100%;">'
+            f'<figure class="web-doc-figure">'
             f'<a href="{html.escape(url, quote=True)}" target="_blank" rel="noreferrer">'
-            f'<img src="{html.escape(url, quote=True)}" alt="{html.escape(title, quote=True)}" referrerpolicy="no-referrer" style="max-width:100%;max-height:300px;border-radius:8px;object-fit:cover;" loading="lazy" />'
+            f'<img src="{html.escape(url, quote=True)}" alt="{html.escape(title, quote=True)}" class="web-doc-image" referrerpolicy="no-referrer" loading="lazy" />'
             f'</a>'
-            f'<figcaption style="font-size:12px;color:#64748b;margin-top:4px;">{caption_link}</figcaption>'
+            f'<figcaption class="web-doc-caption">{caption_link}</figcaption>'
             f'</figure>'
         )
     if not rendered:
         return ""
-    return '<div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:8px;">' + "".join(rendered) + "</div>"
+    return '<div class="web-doc-gallery">' + "".join(rendered) + "</div>"
+
+
+def _render_markdown_summary(summary: str, reference_markers: str = "") -> str:
+    rendered = render_markdown_blocks(summary, heading_level_offset=2)
+    if not rendered and not reference_markers:
+        return ""
+    if reference_markers:
+        if rendered.endswith("</p>"):
+            rendered = f"{rendered[:-4]}{reference_markers}</p>"
+        elif rendered:
+            rendered = f'{rendered}\n<p class="web-doc-refs">{reference_markers}</p>'
+        else:
+            rendered = f'<p class="web-doc-refs">{reference_markers}</p>'
+    return f'<div class="web-doc-markdown">{rendered}</div>'
 
 
 def _document_targets(operation: WebToolOperation, request: WebSearchRequest | ReadUrlContextRequest, data: dict[str, Any]) -> tuple[str, ...]:
@@ -1081,7 +1100,11 @@ def _render_target_list(targets: tuple[str, ...]) -> str:
 
 def _render_text_list(values: list[Any], reference_sources: list[dict[str, str]] | None = None) -> str:
     reference_markers = _render_reference_markers(reference_sources or [])
-    return "<ol>" + "".join(f"<li>{html.escape(str(value))}{reference_markers}</li>" for value in values if str(value).strip()) + "</ol>"
+    return "<ol>" + "".join(
+        f"<li>{render_markdown_inline(str(value).strip())}{reference_markers}</li>"
+        for value in values
+        if str(value).strip()
+    ) + "</ol>"
 
 
 def _render_batch_items(items: list[Any]) -> str:
@@ -1091,11 +1114,12 @@ def _render_batch_items(items: list[Any]) -> str:
             continue
         target = html.escape(str(item.get("target") or ""))
         if item.get("success") is True:
-            summary = html.escape(str(item.get("summary") or ""))
-            rendered.append(f"<li><h3>{target}</h3><p>{summary}</p></li>")
+            summary = str(item.get("summary") or "").strip()
+            summary_html = _render_markdown_summary(summary) if summary else ""
+            rendered.append(f"<li><h3>{target}</h3>{summary_html}</li>")
         else:
             error = html.escape(str(item.get("error_message") or "Failed."))
-            rendered.append(f"<li><h3>{target}</h3><p>Failed: {error}</p></li>")
+            rendered.append(f'<li><h3>{target}</h3><p class="web-doc-error">Failed: {error}</p></li>')
     return "<ol>" + "".join(rendered) + "</ol>"
 
 
@@ -1182,10 +1206,11 @@ def _render_sources(reference_sources: list[dict[str, str]]) -> str:
             else html.escape(title)
         )
         meta = " · ".join(part for part in (source, published_at) if part)
+        snippet_html = render_markdown_blocks(snippet, heading_level_offset=3) if snippet else ""
         rendered.append(
             "<li>"
             f"<h3>{html.escape(index)}. {link}</h3>"
-            + (f"<p>{html.escape(snippet)}</p>" if snippet else "")
+            + snippet_html
             + (f"<p><small>{html.escape(meta)}</small></p>" if meta else "")
             + "</li>"
         )
@@ -1284,7 +1309,7 @@ def _parse_deepseek_direct_data(
                     if img["url"] not in seen_img_urls:
                         seen_img_urls.add(img["url"])
                         images.append(img)
-        summary = "\n\n".join(summary_chunks[:5]).strip() or "No search results returned."
+        summary = "\n\n---\n\n".join(summary_chunks[:5]).strip() or "No search results returned."
         return {
             "summary": summary,
             "results": results,
