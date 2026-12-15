@@ -18,8 +18,7 @@ from fastapi.testclient import TestClient
 from agent_runtime.conversation_message.message import (
     Conversation,
     ImagePart,
-    InlineMediaSizeLimitError,
-    PROTOCOL_INLINE_LIMITS,
+    InlineMediaBudgetTracker,
     PROTOCOL_MEDIA_CAPABILITY_MATRIX,
     PdfPart,
     TextPart,
@@ -464,20 +463,15 @@ async def test_projection_switch_off_keeps_multimodal_file_url_and_media_ref_pat
 
 
 @pytest.mark.asyncio
-async def test_inline_media_size_limit_error_and_url_bypass() -> None:
+async def test_large_inline_media_is_not_blocked_and_url_bypass_consumes_zero_inline_bytes() -> None:
     tiny_b64 = base64.b64encode(b"x").decode("utf-8")
-    gemini_limit = PROTOCOL_INLINE_LIMITS["gemini_generate_content"]["single_bytes"]
+    large_size = 25 * 1024 * 1024
 
-    class OversizeResolver:
+    class LargeResolver:
         async def resolve_resource(self, resource_id: str):
-            if resource_id == "too-big":
-                return ResolvedResource(
-                    resource_id, "image/png", "image",
-                    "https://oss.example/big", tiny_b64, "/tmp/big.png", gemini_limit + 1024,
-                )
             return ResolvedResource(
                 resource_id, "image/png", "image",
-                "https://oss.example/ok", tiny_b64, "/tmp/ok.png", gemini_limit + 1024,
+                "https://oss.example/big", tiny_b64, "/tmp/big.png", large_size,
             )
 
     conv = Conversation(
@@ -486,20 +480,37 @@ async def test_inline_media_size_limit_error_and_url_bypass() -> None:
         messages=[UserMessage(content=(ImagePart("too-big"),))],
     )
 
-    # Gemini forces inlineData -> exceeds 18 MiB limit -> InlineMediaSizeLimitError
-    with pytest.raises(InlineMediaSizeLimitError):
-        await render_messages(conv, "gemini_generate_content", OversizeResolver())
+    # Gemini forces inlineData -> succeeds without client-side size limit rejection
+    tracker = InlineMediaBudgetTracker("gemini_generate_content")
+    gemini_rendered = await render_messages(
+        conv,
+        "gemini_generate_content",
+        LargeResolver(),
+        {"replace_base64_with_url": True, "_inline_media_tracker": tracker},
+    )
+    assert any(
+        isinstance(p, dict) and p.get("inlineData", {}).get("data") == tiny_b64
+        for p in gemini_rendered.contents[0]["parts"]
+    )
+    assert tracker.total_inline_bytes == large_size
 
-    # OpenAI Responses with switch ON & URL present -> URL transport consumes 0 inline bytes -> succeeds!
-    rendered = await render_messages(conv, "openai_responses", OversizeResolver(), {"replace_base64_with_url": True})
+    # OpenAI Responses with switch ON & URL present -> URL transport consumes 0 inline bytes
+    url_tracker = InlineMediaBudgetTracker("openai_responses")
+    rendered = await render_messages(
+        conv,
+        "openai_responses",
+        LargeResolver(),
+        {"replace_base64_with_url": True, "_inline_media_tracker": url_tracker},
+    )
     assert {"type": "input_image", "image_url": "https://oss.example/big"} in rendered.input[0]["content"]
+    assert url_tracker.total_inline_bytes == 0
 
 
-# ── Step 4: LlmRequestService 快照锁定、不重试与降级元信息透出 ────
+# ── Step 4: LlmRequestService 快照锁定与降级元信息透出 ────────────
 
 
 @pytest.mark.asyncio
-async def test_llm_request_service_locks_switch_snapshot_and_skips_retry_on_inline_limit() -> None:
+async def test_llm_request_service_locks_switch_snapshot_and_allows_large_inline_media() -> None:
     png_b64 = base64.b64encode(_minimal_png_bytes(9)).decode("utf-8")
 
     class FakeRepo:
@@ -598,7 +609,7 @@ async def test_llm_request_service_locks_switch_snapshot_and_skips_retry_on_inli
     assert {"type": "input_image", "image_url": "https://oss.example/img"} in captured_rendered[1].input[0]["content"]  # type: ignore[attr-defined]
     assert resp2.media_degradation_notices == ()
 
-    # 3. InlineMediaSizeLimitError does not enter retries
+    # 3. Large inline media without OSS URL proceeds directly to the provider without client-side blocking
     call_counter = {"count": 0}
 
     class CountingClient(FakeClient):
@@ -606,18 +617,18 @@ async def test_llm_request_service_locks_switch_snapshot_and_skips_retry_on_inli
             call_counter["count"] += 1
             return await super().request(**kwargs)
 
-    oversize_limit = PROTOCOL_INLINE_LIMITS["openai_responses"]["single_bytes"] + 100
+    large_size = 40 * 1024 * 1024
 
     class BigResolver:
         async def resolve_resource(self, resource_id: str):
-            return ResolvedResource(resource_id, "image/png", "image", "", png_b64, "/tmp/big.png", oversize_limit)
+            return ResolvedResource(resource_id, "image/png", "image", "", png_b64, "/tmp/big.png", large_size)
 
-    oversize_service = LlmRequestService(
+    large_service = LlmRequestService(
         [CountingClient()],
         BigResolver(),
         definition_resolver=FakeDefResolver(),
         object_storage_settings_accessor=lambda: FakeRepo(True),
     )
-    with pytest.raises(InlineMediaSizeLimitError):
-        await oversize_service.send_prompt(LlmPromptRequest(conversation=conv, resolved_model=resolved_model))
-    assert call_counter["count"] == 0
+    resp3 = await large_service.send_prompt(LlmPromptRequest(conversation=conv, resolved_model=resolved_model))
+    assert call_counter["count"] == 1
+    assert resp3.media_degradation_notices[0]["reason_code"] == "oss_url_missing"

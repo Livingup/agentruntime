@@ -26,9 +26,16 @@ def _ingest_key(key: str, mime_type: str, is_url: bool, content: str) -> bytes:
 
 
 class FileResourceMediaIngestion:
-    def __init__(self, service_getter: Callable[[], Any] | None = None, *, current_service: Callable[[], Any] | None = None):
+    def __init__(
+        self,
+        service_getter: Callable[[], Any] | None = None,
+        *,
+        current_service: Callable[[], Any] | None = None,
+        defer_object_storage_upload: bool = True,
+    ):
         self._standalone = service_getter
         self._current = current_service
+        self._defer_object_storage_upload = bool(defer_object_storage_upload)
         self._cache: OrderedDict[bytes, str] = OrderedDict()
         self._gates: WeakValueDictionary[bytes, asyncio.Lock] = WeakValueDictionary()
 
@@ -50,11 +57,27 @@ class FileResourceMediaIngestion:
                 return self._cache[digest]
             service = await self._service()
             if is_url:
-                rows = await call_file_resource_async(service, 'create_resources_from_remote_urls',
-                                                      [RemoteUrlCreateRequest(content, mime_type)], caller='media_ingestion')
+                rows = await call_file_resource_async(
+                    service,
+                    'create_resources_from_remote_urls',
+                    [RemoteUrlCreateRequest(
+                        content,
+                        mime_type,
+                        defer_object_storage_upload=self._defer_object_storage_upload,
+                    )],
+                    caller='media_ingestion',
+                )
             else:
-                rows = await call_file_resource_async(service, 'create_resources_from_base64_contents',
-                                                      [Base64CreateRequest(content, mime_type)], caller='media_ingestion')
+                rows = await call_file_resource_async(
+                    service,
+                    'create_resources_from_base64_contents',
+                    [Base64CreateRequest(
+                        content,
+                        mime_type,
+                        defer_object_storage_upload=self._defer_object_storage_upload,
+                    )],
+                    caller='media_ingestion',
+                )
             self._cache[digest] = rows[0].resource_id
             if len(self._cache) > 512:
                 self._cache.popitem(last=False)
@@ -62,6 +85,14 @@ class FileResourceMediaIngestion:
 
     async def ingest_local(self, *, path: str, mime_type: str) -> str:
         service = await self._service()
-        rows = await call_file_resource_async(service, 'create_resources_from_local_files',
-                                              [LocalFileCreateRequest(path, mime_type)], caller='media_ingestion')
+        rows = await call_file_resource_async(
+            service,
+            'create_resources_from_local_files',
+            [LocalFileCreateRequest(
+                path,
+                mime_type,
+                defer_object_storage_upload=self._defer_object_storage_upload,
+            )],
+            caller='media_ingestion',
+        )
         return rows[0].resource_id

@@ -25,10 +25,13 @@ class FileResourceReclaimer:
 
     def __init__(self, current: Callable[[], FileResourceService],
                  is_terminal: Callable[[str], Awaitable[bool]],
-                 owner_of: Callable[[str], Awaitable[str | None]]) -> None:
+                 owner_of: Callable[[str], Awaitable[str | None]],
+                 *,
+                 orphan_grace_seconds: float = 300.0) -> None:
         self._current = current
         self._is_terminal = is_terminal
         self._owner_of = owner_of
+        self._orphan_grace_seconds = max(0.0, float(orphan_grace_seconds))
         self._cursor = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._workers: list[asyncio.Task] = []
@@ -84,6 +87,12 @@ class FileResourceReclaimer:
         page = await service.areclamation_page(self._cursor, _PAGE)
         if not page:
             self._cursor = 0
+            now = time.time()
+            depth, _, _, _ = await service.ahandoff_unbound_deferred_archives(
+                now - self._orphan_grace_seconds, now, _PAGE,
+            )
+            if depth:
+                self._dispatch.set()
             return False
         terminal: dict[str, bool] = {}
         owners: dict[str, str] = {}
@@ -123,6 +132,13 @@ class FileResourceReclaimer:
                 len(eligible), depth, age, blocked, full)
         # Advance even past active tasks. A new binding behind the cursor is seen next sweep.
         self._cursor = page[-1][0] if len(page) == _PAGE and not full else 0
+        if self._cursor == 0:
+            now = time.time()
+            orphan_depth, _, _, _ = await service.ahandoff_unbound_deferred_archives(
+                now - self._orphan_grace_seconds, now, _PAGE,
+            )
+            if orphan_depth:
+                self._dispatch.set()
         return bool(self._cursor)
 
     async def dispatch_batch(self) -> bool:

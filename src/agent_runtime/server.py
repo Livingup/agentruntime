@@ -124,8 +124,10 @@ class _ApplicationFileResources:
                 operation_gates=gates,
             )
 
+        self._gates = gates
         self._build = build
         self.service = _SwitchableRuntimeComponent(build())
+        gates.bind_service_resolver(self.current)
         self.uploads = FileResourceUploadTaskService(service_getter=self.current)
 
     def current(self):
@@ -134,6 +136,9 @@ class _ApplicationFileResources:
     def refresh(self) -> None:
         # Build first. A settings/factory error must not displace the previous target.
         self.service.set_target(self._build())
+
+    async def aclose(self) -> None:
+        await self._gates.aclose_deferred_uploads()
 
 
 def load_runtime_config(
@@ -1182,6 +1187,7 @@ def create_app(
             except (Exception, asyncio.CancelledError):
                 logger.exception("MCP gateway 关闭失败。")
             await upload_task_service.aclose()
+            await app_resources.aclose()
             await agent_runtime_gateway.adrain_scene_cleanup()
             await resource_reclaimer.aclose()
             await event_loop_monitor.stop()

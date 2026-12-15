@@ -11,9 +11,7 @@ from .models import (
 )
 from .media_transport_policy import (
     InlineMediaBudgetTracker,
-    InlineMediaSizeLimitError,
     MediaTransportDecision,
-    PROTOCOL_INLINE_LIMITS,
     PROTOCOL_MEDIA_CAPABILITY_MATRIX,
     evaluate_media_transport,
 )

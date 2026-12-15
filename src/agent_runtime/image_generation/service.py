@@ -453,13 +453,29 @@ class ImageGenerationService:
             b64_json = item.get("b64_json")
             if isinstance(b64_json, str) and b64_json.strip():
                 b64_entries.append(
-                    (index, Base64CreateRequest(resource_base64_content=b64_json, resource_mime_type=mime_type), revised_prompt_str)
+                    (
+                        index,
+                        Base64CreateRequest(
+                            resource_base64_content=b64_json,
+                            resource_mime_type=mime_type,
+                            defer_object_storage_upload=True,
+                        ),
+                        revised_prompt_str,
+                    )
                 )
                 continue
             url = item.get("url")
             if isinstance(url, str) and url.strip():
                 url_entries.append(
-                    (index, RemoteUrlCreateRequest(resource_url=url, resource_mime_type=mime_type), revised_prompt_str)
+                    (
+                        index,
+                        RemoteUrlCreateRequest(
+                            resource_url=url,
+                            resource_mime_type=mime_type,
+                            defer_object_storage_upload=True,
+                        ),
+                        revised_prompt_str,
+                    )
                 )
                 continue
         if not b64_entries and not url_entries:

@@ -44,12 +44,17 @@ from agent_runtime.file_resource.north_gateway.resource_create_contracts import 
     RemoteUrlCreateRequest,
 )
 
+from agent_runtime.file_resource.deferred_oss_uploader import (
+    DeferredObjectStorageUploader,
+    FileResourceCancelledError,
+)
 from agent_runtime.file_resource.south_gateway.object_storage.contracts import (
     ObjectStorageGateway,
     ObjectStorageUploadCancelledError,
 )
 from agent_runtime.file_resource.south_gateway.object_storage.runtime_configured import (
     OBJECT_STORAGE_STATUS_FAILED,
+    OBJECT_STORAGE_STATUS_PENDING,
     OBJECT_STORAGE_STATUS_SKIPPED,
     OBJECT_STORAGE_STATUS_SUCCEEDED,
     OSS_DEGRADED_REASON_NOT_CONFIGURED,
@@ -61,10 +66,6 @@ logger = logging.getLogger(__name__)
 
 FileResourceProgressCallback = Callable[[str, str, int, int | None, int | None], None]
 FileResourceCancelChecker = Callable[[], bool]
-
-
-class FileResourceCancelledError(RuntimeError):
-    pass
 
 
 _T = TypeVar('_T')
@@ -101,6 +102,13 @@ class ResourceOperationGates:
         self._gates: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
         self.uncertain_bindings: dict[str, set[str]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
+        self.deferred_uploader = DeferredObjectStorageUploader()
+
+    def bind_service_resolver(self, resolver: Callable[[], Any] | None) -> None:
+        self.deferred_uploader.bind_service_resolver(resolver)
+
+    async def aclose_deferred_uploads(self, timeout: float = 5.0) -> None:
+        await self.deferred_uploader.aclose(timeout=timeout)
 
     def get(self, kind: str, key: str) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -236,12 +244,39 @@ class FileResourceService:
                     uncertain[rid].discard(conversation_id)
                     if not uncertain[rid]:
                         del uncertain[rid]
+        self._operation_gates.deferred_uploader.notify_bound(ids)
 
     async def areclamation_page(self, cursor: int, limit: int):
         return await self._archive('binding_page', cursor, limit)
 
     async def ahandoff_releases(self, rows, owners, now: float):
-        return await self._archive('handoff', rows, owners, now)
+        result = await self._archive('handoff', rows, owners, now)
+        active_deferred = set(self._operation_gates.deferred_uploader.active_resource_ids())
+        if active_deferred and rows:
+            candidate_rids = {
+                str(row[2]) for row in rows
+                if len(row) > 2 and str(row[2]) in active_deferred
+            }
+            released_rids = [
+                rid for rid in candidate_rids
+                if not await self._archive('has_conversation_bindings', rid)
+            ]
+            if released_rids:
+                self._operation_gates.deferred_uploader.notify_released(released_rids)
+        return result
+
+    async def ahandoff_unbound_deferred_archives(
+        self, cutoff_timestamp: float, now: float, limit: int = 64,
+    ) -> tuple[int, float, int, bool]:
+        if hasattr(self._archive_repository, 'ahandoff_unbound_deferred'):
+            return await self._archive('handoff_unbound_deferred', cutoff_timestamp, now, limit)
+        return (0, 0.0, 0, False)
+
+    async def await_deferred_uploads(self) -> None:
+        await self._operation_gates.deferred_uploader.await_idle()
+
+    async def aclose_deferred_uploads(self, timeout: float = 5.0) -> None:
+        await self._operation_gates.aclose_deferred_uploads(timeout=timeout)
 
     async def adue_evictions(self, now: float, limit: int):
         return await self._archive('due_versions', now, limit)
@@ -303,6 +338,7 @@ class FileResourceService:
         async with self._gate('resource', rid):
             if await self._archive('has_conversation_bindings', rid):
                 return False
+            self._operation_gates.deferred_uploader.notify_released([rid])
             row = await self._archive('get_archive_by_id', rid)
             if row is None or not row.object_storage_url:
                 return False
@@ -325,10 +361,62 @@ class FileResourceService:
             return False
         return True
 
-    async def _aingest(self, content: bytes, mime: str, progress, cancelled) -> FileResourceCreateResult:
+    async def _amark_deferred_upload(self, resource_id: str) -> None:
+        if hasattr(self._archive_repository, 'amark_deferred_upload') or hasattr(self._archive_repository, 'mark_deferred_upload'):
+            await self._archive('mark_deferred_upload', resource_id)
+
+    async def _aingest(
+        self,
+        content: bytes,
+        mime: str,
+        progress,
+        cancelled,
+        *,
+        defer_object_storage_upload: bool = False,
+    ) -> FileResourceCreateResult:
         self._ensure_not_cancelled(cancelled)
         validated, digest = await monitored_to_thread(self._identify_content, content, mime, caller='file_resource',
                                                       operation='resource.identify', pool=BlockingPool.CPU_RENDER)
+        if defer_object_storage_upload:
+            schedule_args: tuple[str, str, str] | None = None
+            async with self._gate('content', digest):
+                existing = await self._archive('get_archive_by_content_hash', digest)
+                async with AsyncExitStack() as stack:
+                    if existing is not None:
+                        await stack.enter_async_context(self._gate('resource', existing.resource_id))
+                        existing = await self._archive('get_archive_by_content_hash', digest)
+                    self._ensure_not_cancelled(cancelled)
+                    if existing is not None and existing.object_storage_url:
+                        self._emit_progress(progress, 'completed', '资源已存在，复用已有档案。', 100)
+                        return self._to_create_result(existing, object_storage_status=OBJECT_STORAGE_STATUS_SUCCEEDED)
+                    stop = Event()
+
+                    def should_stop() -> bool:
+                        return stop.is_set() or (cancelled is not None and cancelled())
+
+                    row, schedule_args, configured = await _finish_effect(
+                        self._astore_and_archive_local_only(
+                            content, validated, digest, existing, progress, should_stop,
+                        ),
+                        on_cancel=stop.set,
+                    )
+            if schedule_args is not None:
+                scheduled = self._operation_gates.deferred_uploader.schedule(*schedule_args, service=self)
+                status = OBJECT_STORAGE_STATUS_PENDING if scheduled else OBJECT_STORAGE_STATUS_SKIPPED
+                degraded_reason = None if scheduled else 'oss_deferred_queue_full'
+            elif not configured:
+                status = OBJECT_STORAGE_STATUS_SKIPPED
+                degraded_reason = OSS_DEGRADED_REASON_NOT_CONFIGURED
+            else:
+                status = OBJECT_STORAGE_STATUS_SUCCEEDED if row.object_storage_url else OBJECT_STORAGE_STATUS_SKIPPED
+                degraded_reason = None
+            self._ingest_completed(progress, restored=existing is not None, status=status)
+            return self._to_create_result(
+                row,
+                object_storage_status=status,
+                degraded_reason=degraded_reason,
+            )
+
         async with self._gate('content', digest):
             existing = await self._archive('get_archive_by_content_hash', digest)
             # Restoration and last-reference eviction of a known object use the same resource gate.
@@ -424,6 +512,64 @@ class FileResourceService:
             )
             return ('', OBJECT_STORAGE_STATUS_FAILED, reason)
 
+    async def _astore_and_archive_local_only(
+        self,
+        content: bytes,
+        mime: str,
+        digest: str,
+        existing: FileResourceArchive | None,
+        progress: FileResourceProgressCallback | None,
+        cancelled: FileResourceCancelChecker,
+    ) -> tuple[FileResourceArchive, tuple[str, str, str] | None, bool]:
+        rid = existing.resource_id if existing is not None else str(uuid.uuid4())
+        self._ensure_not_cancelled(cancelled)
+        if existing is None:
+            self._emit_progress(progress, 'processing', '正在解析文件元数据。', 12)
+            metadata = await monitored_to_thread(self._metadata_parser.parse_metadata, content, mime, caller='file_resource',
+                                                 operation='resource.parse_metadata', pool=BlockingPool.CPU_RENDER)
+            category = self._metadata_parser.determine_resource_category(mime)
+        else:
+            metadata, category = existing.resource_metadata, existing.resource_category
+        self._ensure_not_cancelled(cancelled)
+        self._emit_progress(progress, 'local_storing', '正在写入本地缓存。', 18)
+        local = await self._local_storage.astore_resource_content(category, digest, mime, content)
+        save_started = False
+        try:
+            self._ensure_not_cancelled(cancelled)
+            self._emit_progress(progress, 'local_stored', '本地缓存写入完成。', 90)
+            if existing is not None:
+                await self._amark_deferred_upload(existing.resource_id)
+                configured = self._is_object_storage_configured()
+                target = (existing.resource_id, local.local_storage_path, mime) if configured else None
+                return existing, target, configured
+            self._emit_progress(progress, 'archiving', '正在创建资源档案。', 95)
+            row = FileResourceArchive.create_new(
+                rid, digest, category, mime, len(content), local.local_storage_path, '', metadata,
+            )
+            save_started = True
+            await self._archive('save_archive', row)
+            await self._amark_deferred_upload(rid)
+            configured = self._is_object_storage_configured()
+            target = (rid, local.local_storage_path, mime) if configured else None
+            return row, target, configured
+        except Exception:
+            remove_local = local.created and existing is None
+            if save_started:
+                try:
+                    durable = await self._archive('get_archive_by_content_hash', digest)
+                except Exception:
+                    logger.warning('未能确认建档结果，保留存储内容: resource_id=%s', rid)
+                    remove_local = False
+                else:
+                    if durable is not None:
+                        remove_local = remove_local and durable.local_storage_path != local.local_storage_path
+            if remove_local:
+                try:
+                    await self._local_storage.adelete_resource_content(local.local_storage_path)
+                except Exception:
+                    logger.warning('回滚本地资源失败: resource_id=%s', rid, exc_info=True)
+            raise
+
     async def _astore_and_archive(self, content: bytes, mime: str, digest: str, existing: FileResourceArchive | None,
                                   progress: FileResourceProgressCallback | None, cancelled: FileResourceCancelChecker) -> tuple[FileResourceArchive, str, str | None]:
         rid = existing.resource_id if existing is not None else str(uuid.uuid4())
@@ -506,15 +652,27 @@ class FileResourceService:
             self._emit_progress(progress_callback, 'decoding', '正在解码文件内容。', 5)
             content = await monitored_to_thread(_decode_resource, req.resource_base64_content, caller='file_resource',
                                                 operation='resource.decode', pool=BlockingPool.CPU_RENDER)
-            results.append(await self._aingest(content, req.resource_mime_type, progress_callback, cancel_checker))
+            results.append(await self._aingest(
+                content,
+                req.resource_mime_type,
+                progress_callback,
+                cancel_checker,
+                defer_object_storage_upload=bool(getattr(req, 'defer_object_storage_upload', False)),
+            ))
         return results
 
     async def acreate_resources_from_local_files(self, create_requests: list[LocalFileCreateRequest]) -> list[FileResourceCreateResult]:
         self._assert_valid_batch_size(len(create_requests))
         results = []
         for req in create_requests:
-            content = await self._local_storage.aread_resource_content(req.local_file_path)
-            results.append(await self._aingest(content, req.resource_mime_type, None, None))
+            content = await self._local_storage.aread_local_file(req.local_file_path)
+            results.append(await self._aingest(
+                content,
+                req.resource_mime_type,
+                None,
+                None,
+                defer_object_storage_upload=bool(getattr(req, 'defer_object_storage_upload', False)),
+            ))
         return results
 
     async def acreate_resources_from_remote_urls(self, create_requests: list[RemoteUrlCreateRequest], *,
@@ -533,7 +691,13 @@ class FileResourceService:
             content, mime = await monitored_to_thread(_download_remote_resource, url, declared_mime_type=req.resource_mime_type,
                                                       max_bytes=req.max_bytes, caller='file_resource',
                                                       operation='resource.download', pool=BlockingPool.NETWORK)
-            results.append(await self._aingest(content, mime, progress_callback, cancel_checker))
+            results.append(await self._aingest(
+                content,
+                mime,
+                progress_callback,
+                cancel_checker,
+                defer_object_storage_upload=bool(getattr(req, 'defer_object_storage_upload', False)),
+            ))
         return results
 
     # ── 北向能力：资源创建 ─────────────────────────────────────
@@ -655,6 +819,12 @@ class FileResourceService:
         for rid in resource_ids:
             self._delete_single_resource(rid)
 
+    async def adelete_resources(self, resource_ids: list[str]) -> None:
+        """异步按资源标识批量删除统一文件资源（持 resource 锁保护并终止在途后台补传）。"""
+        self._assert_valid_batch_size(len(resource_ids))
+        for rid in resource_ids:
+            await self._adelete_single_resource(rid)
+
     def bind_conversation_resources(
         self,
         conversation_id: str,
@@ -713,7 +883,11 @@ class FileResourceService:
             content = read_local(request.local_file_path)
         else:
             content = Path(request.local_file_path).read_bytes()
-        archive, storage_status, degraded_reason = self._ingest_content(content, request.resource_mime_type)
+        archive, storage_status, degraded_reason = self._ingest_content(
+            content,
+            request.resource_mime_type,
+            defer_object_storage_upload=bool(getattr(request, "defer_object_storage_upload", False)),
+        )
         return self._to_create_result(
             archive,
             object_storage_status=storage_status,
@@ -743,6 +917,7 @@ class FileResourceService:
             request.resource_mime_type,
             progress_callback=progress_callback,
             cancel_checker=cancel_checker,
+            defer_object_storage_upload=bool(getattr(request, "defer_object_storage_upload", False)),
         )
         return self._to_create_result(
             archive,
@@ -777,6 +952,7 @@ class FileResourceService:
             mime_type,
             progress_callback=progress_callback,
             cancel_checker=cancel_checker,
+            defer_object_storage_upload=bool(getattr(request, "defer_object_storage_upload", False)),
         )
         return self._to_create_result(
             archive,
@@ -791,6 +967,7 @@ class FileResourceService:
         *,
         progress_callback: FileResourceProgressCallback | None = None,
         cancel_checker: FileResourceCancelChecker | None = None,
+        defer_object_storage_upload: bool = False,
     ) -> tuple[FileResourceArchive, str, str | None]:
         """接入资源内容并执行统一建档。
 
@@ -812,9 +989,20 @@ class FileResourceService:
             return existing, OBJECT_STORAGE_STATUS_SUCCEEDED, None
         archive, storage_status, degraded_reason = self._stage_content(
             content, validated_mime, content_hash, existing, progress_callback, cancel_checker,
+            defer_object_storage_upload=defer_object_storage_upload,
         )
         if existing is None or archive.object_storage_url:
             self._archive_repository.save_archive(archive)
+        if defer_object_storage_upload and hasattr(self._archive_repository, 'mark_deferred_upload'):
+            self._archive_repository.mark_deferred_upload(archive.resource_id)
+        if defer_object_storage_upload and not archive.object_storage_url:
+            if storage_status == OBJECT_STORAGE_STATUS_PENDING:
+                scheduled = self._operation_gates.deferred_uploader.schedule_threadsafe(
+                    archive.resource_id, archive.local_storage_path, validated_mime, service=self,
+                )
+                if not scheduled:
+                    storage_status = OBJECT_STORAGE_STATUS_SKIPPED
+                    degraded_reason = 'oss_deferred_loop_unavailable'
         self._ingest_completed(progress_callback, restored=existing is not None, status=storage_status)
         return archive, storage_status, degraded_reason
 
@@ -828,7 +1016,9 @@ class FileResourceService:
         restored: bool,
         status: str = OBJECT_STORAGE_STATUS_SUCCEEDED,
     ) -> None:
-        if status == OBJECT_STORAGE_STATUS_SKIPPED:
+        if status == OBJECT_STORAGE_STATUS_PENDING:
+            msg = '已完成本地缓存建档（后台异步上传 OSS）。'
+        elif status == OBJECT_STORAGE_STATUS_SKIPPED:
             msg = '已完成本地缓存建档（未配置 OSS）。'
         elif status == OBJECT_STORAGE_STATUS_FAILED:
             msg = '已完成本地缓存建档（OSS 上传失败，已降级为本地缓存）。'
@@ -884,12 +1074,14 @@ class FileResourceService:
     def _stage_content(
         self, content: bytes, validated_mime: str, content_hash: str, existing: FileResourceArchive | None,
         progress_callback: FileResourceProgressCallback | None, cancel_checker: FileResourceCancelChecker | None,
+        *, defer_object_storage_upload: bool = False,
     ) -> tuple[FileResourceArchive, str, str | None]:
         """Stage local content and its object, without opening or waiting on the archive database."""
         if existing is not None:
             return self._stage_existing_archive_object_storage(
                 existing=existing, content=content, validated_mime=validated_mime,
                 progress_callback=progress_callback, cancel_checker=cancel_checker,
+                defer_object_storage_upload=defer_object_storage_upload,
             )
         self._ensure_not_cancelled(cancel_checker)
         self._emit_progress(progress_callback, "processing", "正在解析文件元数据。", 12)
@@ -913,8 +1105,25 @@ class FileResourceService:
             raise
         self._emit_progress(progress_callback, "local_stored", "本地缓存写入完成。", 25)
 
-        # OSS 上传（尽力而为，仅取消时清理本地缓存）
         resource_id = str(uuid.uuid4())
+        if defer_object_storage_upload:
+            if self._is_object_storage_configured():
+                storage_status, degraded_reason = OBJECT_STORAGE_STATUS_PENDING, None
+            else:
+                storage_status, degraded_reason = OBJECT_STORAGE_STATUS_SKIPPED, OSS_DEGRADED_REASON_NOT_CONFIGURED
+            archive = FileResourceArchive.create_new(
+                resource_id=resource_id,
+                resource_content_hash=content_hash,
+                resource_category=category,
+                resource_mime_type=validated_mime,
+                resource_size_in_bytes=len(content),
+                local_storage_path=local_result.local_storage_path,
+                object_storage_url='',
+                resource_metadata=metadata,
+            )
+            return archive, storage_status, degraded_reason
+
+        # OSS 上传（尽力而为，仅取消时清理本地缓存）
         uploaded_url = ''
         try:
             uploaded_url, storage_status, degraded_reason = self._upload_object_storage_best_effort_sync(
@@ -997,6 +1206,35 @@ class FileResourceService:
 
     # ── 内部：资源删除 ─────────────────────────────────────────
 
+    async def _adelete_single_resource(self, resource_id: str) -> None:
+        async with self._gate('resource', resource_id):
+            self._operation_gates.deferred_uploader.notify_deleted([resource_id])
+            archive = await self._archive('get_archive_by_id', resource_id)
+            if archive is None:
+                return
+            try:
+                await self._archive('delete_archive', resource_id)
+            except Exception:
+                logger.warning("删除档案失败: resource_id=%s", resource_id, exc_info=True)
+            try:
+                await self._local_storage.adelete_resource_content(archive.local_storage_path)
+            except Exception:
+                logger.warning("删除本地文件失败: %s", archive.local_storage_path, exc_info=True)
+            if (archive.object_storage_url or "").strip():
+                try:
+                    await monitored_to_thread(
+                        self._delete_version,
+                        resource_id,
+                        archive.object_storage_url,
+                        caller='file_resource',
+                        operation='resource.delete_version',
+                        pool=BlockingPool.NETWORK,
+                    )
+                except ObjectStorageConfigurationError:
+                    logger.info("删除资源时 OSS 未配置，跳过对象清理: resource_id=%s", resource_id)
+                except Exception:
+                    logger.warning("删除 OSS 对象失败: resource_id=%s", resource_id, exc_info=True)
+
     def _delete_single_resource(self, resource_id: str) -> None:
         """删除单个统一文件资源。
 
@@ -1004,6 +1242,7 @@ class FileResourceService:
         确保单步失败不阻塞后续清理，避免孤儿资源。
         """
 
+        self._operation_gates.deferred_uploader.notify_deleted([resource_id])
         archive = self._archive_repository.get_archive_by_id(resource_id)
         if archive is None:
             return
@@ -1039,6 +1278,7 @@ class FileResourceService:
         validated_mime: str,
         progress_callback: FileResourceProgressCallback | None = None,
         cancel_checker: FileResourceCancelChecker | None = None,
+        defer_object_storage_upload: bool = False,
     ) -> tuple[FileResourceArchive, str, str | None]:
         """为已回收或空 URL 的既有档案尽力补传 OSS。"""
         self._ensure_not_cancelled(cancel_checker)
@@ -1049,6 +1289,10 @@ class FileResourceService:
             resource_content=content,
         )
         self._ensure_not_cancelled(cancel_checker)
+        if defer_object_storage_upload:
+            if self._is_object_storage_configured():
+                return existing, OBJECT_STORAGE_STATUS_PENDING, None
+            return existing, OBJECT_STORAGE_STATUS_SKIPPED, OSS_DEGRADED_REASON_NOT_CONFIGURED
         uploaded_url, storage_status, degraded_reason = self._upload_object_storage_best_effort_sync(
             resource_id=existing.resource_id,
             content=content,

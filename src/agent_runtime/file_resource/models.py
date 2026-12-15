@@ -208,6 +208,9 @@ class FileResourceArchiveRepository(Protocol):
     def has_conversation_bindings(self, resource_id: str) -> bool:
         """判断指定资源是否仍存在关联的会话 ID。"""
 
+    def set_object_storage_url_if_empty(self, resource_id: str, object_storage_url: str) -> bool:
+        """仅当资源存在且 object_storage_url 为空时原子回填 URL。"""
+
 
 class InMemoryFileResourceArchiveRepository:
     """基于内存的统一文件资源档案仓储实现。
@@ -315,3 +318,15 @@ class InMemoryFileResourceArchiveRepository:
         if not normalized_rid:
             return False
         return bool(self._resource_conversations.get(normalized_rid))
+
+    def set_object_storage_url_if_empty(self, resource_id: str, object_storage_url: str) -> bool:
+        normalized_url = (object_storage_url or "").strip()
+        if not normalized_url:
+            return False
+        existing = self._archive_by_id.get(resource_id)
+        if existing is None or (existing.object_storage_url or "").strip():
+            return False
+        updated = existing.with_object_storage_url(normalized_url)
+        self._archive_by_id[resource_id] = updated
+        self._resource_id_by_object_storage_url[normalized_url] = resource_id
+        return True

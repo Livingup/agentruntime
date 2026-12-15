@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import sqlite3
 from dataclasses import asdict
@@ -62,6 +63,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         due REAL, claim TEXT, attempts INTEGER NOT NULL DEFAULT 0, error TEXT,
         retired INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(resource_id, target))''')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_resource_eviction_due ON file_resource_evictions(due)')
+    archive_columns = {r[1] for r in conn.execute('PRAGMA table_info(file_resource_archives)')}
+    if 'deferred_oss_upload' not in archive_columns:
+        conn.execute('ALTER TABLE file_resource_archives ADD COLUMN deferred_oss_upload INTEGER NOT NULL DEFAULT 0')
 
 
 def _save(conn: sqlite3.Connection, archive: FileResourceArchive) -> None:
@@ -88,6 +92,76 @@ def _bind(conn: sqlite3.Connection, cid: str, resource_ids: tuple[str, ...], tas
 
 _QUEUE_LIMIT = 4096
 _CURRENT_URL = 'SELECT object_storage_url FROM file_resource_archives WHERE resource_id=?'
+
+
+def _enqueue_eviction(conn: sqlite3.Connection, rid: str, target: str, now: float) -> bool:
+    if not rid or not target:
+        return False
+    return bool(conn.execute(
+        'INSERT OR IGNORE INTO file_resource_evictions(resource_id,target,created,due) VALUES (?,?,?,?)',
+        (rid, target, now, now),
+    ).rowcount)
+
+
+def _set_url_if_empty(conn: sqlite3.Connection, rid: str, url: str) -> bool:
+    normalized = (url or '').strip()
+    if not normalized:
+        return False
+    return bool(conn.execute(
+        "UPDATE file_resource_archives SET object_storage_url=? WHERE resource_id=? AND object_storage_url=''",
+        (normalized, rid),
+    ).rowcount)
+
+
+def _mark_deferred_upload(conn: sqlite3.Connection, rid: str) -> None:
+    conn.execute('UPDATE file_resource_archives SET deferred_oss_upload=1 WHERE resource_id=?', (rid,))
+
+
+def _parse_iso_timestamp(value: str) -> float | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _handoff_unbound_deferred(
+    conn: sqlite3.Connection, cutoff_timestamp: float, now: float, limit: int,
+) -> tuple[int, float, int, bool]:
+    depth, oldest, blocked = conn.execute('''
+        SELECT count(*), min(created), (SELECT count(*) FROM file_resource_evictions) - count(*)
+        FROM file_resource_evictions WHERE due IS NOT NULL
+    ''').fetchone()
+    if depth >= _QUEUE_LIMIT:
+        return depth, now - (oldest or now), blocked, True
+    rows = conn.execute('''
+        SELECT a.resource_id, a.object_storage_url, a.resource_created_at_iso8601
+        FROM file_resource_archives a
+        WHERE a.deferred_oss_upload = 1
+          AND a.object_storage_url != ''
+          AND NOT EXISTS (
+            SELECT 1 FROM file_resource_conversation_bindings b WHERE b.resource_id = a.resource_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM file_resource_evictions e
+            WHERE e.resource_id = a.resource_id AND e.target = a.object_storage_url
+          )
+        LIMIT ?
+    ''', (max(1, int(limit)),)).fetchall()
+    for rid, url, created_iso in rows:
+        if depth >= _QUEUE_LIMIT:
+            break
+        created_ts = _parse_iso_timestamp(str(created_iso or ''))
+        if created_ts is not None and created_ts <= cutoff_timestamp:
+            depth += conn.execute(
+                'INSERT OR IGNORE INTO file_resource_evictions(resource_id,target,created,due) VALUES (?,?,?,?)',
+                (rid, url, now, now),
+            ).rowcount
+    return depth, now - (oldest or now), blocked, depth >= _QUEUE_LIMIT
 
 
 def _handoff(conn, rows, now):
@@ -331,6 +405,32 @@ class SqliteFileResourceArchiveRepository:
     async def ahas_conversation_bindings(self, resource_id: str) -> bool:
         rid = (resource_id or '').strip()
         return bool(rid and await self._aone(_HAS_BINDING, rid, 'archive.has_bindings'))
+
+    def set_object_storage_url_if_empty(self, resource_id: str, object_storage_url: str) -> bool:
+        return self._tx(lambda conn: _set_url_if_empty(conn, resource_id, object_storage_url))
+
+    async def aset_object_storage_url_if_empty(self, resource_id: str, object_storage_url: str) -> bool:
+        return await self._atx(
+            lambda conn: _set_url_if_empty(conn, resource_id, object_storage_url),
+            'archive.set_url_if_empty',
+        )
+
+    def mark_deferred_upload(self, resource_id: str) -> None:
+        self._tx(lambda conn: _mark_deferred_upload(conn, resource_id))
+
+    async def amark_deferred_upload(self, resource_id: str) -> None:
+        await self._atx(lambda conn: _mark_deferred_upload(conn, resource_id), 'archive.mark_deferred_upload')
+
+    async def aenqueue_eviction(self, resource_id: str, target: str, now: float) -> bool:
+        return await self._atx(lambda conn: _enqueue_eviction(conn, resource_id, target, now), 'archive.enqueue_eviction')
+
+    async def ahandoff_unbound_deferred(
+        self, cutoff_timestamp: float, now: float, limit: int,
+    ) -> tuple[int, float, int, bool]:
+        return await self._atx(
+            lambda conn: _handoff_unbound_deferred(conn, cutoff_timestamp, now, limit),
+            'archive.handoff_unbound_deferred',
+        )
 
 
 def _row_to_archive(row: tuple | None) -> FileResourceArchive | None:

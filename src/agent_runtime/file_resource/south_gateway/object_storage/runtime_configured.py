@@ -16,6 +16,7 @@ from agent_runtime.file_resource.south_gateway.object_storage.contracts import (
 )
 
 OBJECT_STORAGE_STATUS_SUCCEEDED = "succeeded"
+OBJECT_STORAGE_STATUS_PENDING = "pending"
 OBJECT_STORAGE_STATUS_SKIPPED = "skipped"
 OBJECT_STORAGE_STATUS_FAILED = "failed"
 OSS_DEGRADED_REASON_NOT_CONFIGURED = "oss_not_configured"

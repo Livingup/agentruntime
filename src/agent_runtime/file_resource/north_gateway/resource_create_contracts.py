@@ -21,6 +21,9 @@ class LocalFileCreateRequest:
     # 调用方声明的资源 MIME 类型。
     resource_mime_type: str
 
+    # 是否在本地落盘建档后将 OSS 上传放到后台异步执行（默认 False 同步上传）。
+    defer_object_storage_upload: bool = False
+
 
 @dataclass(frozen=True, slots=True)
 class Base64CreateRequest:
@@ -34,6 +37,9 @@ class Base64CreateRequest:
 
     # 调用方声明的资源 MIME 类型。
     resource_mime_type: str
+
+    # 是否在本地落盘建档后将 OSS 上传放到后台异步执行（默认 False 同步上传）。
+    defer_object_storage_upload: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +59,9 @@ class RemoteUrlCreateRequest:
     # 可选下载字节上限，用于在接入阶段提前执行业务侧文件大小限制。
     max_bytes: int | None = None
 
+    # 是否在本地落盘建档后将 OSS 上传放到后台异步执行（默认 False 同步上传）。
+    defer_object_storage_upload: bool = False
+
 
 @dataclass(frozen=True, slots=True)
 class FileResourceCreateResult:
@@ -70,7 +79,7 @@ class FileResourceCreateResult:
     # 资源本地存储路径。
     local_storage_path: str
 
-    # 对象存储上传状态：succeeded / skipped / failed。
+    # 对象存储上传状态：succeeded / pending / skipped / failed。
     object_storage_status: str = "succeeded"
 
     # 未上传或降级原因码（仅 skipped / failed 时有值）。
