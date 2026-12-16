@@ -160,6 +160,7 @@ async def unload_expired_scene_runtime_memory(
     agent_runtime_gateway: Any,
     conversation_repository: Any = None,
     communication_gateway: Any = None,
+    chat_bubble_projection_service: Any = None,
 ) -> dict[str, int | bool]:
     """空置 30 分钟后的纯内存卸载，绝不停止未结束任务或改写持久化业务状态。"""
     from agent_runtime.agent.agent_instance import AGENT_INSTANCE_STATUS_RUNNING
@@ -217,6 +218,11 @@ async def unload_expired_scene_runtime_memory(
         reclaim_fn = getattr(communication_gateway, "reclaim_idle_stream", None)
         if callable(reclaim_fn):
             shrunk_stream_events = int(reclaim_fn(f"stream-scene-{session.scene_id}"))
+
+    if chat_bubble_projection_service is not None:
+        evict_bubble_fn = getattr(chat_bubble_projection_service, "aevict_scene_state", None)
+        if callable(evict_bubble_fn):
+            await evict_bubble_fn(session.scene_id)
 
     logger.info(
         "Scene 空置内存卸载完成（保留任务与持久化会话状态）: scene_id=%s, task_count=%d, evicted_conversation_caches=%d, shrunk_stream_events=%d",
@@ -404,6 +410,8 @@ def create_app(
     from agent_runtime.file_tools.workspace_rest_adapter import create_workspace_router
     from agent_runtime.communication.communication_factory import CommunicationFactory
     from agent_runtime.chat_bubble.chat_bubble_factory import ChatBubbleFactory
+    from agent_runtime.chat_bubble.chat_bubble_projection_service import ChatBubbleProjectionService
+    from agent_runtime.infrastructure.projection_fact import ProjectionRelay
     from agent_runtime.communication.north_gateway.communication_rest_adapter import (
         create_communication_router,
     )
@@ -543,6 +551,10 @@ def create_app(
     )
     communication_gateway = CommunicationFactory.create(sqlite_engine=sqlite_engine)
     chat_bubble_service = ChatBubbleFactory.create(sqlite_engine=sqlite_engine)
+    chat_bubble_projection_service = ChatBubbleProjectionService(
+        chat_bubble_service=chat_bubble_service,
+        communication_gateway=communication_gateway,
+    )
     app_resources = _ApplicationFileResources(
         lambda: ConfigRegistry.instance().file_resource_service, sqlite_engine=sqlite_engine, file_io_service=file_io_service,
     )
@@ -571,6 +583,12 @@ def create_app(
         sqlite_engine=sqlite_engine,
         file_resource_service_getter=current_resources,
     )
+    projection_relay = ProjectionRelay(
+        chat_bubble_projection_service.project_fact, agent_runtime_gateway, conversation_repository,
+    )
+    agent_runtime_gateway.bind_projection(projection_relay)
+    conversation_repository.bind_projection(projection_relay)
+
     def _new_orchestration_service():
         return TaskOrchestrationFactory.create(sqlite_engine=sqlite_engine, runtime_gateway=agent_runtime_gateway)
 
@@ -640,6 +658,7 @@ def create_app(
             communication_gateway=communication_gateway,
             file_resource_service_getter=current_resources,
             required_event_publisher=LaspFilteringRuntimeEventPublisher(lambda: lasp_client_holder[0]),
+            after_communication_publish=chat_bubble_projection_service.on_runtime_progress,
             install_templates=install_templates,
         )
         owned_execution_engines.append(engine)
@@ -1052,6 +1071,7 @@ def create_app(
                 agent_runtime_gateway=agent_runtime_gateway,
                 conversation_repository=conversation_repository,
                 communication_gateway=communication_gateway,
+                chat_bubble_projection_service=chat_bubble_projection_service,
             )
         except Exception:
             logger.exception(
@@ -1121,9 +1141,13 @@ def create_app(
             None,
         )
         try:
+            await projection_relay.start()
             recovered = await agent_runtime_gateway.areset_runtime_state(chat_bubble_service.alegacy_interaction)
             if recovered:
                 logger.info('Runtime instance state recovered: count=%s', recovered)
+            recovered_bubbles = await chat_bubble_service.arecover_streaming_execution_bubbles()
+            if recovered_bubbles:
+                logger.info('ChatBubble streaming execution bubbles recovered: count=%s', recovered_bubbles)
             execution_loop_logger.start()
             event_loop_monitor.start()
             await perf_monitor.start()
@@ -1279,6 +1303,10 @@ def create_app(
             await upload_task_service.aclose()
             await app_resources.aclose()
             await agent_runtime_gateway.adrain_scene_cleanup()
+            with suppress(Exception, asyncio.CancelledError):
+                await projection_relay.aclose()
+            with suppress(Exception, asyncio.CancelledError):
+                await chat_bubble_projection_service.aclose()
             await resource_reclaimer.aclose()
             await event_loop_monitor.stop()
             runtime_network_monitor.stop()

@@ -10,6 +10,7 @@ from agent_runtime.conversation_message.message.models import AssistantMessage, 
 from agent_runtime.conversation_message.message.tool_result_output import normalize_tool_result_output
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -96,6 +97,7 @@ def test_engine_drains_all_pending_messages_into_conversation() -> None:
             trace_id="trace-001",
             status=AGENT_INSTANCE_STATUS_RUNNING,
             pending_user_messages=(m1, m2, m3),
+            status_version=2, inventory_version=2,
             created_at=now,
             updated_at=now,
         )
@@ -104,18 +106,33 @@ def test_engine_drains_all_pending_messages_into_conversation() -> None:
         class _MockGateway:
             def __init__(self):
                 self.inst = instance
-            def start_task(self, tid): pass
-            def start_agent_instance(self, iid): pass
-            def pause_agent_instance(self, iid): return self.inst
-            def pause_task(self, tid): pass
-            def interrupt_agent_instance(self, iid, msg): pass
-            def get_task(self, tid): return task
-            def get_agent_instance(self, iid): return self.inst
-            def update_agent_instance_execution_substate(self, iid, substate): pass
-            def drain_agent_instance_user_messages(self, iid, predicate=None):
-                upd, dr = self.inst.drain_pending_user_messages(predicate=predicate)
-                self.inst = upd
-                return upd, dr
+
+            def get_task(self, tid):
+                assert tid == task.task_id
+                return task
+
+            async def aget_agent_instance(self, iid):
+                assert iid == self.inst.instance_id
+                return self.inst
+
+            async def aclaim_instance_inbox(self, iid, *, claim):
+                assert claim == (self.inst.task_id, self.inst.status_version)
+                self.inst = replace(self.inst, pending_user_messages=tuple(
+                    replace(m, in_delivery=True) for m in self.inst.pending_user_messages
+                ))
+                return self.inst
+
+            async def adrain_agent_instance_user_messages(self, iid, *, predicate, claim):
+                assert claim == (self.inst.task_id, self.inst.status_version)
+                conv_repo.save.assert_awaited()
+                self.inst, drained = self.inst.drain_pending_user_messages(predicate=predicate)
+                return self.inst, drained
+
+            async def acommit_execution_state(self, iid, *, task_id, version, status, request=None, failure_message=None):
+                assert (iid, task_id, version) == (self.inst.instance_id, self.inst.task_id, self.inst.status_version)
+                self.inst = replace(self.inst.transition_to(status, failure_message=failure_message),
+                                    status_version=version + 1, inventory_version=version + 1)
+                return self.inst
 
         gateway = _MockGateway()
         conv_repo = MagicMock()
@@ -230,15 +247,22 @@ def test_drain_pending_user_messages_event_carries_stable_message_id() -> None:
             conversation_id=conv.id,
             trace_id="trace-002",
             status=AGENT_INSTANCE_STATUS_RUNNING,
-            pending_user_messages=(p_msg,),
+            pending_user_messages=(replace(p_msg, in_delivery=True),),
+            status_version=2, inventory_version=2,
             created_at=now,
             updated_at=now,
         )
+        task = AgentTask(task_id=instance.task_id, root_agent_instance_id=instance.instance_id,
+                         agent_instance_ids=(instance.instance_id,))
 
         class _MockGateway:
-            def drain_agent_instance_user_messages(self, iid, predicate=None):
-                upd, dr = instance.drain_pending_user_messages(predicate=predicate)
-                return upd, dr
+            async def aget_agent_instance(self, iid):
+                return instance
+
+            async def adrain_agent_instance_user_messages(self, iid, *, predicate, claim):
+                assert claim == (task.task_id, instance.status_version)
+                conv_repo.save.assert_awaited_once_with(conv)
+                return instance.drain_pending_user_messages(predicate=predicate)
 
         published_events: list[tuple[str, dict]] = []
         class _CapturingEventPublisher:
@@ -263,12 +287,11 @@ def test_drain_pending_user_messages_event_carries_stable_message_id() -> None:
             event_publisher=_CapturingEventPublisher(),
         )
 
-        drained_count = await engine._drain_pending_user_messages_to_conversation(
-            instance_id="inst-002",
-            conversation=conv,
-            communication_context=MagicMock(),
-            trace_path="trace.md",
+        updated, drained_count = await engine._drain_pending_user_messages_to_conversation(
+            task=task, instance=instance, conversation=conv, turn=1, recovering=set(),
+            communication_context=MagicMock(), trace_path="trace.md",
         )
+        assert not updated.pending_user_messages
         assert drained_count == 1
         assert len(published_events) == 1
         event_type, payload = published_events[0]

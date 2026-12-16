@@ -50,6 +50,8 @@ from ..message.models import (
 )
 from ...infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 from ...infrastructure.sqlite_maintenance import configure_sqlite_connection
+from ...infrastructure import sqlite_projection_source as projections
+from ...infrastructure.projection_fact import ProjectionFact, ProjectionRelay
 
 _T = TypeVar("_T")
 _AuditIndex = dict[str, bytes]
@@ -118,6 +120,11 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         agent_instance_id TEXT NOT NULL
     )
     """,
+    '''CREATE TABLE IF NOT EXISTS history_redo (
+        conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE RESTRICT,
+        task_id TEXT NOT NULL, audit_offset INTEGER NOT NULL, audit_delta BLOB NOT NULL,
+        live_offset INTEGER NOT NULL, live_delta BLOB
+    ) WITHOUT ROWID''',
     "CREATE INDEX IF NOT EXISTS idx_conv_task ON conversations(task_id)",
     "CREATE INDEX IF NOT EXISTS idx_conv_thread ON conversations(thread_id)",
     "CREATE INDEX IF NOT EXISTS idx_conv_agent ON conversations(agent_id)",
@@ -167,6 +174,7 @@ _SCHEMA = ";\n".join(stmt.strip() for stmt in _SCHEMA_STATEMENTS) + ";"
 
 def _init_conversation_schema(conn: sqlite3.Connection) -> None:
     """Create conversation tables and indexes inside caller transaction."""
+    projections.init_projection_schema(conn)
     for stmt in _SCHEMA_STATEMENTS:
         conn.execute(stmt)
 
@@ -359,6 +367,7 @@ class _FileLog:
     count: int
     token: object
     terminated: bool
+    journaled: bool = False
 
 
 def _canonical_fact_digest(value: object) -> bytes:
@@ -410,6 +419,27 @@ def _encode_file_log(key, path, audit_stamp, audit, raw_audit, live, live_stamp,
     audit_bytes = encode(additions, bool(additions) and not audit.terminated)
     return _FileLog(key, path, audit, updates, audit.weight + _index_weight(updates), audit_bytes,
                     live, live_stamp, append, data, suffix, facts, count, token, data is not None or terminated)
+
+
+_REDO_SQL = ('SELECT task_id,audit_offset,audit_delta,live_offset,live_delta '
+             'FROM history_redo WHERE conversation_id=?')
+_REDO_DONE = 'DELETE FROM history_redo WHERE conversation_id=?'
+
+
+def _journal_history(conn: sqlite3.Connection, plan: _FileLog) -> None:
+    task, cid = plan.key
+    conn.execute('INSERT INTO history_redo VALUES (?,?,?,?,?,?)', (
+        cid, task, plan.audit.stamp[0] if plan.audit.stamp else 0, plan.additions,
+        (plan.live_stamp[0] if plan.live_stamp else 0) if plan.append else -1, plan.data,
+    ))
+
+
+def _redo_bytes(old: bytes, offset: int, delta: bytes) -> bytes:
+    if offset == -1:  # An atomic replacement, not an append.
+        return delta
+    if len(old) < offset or not delta.startswith(old[offset:]):
+        raise RuntimeError('Conversation journal does not match the on-disk suffix')
+    return old[:offset] + delta
 
 
 async def _history_codec(operation: str, fn: Callable[..., _T], *args: Any) -> _T:
@@ -555,6 +585,10 @@ class SqliteConversationRepository:
         self._message_log_seen = _WeightedLRU(_INDEX_BUDGET)
         self._messages_file_lines = _WeightedLRU(_INDEX_BUDGET)
         self._file_resource_service_getter = file_resource_service_getter
+        self._relay: ProjectionRelay | None = None
+        self._redo_pending: set[str] = set()
+        self._redo_loaded = False
+        self._redo_loading = asyncio.Lock()
 
         if sqlite_engine is not None:
             if db_id in sqlite_engine.list_databases():
@@ -812,6 +846,9 @@ class SqliteConversationRepository:
             plan.path.parent.mkdir(parents=True, exist_ok=True)
             with plan.path.open('ab') as handle:
                 handle.write(plan.additions)
+                if plan.journaled:
+                    handle.flush()
+                    os.fsync(handle.fileno())
             stamp = _disk_stamp(plan.path)
         self._publish_audit(plan, stamp)
 
@@ -868,7 +905,8 @@ class SqliteConversationRepository:
         stamp = prepared.audit.stamp
         if prepared.additions or stamp is None:
             receipt = await self._file_io_service.append_bytes(
-                prepared.path, prepared.additions, durability=Durability.BUFFERED,
+                prepared.path, prepared.additions,
+                durability=Durability.GROUP_SYNC if prepared.journaled else Durability.BUFFERED,
                 create_parents=True, compute_hash=False, ctx=self._fio_ctx(prepared.key[1]),
             )
             stamp = _stamp(receipt.stat)
@@ -910,7 +948,8 @@ class SqliteConversationRepository:
         if prepared.data is not None:
             if prepared.append:
                 receipt = await self._file_io_service.append_bytes(
-                    path, prepared.data, durability=Durability.BUFFERED,
+                    path, prepared.data,
+                    durability=Durability.GROUP_SYNC if prepared.journaled else Durability.BUFFERED,
                     create_parents=True, compute_hash=False, ctx=ctx)
             else:
                 receipt = await self._file_io_service.atomic_write(
@@ -998,14 +1037,101 @@ class SqliteConversationRepository:
         return await _history_codec('decode_conversation_state', _build_conversation_from_rows,
                                     conversation_id, joined_row, provider_rows, messages)
 
-    async def _persist_prepared(self, operation, metadata_write, messages, plan, *, creating=False):
-        await self._run_write_tx(operation, metadata_write)
+    def _repair_file_sync(self, path: Path, offset: int, delta: bytes) -> None:
+        old = path.read_bytes() if offset >= 0 and path.exists() else b''
+        data = _redo_bytes(old, offset, delta)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
+        try:
+            with tmp.open('wb') as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _repair_sync(self, cid: str) -> None:
+        assert self._conn is not None
+        row = self._conn.execute(_REDO_SQL, (cid,)).fetchone()
+        if row is None:
+            return
+        task, audit_at, audit, live_at, live = row
+        self._message_log_seen.pop((task, cid))
+        self._messages_file_lines.pop((task, cid))
+        self._repair_file_sync(self._msg_log_path(task, cid), audit_at, audit)
+        if live is not None:
+            self._repair_file_sync(self._msg_path(task, cid), live_at, live)
+        with self._conn:
+            self._conn.execute(_REDO_DONE, (cid,))
+
+    async def _repair_file(self, path: Path, offset: int, delta: bytes, cid: str) -> None:
+        io = self._file_io_service
+        if io is None:
+            await monitored_to_thread(self._repair_file_sync, path, offset, delta,
+                                      caller='conversation', operation='redo_file', pool=BlockingPool.FILE_RESOURCE)
+            return
+        ctx = self._fio_ctx(cid)
+        old = b''
+        if offset >= 0 and await self._file_stamp(path, conversation_id=cid) is not None:
+            old = (await io.read(path, use_cache=False, ctx=ctx)).data
+        data = await _history_codec('redo', _redo_bytes, old, offset, delta)
+        await io.atomic_write(path, data, durability=Durability.STRICT_ATOMIC, create_parents=True, ctx=ctx)
+
+    async def _load_redo(self) -> None:
+        if self._redo_loaded or self._db is None:
+            return
+        async with self._redo_loading:
+            if not self._redo_loaded:
+                await self._ensure_initialized()
+                ids = await self._db.query_all('SELECT conversation_id FROM history_redo', (),
+                                               lane=ReadLane.FAST, min_write_epoch=self._min_epoch(),
+                                               ctx=self._sql_ctx('conversation.redo_list'))
+                self._redo_pending.update(row[0] for row in ids.rows)
+                self._redo_loaded = True
+
+    async def _repair_unlocked(self, cid: str) -> None:
+        assert self._db is not None
+        await self._load_redo()
+        if cid not in self._redo_pending:
+            return
+        rows = await self._db.query_one(_REDO_SQL, (cid,), lane=ReadLane.FAST, min_write_epoch=self._min_epoch(),
+                                        ctx=self._sql_ctx('conversation.redo'))
+        if rows.rows:
+            task, audit_at, audit, live_at, live = rows.rows[0]
+            self._message_log_seen.pop((task, cid))
+            self._messages_file_lines.pop((task, cid))
+            await self._repair_file(self._msg_log_path(task, cid), audit_at, audit, cid)
+            if live is not None:
+                await self._repair_file(self._msg_path(task, cid), live_at, live, cid)
+            await self._run_write_sql('conversation.redo_done', _REDO_DONE, (cid,))
+        self._redo_pending.discard(cid)
+
+    async def _ensure_materialized(self, cid: str) -> None:
+        await self._load_redo()
+        if cid in self._redo_pending:
+            async with self._conversation_lock(cid).write_lock():
+                await _finish_commit(self._repair_unlocked(cid))
+
+    async def _persist_prepared(self, operation, metadata_write, messages, plan, *, creating=False, journal=False):
+        if journal and plan is not None:
+            plan.journaled = True
+            self._redo_pending.add(plan.key[1])
+            def prepare(conn):
+                metadata_write(conn)
+                _journal_history(conn, plan)
+            await self._run_write_tx(operation, prepare)
+        else:
+            await self._run_write_tx(operation, metadata_write)
         if plan is None:
             return
         task_id, conversation_id = plan.key
         try:
             await self._commit_message_log_async(plan)
             await self._write_messages_file_async(task_id, conversation_id, messages, plan)
+            if journal:
+                await self._run_write_sql('conversation.redo_done', _REDO_DONE, (conversation_id,))
+                self._redo_pending.discard(conversation_id)
         except BaseException:
             self._messages_file_lines.pop(plan.key)
             self._message_log_seen.pop(plan.key)
@@ -1017,16 +1143,79 @@ class SqliteConversationRepository:
                     await self._delete_messages_file_async(task_id, conversation_id)
             raise
 
-    async def _save_unlocked(self, conv: Conversation) -> str:
+    def bind_projection(self, relay: ProjectionRelay) -> None:
+        self._relay = relay
+
+    async def pending_scenes(self, after: str, limit: int) -> list[str]:
+        args = (after, limit)
+        if self._db is None:
+            def read() -> list[str]:
+                with self._lock:
+                    assert self._conn is not None
+                    return [row[0] for row in self._conn.execute(projections.SCENE_PAGE, args)]
+            return await monitored_to_thread(read, caller='conversation', operation='projection_scenes',
+                                             pool=BlockingPool.DB_CORE)
+        await self._ensure_initialized()
+        page = await self._db.query_all(projections.SCENE_PAGE, args, lane=ReadLane.FAST,
+                                        min_write_epoch=self._min_epoch(),
+                                        ctx=self._sql_ctx('conversation.projection_scenes'))
+        return [row[0] for row in page.rows]
+
+    async def next_fact(self, scene_id: str | None = None) -> ProjectionFact | None:
+        sql, args = projections.head_query(scene_id)
+        if self._db is None:
+            def read():
+                with self._lock:
+                    assert self._conn is not None
+                    head = projections.decode_head(self._conn.execute(sql, args).fetchall())
+                    if head and head.conversation_id:
+                        self._repair_sync(head.conversation_id)
+                    return head
+            return await monitored_to_thread(read, caller='conversation', operation='pending_projection',
+                                             pool=BlockingPool.DB_CORE)
+        await self._ensure_initialized()
+        result = await self._db.query_one(sql, args, lane=ReadLane.FAST, min_write_epoch=self._min_epoch(),
+                                          ctx=self._sql_ctx('conversation.pending_projection'))
+        head = projections.decode_head(result.rows)
+        if head and head.conversation_id:
+            await self._ensure_materialized(head.conversation_id)
+        return head
+
+    async def confirm_fact(self, fact: ProjectionFact) -> None:
+        if self._db is not None:
+            await self._run_write_tx('conversation.confirm_projection', lambda c: projections.confirm_fact(c, fact))
+            return
+        def confirm():
+            assert self._conn is not None
+            with self._lock, self._conn:
+                projections.confirm_fact(self._conn, fact)
+        await monitored_to_thread(confirm, caller='conversation', operation='confirm_projection',
+                                  pool=BlockingPool.DB_CORE)
+
+    @staticmethod
+    def _save_with_facts(conn, conv, facts):
+        _exec_save_metadata(conn, conv)
+        if facts:
+            scope = conn.execute('SELECT task_id,agent_instance_id FROM conversations WHERE id=?',
+                                 (conv.id,)).fetchone()
+            for fact in facts:
+                if (not scope or fact.conversation_id != conv.id or scope[0] != fact.task_id
+                        or (scope[1] and scope[1] != fact.owner) or fact.scene_id != facts[0].scene_id):
+                    raise ValueError('Conversation projection scope mismatch')
+                projections.append_fact(conn, fact)
+
+    async def _save_unlocked(self, conv: Conversation, facts: tuple[ProjectionFact, ...] = ()) -> str:
         assert self._db is not None
         await self._ensure_initialized()
+        await _finish_commit(self._repair_unlocked(conv.id))
         task_id = await self._get_task_id_async(conv.id)
         if task_id is None:
             raise KeyError(conv.id)
         messages = conv.messages
         prepared = await self._prepare_message_log_async(task_id, conv.id, messages)
         await _finish_commit(self._persist_prepared(
-            'conversation.save', lambda conn: _exec_save_metadata(conn, conv), messages, prepared,
+            'conversation.save', lambda conn: self._save_with_facts(conn, conv, facts), messages, prepared,
+            journal=bool(facts),
         ))
         return task_id
 
@@ -1095,6 +1284,7 @@ class SqliteConversationRepository:
     def _get_sync(self, conversation_id: str) -> Conversation:
         assert self._conn is not None
         with self._lock:
+            self._repair_sync(conversation_id)
             task_id = self._get_task_id(conversation_id)
             if task_id is None:
                 raise KeyError(conversation_id)
@@ -1131,8 +1321,11 @@ class SqliteConversationRepository:
 
     async def get(self, conversation_id: str) -> Conversation:
         if self._db is not None:
-            async with self._conversation_lock(conversation_id).read_lock():
-                return await self._get_unlocked(conversation_id)
+            while True:
+                await self._ensure_materialized(conversation_id)
+                async with self._conversation_lock(conversation_id).read_lock():
+                    if conversation_id not in self._redo_pending:
+                        return await self._get_unlocked(conversation_id)
 
         return await monitored_to_thread(
             self._get_sync,
@@ -1143,31 +1336,45 @@ class SqliteConversationRepository:
             diagnostic_context={"conversation_id": conversation_id},
         )
 
-    def _save_sync(self, conv: Conversation) -> None:
+    def _save_sync(self, conv: Conversation, facts: tuple[ProjectionFact, ...] = ()) -> None:
         assert self._conn is not None
         with self._lock:
+            self._repair_sync(conv.id)
             task_id = self._get_task_id(conv.id)
             if task_id is None:
                 raise KeyError(conv.id)
             try:
-                self._save_metadata(conv)
-                self._save_history_sync(task_id, conv)
+                plan = self._prepare_message_log_sync(task_id, conv.id, conv.messages)
+                self._save_with_facts(self._conn, conv, facts)
+                if facts and plan is not None:
+                    plan.journaled = True
+                    _journal_history(self._conn, plan)
+                    self._conn.commit()
+                if plan is not None:
+                    self._commit_message_log_sync(plan)
+                    self._write_messages_file(conv.messages, plan)
+                    if facts:
+                        self._conn.execute(_REDO_DONE, (conv.id,))
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()
                 raise
         self._bind_conversation_file_resources(conv)
 
-    async def save(self, conv: Conversation) -> None:
+    async def save_with_projections(self, conv: Conversation, facts: tuple[ProjectionFact, ...]) -> None:
+        await self.save(conv, facts=facts)
+        if facts and self._relay is not None:
+            await self._relay.committed(facts[0].scene_id)
+
+    async def save(self, conv: Conversation, *, facts: tuple[ProjectionFact, ...] = ()) -> None:
         if self._db is not None:
             async with self._conversation_lock(conv.id).write_lock():
-                task_id = await self._save_unlocked(conv)
+                task_id = await self._save_unlocked(conv, facts)
             await self._bind_conversation_file_resources_async(conv, task_id)
             return
 
         await monitored_to_thread(
-            self._save_sync,
-            conv,
+            self._save_sync, conv, facts,
             operation="conversation_repo.save",
             caller="SqliteConversationRepository.save",
             pool=BlockingPool.DB_CORE,
@@ -1177,6 +1384,7 @@ class SqliteConversationRepository:
     def _delete_sync(self, conversation_id: str) -> None:
         assert self._conn is not None
         with self._lock:
+            self._repair_sync(conversation_id)
             task_id = self._get_task_id(conversation_id)
             if task_id:
                 cache_key = (task_id, conversation_id)
@@ -1191,6 +1399,7 @@ class SqliteConversationRepository:
         if self._db is not None:
             async with self._conversation_lock(conversation_id).write_lock():
                 await self._ensure_initialized()
+                await _finish_commit(self._repair_unlocked(conversation_id))
                 task_id = await self._get_task_id_async(conversation_id)
                 if task_id:
                     cache_key = (task_id, conversation_id)
@@ -1226,6 +1435,7 @@ class SqliteConversationRepository:
     async def append_message(self, conversation_id: str, msg: Message) -> None:
         if self._db is not None:
             async with self._conversation_lock(conversation_id).write_lock():
+                await _finish_commit(self._repair_unlocked(conversation_id))
                 conv = await self._get_unlocked(conversation_id)
                 conv.append_message(msg)
                 task_id = await self._save_unlocked(conv)
@@ -1574,6 +1784,9 @@ class SqliteConversationRepository:
             if plan.append:
                 with path.open('ab') as handle:
                     handle.write(plan.data)
+                    if plan.journaled:
+                        handle.flush()
+                        os.fsync(handle.fileno())
             else:
                 tmp = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
                 try:

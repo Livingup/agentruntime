@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable
 from threading import RLock
 from typing import Any, Callable
 
@@ -54,6 +55,7 @@ class AgentRuntimeFactory:
         sqlite_engine: Any | None = None,
         *,
         file_resource_service_getter: Callable[[], Any] | None = None,
+        after_status_publish: Callable[[Any], Awaitable[None]] | None = None,
     ) -> AgentRuntimeGatewayImpl:
         """创建或返回进程内共享的 Agent 运行时北向网关。
 
@@ -79,11 +81,15 @@ class AgentRuntimeFactory:
                     scene_gateway=scene_gateway,
                     communication_gateway=communication_gateway,
                     file_resource_service_getter=file_resource_service_getter,
+                    after_status_publish=after_status_publish,
                 )
                 cls._repository_signature = signature
                 cls._sqlite_engine = sqlite_engine
-            elif file_resource_service_getter is not None:
-                cls._gateway.set_file_resource_service_getter(file_resource_service_getter)
+            else:
+                if file_resource_service_getter is not None:
+                    cls._gateway.set_file_resource_service_getter(file_resource_service_getter)
+                if after_status_publish is not None:
+                    cls._gateway.set_after_status_publish(after_status_publish)
             return cls._gateway
 
     @classmethod

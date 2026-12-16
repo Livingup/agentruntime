@@ -22,6 +22,9 @@ class ChatBubbleTx(Protocol):
     def next_sort_order(self, scene_id: str) -> int:
         """为指定 Scene 分配下一条消息气泡排序号。"""
 
+    def list_streaming_execution_bubbles(self) -> list[ChatBubbleMessage]:
+        """查询当前仍处于 streaming 状态的 execution_process 气泡。"""
+
 
 class ChatBubbleRepository(Protocol):
     """前端消息气泡仓储接口。
@@ -58,3 +61,13 @@ class ChatBubbleRepository(Protocol):
 
     def next_sort_order(self, scene_id: str) -> int:
         """为指定 Scene 分配下一条消息气泡排序号。"""
+
+    def find_latest_timeline_anchor(
+        self,
+        scene_id: str,
+        agent_instance_id: str,
+    ) -> ChatBubbleMessage | None:
+        """查询该 Agent 最近一条 execution_process 或 task_boundary 气泡作为轮次恢复锚点。"""
+
+    def list_streaming_execution_bubbles(self) -> list[ChatBubbleMessage]:
+        """查询当前仍处于 streaming 状态的 execution_process 气泡。"""

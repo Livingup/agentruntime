@@ -16,7 +16,8 @@ from agent_runtime.agent.agent_instance import (
     PendingUserMessageAttachment,
 )
 from agent_runtime.agent.agent_task import AgentParentChildRelation, AgentTask
-from agent_runtime.agent.agent_runtime_repository import SceneInventory
+from agent_runtime.agent.agent_runtime_repository import SceneInventory, SubmissionReceipt
+from agent_runtime.infrastructure.projection_fact import ProjectionRelay, ProjectionSource
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,8 +183,12 @@ class CreateChildAgentInstanceRequest:
     relation_id: str | None = None
 
 
-class AgentRuntimeGateway(Protocol):
+class AgentRuntimeGateway(ProjectionSource, Protocol):
     """Agent 运行时任务与实例管理北向网关。"""
+
+    def bind_projection(self, relay: ProjectionRelay) -> None: ...
+
+    async def afind_receipt(self, instance_id: str, command_id: str) -> SubmissionReceipt | None: ...
 
     async def areset_runtime_state(self, lookup: Callable | None = None) -> int: ...
 
@@ -199,7 +204,7 @@ class AgentRuntimeGateway(Protocol):
 
     async def aaccept_instance_message(
         self, instance_id: str, *, task_id: str, pending: PendingAgentUserMessage,
-        reply: dict | None, queued: bool,
+        reply: dict | None, queued: bool, command_id: str | None = None, digest: str | None = None,
     ) -> tuple[AgentInstance, PendingAgentUserMessage, bool, bool]: ...
 
     async def afinish_child_execution(

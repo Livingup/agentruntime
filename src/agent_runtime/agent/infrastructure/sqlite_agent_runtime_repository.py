@@ -19,7 +19,10 @@ from agent_runtime.agent.agent_instance import (
     PendingAgentUserMessage,
     PendingUserMessageAttachment,
 )
-from agent_runtime.agent.agent_runtime_repository import AgentRuntimeTx, SceneInventory
+from agent_runtime.agent.agent_runtime_repository import AgentRuntimeTx, SceneInventory, SubmissionReceipt
+from agent_runtime.infrastructure import sqlite_projection_source as projections
+from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+from agent_runtime.infrastructure.projection_fact import ProjectionFact
 from agent_runtime.agent.agent_task import (
     AgentParentChildRelation,
     AgentTask,
@@ -208,8 +211,24 @@ WHERE instance_id=? AND status_version<=?
 """
 
 
+_RECEIPT_QUERY = ('SELECT instance_id,command_id,digest,task_id,conversation_id,pending_id,queued,resolution '
+                  'FROM submission_receipts WHERE instance_id=? AND command_id=?')
+
+
+def _receipt(row) -> SubmissionReceipt | None:
+    if not row:
+        return None
+    return SubmissionReceipt(*row[:6], bool(row[6]), json.loads(row[7]) if row[7] else None)
+
+
 def _init_agent_runtime_schema(conn: sqlite3.Connection) -> None:
     """Create agent_runtime tables and run idempotent column/index migrations inside caller tx."""
+    projections.init_projection_schema(conn)
+    conn.execute('''CREATE TABLE IF NOT EXISTS submission_receipts (
+        instance_id TEXT NOT NULL, command_id TEXT NOT NULL, digest TEXT NOT NULL,
+        task_id TEXT NOT NULL, conversation_id TEXT, pending_id TEXT NOT NULL,
+        queued INTEGER NOT NULL, resolution TEXT, PRIMARY KEY(instance_id,command_id)
+    ) WITHOUT ROWID''')
     for stmt in _SCHEMA_STATEMENTS:
         conn.execute(stmt)
 
@@ -408,7 +427,7 @@ def _recover_rows(conn: sqlite3.Connection, rows: Sequence[tuple], requests: dic
     message = "AgentRuntime restarted; running execution carrier state was recovered."
     total = 0
     clocks: dict[str, int] = {}
-    for iid, task, conversation, old, root, scene, state, _, version, bound_task, *_ in rows:
+    for iid, task, conversation, old, root, scene, state, created, version, bound_task, *_ in rows:
         bound_root = root if task == bound_task else None
         request = requests.get(iid) if not version and bound_root else None
         running = old == 'running'
@@ -454,6 +473,14 @@ def _recover_rows(conn: sqlite3.Connection, rows: Sequence[tuple], requests: dic
             _exec_get_agent_instance(conn, iid)
         if running and state == 'unfinished':
             conn.execute('UPDATE agent_tasks SET updated_at=?, paused_at=? WHERE task_id=?', (now, now, task))
+            released, edge = _[:2]
+            if scene and bound_root and request is None and (iid == root or (edge and released is None)):
+                projections.append_fact(conn, ProjectionFact(
+                    key=f'agent.execution.interrupted:{task}:{iid}:{version}', scene_id=scene,
+                    owner=iid, task_id=task, conversation_id=conversation, root_id=root,
+                    event='agent.execution.interrupted', created_at=now,
+                    payload=dict(error_message=message, resumable=True, retryable=True),
+                ))
         total += 1
     return total
 
@@ -689,6 +716,20 @@ class _SqliteConnectionAgentRuntimeTx:
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
+
+    def append_fact(self, fact: ProjectionFact) -> None:
+        projections.append_fact(self._conn, fact)
+
+    def find_receipt(self, instance_id: str, command_id: str) -> SubmissionReceipt | None:
+        return _receipt(self._conn.execute(_RECEIPT_QUERY, (instance_id, command_id)).fetchone())
+
+    def save_receipt(self, receipt: SubmissionReceipt) -> None:
+        self._conn.execute(
+            'INSERT INTO submission_receipts(instance_id,command_id,digest,task_id,conversation_id,'
+            'pending_id,queued,resolution) VALUES(?,?,?,?,?,?,?,?)',
+            (receipt.instance_id, receipt.command_id, receipt.digest, receipt.task_id, receipt.conversation_id,
+             receipt.pending_id, int(receipt.queued), json.dumps(receipt.resolution) if receipt.resolution else None),
+        )
 
     def get_task(self, task_id: str) -> AgentTask | None:
         return _exec_get_task(self._conn, task_id)
@@ -1053,6 +1094,47 @@ class SqliteAgentRuntimeRepository:
                 lambda conn: fn(_SqliteConnectionAgentRuntimeTx(conn)),
             )
         return await asyncio.to_thread(self.run_write_transaction, operation, fn)
+
+    async def _first_rows(self, operation: str, sql: str, args: tuple):
+        if self._db is None:
+            return await monitored_to_thread(
+                self._run_sync_read, lambda conn: conn.execute(sql, args).fetchall(),
+                pool=BlockingPool.DB_CORE, caller='agent_runtime', operation=operation,
+            )
+        await self._ensure_initialized()
+        result = await self._db.query_one(sql, args, lane=ReadLane.FAST,
+                                          min_write_epoch=self._min_epoch(), ctx=self._ctx(operation))
+        return result.rows
+
+    async def afind_receipt(self, instance_id: str, command_id: str) -> SubmissionReceipt | None:
+        rows = await self._first_rows('submission_receipt', _RECEIPT_QUERY, (instance_id, command_id))
+        return _receipt(rows[0]) if rows else None
+
+    async def pending_scenes(self, after: str, limit: int) -> list[str]:
+        args = (after, limit)
+        if self._db is None:
+            rows = await self._first_rows('projection_scenes', projections.SCENE_PAGE, args)
+        else:
+            await self._ensure_initialized()
+            result = await self._db.query_all(
+                projections.SCENE_PAGE, args, lane=ReadLane.FAST, min_write_epoch=self._min_epoch(),
+                ctx=self._ctx('projection_scenes'),
+            )
+            rows = result.rows
+        return [row[0] for row in rows]
+
+    async def next_fact(self, scene_id: str | None = None) -> ProjectionFact | None:
+        rows = await self._first_rows('pending_projection', *projections.head_query(scene_id))
+        return projections.decode_head(rows)
+
+    async def confirm_fact(self, fact: ProjectionFact) -> None:
+        def confirm(conn):
+            projections.confirm_fact(conn, fact)
+        if self._db is not None:
+            await self._run_write_tx('confirm_projection', confirm)
+        else:
+            await monitored_to_thread(self._run_sync_write, confirm, caller='agent_runtime',
+                                      pool=BlockingPool.DB_CORE, operation='confirm_projection')
 
     async def areset_runtime_state(self, lookup: Callable | None = None) -> int:
         total = 0

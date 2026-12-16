@@ -63,7 +63,8 @@ class _RecordingEventPublisher:
 
 class _CompletionHarness:
     def __init__(self, *, with_task: bool = True, conversation_id: str | None = None) -> None:
-        self.service = AgentRuntimeService(InMemoryAgentRuntimeRepository())
+        self.repository = InMemoryAgentRuntimeRepository()
+        self.service = AgentRuntimeService(self.repository)
         self.gateway = AgentRuntimeGatewayImpl(self.service)
         self.trace_recorder = _RecordingTraceRecorder()
         self.event_publisher = _RecordingEventPublisher()
@@ -273,8 +274,6 @@ def test_historical_task_residual_busy_agent_blocks_idle_current_task_without_si
     async def run_case() -> None:
         harness = _CompletionHarness(conversation_id="conversation-historical")
         harness.service.start_task(TASK_ID)
-        harness.service.complete_scene_task_and_reset_root_agent_instance(TASK_ID, ROOT_ID)
-        await asyncio.sleep(0.001)
         historical_child_id = "agent-instance-historical-residual"
         harness.gateway.create_child_agent_instance(
             CreateChildAgentInstanceRequest(
@@ -288,8 +287,6 @@ def test_historical_task_residual_busy_agent_blocks_idle_current_task_without_si
                 llm_model_binding_id="binding",
             )
         )
-        current_task, _current_root = harness.service.prepare_scene_root_agent_instance_for_new_task(ROOT_ID)
-
         if busy_kind == "persistent_running":
             harness.service.start_agent_instance(historical_child_id)
         elif busy_kind == "active_handle":
@@ -299,6 +296,14 @@ def test_historical_task_residual_busy_agent_blocks_idle_current_task_without_si
                 historical_child_id,
                 user_text="historical queued input",
             )
+
+        # Older stores could retain an unreleased child of a completed task.
+        residual = harness.service.get_agent_instance(historical_child_id)
+        harness.service.complete_scene_task_and_reset_root_agent_instance(TASK_ID, ROOT_ID)
+        await asyncio.sleep(0.001)
+        current_task, _ = harness.service.prepare_scene_root_agent_instance_for_new_task(ROOT_ID)
+        harness.repository.insert_agent_instance(residual)
+        assert residual in harness.repository.list_agent_instances_by_task(TASK_ID)
 
         result = await harness.coordinator.complete_current_scene_task(SCENE_ID)
 
@@ -317,12 +322,18 @@ def test_historical_task_residual_busy_agent_blocks_idle_current_task_without_si
 
 def test_latest_terminal_task_wins_over_older_unfinished_task_boundary() -> None:
     async def run_case() -> None:
-        harness = _CompletionHarness()
+        old = _CompletionHarness()
+        harness = _CompletionHarness(with_task=False)
         newer_task_id = "task-newer-terminal"
         newer_root_id = "agent-instance-newer-terminal"
+        with pytest.raises(ValueError, match='已有绑定'):
+            old.add_scene_task(task_id=newer_task_id, root_instance_id=newer_root_id)
         await asyncio.sleep(0.001)
         harness.add_scene_task(task_id=newer_task_id, root_instance_id=newer_root_id)
         harness.service.fail_task(newer_task_id, "newer task reached terminal state")
+        # Simulate a legacy database with two roots, not a supported create operation.
+        harness.repository.save_task(old.service.get_task(TASK_ID))
+        harness.repository.insert_agent_instance(old.service.get_agent_instance(ROOT_ID))
 
         tasks = harness.gateway.list_scene_tasks(SCENE_ID)
         assert tasks[0].task_id == newer_task_id
@@ -365,7 +376,8 @@ def test_user_completion_performs_shared_teardown_once_and_keeps_scene_root_reus
         root = harness.service.get_agent_instance(ROOT_ID)
         assert root.instance_id == ROOT_ID
         assert root.task_id == TASK_ID
-        assert root.status == "ready"
+        assert root.status == 'idle' and root.waiting_reason is None
+        assert root.inventory_version >= root.status_version > 0
         assert root.conversation_id is None
         assert root.agent_definition_id == "root-agent"
         assert root.current_working_directory == "G:/project/agent"
@@ -423,14 +435,23 @@ def test_root_lifecycle_end_task_uses_same_completion_path_while_root_is_running
         with pytest.raises(ValueError, match='root Agent'):
             await harness.coordinator.complete_root_from_lifecycle(
                 task_id=TASK_ID, root_instance_id=CHILD_ID, trace_path=Path('trace.md'),
+                execution_version=harness.service.get_agent_instance(CHILD_ID).status_version,
                 communication_context=RuntimeCommunicationContext(stream_id='scene'),
                 tool_results=[tool_result], completion_summary='denied',
             )
         assert not harness.completed_notices
 
+        version = harness.service.get_agent_instance(ROOT_ID).status_version
+        assert not await harness.coordinator.complete_root_from_lifecycle(
+            task_id=TASK_ID, root_instance_id=ROOT_ID, execution_version=version - 1,
+            trace_path=Path('trace.md'), communication_context=RuntimeCommunicationContext(stream_id='scene'),
+            tool_results=[tool_result], completion_summary='stale',
+        )
+        assert not harness.completed_notices and not harness.event_publisher.events
         completed = await harness.coordinator.complete_root_from_lifecycle(
             task_id=TASK_ID,
             root_instance_id=ROOT_ID,
+            execution_version=version,
             trace_path=Path("trace.md"),
             communication_context=RuntimeCommunicationContext(
                 stream_id=f"stream-scene-{SCENE_ID}",
@@ -442,7 +463,8 @@ def test_root_lifecycle_end_task_uses_same_completion_path_while_root_is_running
 
         assert completed is True
         assert harness.service.get_task(TASK_ID).status == AGENT_TASK_STATUS_COMPLETED
-        assert harness.service.get_agent_instance(ROOT_ID).status == "ready"
+        root = harness.service.get_agent_instance(ROOT_ID)
+        assert root.status == 'idle' and root.status_version > version
         assert harness.deleted_terminal_task_ids == [TASK_ID]
         assert harness.trace_recorder.completed_count == 1
         assert len(harness.event_publisher.events) == 1

@@ -24,6 +24,7 @@ _AGENT_INSTANCE_REQUIRED_EVENT_TYPES = frozenset({
 
 _AGENT_INSTANCE_REQUIRED_EVENT_PREFIXES = (
     "agent.",
+    "chat.",
     "user.message.",
     "llm.",
     "tool.",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -60,6 +61,7 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         communication_gateway: CommunicationGateway | None = None,
         *,
         file_resource_service_getter: Callable[[], Any] | None = None,
+        after_status_publish: Callable[[Any], Awaitable[None]] | None = None,
     ) -> None:
         # Agent 运行时领域服务。负责维护任务、实例状态和任务内父子关系树。
         self._service = service
@@ -70,7 +72,8 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         self._file_resource_service_getter = file_resource_service_getter
         if communication_gateway is not None:
             service.set_status_publisher(
-                CommunicationRuntimeEventPublisher(communication_gateway), self._aensure_scene_communication_stream,
+                CommunicationRuntimeEventPublisher(communication_gateway, after_publish=after_status_publish),
+                self._aensure_scene_communication_stream,
             )
         self._lifecycle_observer: AgentInstanceLifecycleObserver | None = None
         self._extra_lifecycle_observers: list[AgentInstanceLifecycleObserver] = []
@@ -87,6 +90,13 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
         while pending := [task for task in self._scene_cleanup if not task.done()]:
             await asyncio.wait(pending)
         await self._service.adrain_notifications()
+
+    def set_after_status_publish(self, after_status_publish: Callable[[Any], Awaitable[None]] | None) -> None:
+        if self._communication_gateway is not None:
+            self._service.set_status_publisher(
+                CommunicationRuntimeEventPublisher(self._communication_gateway, after_publish=after_status_publish),
+                self._aensure_scene_communication_stream,
+            )
 
     def set_file_resource_service_getter(self, getter: Callable[[], Any]) -> None:
         self._file_resource_service_getter = getter
@@ -929,6 +939,21 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
             llm_model_binding_id=llm_model_binding_id,
         )
 
+    def bind_projection(self, relay) -> None:
+        self._service.bind_projection(relay)
+
+    async def pending_scenes(self, after: str, limit: int) -> list[str]:
+        return await self._service.pending_scenes(after, limit)
+
+    async def next_fact(self, scene_id: str | None = None):
+        return await self._service.next_fact(scene_id)
+
+    async def confirm_fact(self, fact) -> None:
+        await self._service.confirm_fact(fact)
+
+    async def afind_receipt(self, instance_id: str, command_id: str):
+        return await self._service.afind_receipt(instance_id, command_id)
+
     async def areset_runtime_state(self, lookup: Callable | None = None) -> int:
         return await self._service.areset_runtime_state(lookup)
 
@@ -950,10 +975,11 @@ class AgentRuntimeGatewayImpl(AgentRuntimeGateway):
 
     async def aaccept_instance_message(
         self, instance_id: str, *, task_id: str, pending: PendingAgentUserMessage,
-        reply: dict | None, queued: bool,
+        reply: dict | None, queued: bool, command_id: str | None = None, digest: str | None = None,
     ) -> tuple[AgentInstance, PendingAgentUserMessage, bool, bool]:
         return await self._service.aaccept_instance_message(
             instance_id, task_id=task_id, pending=pending, reply=reply, queued=queued,
+            command_id=command_id, digest=digest,
         )
 
     async def afinish_child_execution(

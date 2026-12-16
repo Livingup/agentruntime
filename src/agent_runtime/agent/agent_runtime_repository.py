@@ -5,6 +5,25 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
+from agent_runtime.infrastructure.projection_fact import ProjectionFact, ProjectionSource
+
+
+@dataclass(frozen=True, slots=True)
+class SubmissionReceipt:
+    instance_id: str
+    command_id: str
+    digest: str
+    task_id: str
+    conversation_id: str | None
+    pending_id: str
+    queued: bool
+    resolution: dict | None
+
+    def verify(self, digest: str) -> SubmissionReceipt:
+        if self.digest != digest:
+            raise ValueError('同一消息标识不能提交不同内容。')
+        return self
+
 from agent_runtime.agent.agent_instance import AgentInstance
 from agent_runtime.agent.agent_task import AgentParentChildRelation, AgentTask
 
@@ -53,6 +72,12 @@ class SceneInventory:
 class AgentRuntimeTx(Protocol):
     """Agent 运行时单次写事务同步操作句柄。"""
 
+    def append_fact(self, fact: ProjectionFact) -> None: ...
+
+    def find_receipt(self, instance_id: str, command_id: str) -> SubmissionReceipt | None: ...
+
+    def save_receipt(self, receipt: SubmissionReceipt) -> None: ...
+
     def get_task(self, task_id: str) -> AgentTask | None:
         """在当前事务内按 task_id 获取任务运行态。"""
 
@@ -87,7 +112,7 @@ class AgentRuntimeTx(Protocol):
         """在当前事务内列出指定 scene 下的全部任务，按 created_at 倒序。"""
 
 
-class AgentRuntimeRepository(Protocol):
+class AgentRuntimeRepository(ProjectionSource, Protocol):
     """Agent 运行时仓储接口。
 
     该仓储以集合语义管理任务和任务内 Agent 实例运行态。
@@ -125,6 +150,8 @@ class AgentRuntimeRepository(Protocol):
         仓储应依赖 agent_tasks.scene_id 列上的索引（SQLite 已创建 idx_agent_tasks_scene）。
         没有任何任务时返回空列表，不抛错。
         """
+
+    async def afind_receipt(self, instance_id: str, command_id: str) -> SubmissionReceipt | None: ...
 
     async def aget_scene_inventory(self, scene_id: str) -> SceneInventory: ...
 

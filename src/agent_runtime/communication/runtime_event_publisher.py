@@ -6,10 +6,12 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from itertools import count
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from uuid import uuid4
 
+from agent_runtime.communication.communication_message import CommunicationMessage
 from agent_runtime.communication.north_gateway.communication_contracts import (
     CommunicationGateway,
     PublishCommunicationMessageRequest,
@@ -18,6 +20,8 @@ from agent_runtime.communication.north_gateway.communication_contracts import (
 logger = logging.getLogger(__name__)
 _RUNTIME_EVENT_PUBLISH_TIMEOUT_SECONDS = 5.0
 _RUNTIME_EVENT_PUBLISH_SLOW_LOG_SECONDS = 1.0
+_SOURCE_ORDER = count(1)
+_SOURCE_BOOT = uuid4().hex
 
 
 def _duration_ms_since(started_at: float) -> int:
@@ -161,9 +165,21 @@ class RuntimeEventPublisher(Protocol):
 class CommunicationRuntimeEventPublisher:
     """基于通用通信网关的运行时事件发布器。"""
 
-    def __init__(self, communication_gateway: CommunicationGateway) -> None:
+    def __init__(
+        self,
+        communication_gateway: CommunicationGateway,
+        *,
+        after_publish: Callable[[CommunicationMessage], Awaitable[None]] | None = None,
+    ) -> None:
         # 通用通信北向网关。发布器不关心底层是 SSE、WebSocket 还是 CLI adapter。
         self._communication_gateway = communication_gateway
+        # Compatibility keyword: source admission precedes best-effort transport.
+        self._admit_source = after_publish
+
+    @property
+    def requires_source_commit(self) -> bool:
+        """The outer fan-out must not time out or swallow a required handoff."""
+        return self._admit_source is not None
 
     async def publish(
         self,
@@ -176,7 +192,7 @@ class CommunicationRuntimeEventPublisher:
         parent_message_id: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        """发布运行时事件，失败时只记录日志，不中断 Agent 主执行流程。"""
+        """先完成必需的源事实交接，再限时通知订阅者；仅传输失败可降级。"""
         if context is None:
             return
         merged_metadata = dict(context.metadata)
@@ -200,12 +216,23 @@ class CommunicationRuntimeEventPublisher:
             duration_ms=0,
             timeout_seconds=_RUNTIME_EVENT_PUBLISH_TIMEOUT_SECONDS,
         )
+        message_id = None
+        if self._admit_source is not None:
+            message_id = f'message-{uuid4().hex}'
+            merged_metadata.update(projection_boot=_SOURCE_BOOT, projection_seq=next(_SOURCE_ORDER))
+            await self._admit_source(CommunicationMessage(
+                message_id=message_id, stream_id=context.stream_id, type=event_type,
+                topic='runtime', seq=0, payload=dict(payload or {}), metadata=merged_metadata,
+                source=source or context.actor_type, actor_id=context.actor_id,
+                correlation_id=correlation_id, parent_message_id=parent_message_id,
+            ))
         try:
             await asyncio.wait_for(
                 self._communication_gateway.publish_message(
                     PublishCommunicationMessageRequest(
                         stream_id=context.stream_id,
                         message_type=event_type,
+                        message_id=message_id,
                         payload=dict(payload or {}),
                         source=source or context.actor_type,
                         actor_id=context.actor_id,

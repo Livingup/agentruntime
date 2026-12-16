@@ -63,11 +63,55 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_chat_bubble_scene_sort ON chat_bubble_messages(scene_id, sort_order)",
+    '''CREATE TABLE IF NOT EXISTS chat_storage (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), storage_id TEXT NOT NULL
+    )''',
+    'INSERT OR IGNORE INTO chat_storage VALUES (1,lower(hex(randomblob(16))))',
+    '''CREATE TABLE IF NOT EXISTS chat_change_clock (
+        scene_id TEXT PRIMARY KEY, position INTEGER NOT NULL
+    ) WITHOUT ROWID''',
+    '''CREATE TABLE IF NOT EXISTS chat_changes (
+        bubble_id TEXT PRIMARY KEY, scene_id TEXT NOT NULL, owner TEXT,
+        position INTEGER NOT NULL, deleted INTEGER NOT NULL
+    ) WITHOUT ROWID''',
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_changes_page ON chat_changes(scene_id, position)',
+    '''CREATE TRIGGER IF NOT EXISTS chat_prevent_resurrection BEFORE INSERT ON chat_bubble_messages
+       WHEN EXISTS (SELECT 1 FROM chat_changes WHERE bubble_id=NEW.bubble_id AND deleted=1)
+       BEGIN SELECT RAISE(ABORT, 'deleted chat bubble'); END''',
+    *(f'''CREATE TRIGGER IF NOT EXISTS chat_change_{operation} AFTER {operation} ON chat_bubble_messages
+       BEGIN
+          INSERT INTO chat_change_clock(scene_id,position) VALUES({row}.scene_id,1)
+          ON CONFLICT(scene_id) DO UPDATE SET position=position+1;
+          INSERT INTO chat_changes(bubble_id,scene_id,owner,position,deleted)
+          VALUES({row}.bubble_id,{row}.scene_id,{row}.agent_instance_id,
+                 (SELECT position FROM chat_change_clock WHERE scene_id={row}.scene_id),{deleted})
+          ON CONFLICT(bubble_id) DO UPDATE SET position=excluded.position,owner=excluded.owner,deleted=excluded.deleted;
+       END''' for operation, row, deleted in (('INSERT','NEW',0), ('UPDATE','NEW',0), ('DELETE','OLD',1))),
+    """
+    CREATE TABLE IF NOT EXISTS chat_bubble_deleted_watermarks (
+        scene_id TEXT PRIMARY KEY,
+        last_sort_order INTEGER NOT NULL
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS chat_bubble_reserve_deleted_order
+    AFTER DELETE ON chat_bubble_messages
+    BEGIN
+        INSERT INTO chat_bubble_deleted_watermarks(scene_id, last_sort_order)
+        VALUES (OLD.scene_id, OLD.sort_order)
+        ON CONFLICT(scene_id) DO UPDATE SET last_sort_order = excluded.last_sort_order
+        WHERE excluded.last_sort_order > last_sort_order;
+    END
+    """,
     "CREATE INDEX IF NOT EXISTS idx_chat_bubble_scene_created ON chat_bubble_messages(scene_id, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_chat_bubble_scene_agent ON chat_bubble_messages(scene_id, agent_instance_id)",
     "CREATE INDEX IF NOT EXISTS idx_chat_bubble_scene_agent_sort ON chat_bubble_messages(scene_id, agent_instance_id, sort_order)",
     "CREATE INDEX IF NOT EXISTS idx_chat_bubble_scene_client_message ON chat_bubble_messages(scene_id, client_message_id)",
     "CREATE INDEX IF NOT EXISTS idx_chat_bubble_scene_pending_message ON chat_bubble_messages(scene_id, pending_message_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_timeline_anchor ON chat_bubble_messages(scene_id, agent_instance_id, sort_order) "
+    "WHERE json_extract(metadata_json, '$.bubble_kind') IN ('execution_process', 'task_boundary')",
+    "CREATE INDEX IF NOT EXISTS idx_chat_open_execution ON chat_bubble_messages(status) "
+    "WHERE status = 'streaming'",
 )
 
 _SCHEMA = ";\n".join(stmt.strip() for stmt in _SCHEMA_STATEMENTS) + ";"
@@ -109,7 +153,24 @@ ON CONFLICT(bubble_id) DO UPDATE SET
 """
 
 _GET_MESSAGE_SQL = f"SELECT {_SELECT_COLUMNS} FROM chat_bubble_messages WHERE bubble_id = ?"
-_NEXT_SORT_ORDER_SQL = "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM chat_bubble_messages WHERE scene_id = ?"
+# Every allocated order is either still indexed or covered by the delete watermark.
+# No full-table backfill on upgrade and no extra UPDATE for streaming snapshots.
+_NEXT_SORT_ORDER_SQL = """
+SELECT MAX(
+    COALESCE((SELECT MAX(sort_order) FROM chat_bubble_messages WHERE scene_id = ?1), 0),
+    COALESCE((SELECT last_sort_order FROM chat_bubble_deleted_watermarks WHERE scene_id = ?1), 0)
+) + 1
+"""
+_TIMELINE_ANCHOR_SQL = (
+    f"SELECT {_SELECT_COLUMNS} FROM chat_bubble_messages "
+    "WHERE scene_id = ? AND agent_instance_id = ? "
+    "AND json_extract(metadata_json, '$.bubble_kind') IN ('execution_process', 'task_boundary') "
+    "ORDER BY sort_order DESC LIMIT 1"
+)
+_STREAMING_EXECUTION_BUBBLES_SQL = (
+    f"SELECT {_SELECT_COLUMNS} FROM chat_bubble_messages "
+    "WHERE status = 'streaming' AND json_extract(metadata_json, '$.bubble_kind') = 'execution_process'"
+)
 _IDENTITY_SQL = ('SELECT scene_id, sort_order, selected_option_id, created_at, interaction_state '
                  'FROM chat_bubble_messages WHERE bubble_id = ?')
 _MATCH_CREATE_SQL = """
@@ -231,6 +292,28 @@ def _exec_next_sort_order(conn: sqlite3.Connection, scene_id: str) -> int:
     return int(row[0])
 
 
+def _first_timeline_anchor(rows: list[tuple[Any, ...]] | tuple[Any, ...]) -> ChatBubbleMessage | None:
+    for row in rows:
+        message = _row_to_message(row)
+        if message.metadata.get("bubble_kind") in {"execution_process", "task_boundary"}:
+            return message
+    return None
+
+
+def _exec_find_latest_timeline_anchor(
+    conn: sqlite3.Connection,
+    scene_id: str,
+    agent_instance_id: str,
+) -> ChatBubbleMessage | None:
+    rows = conn.execute(_TIMELINE_ANCHOR_SQL, (scene_id, agent_instance_id)).fetchall()
+    return _first_timeline_anchor(rows)
+
+
+def _exec_list_streaming_execution_bubbles(conn: sqlite3.Connection) -> list[ChatBubbleMessage]:
+    rows = conn.execute(_STREAMING_EXECUTION_BUBBLES_SQL).fetchall()
+    return [_row_to_message(row) for row in rows]
+
+
 class _SqliteConnectionChatBubbleTx:
     """Adapter exposing ChatBubbleTx over an active sqlite3 transaction connection."""
 
@@ -242,6 +325,11 @@ class _SqliteConnectionChatBubbleTx:
 
     def get_message(self, bubble_id: str) -> ChatBubbleMessage | None:
         return _exec_get_message(self._conn, bubble_id)
+
+    def was_deleted(self, scene_id: str, bubble_id: str) -> bool:
+        return self._conn.execute(
+            'SELECT 1 FROM chat_changes WHERE scene_id=? AND bubble_id=? AND deleted=1', (scene_id, bubble_id),
+        ).fetchone() is not None
 
     def get_create_identity(self, bubble_id: str) -> _CreateIdentity | None:
         row = self._conn.execute(_IDENTITY_SQL, (bubble_id,)).fetchone()
@@ -255,6 +343,9 @@ class _SqliteConnectionChatBubbleTx:
 
     def next_sort_order(self, scene_id: str) -> int:
         return _exec_next_sort_order(self._conn, scene_id)
+
+    def list_streaming_execution_bubbles(self) -> list[ChatBubbleMessage]:
+        return _exec_list_streaming_execution_bubbles(self._conn)
 
 
 @coordinated_sqlite_repository(
@@ -468,6 +559,20 @@ class SqliteChatBubbleRepository:
         """为 Scene 分配下一条消息气泡排序号。"""
         return self._run_sync_read(lambda conn: _exec_next_sort_order(conn, scene_id))
 
+    def find_latest_timeline_anchor(
+        self,
+        scene_id: str,
+        agent_instance_id: str,
+    ) -> ChatBubbleMessage | None:
+        """同步查询最近一条时间线锚点气泡（execution_process 或 task_boundary）。"""
+        return self._run_sync_read(
+            lambda conn: _exec_find_latest_timeline_anchor(conn, scene_id, agent_instance_id)
+        )
+
+    def list_streaming_execution_bubbles(self) -> list[ChatBubbleMessage]:
+        """同步查询所有仍处于 streaming 状态的 execution_process 气泡。"""
+        return self._run_sync_read(_exec_list_streaming_execution_bubbles)
+
     def _preflight_row(self, sql: str, params: tuple, operation: str):
         if self._sqlite_engine is not None:
             if self._sqlite_engine.has_running_loop:
@@ -581,6 +686,52 @@ class SqliteChatBubbleRepository:
             diagnostic_context={"bubble_id": bubble_id},
         )
 
+    async def achange_cursor(self, scene_id: str) -> tuple[str, int]:
+        row = await self._apreflight_row(
+            'SELECT storage_id,COALESCE((SELECT position FROM chat_change_clock WHERE scene_id=?),0) '
+            'FROM chat_storage WHERE singleton=1', (scene_id,), 'chat_bubble.change_cursor',
+        )
+        return row[0], int(row[1])
+
+    async def achange_page(self, scene_id: str, after: int, limit: int):
+        # A single snapshot covers both the clock and the current row for each key.
+        # A newer change to a not-yet-read key moves it forward; it cannot be lost.
+        columns = ','.join('m.' + name.strip() for name in _SELECT_COLUMNS.split(','))
+        sql = f'''SELECT clock.tip,c.position,c.bubble_id,c.owner,c.deleted,{columns},clock.storage_id
+                  FROM (SELECT storage_id,COALESCE((SELECT position FROM chat_change_clock WHERE scene_id=?1),0) tip
+                        FROM chat_storage WHERE singleton=1) clock
+                  LEFT JOIN chat_changes c ON c.scene_id=?1 AND c.position>?2
+                  LEFT JOIN chat_bubble_messages m ON m.bubble_id=c.bubble_id AND m.scene_id=?1
+                  ORDER BY c.position LIMIT ?3'''
+        args = (scene_id, after, limit + 1)
+        if self._sqlite_engine is not None:
+            path, db = self._ensure_registered_for_current_path()
+            await self._ensure_initialized(path, db)
+            result = await db.query_all(sql, args, lane=ReadLane.FAST, min_write_epoch=self._min_epoch(path),
+                                        ctx=self._sql_ctx('chat_bubble.changes'))
+            rows = result.rows
+        else:
+            def read():
+                with sqlite_operation_lease(self._resolve_db_path()):
+                    return self._run_sync_read(lambda conn: conn.execute(sql, args).fetchall())
+            rows = await monitored_to_thread(read, caller='chat_bubbles', operation='changes',
+                                             pool=BlockingPool.DB_TRACE_LOG)
+        tip = int(rows[0][0])
+        more = len(rows) > limit
+        page = rows[:limit]
+        cursor = int(page[-1][1]) if more else tip
+        messages, deleted = [], []
+        for row in page:
+            if row[1] is None:
+                continue
+            if row[4]:
+                deleted.append({'bubble_id': row[2], 'agent_instance_id': row[3]})
+            elif row[5] is not None:
+                messages.append(_row_to_message(row[5:-1]))
+            else:
+                raise RuntimeError('Inconsistent chat change index')
+        return rows[0][-1], cursor, more, messages, deleted
+
     async def alast_visible_message(
         self, scene_id: str, instance_id: str, task_id: str, conversation_id: str | None,
         task_created_at: str, is_root: bool,
@@ -687,6 +838,33 @@ class SqliteChatBubbleRepository:
             caller="SqliteChatBubbleRepository.anext_sort_order",
             pool=BlockingPool.DB_TRACE_LOG,
             diagnostic_context={"scene_id": scene_id},
+        )
+
+    async def afind_latest_timeline_anchor(
+        self,
+        scene_id: str,
+        agent_instance_id: str,
+    ) -> ChatBubbleMessage | None:
+        """异步查询最近一条时间线锚点气泡（execution_process 或 task_boundary）。"""
+        if self._sqlite_engine is not None:
+            db_path, handle = self._ensure_registered_for_current_path()
+            await self._ensure_initialized(db_path, handle)
+            res = await handle.query_all(
+                _TIMELINE_ANCHOR_SQL,
+                (scene_id, agent_instance_id),
+                lane=ReadLane.FAST,
+                min_write_epoch=self._min_epoch(db_path),
+                ctx=self._sql_ctx("chat_bubble.find_latest_timeline_anchor"),
+            )
+            return _first_timeline_anchor(res.rows)
+        return await monitored_to_thread(
+            self.find_latest_timeline_anchor,
+            scene_id,
+            agent_instance_id,
+            operation="chat_bubble_repo.find_latest_timeline_anchor",
+            caller="SqliteChatBubbleRepository.afind_latest_timeline_anchor",
+            pool=BlockingPool.DB_TRACE_LOG,
+            diagnostic_context={"scene_id": scene_id, "agent_instance_id": agent_instance_id},
         )
 
     def _connection(self) -> sqlite3.Connection:

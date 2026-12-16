@@ -909,6 +909,32 @@ def create_agent_runtime_router(
             return JSONResponse(status_code=409, content=response.model_dump(mode="json"))
         return response
 
+    @router.get('/scenes/{scene_id}/chat-bubble-changes')
+    async def scene_chat_bubble_changes(
+        scene_id: str, response: Response,
+        after: int | None = Query(default=None, ge=0, le=9223372036854775807),
+        limit: int = Query(default=64, ge=1, le=100),
+        storage_id: str | None = Query(default=None, pattern='^[a-f0-9]{32}$'),
+    ) -> dict[str, Any]:
+        """Read a pre-baseline checkpoint, or changes strictly after a committed checkpoint."""
+        if chat_bubble_service is None:
+            raise HTTPException(status_code=501, detail='Chat Bubble 服务未启用。')
+        response.headers['Cache-Control'] = 'no-store'
+        if after is None:
+            storage, cursor = await chat_bubble_service.achange_cursor(scene_id)
+            more, messages, deleted = False, [], []
+        else:
+            storage, cursor, more, messages, deleted = await chat_bubble_service.achange_page(scene_id, after, limit)
+        reset = after is not None and (after > cursor or storage_id != storage)
+        if reset:
+            more, messages, deleted = False, [], []
+        return {
+            'scene_id': scene_id, 'cursor': str(cursor), 'has_more': more,
+            'reset': reset, 'storage_id': storage,
+            'messages': [_chat_bubble_response(item) for item in messages if item.agent_instance_id],
+            'deleted': [item for item in deleted if item['agent_instance_id']],
+        }
+
     @router.get('/scenes/{scene_id}/chat-bubbles/{bubble_id}', response_model=ChatBubbleMessageResponse)
     async def get_scene_chat_bubble(
         scene_id: str, bubble_id: str, agent_instance_id: str = Query(min_length=1),
@@ -971,153 +997,11 @@ def create_agent_runtime_router(
             before_sort_order=before_sort_order,
         )
 
-    @router.post(
-        "/scenes/{scene_id}/chat-bubbles",
-        response_model=ChatBubbleMessageResponse,
-        status_code=201,
-    )
-    async def create_scene_chat_bubble(
-        scene_id: str,
-        body: CreateChatBubbleMessageBody,
-    ) -> ChatBubbleMessageResponse:
-        """创建一条前端消息气泡。
-
-        前端在用户消息真正进入 chat 列表、assistant 消息展示或交互问题展示时调用；
-        queued_for_later 的用户消息只展示在浮层，暂不写入 Chat Bubble 表。
-        """
-        if chat_bubble_service is None:
-            raise HTTPException(status_code=501, detail="Chat Bubble 服务未启用。")
-        try:
-            # Outbox replay sends the full card, even when only the answer was patched.
-            if body.bubble_id and body.agent_instance_id and body.interaction_state in {'pending', 'answered'}:
-                try:
-                    original = await chat_bubble_service.aget_scoped_message(
-                        scene_id, body.agent_instance_id, body.bubble_id, legacy_root=True,
-                    )
-                except ValueError as exc:
-                    raise HTTPException(status_code=409, detail=str(exc)) from exc
-                if original is not None and original.agent_instance_id is None:
-                    root = (await gateway.aget_scene_inventory(scene_id)).root
-                    legacy = _chat_bubble_response(original, legacy_root=root)
-                    if (legacy.agent_instance_id != body.agent_instance_id
-                            or body.task_id not in (None, legacy.task_id)
-                            or body.conversation_id not in (None, root.conversation_id)
-                            or body.metadata.get('interaction_id') not in (None, '', legacy.metadata['interaction_id'])):
-                        raise HTTPException(status_code=409, detail='交互气泡归属不匹配。')
-                    if body.interaction_state == 'pending' or legacy.interaction_state == 'answered':
-                        return legacy
-                    return await patch_scene_chat_bubble(
-                        scene_id, body.bubble_id, PatchChatBubbleMessageBody(
-                            interaction_state='answered', selected_option_id=body.selected_option_id,
-                        ),
-                    )
-            acreate_fn = getattr(chat_bubble_service, "acreate_message", None)
-            if inspect.iscoroutinefunction(acreate_fn):
-                message = await acreate_fn(
-                    scene_id=scene_id,
-                    bubble_id=body.bubble_id,
-                    agent_instance_id=body.agent_instance_id,
-                    task_id=body.task_id,
-                    conversation_id=body.conversation_id,
-                    role=body.role,
-                    status=body.status,
-                    text=body.text,
-                    text_format=body.text_format,
-                    channel=body.channel,
-                    client_message_id=body.client_message_id,
-                    backend_message_id=body.backend_message_id,
-                    pending_message_id=body.pending_message_id,
-                    interaction_options=_interaction_options_tuple(body.interaction_options),
-                    interaction_state=body.interaction_state,
-                    selected_option_id=body.selected_option_id,
-                    sort_order=body.sort_order,
-                    metadata=body.metadata,
-                )
-            else:
-                message = chat_bubble_service.create_message(
-                    scene_id=scene_id,
-                    bubble_id=body.bubble_id,
-                    agent_instance_id=body.agent_instance_id,
-                    task_id=body.task_id,
-                    conversation_id=body.conversation_id,
-                    role=body.role,
-                    status=body.status,
-                    text=body.text,
-                    text_format=body.text_format,
-                    channel=body.channel,
-                    client_message_id=body.client_message_id,
-                    backend_message_id=body.backend_message_id,
-                    pending_message_id=body.pending_message_id,
-                    interaction_options=_interaction_options_tuple(body.interaction_options),
-                    interaction_state=body.interaction_state,
-                    selected_option_id=body.selected_option_id,
-                    sort_order=body.sort_order,
-                    metadata=body.metadata,
-                )
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        return _chat_bubble_response(message)
-
-    @router.patch(
-        "/scenes/{scene_id}/chat-bubbles/{bubble_id}",
-        response_model=ChatBubbleMessageResponse,
-    )
-    async def patch_scene_chat_bubble(
-        scene_id: str,
-        bubble_id: str,
-        body: PatchChatBubbleMessageBody,
-    ) -> ChatBubbleMessageResponse:
-        """更新一条前端消息气泡展示状态。"""
-        if chat_bubble_service is None:
-            raise HTTPException(status_code=501, detail="Chat Bubble 服务未启用。")
-        try:
-            apatch_fn = getattr(chat_bubble_service, "apatch_message", None)
-            if inspect.iscoroutinefunction(apatch_fn):
-                message = await apatch_fn(
-                    scene_id=scene_id,
-                    bubble_id=bubble_id,
-                    status=body.status,
-                    text=body.text,
-                    text_format=body.text_format,
-                    channel=body.channel,
-                    backend_message_id=body.backend_message_id,
-                    pending_message_id=body.pending_message_id,
-                    interaction_options=(
-                        _interaction_options_tuple(body.interaction_options)
-                        if body.interaction_options is not None
-                        else None
-                    ),
-                    interaction_state=body.interaction_state,
-                    selected_option_id=body.selected_option_id,
-                    metadata=body.metadata,
-                )
-            else:
-                message = chat_bubble_service.patch_message(
-                    scene_id=scene_id,
-                    bubble_id=bubble_id,
-                    status=body.status,
-                    text=body.text,
-                    text_format=body.text_format,
-                    channel=body.channel,
-                    backend_message_id=body.backend_message_id,
-                    pending_message_id=body.pending_message_id,
-                    interaction_options=(
-                        _interaction_options_tuple(body.interaction_options)
-                        if body.interaction_options is not None
-                        else None
-                    ),
-                    interaction_state=body.interaction_state,
-                    selected_option_id=body.selected_option_id,
-                    metadata=body.metadata,
-                )
-        except KeyError as e:
-            raise HTTPException(status_code=404, detail=str(e))
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        if message.agent_instance_id is None and message.interaction_state in {'pending', 'answered'}:
-            root = (await gateway.aget_scene_inventory(scene_id)).root
-            return _chat_bubble_response(message, legacy_root=root)
-        return _chat_bubble_response(message)
+    @router.post('/scenes/{scene_id}/chat-bubbles', include_in_schema=False)
+    @router.patch('/scenes/{scene_id}/chat-bubbles/{bubble_id}', include_in_schema=False)
+    async def retired_bubble_writer(scene_id: str, bubble_id: str | None = None) -> None:
+        # Never allow a stale renderer or its durable outbox to override a committed projection.
+        raise HTTPException(status_code=410, detail='chat_bubbles_server_managed')
 
     @router.delete("/scenes/{scene_id}/chat-bubbles/{bubble_id}", status_code=204)
     async def delete_scene_chat_bubble(scene_id: str, bubble_id: str) -> None:

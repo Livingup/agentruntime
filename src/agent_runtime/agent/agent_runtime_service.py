@@ -28,7 +28,9 @@ from agent_runtime.agent.agent_runtime_repository import (
     AgentRuntimeRepository,
     AgentRuntimeTx,
     SceneInventory,
+    SubmissionReceipt,
 )
+from agent_runtime.infrastructure.projection_fact import ProjectionFact, ProjectionRelay
 from agent_runtime.agent.agent_task import (
     AGENT_TASK_STATUS_COMPLETED,
     AGENT_TASK_STATUS_FAILED,
@@ -97,6 +99,33 @@ class _StateTx:
         self.tx = tx
         self.changes: list[_StatusChange] = []
         self.clock: dict[str, int] = {}
+        self.pending_scenes: set[str] = set()
+
+    def record(self, task: AgentTask, instance: AgentInstance, event: str, key: str, payload: dict) -> None:
+        if not task.scene_id:
+            return
+        self.tx.append_fact(ProjectionFact(
+            key=f'{event}:{task.task_id}:{instance.instance_id}:{key}', scene_id=task.scene_id,
+            owner=instance.instance_id, root_id=task.root_agent_instance_id, task_id=task.task_id,
+            conversation_id=instance.conversation_id, event=event, payload=payload,
+            created_at=(task.updated_at if task.is_terminal else instance.updated_at).isoformat(),
+        ))
+        self.pending_scenes.add(task.scene_id)
+
+    def settle(self, task: AgentTask, before: AgentInstance, after: AgentInstance) -> None:
+        if not before.active_interaction or before.active_interaction_json == after.active_interaction_json:
+            return
+        resolution = after.last_interaction_resolution
+        if not resolution or resolution['bubble_id'] != before.active_interaction['bubble_id']:
+            raise ValueError('Missing interaction settlement')
+        original_task = task if before.task_id == task.task_id else self.tx.get_task(before.task_id)
+        if not original_task or original_task.scene_id != task.scene_id:
+            raise ValueError('Invalid interaction task binding')
+        self.record(original_task, replace(before, updated_at=after.updated_at),
+                    'agent.instance.status_changed', resolution['bubble_id'], {
+            'interaction_resolution': {k: v for k, v in resolution.items() if k != 'request_digest'},
+            'request': {**before.active_interaction, 'status_version': str(before.status_version)},
+        })
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.tx, name)
@@ -140,12 +169,29 @@ class _StateTx:
             self.tx.save_agent_instance(updated)
         if task.scene_id:
             self.changes.append(_StatusChange(task.scene_id, root_id, updated, version))
+            if before:
+                self.settle(task, before, updated)
+            if active := updated.active_interaction:
+                self.record(task, updated, 'agent.interaction.requested', active['bubble_id'],
+                            {**active, 'status_version': str(version)})
         return updated
+
+    def record_undelivered(self, task: AgentTask, instance: AgentInstance) -> None:
+        for message in instance.pending_user_messages:
+            self.record(task, instance, 'user.message.undelivered', message.message_id, {
+                'pending_message_id': message.message_id, 'client_message_id': message.client_message_id,
+                'text': message.user_text, 'metadata': dict(message.metadata),
+                'attachments': [{'kind': a.kind, 'resource_id': a.resource_id, 'name': a.name}
+                                for a in message.attachments],
+            })
 
     def remove(self, task: AgentTask, instance: AgentInstance) -> None:
         if task.task_id != instance.task_id or task.root_agent_instance_id == instance.instance_id:
             raise ValueError("无效的子实例归属。")
         version = self.version(task)
+        if instance.active_interaction:
+            self.settle(task, instance, instance.transition_to('idle'))
+        self.record_undelivered(task, instance)
         self.tx.delete_agent_instance(instance.instance_id)
         if task.scene_id:
             self.changes.append(_StatusChange(task.scene_id, task.root_agent_instance_id, instance, version, True))
@@ -168,6 +214,7 @@ class AgentRuntimeService:
     ) -> None:
         # Agent 运行态仓储。该仓储保存任务、实例和任务内父子关系树的当前事实。
         self._repository = repository
+        self._relay: ProjectionRelay | None = None
         self._status_publisher: RuntimeEventPublisher | None = None
         self._event_loop: asyncio.AbstractEventLoop | None = None
         self._notifications: set[asyncio.Task] = set()
@@ -266,12 +313,31 @@ class AgentRuntimeService:
         self._status_publisher = publisher
         self._ensure_scene_stream = ensure_scene_stream
 
-    def _schedule_notifications(self, changes: tuple[_StatusChange, ...]) -> None:
-        coro = self._publish_changes(changes)
+    def bind_projection(self, relay: ProjectionRelay) -> None:
+        self._relay = relay
+
+    async def pending_scenes(self, after: str, limit: int) -> list[str]:
+        return await self._repository.pending_scenes(after, limit)
+
+    async def next_fact(self, scene_id: str | None = None) -> ProjectionFact | None:
+        return await self._repository.next_fact(scene_id)
+
+    async def confirm_fact(self, fact: ProjectionFact) -> None:
+        await self._repository.confirm_fact(fact)
+
+    async def _after_commit(self, changes: tuple[_StatusChange, ...], scenes: tuple[str, ...]) -> None:
+        if self._relay:
+            for scene_id in scenes:
+                await self._relay.committed(scene_id)
+        if changes:
+            await self._publish_changes(changes)
+
+    def _schedule_notifications(self, changes: tuple[_StatusChange, ...], scenes: tuple[str, ...]) -> None:
+        coro = self._after_commit(changes, scenes)
         try:
             worker = get_runtime_task_registry().create_task(
                 coro, task_name='instance-status-notify', owner_type='agent_runtime',
-                owner_id=changes[0].root_id, task_class='instance_status_notification',
+                owner_id=changes[0].root_id if changes else scenes[0], task_class='instance_status_notification',
             )
         except Exception:
             coro.close()
@@ -320,10 +386,10 @@ class AgentRuntimeService:
                 logger.exception('agent.instance.notification_failed')
 
     @staticmethod
-    def _collect(tx: AgentRuntimeTx, fn: Callable) -> tuple[Any, tuple[_StatusChange, ...]]:
+    def _collect(tx: AgentRuntimeTx, fn: Callable) -> tuple[Any, tuple[_StatusChange, ...], tuple[str, ...]]:
         state = _StateTx(tx)
         result = fn(state)
-        return result, tuple(state.changes)
+        return result, tuple(state.changes), tuple(state.pending_scenes)
 
     def _run_write_tx(
         self,
@@ -333,10 +399,10 @@ class AgentRuntimeService:
         run_tx = getattr(self._repository, "run_write_transaction", None)
         with self._lock:
             if callable(run_tx):
-                result, changes = run_tx(operation, lambda tx: self._collect(tx, fn))
+                result, changes, scenes = run_tx(operation, lambda tx: self._collect(tx, fn))
             else:
-                result, changes = self._collect(self._repository, fn)
-        if changes and self._status_publisher:
+                result, changes, scenes = self._collect(self._repository, fn)
+        if (changes and self._status_publisher) or (scenes and self._relay):
             loop = self._event_loop
             if not loop:
                 try:
@@ -345,7 +411,7 @@ class AgentRuntimeService:
                     logger.warning('agent.instance.notification_no_runtime_loop')
                     return result
             try:
-                loop.call_soon_threadsafe(self._schedule_notifications, changes)
+                loop.call_soon_threadsafe(self._schedule_notifications, changes, scenes)
             except RuntimeError:
                 logger.warning('agent.instance.notification_runtime_closed')
         return result
@@ -358,12 +424,12 @@ class AgentRuntimeService:
         arun_tx = getattr(self._repository, "arun_write_transaction", None)
         self._event_loop = asyncio.get_running_loop()
         if inspect.iscoroutinefunction(arun_tx):
-            result, changes = await arun_tx(operation, lambda tx: self._collect(tx, fn))
+            result, changes, scenes = await arun_tx(operation, lambda tx: self._collect(tx, fn))
         else:
             with self._lock:
-                result, changes = self._collect(self._repository, fn)
-        if changes:
-            await self._publish_changes(changes)
+                result, changes, scenes = self._collect(self._repository, fn)
+        if scenes or changes:
+            await self._after_commit(changes, scenes)
         return result
 
     async def aget_scene_inventory(self, scene_id: str) -> SceneInventory:
@@ -423,15 +489,30 @@ class AgentRuntimeService:
                     status, waiting_reason='external_event' if status == 'waiting' else None,
                     failure_message=failure_message,
                 )
-            return tx.commit(task, updated)
+            saved = tx.commit(task, updated)
+            if failure_message and status == 'idle':
+                tx.record(task, saved, 'agent.execution.interrupted', str(version),
+                          dict(error_message=failure_message, resumable=True, retryable=True))
+            return saved
         return await self._arun_write_tx('commit_execution_state', commit)
+
+    async def afind_receipt(self, instance_id: str, command_id: str) -> SubmissionReceipt | None:
+        return await self._repository.afind_receipt(instance_id, command_id)
 
     async def aaccept_instance_message(
         self, instance_id: str, *, task_id: str, pending: PendingAgentUserMessage,
-        reply: dict | None, queued: bool,
+        reply: dict | None, queued: bool, command_id: str | None = None, digest: str | None = None,
     ) -> tuple[AgentInstance, PendingAgentUserMessage, bool, bool]:
         def accept(tx: _StateTx) -> tuple[AgentInstance, PendingAgentUserMessage, bool, bool]:
             instance = self._get_required_instance_tx(tx, instance_id)
+            if command_id:
+                if not digest:
+                    raise ValueError('Missing command digest')
+                if receipt := tx.find_receipt(instance_id, command_id):
+                    receipt.verify(digest)
+                    return instance, replace(pending, message_id=receipt.pending_id), receipt.queued, True
+            if queued and reply is not None:
+                raise ValueError('运行中的实例不能结算询问。')
             if instance.task_id != task_id:
                 raise ValueError('消息所属的任务已变化。')
             resolution = None
@@ -451,6 +532,11 @@ class AgentRuntimeService:
             if queued != (instance.status == 'running'):
                 raise ValueError('执行状态已变化，请刷新后重试。')
             defer = queued or (instance.waiting_reason == 'user_input' and reply is None)
+            if command_id and digest:
+                tx.save_receipt(SubmissionReceipt(
+                    instance_id, command_id, digest, task_id, instance.conversation_id, pending.message_id, defer,
+                    {k: v for k, v in resolution.items() if k != 'request_digest'} if resolution else None,
+                ))
             updated = instance.enqueue_user_message(pending)
             if defer:
                 tx.save_agent_instance(updated)
@@ -656,9 +742,13 @@ class AgentRuntimeService:
                 if not relation.is_released
             ),
         )
-        updated_instance = instance.reset_for_next_scene_task()
+        updated_instance = replace(instance.reset_for_next_scene_task(), pending_user_messages=())
         tx.save_task(updated_task)
-        return updated_task, tx.commit(updated_task, updated_instance), released_instances
+        saved = tx.commit(updated_task, updated_instance)
+        if not task.is_terminal:
+            tx.record_undelivered(updated_task, instance)
+            tx.record(updated_task, instance, 'agent.task.completed', task_id, {})
+        return updated_task, saved, released_instances
 
     def _do_reset_scene_root_agent_instance_for_next_task(
         self,
@@ -671,7 +761,8 @@ class AgentRuntimeService:
         self._ensure_scene_root_instance(task, instance)
         if not task.is_terminal:
             raise ValueError(f"Scene task 尚未结束，不能重置 root agent instance: {task_id}")
-        updated_instance = instance.reset_for_next_scene_task()
+        tx.record_undelivered(task, instance)
+        updated_instance = replace(instance.reset_for_next_scene_task(), pending_user_messages=())
         return tx.commit(task, updated_instance)
 
     def _do_prepare_scene_root_agent_instance_for_new_task(
@@ -696,7 +787,8 @@ class AgentRuntimeService:
             agent_instance_ids=(instance.instance_id,),
             scene_id=previous_task.scene_id,
         )
-        updated_instance = instance.assign_to_new_scene_task(
+        tx.record_undelivered(previous_task, instance)
+        updated_instance = replace(instance, pending_user_messages=()).assign_to_new_scene_task(
             task_id=new_task_id,
             thread_id=new_thread_id,
             trace_id=new_trace_id,
@@ -803,6 +895,7 @@ class AgentRuntimeService:
         *,
         failure_message: str | None = None,
         expected_root_version: int | None = None,
+        cancelled: bool = False,
     ) -> tuple[AgentTask, list[AgentInstance]]:
         task = self._get_required_task_tx(tx, task_id)
         if expected_root_version is not None:
@@ -834,7 +927,13 @@ class AgentRuntimeService:
             root = self._get_required_instance_tx(tx, task.root_agent_instance_id)
             if root.task_id != task_id:
                 raise ValueError('root 已绑定其他任务。')
-            tx.commit(task, root.transition_to('idle', failure_message=cleaned_failure_message))
+            idle = root.transition_to('idle', failure_message=cleaned_failure_message)
+            tx.commit(task, replace(idle, pending_user_messages=()))
+            if not task.is_terminal:
+                tx.record_undelivered(updated, root)
+                result = 'cancelled' if cancelled else updated.status
+                tx.record(updated, root, f'agent.task.{result}', task_id,
+                          dict(failure_message=cleaned_failure_message))
         tx.save_task(updated)
         return updated, released_instances
 
@@ -1184,7 +1283,7 @@ class AgentRuntimeService:
         return self._transition_task(
             task_id,
             AGENT_TASK_STATUS_FAILED,
-            failure_message="任务被用户或系统取消。",
+            failure_message="任务被用户或系统取消。", cancelled=True,
         )
 
     def start_agent_instance(self, instance_id: str) -> AgentInstance:
@@ -1369,7 +1468,10 @@ class AgentRuntimeService:
 
     async def areset_runtime_state(self, lookup: Callable | None = None) -> int:
         self._event_loop = asyncio.get_running_loop()
-        return await self._repository.areset_runtime_state(lookup)
+        recovered = await self._repository.areset_runtime_state(lookup)
+        if recovered and self._relay is not None:
+            await self._relay.recover()
+        return recovered
 
     async def acreate_task_with_root_agent_instance(
         self,
@@ -1691,7 +1793,7 @@ class AgentRuntimeService:
         return await self._atransition_task(
             task_id,
             AGENT_TASK_STATUS_FAILED,
-            failure_message="任务被用户或系统取消。",
+            failure_message="任务被用户或系统取消。", cancelled=True,
         )
 
     async def astart_agent_instance(self, instance_id: str) -> AgentInstance:
@@ -1876,13 +1978,14 @@ class AgentRuntimeService:
         *,
         failure_message: str | None = None,
         expected_root_version: int | None = None,
+        cancelled: bool = False,
     ) -> AgentTask:
         """执行任务状态流转并保存。"""
         updated, released_instances = self._run_write_tx(
             f"transition_task:{target_status}",
             lambda tx: self._do_transition_task(
                 tx, task_id, target_status, failure_message=failure_message,
-                expected_root_version=expected_root_version,
+                expected_root_version=expected_root_version, cancelled=cancelled,
             ),
         )
         self._notify_instances_released([instance.instance_id for instance in released_instances])
@@ -1896,12 +1999,13 @@ class AgentRuntimeService:
         *,
         failure_message: str | None = None,
         expected_root_version: int | None = None,
+        cancelled: bool = False,
     ) -> AgentTask:
         updated, released_instances = await self._arun_write_tx(
             f"transition_task:{target_status}",
             lambda tx: self._do_transition_task(
                 tx, task_id, target_status, failure_message=failure_message,
-                expected_root_version=expected_root_version,
+                expected_root_version=expected_root_version, cancelled=cancelled,
             ),
         )
         self._notify_instances_released([instance.instance_id for instance in released_instances])

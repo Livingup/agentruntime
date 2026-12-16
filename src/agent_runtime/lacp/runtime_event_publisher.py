@@ -6,7 +6,10 @@ from collections import defaultdict
 from typing import Any
 from uuid import uuid4
 
-from agent_runtime.communication.runtime_event_publisher import RuntimeCommunicationContext, RuntimeEventPublisher
+from agent_runtime.communication.runtime_event_publisher import (
+    CommunicationRuntimeEventPublisher, RuntimeCommunicationContext, RuntimeEventPublisher,
+    RuntimeEventNotAccepted,
+ )
 from agent_runtime.lacp.client import LacpClient
 from agent_runtime.lacp.models import LacpExecutionObservation
 from agent_runtime.lacp.registration_registry import LacpRegistrationRegistry
@@ -52,6 +55,13 @@ class CompositeRuntimeEventPublisher:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         for publisher in self._publishers:
+            if isinstance(publisher, CommunicationRuntimeEventPublisher) and publisher.requires_source_commit:
+                # Only the transport is best effort. Its timeout is inside publish(), after commit.
+                await publisher.publish(
+                    context, event_type, payload, source=source, correlation_id=correlation_id,
+                    parent_message_id=parent_message_id, metadata=metadata,
+                )
+                continue
             try:
                 await asyncio.wait_for(
                     publisher.publish(

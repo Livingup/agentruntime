@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Agent 执行循环引擎工厂。"""
 from __future__ import annotations
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from agent_runtime.agent.agent_execution_engine import AgentExecutionEngine
@@ -118,6 +118,7 @@ class AgentExecutionFactory:
         communication_gateway: Any | None = None,
         file_resource_service_getter: Callable[[], Any] | None = None,
         required_event_publisher: RuntimeEventPublisher | None = None,
+        after_communication_publish: Callable[[Any], Awaitable[None]] | None = None,
         install_templates: bool = True,
     ) -> AgentExecutionEngine:
         """创建 Agent 执行循环引擎。"""
@@ -142,7 +143,10 @@ class AgentExecutionFactory:
         communication_gateway = communication_gateway or CommunicationFactory.create(
             sqlite_engine=sqlite_engine,
         )
-        communication_event_publisher = CommunicationRuntimeEventPublisher(communication_gateway)
+        communication_event_publisher = CommunicationRuntimeEventPublisher(
+            communication_gateway,
+            after_publish=after_communication_publish,
+        )
         lacp_client = LacpFactory.create_client(
             sqlite_engine=sqlite_engine,
             file_io_service=file_io_service,

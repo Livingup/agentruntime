@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -208,8 +209,6 @@ class LaspClient:
         self._suppress_manual_complete_scenes: set[str] = set()
         self._suppress_manual_archive_scenes: set[str] = set()
         self._dispatched_client_msg_ids: dict[str, dict[str, Any]] = {}
-        self._seen_injections: dict[tuple[str, int, str], tuple[str, float]] = {}
-        self._seen_interaction_responses: dict[tuple[str, int, str, str], tuple[dict[str, Any], float]] = {}
         self._seen_resets: dict[tuple[str, str], tuple[dict[str, Any], float]] = {}
         self._pending_deleted_instance_ids: set[str] = set()
         self._loaded = False
@@ -1890,7 +1889,7 @@ class LaspClient:
         if not inst_id:
             raise LaspRpcError("INVALID_PAYLOAD", "instance_id 不能为空。")
 
-        self._prune_seen_injections()
+        self._prune_seen_resets()
         if req_id:
             try:
                 exp_epoch_int = int(expected_epoch) if expected_epoch is not None else None
@@ -1972,10 +1971,6 @@ class LaspClient:
             self._last_lifecycle_emitted.pop(inst_id, None)
             self._pending_interaction_id[inst_id] = None
             self._pending_interaction_meta.pop(inst_id, None)
-            for k in [k for k in self._seen_injections if k[0] == inst_id and k[1] < new_epoch]:
-                self._seen_injections.pop(k, None)
-            for k in [k for k in self._seen_interaction_responses if k[0] == inst_id and k[1] < new_epoch]:
-                self._seen_interaction_responses.pop(k, None)
             self._mark_sessions_dirty()
         await self._write_dirty_sessions()
         await self._write_wal([{"op": "del", "instance_id": inst_id, "epoch": epoch}])
@@ -2073,25 +2068,8 @@ class LaspClient:
         )
         return {}
 
-    def _prune_seen_injections(self) -> None:
+    def _prune_seen_resets(self) -> None:
         now = time.monotonic()
-        expired = [k for k, (_, ts) in self._seen_injections.items() if now - ts > _SEEN_INJECTION_TTL_SECONDS]
-        for k in expired:
-            self._seen_injections.pop(k, None)
-        while len(self._seen_injections) > _SEEN_INJECTION_MAX_ITEMS:
-            oldest = next(iter(self._seen_injections))
-            self._seen_injections.pop(oldest, None)
-
-        expired_resp = [
-            k for k, (_, ts) in self._seen_interaction_responses.items()
-            if now - ts > _SEEN_INJECTION_TTL_SECONDS
-        ]
-        for k in expired_resp:
-            self._seen_interaction_responses.pop(k, None)
-        while len(self._seen_interaction_responses) > _SEEN_INJECTION_MAX_ITEMS:
-            oldest_resp = next(iter(self._seen_interaction_responses))
-            self._seen_interaction_responses.pop(oldest_resp, None)
-
         expired_resets = [
             k for k, (_, ts) in self._seen_resets.items()
             if now - ts > _SEEN_INJECTION_TTL_SECONDS
@@ -2101,6 +2079,74 @@ class LaspClient:
         while len(self._seen_resets) > _SEEN_INJECTION_MAX_ITEMS:
             oldest_reset = next(iter(self._seen_resets))
             self._seen_resets.pop(oldest_reset, None)
+
+    async def _deliver_managed_input(
+        self, inst_id: str, epoch: int, msg_id: str, content: str, *,
+        attachments=(), interaction_id: str | None = None,
+        response: dict[str, Any] | None = None, resolution: str = 'submitted',
+        prepare_reply: Callable[[dict[str, Any]], tuple[str, str | None]] | None = None,
+    ):
+        rec = self._sessions[inst_id]
+        runtime_id = rec.runtime_instance_id
+
+        def check_binding(*, committed: bool = False) -> None:
+            if not committed:
+                self._remaining_command_timeout()
+            current = self._sessions.get(inst_id)
+            if current is None or current.deleted or current.scene_id != inst_id:
+                raise LaspRpcError('INSTANCE_NOT_FOUND', '受管会话已失效。')
+            if ((inst_id, epoch) in self._retiring or current.epoch != epoch or current.runtime_instance_id != runtime_id
+                    or current.project_id != rec.project_id or current.workspace_path != rec.workspace_path
+                    or current.agent_id != rec.agent_id or self._runtime_to_lasp.get(runtime_id) != inst_id):
+                raise LaspRpcError('EPOCH_MISMATCH', '目标会话代次或运行实例已变化。')
+            if self._effective_state(current) == 'disconnected':
+                raise LaspRpcError('HOST_DISCONNECTED', '受管实例已失效。')
+        check_binding()
+        self._register_dispatched_client_msg_id(
+            msg_id, instance_id=inst_id, epoch=epoch, interaction_id=interaction_id, resolution=resolution,
+        )
+        try:
+            result = await self._await_with_command_budget(self._bridge.submit_user_message(
+                runtime_instance_id=runtime_id, lasp_instance_id=inst_id, epoch=epoch,
+                workspace_path=rec.workspace_path, project_id=rec.project_id, agent_id=rec.agent_id,
+                client_msg_id=msg_id, content=content, attachments=attachments,
+                allowed_origin=self._active_origin, api_key=self._active_api_key,
+                pending_interaction_id=interaction_id, selected_option_id=None,
+                check_binding=check_binding, response=response, prepare_reply=prepare_reply,
+            ))
+            check_binding(committed=True)
+            settlement = result.interaction_resolution or {}
+            if interaction_id and (settlement.get('kind') != 'answered'
+                                   or settlement.get('interaction_id') != interaction_id):
+                raise LaspRpcError('DELIVERY_UNCERTAIN', '未收到匹配的交互结算凭证。')
+            if not result.duplicate or (interaction_id and self._pending_interaction_id.get(inst_id) == interaction_id):
+                try:
+                    await self._observe_managed_submission(rec, result, interaction_id, resolution)
+                except RuntimeEventNotAccepted as exc:
+                    raise LaspRpcError('DELIVERY_UNCERTAIN', '输入已受理，状态同步尚未确认。') from exc
+            return result
+        finally:
+            self._untrack_dispatched_client_msg_id(msg_id)
+
+    async def _observe_managed_submission(self, rec, result, interaction_id: str | None, resolution: str) -> None:
+        key = rec.lasp_instance_id
+        pending = self._pending_interaction_id.get(key)
+        if pending and pending != interaction_id:
+            return  # A newer card must not be cleared or moved back to executing.
+        event = None
+        if interaction_id:
+            event = {'kind': 'interaction_resolved', 'interaction_id': interaction_id, 'resolution': resolution}
+
+        def accepted() -> None:
+            if interaction_id and self._pending_interaction_id.get(key) == interaction_id:
+                self._pending_interaction_id.pop(key, None)
+                self._pending_interaction_meta.pop(key, None)
+            self._pending_assistant_text[key] = None
+            self._pending_assistant_text_format[key] = None
+            count = max(1, self._human_turn_pending_count.get(key, 0))
+            self._human_turn_pending_count[key] = count + int(result.queued_for_later and not result.duplicate)
+
+        await self._publish_runtime_frames(rec, event=event, state='executing', on_accept=accepted)
 
     async def _cmd_inject_user(self, frame: dict[str, Any]) -> dict[str, Any]:
         self._ensure_loaded_sync()
@@ -2119,71 +2165,10 @@ class LaspClient:
             raise LaspRpcError("HOST_DISCONNECTED", f"受管实例 `{inst_id}` 已失效。")
         if epoch != rec.epoch:
             raise LaspRpcError("EPOCH_MISMATCH", f"epoch 不匹配: request={epoch}, current={rec.epoch}")
-        if self._effective_state(rec) == "waiting_interaction" or self._pending_interaction_id.get(inst_id):
-            raise LaspRpcError(
-                "INTERACTION_PENDING",
-                f"受管实例 `{inst_id}` 正在等待交互询问确认，请使用 interaction.respond 作答。",
-            )
-
-        self._prune_seen_injections()
-        fp = json.dumps({"content": content, "attachments": attachments}, ensure_ascii=False, sort_keys=True)
-        idem_key = (inst_id, epoch, client_msg_id)
-        seen = self._seen_injections.get(idem_key)
-        if seen is not None:
-            if seen[0] != fp:
-                raise LaspRpcError("INVALID_PAYLOAD", f"幂等键 {client_msg_id} 存在不同正文内容。")
-            return {"idempotent_reused": True}
-
-        self._remaining_command_timeout()
-
-        # 前端封装发送并透传已登记 client_message_id，确保不重复上报为原生 user_message
-        frontend_attachments = await self._await_with_command_budget(
-            self._bridge.ingest_attachments_for_frontend(
-                attachments,
-                allowed_origin=self._active_origin,
-                api_key=self._active_api_key,
-            )
+        result = await self._deliver_managed_input(
+            inst_id, epoch, client_msg_id, content, attachments=attachments,
         )
-        llm_policy_group_id = await self._await_with_command_budget(
-            self._bridge.resolve_agent_fallback_policy_group_id(rec.agent_id)
-        )
-        bridge_timeout = self._remaining_command_timeout()
-        self._register_dispatched_client_msg_id(
-            client_msg_id,
-            instance_id=inst_id,
-            epoch=rec.epoch,
-        )
-        try:
-            send_res = await self._desktop_bridge.send_command(
-                "session.send_message",
-                {
-                    "workspace_path": rec.workspace_path,
-                    "scene_id": rec.scene_id,
-                    "expected_runtime_instance_id": rec.runtime_instance_id,
-                    "agent_definition_id": rec.agent_id,
-                    "llm_policy_group_id": llm_policy_group_id,
-                    "user_message": content,
-                    "client_message_id": client_msg_id,
-                    "attachments": frontend_attachments,
-                    "message_metadata": {
-                        "display_text": content,
-                        "text_format": "markdown",
-                        "lasp_origin": {
-                            "instance_id": inst_id,
-                            "epoch": rec.epoch,
-                            "client_msg_id": client_msg_id,
-                        },
-                    },
-                },
-                timeout_seconds=bridge_timeout,
-            )
-        except Exception:
-            self._untrack_dispatched_client_msg_id(client_msg_id)
-            raise
-        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
-            self._sync_session_runtime_instance(inst_id, send_res.get("agent_instance_id"))
-        self._seen_injections[idem_key] = (fp, time.monotonic())
-        return {"queued": bool(send_res.get("queued_for_later", True))}
+        return {'queued': result.queued_for_later, **({'idempotent_reused': True} if result.duplicate else {})}
 
     async def _cmd_respond_interaction(self, frame: dict[str, Any]) -> dict[str, Any]:
         """处理结构化交互作答：严格仅缓存 success=True 回执，失败直接抛错允许重试。"""
@@ -2193,9 +2178,9 @@ class LaspClient:
         request_id = str(frame.get("request_id") or "").strip()
         interaction_id = str(frame.get("interaction_id") or "").strip()
         action = str(frame.get("action") or "submit").strip()
-        answers = frame.get("answers") or []
-        if not inst_id or not interaction_id:
-            raise LaspRpcError("INVALID_PAYLOAD", "instance_id 与 interaction_id 不能为空。")
+        answers = frame.get('answers', [])
+        if not inst_id or not interaction_id or not request_id or not isinstance(answers, list):
+            raise LaspRpcError('INVALID_PAYLOAD', '结构化回复需要实例、询问、请求标识和答案列表。')
 
         rec = self._sessions.get(inst_id)
         if rec is None or rec.deleted:
@@ -2205,22 +2190,21 @@ class LaspClient:
         if epoch != rec.epoch:
             raise LaspRpcError("EPOCH_MISMATCH", f"epoch 不匹配: request={epoch}, current={rec.epoch}")
 
-        self._prune_seen_injections()
-        idem_key = (inst_id, epoch, interaction_id, request_id) if request_id else None
-        if idem_key is not None and idem_key in self._seen_interaction_responses:
-            cached, _ts = self._seen_interaction_responses[idem_key]
-            return {**cached, "idempotent_reused": True}
+        identity = json.dumps([interaction_id, request_id], separators=(',', ':')).encode()
+        synthetic_msg_id = 'ir-' + hashlib.sha256(identity).hexdigest()
+        resolution = 'skipped' if action == 'skip' else 'submitted'
+        result = await self._deliver_managed_input(
+            inst_id, epoch, synthetic_msg_id, '', interaction_id=interaction_id, resolution=resolution,
+            response={'action': action, 'answers': answers},
+            prepare_reply=lambda prompt: self._prepare_reply(prompt, action, answers),
+        )
+        return {'resolution': resolution, **({'idempotent_reused': True} if result.duplicate else {})}
 
-        pending_iid = self._pending_interaction_id.get(inst_id)
-        pending_meta = self._pending_interaction_meta.get(inst_id)
-        if not pending_iid or pending_iid != interaction_id or not pending_meta:
-            raise LaspRpcError(
-                "INTERACTION_NOT_FOUND",
-                f"交互询问 `{interaction_id}` 不存在、已过期或已在原端处理。",
-            )
-
-        questions = pending_meta["questions"]
-        request_allow_skip = bool(pending_meta.get("allow_skip", False))
+    @staticmethod
+    def _prepare_reply(prompt: dict[str, Any], action: str, answers: list) -> tuple[str, str | None]:
+        questions, _, request_allow_skip = normalize_interaction_request_structure(
+            {**prompt, 'allow_skip': bool(prompt.get('allow_skip', False))},
+        )
         normalized_answers = validate_and_normalize_interaction_answers(
             questions=questions,
             request_allow_skip=request_allow_skip,
@@ -2254,59 +2238,7 @@ class LaspClient:
             if len(selected_ids) == 1 and not normalized_answers[0].get("write_in_text"):
                 selected_option_id = str(selected_ids[0])
 
-        self._remaining_command_timeout()
-        llm_policy_group_id = await self._await_with_command_budget(
-            self._bridge.resolve_agent_fallback_policy_group_id(rec.agent_id)
-        )
-        bridge_timeout = self._remaining_command_timeout()
-        synthetic_msg_id = f"ir-{interaction_id}-{request_id or uuid.uuid4().hex[:8]}"
-        resolution = "skipped" if action == "skip" else "submitted"
-        self._register_dispatched_client_msg_id(
-            synthetic_msg_id,
-            instance_id=inst_id,
-            epoch=rec.epoch,
-            interaction_id=interaction_id,
-            resolution=resolution,
-        )
-        try:
-            respond_res = await self._desktop_bridge.send_command(
-                "session.respond_interaction",
-                {
-                    "workspace_path": rec.workspace_path,
-                    "scene_id": rec.scene_id,
-                    "expected_runtime_instance_id": rec.runtime_instance_id,
-                    "agent_definition_id": rec.agent_id,
-                    "llm_policy_group_id": llm_policy_group_id,
-                    "interaction_id": interaction_id,
-                    "action": action,
-                    "answers": normalized_answers,
-                    "selected_option_id": selected_option_id,
-                    "user_message": submit_text,
-                    "client_message_id": synthetic_msg_id,
-                    "message_metadata": {
-                        "display_text": submit_text,
-                        "text_format": "markdown",
-                        "lasp_resolved_interaction_id": interaction_id,
-                        "lasp_origin": {
-                            "instance_id": inst_id,
-                            "epoch": rec.epoch,
-                            "client_msg_id": synthetic_msg_id,
-                        },
-                    },
-                },
-                timeout_seconds=bridge_timeout,
-            )
-        except Exception:
-            self._untrack_dispatched_client_msg_id(synthetic_msg_id)
-            raise
-        async with self._timed_lock(self._state_lock, ResourceStage.LASP_STATE_LOCK_WAIT):
-            self._sync_session_runtime_instance(inst_id, respond_res.get("agent_instance_id"))
-        self._pending_interaction_id[inst_id] = None
-        self._pending_interaction_meta.pop(inst_id, None)
-        result = {"resolution": resolution}
-        if idem_key is not None:
-            self._seen_interaction_responses[idem_key] = (result, time.monotonic())
-        return result
+        return submit_text, selected_option_id
 
     # ── Uplink Event Purification & State Tracking ────────────────
 
@@ -2396,12 +2328,14 @@ class LaspClient:
             return
         meta = dict(message_metadata or {})
         dispatched = self._consume_dispatched_client_msg_id(client_message_id, instance_id=lasp_id)
-        resolved_interaction_id = self._pending_interaction_id.pop(lasp_id, None)
-        self._pending_interaction_meta.pop(lasp_id, None)
-        if meta.get("lasp_resolved_interaction_id"):
-            resolved_interaction_id = str(meta["lasp_resolved_interaction_id"])
-        elif dispatched and dispatched.get("interaction_id"):
-            resolved_interaction_id = str(dispatched["interaction_id"])
+        settlement = getattr(submission_result, 'interaction_resolution', None) or {}
+        resolved_interaction_id = settlement.get('interaction_id') if settlement.get('kind') == 'answered' else None
+        pending_id = self._pending_interaction_id.get(lasp_id)
+        if pending_id and pending_id == resolved_interaction_id:
+            self._pending_interaction_id.pop(lasp_id, None)
+            self._pending_interaction_meta.pop(lasp_id, None)
+        elif pending_id or not meta.get('lasp_resolved_interaction_id'):
+            resolved_interaction_id = None
 
         # 新人类回合开始：清除上轮残留的待发助手文本，避免泄漏上一轮内容
         self._pending_assistant_text[lasp_id] = None

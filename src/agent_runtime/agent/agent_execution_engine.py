@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
+
+from agent_runtime.infrastructure.projection_fact import ProjectionFact
 import platform
 import logging
 import math
@@ -1328,6 +1331,10 @@ class AgentExecutionEngine:
             task_handle = await self._launch_accepted(task, instance, request)
         return await task_handle
 
+    @staticmethod
+    def submission_command_id(client_id: str, *, managed_id: str | None = None, epoch: int | None = None) -> str:
+        return json.dumps([managed_id, epoch, client_id], separators=(',', ':'))
+
     @_execution_entry
     async def submit_agent_instance_message(
         self,
@@ -1343,9 +1350,28 @@ class AgentExecutionEngine:
         human_input: bool = False,
         interaction_reply: dict[str, Any] | None = None,
         expected_interaction_id: str | None = None,
+        admission_guard: Callable[[], None] | None = None,
+        managed_digest: str | None = None,
     ) -> AgentMessageSubmissionResult:
         if interaction_reply is not None and (not human_input or not client_message_id):
             raise ValueError('回答交互需要有效的用户来源和客户端消息标识。')
+        command_id = digest = None
+        if managed_digest is not None:
+            origin = (message_metadata or {}).get('lasp_origin') or {}
+            if (not human_input or not client_message_id or admission_guard is None or not managed_digest
+                    or not origin.get('instance_id') or origin.get('client_msg_id') != client_message_id
+                    or type(origin.get('epoch')) is not int or origin['epoch'] < 1):
+                raise ValueError('缺少受管命令的绑定信息。')
+            command_id = self.submission_command_id(
+                client_message_id, managed_id=origin['instance_id'], epoch=origin['epoch'],
+            )
+            digest = managed_digest
+        elif client_message_id and human_input:
+            command_id = self.submission_command_id(client_message_id)
+            content = [user_text, [(a.kind, a.resource_id) for a in attachments], interaction_reply,
+                       expected_interaction_id, message_metadata or {}, render_options or {}, request_overrides or {}]
+            digest = hashlib.sha256(json.dumps(content, sort_keys=True, separators=(',', ':'),
+                                               ensure_ascii=False).encode()).hexdigest()
         captured = False
         while True:
             initial_instance = await call_runtime_gateway_async(
@@ -1360,6 +1386,28 @@ class AgentExecutionEngine:
                 "get_task",
                 initial_instance.task_id,
             )
+            if admission_guard is not None:
+                admission_guard()
+            if command_id and digest:
+                original = await self._runtime_gateway.afind_receipt(agent_instance_id, command_id)
+                if original:
+                    original.verify(digest)
+                    stream = self._default_stream_id_for_task(initial_task)
+                    if initial_task.scene_id and communication_stream_id and communication_stream_id != stream:
+                        raise ValueError('消息通信流与当前场景不一致。')
+                    if admission_guard is not None:
+                        admission_guard()
+                    return AgentMessageSubmissionResult(
+                        status='queued' if original.queued else 'accepted', task_id=original.task_id,
+                        instance_id=agent_instance_id, conversation_id=original.conversation_id,
+                        communication_stream_id=communication_stream_id or stream,
+                        pending_message_id=original.pending_id, client_message_id=client_message_id,
+                        message_metadata=dict(message_metadata or {}), queued_for_later=original.queued,
+                        instance=initial_instance, interaction_resolution=original.resolution, duplicate=True,
+                    )
+            if admission_guard is not None:
+                if initial_instance.active_interaction and interaction_reply is None:
+                    raise ValueError('待答问题已变化，请核对后重试。')
             if not captured:
                 captured = True
                 active = initial_instance.active_interaction
@@ -1369,6 +1417,8 @@ class AgentExecutionEngine:
                         interaction_reply = dict(interaction_id=previous['interaction_id'],
                                                  status_version=previous['request_version'], selected_option_id=None)
                     elif active:
+                        if not client_message_id or not client_message_id.strip():
+                            raise ValueError('回答交互需要客户端消息标识。')
                         interaction_reply = dict(interaction_id=active['interaction_id'],
                                                  status_version=str(initial_instance.status_version), selected_option_id=None)
                 if expected_interaction_id and (interaction_reply or {}).get('interaction_id') != expected_interaction_id:
@@ -1422,6 +1472,8 @@ class AgentExecutionEngine:
                 )
                 if current_instance != initial_instance or current_task != initial_task:
                     continue
+                if admission_guard is not None:
+                    admission_guard()
                 return await self._submit_agent_instance_message_within_gate(
                     agent_instance_id=agent_instance_id,
                     user_text=user_text,
@@ -1431,7 +1483,7 @@ class AgentExecutionEngine:
                     client_message_id=client_message_id,
                     attachments=attachments,
                     message_metadata=message_metadata,
-                    interaction_reply=interaction_reply,
+                    interaction_reply=interaction_reply, command_id=command_id, digest=digest,
                 )
 
     async def _submit_agent_instance_message_within_gate(
@@ -1446,6 +1498,7 @@ class AgentExecutionEngine:
         attachments: tuple[PendingUserMessageAttachment, ...] = (),
         message_metadata: dict[str, Any] | None = None,
         interaction_reply: dict[str, Any] | None = None,
+        command_id: str | None = None, digest: str | None = None,
     ) -> AgentMessageSubmissionResult:
         instance = await call_runtime_gateway_async(
             self._runtime_gateway,
@@ -1459,6 +1512,8 @@ class AgentExecutionEngine:
             "get_task",
             instance.task_id,
         )
+        if task.scene_id and communication_stream_id and communication_stream_id != self._default_stream_id_for_task(task):
+            raise ValueError('消息通信流与当前场景不一致。')
         pending_message = PendingAgentUserMessage(
             message_id=f'pending-user-message-{uuid.uuid4().hex}', user_text=user_text,
             attachments=attachments, client_message_id=client_message_id, metadata=dict(message_metadata or {}),
@@ -1511,7 +1566,7 @@ class AgentExecutionEngine:
             )
         instance, pending_message, queued, duplicate = await self._runtime_gateway.aaccept_instance_message(
             instance.instance_id, task_id=task.task_id, pending=pending_message,
-            reply=interaction_reply, queued=active_in_memory,
+            reply=interaction_reply, queued=active_in_memory, command_id=command_id, digest=digest,
         )
         if duplicate:
             return AgentMessageSubmissionResult(
@@ -2097,6 +2152,10 @@ class AgentExecutionEngine:
                     loop_index=loop_index,
                 )
                 claim = (task.task_id, instance.status_version)
+                communication_context = communication_context.with_metadata(
+                    execution_version=instance.status_version, execution_turn=loop_index,
+                )
+                recovering = {m.message_id for m in instance.pending_user_messages if m.in_delivery}
                 instance = await self._runtime_gateway.aclaim_instance_inbox(instance.instance_id, claim=claim)
                 drained_messages = instance.pending_user_messages
                 pending_user_message_count = len(drained_messages)
@@ -2109,8 +2168,8 @@ class AgentExecutionEngine:
                         conversation_history_copy_message_count=len(conversation.messages),
                     )
                 instance, drained_count = await self._drain_pending_user_messages_to_conversation(
-                    instance=instance, conversation=conversation, communication_context=communication_context,
-                    trace_path=trace_path,
+                    task=task, instance=instance, conversation=conversation, turn=loop_index, recovering=recovering,
+                    communication_context=communication_context, trace_path=trace_path,
                 )
                 # Reuse this turn's catalog read. Only the freshly persisted FIFO slice is eligible;
                 # later compaction may mutate history, and older messages must never be replayed.
@@ -2368,7 +2427,25 @@ class AgentExecutionEngine:
                     phase="persist_assistant_message",
                     loop_index=loop_index,
                 )
-                await self._conversation_repository.save(conversation)
+                tool_uses = _extract_tool_uses(assistant_message)
+                assistant_text = _message_text(assistant_message).strip()
+                assistant_event_payload: dict[str, Any] = {
+                    'assistant_message_id': assistant_message.message_id,
+                    'part_count': len(assistant_message.content), 'tool_use_count': len(tool_uses),
+                }
+                if llm_response.media_degradation_notices:
+                    assistant_event_payload['metadata'] = {
+                        'media_degradation_notices': list(llm_response.media_degradation_notices),
+                    }
+                if assistant_text:
+                    frontend_msg = dict(text=assistant_text, text_format='markdown', channel='web')
+                    if 'metadata' in assistant_event_payload:
+                        frontend_msg['metadata'] = assistant_event_payload['metadata']
+                    assistant_event_payload.update(text=assistant_text, text_format='markdown', frontend_message=frontend_msg)
+                await self._save_visible_messages(
+                    conversation, instance, task.scene_id, 'agent.assistant.message.received',
+                    [(assistant_message.message_id, assistant_event_payload)] if assistant_text else [],
+                )
                 self._record_execution_loop_step(
                     instance_id=instance.instance_id,
                     frame_id=current_frame_id,
@@ -2385,32 +2462,9 @@ class AgentExecutionEngine:
                     expected_next="assistant_message.handle_tools",
                 )
                 self._trace_recorder.record_llm_response(trace_path, assistant_message)
-                tool_uses = _extract_tool_uses(assistant_message)
-                assistant_text = _message_text(assistant_message).strip()
                 if (process_log is not None and assistant_text and not tool_uses
                         and not any(isinstance(p, HostedToolPart) for p in assistant_message.content)):
                     await process_log.boundary('ASSISTANT_TEXT (no tool)', assistant_text)
-                assistant_event_payload: dict[str, Any] = {
-                    "part_count": len(assistant_message.content),
-                    "tool_use_count": len(tool_uses),
-                }
-                if llm_response.media_degradation_notices:
-                    assistant_event_payload["metadata"] = {
-                        "media_degradation_notices": list(llm_response.media_degradation_notices),
-                    }
-                if assistant_text:
-                    assistant_event_payload["text"] = assistant_text
-                    assistant_event_payload["text_format"] = "markdown"
-                    frontend_msg: dict[str, Any] = {
-                        "text": assistant_text,
-                        "text_format": "markdown",
-                        "channel": "web",
-                    }
-                    if llm_response.media_degradation_notices:
-                        frontend_msg["metadata"] = {
-                            "media_degradation_notices": list(llm_response.media_degradation_notices),
-                        }
-                    assistant_event_payload["frontend_message"] = frontend_msg
                 await self._event_publisher.publish(
                     communication_context,
                     "agent.assistant.message.received",
@@ -3890,8 +3944,26 @@ class AgentExecutionEngine:
             "drain_agent_instance_user_messages", instance_id, predicate=predicate, claim=claim,
         )
 
+    async def _save_visible_messages(
+        self, conversation: Conversation, instance: AgentInstance, scene_id: str | None,
+        event: str, rows: list[tuple[str, dict[str, Any]]],
+    ) -> None:
+        save = getattr(self._conversation_repository, 'save_with_projections', None)
+        if not scene_id or not rows:
+            await self._conversation_repository.save(conversation)
+            return
+        if not callable(save):
+            raise RuntimeError('场景消息需要支持持久化投影的会话仓储。')
+        facts = tuple(ProjectionFact(
+            key=f'{event}:{instance.task_id}:{instance.instance_id}:{conversation.id}:{key}',
+            scene_id=scene_id, owner=instance.instance_id, task_id=instance.task_id,
+            conversation_id=conversation.id, event=event, payload=payload,
+            created_at=datetime.now(timezone.utc).isoformat(),
+        ) for key, payload in rows)
+        await save(conversation, facts)
+
     async def _drain_pending_user_messages_to_conversation(
-        self, *, instance: AgentInstance, conversation: Any,
+        self, *, task: AgentTask, instance: AgentInstance, conversation: Any, turn: int, recovering: set[str],
         communication_context: RuntimeCommunicationContext, trace_path: Any,
     ) -> tuple[AgentInstance, int]:
         """先保存会话再确认 FIFO。中断在两者之间时，以会话内已保存的消息 ID 去重。"""
@@ -3900,42 +3972,65 @@ class AgentExecutionEngine:
             return instance, 0
         instance_id = instance.instance_id
         ids = {m.message_id for m in pending_messages}
-        # 认领后未 ACK 时还未进入下一次 LLM 请求，已保存的只能是本批前缀。
+        if (instance.task_id != task.task_id or instance.conversation_id != conversation.id
+                or len(ids) != len(pending_messages) or any(not m.in_delivery for m in pending_messages)):
+            raise ValueError('投递认领或会话归属无效。')
         delivered = {m.message_id: m for m in conversation.messages[-len(pending_messages):] if m.message_id in ids}
-        appended = 0
+        missing = (recovering & ids) - delivered.keys()
+        if missing:
+            # Recovery may have appended a repair after the committed batch.
+            delivered.update(await monitored_to_thread(
+                lambda: {m.message_id: m for m in conversation.messages if m.message_id in missing},
+                caller='agent_execution', operation='recover_inbox_ids', pool=BlockingPool.CPU_RENDER,
+            ))
+        appended: set[str] = set()
         for pending_message in pending_messages:
             if pending_message.message_id in delivered:
                 continue
             parts, parts_meta = _pending_user_message_parts(pending_message)
             conversation.append_message(_pending_message_fact(pending_message, instance_id, parts), parts_meta)
             delivered[pending_message.message_id] = conversation.messages[-1]
-            appended += 1
-        await self.refresh_conversation_statistics(conversation)
-        await self._conversation_repository.save(conversation)
-        updated, acknowledged = await self._drain_instance_inbox(
-            instance_id, lambda item: item.in_delivery and item.message_id in ids,
-            claim=(instance.task_id, instance.status_version),
-        )
-        for pending_message in acknowledged:
+            appended.add(pending_message.message_id)
+        rows = []
+        for pending_message in pending_messages:
+            if pending_message.message_id not in appended:
+                continue
             user_message = delivered[pending_message.message_id]
-            self._trace_recorder.record_user_message(trace_path, user_message)
-            await self._event_publisher.publish(
-                communication_context,
-                "user.message.accepted",
-                {
-                    "pending_message_id": pending_message.message_id,
-                    "client_message_id": pending_message.client_message_id,
-                    "user_message_id": user_message.message_id,
-                    "text": _message_text(user_message),
-                    "attachments": _pending_user_message_attachments_payload(pending_message),
-                    "channel": pending_message.metadata.get("channel") or pending_message.metadata.get("transport") or "web",
-                    "metadata": dict(pending_message.metadata),
-                    "part_count": len(user_message.content),
-                    "queued_received_at": pending_message.received_at.isoformat(),
-                },
-                source="agent_execution_engine",
+            rows.append((pending_message.message_id, {
+                'execution_version': instance.status_version, 'execution_turn': turn,
+                'pending_message_id': pending_message.message_id,
+                'client_message_id': pending_message.client_message_id,
+                'user_message_id': user_message.message_id,
+                'text': _message_text(user_message),
+                'attachments': _pending_user_message_attachments_payload(pending_message),
+                'channel': pending_message.metadata.get('channel') or pending_message.metadata.get('transport') or 'web',
+                'metadata': dict(pending_message.metadata),
+                'part_count': len(user_message.content),
+                'queued_received_at': pending_message.received_at.isoformat(),
+            }))
+        if rows:
+            await self.refresh_conversation_statistics(conversation)
+        async with self._task_operation_gate.hold_key(self._task_operation_gate.key_for_task(task)):
+            current = await self._runtime_gateway.aget_agent_instance(instance_id)
+            if ((current.task_id, current.status_version, current.status, current.conversation_id)
+                    != (task.task_id, instance.status_version, 'running', conversation.id)
+                    or current.pending_user_messages[:len(pending_messages)] != pending_messages):
+                raise ValueError('执行或投递批次已失效。')
+            if rows:
+                await self._save_visible_messages(conversation, instance, task.scene_id, 'user.message.accepted', rows)
+            updated, acknowledged = await self._drain_instance_inbox(
+                instance_id, lambda item: item.in_delivery and item.message_id in ids,
+                claim=(instance.task_id, instance.status_version),
             )
-        return updated, appended
+        for pending_message in acknowledged:
+            if pending_message.message_id in appended:
+                self._trace_recorder.record_user_message(trace_path, delivered[pending_message.message_id])
+        for _, payload in rows:
+            await self._event_publisher.publish(
+                communication_context.with_metadata(conversation_id=conversation.id),
+                'user.message.accepted', payload, source='agent_execution_engine',
+            )
+        return updated, len(appended)
 
 
     async def refresh_conversation_statistics(self, conversation):

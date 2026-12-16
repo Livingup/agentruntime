@@ -6,8 +6,9 @@ import inspect
 import json
 from contextlib import nullcontext
 from dataclasses import replace
+from datetime import datetime, timezone
 from threading import RLock
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from agent_runtime.chat_bubble.chat_bubble_message import (
@@ -23,6 +24,11 @@ from agent_runtime.chat_bubble.chat_bubble_message import (
     ChatBubbleTextFormat,
 )
 from agent_runtime.chat_bubble.chat_bubble_repository import ChatBubbleRepository, ChatBubbleTx
+from agent_runtime.chat_bubble.execution_process_projector import (
+    execution_process_status,
+    execution_process_text,
+    recover_streaming_execution_process_metadata,
+)
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
 
 
@@ -86,27 +92,57 @@ def _create_candidate(
     )
 
 
+def _versioned(message: ChatBubbleMessage, previous: ChatBubbleMessage | None) -> ChatBubbleMessage:
+    revision = previous.metadata.get('bubble_revision') if previous else None
+    revision = revision if type(revision) is int and revision > 0 else 0
+    return replace(message, metadata={**message.metadata, 'bubble_revision': revision + 1})
+
+
 def _create_message_in_tx(tx: ChatBubbleRepository | ChatBubbleTx, candidate: ChatBubbleMessage) -> ChatBubbleMessage:
     identity = getattr(tx, 'get_create_identity', tx.get_message)(candidate.bubble_id)
+    current = None
     if identity is None:
         message = replace(candidate, sort_order=candidate.sort_order or tx.next_sort_order(candidate.scene_id))
     else:
         if identity.scene_id != candidate.scene_id:
             raise ValueError("Chat 气泡已存在且不属于指定 Scene。")
-        if identity.interaction_state == CHAT_BUBBLE_INTERACTION_STATE_ANSWERED or identity.selected_option_id:
-            current = tx.get_message(candidate.bubble_id)
-            if current is None or current.agent_instance_id != candidate.agent_instance_id:
-                raise ValueError('气泡实例身份已变化。')
+        current = tx.get_message(candidate.bubble_id)
+        if current is None or current.agent_instance_id != candidate.agent_instance_id:
+            raise ValueError('气泡实例身份已变化。')
+        if current.task_id and candidate.task_id and current.task_id != candidate.task_id:
+            raise ValueError('气泡所属任务已变化。')
+        if (current.interaction_state == CHAT_BUBBLE_INTERACTION_STATE_ANSWERED or current.selected_option_id
+                or current.metadata.get('interaction_resolution') == 'superseded'):
             return current
+        if current.pending_message_id and current.pending_message_id == candidate.pending_message_id and current.status == 'accepted':
+            return current
+        if current.metadata.get('bubble_kind') == 'task_boundary':
+            return current
+        if current.metadata.get('bubble_kind') == 'execution_process' and (
+            current.status in {'completed', 'failed', 'cancelled'} and candidate.status == 'streaming'
+            and current.metadata.get('projection_boot') != candidate.metadata.get('projection_boot')
+        ):
+            return current
+        if current.metadata.get('projection_boot') and (
+            current.metadata['projection_boot'] == candidate.metadata.get('projection_boot')
+        ):
+            old = current.metadata.get('projection_seq')
+            new = candidate.metadata.get('projection_seq')
+            if isinstance(old, int) and isinstance(new, int) and (
+                old > new or (old == new and current.status != 'streaming' and candidate.status == 'streaming')
+            ):
+                return current
+        if 'bubble_revision' in current.metadata:
+            candidate = replace(candidate, metadata={**candidate.metadata, 'bubble_revision': current.metadata['bubble_revision']})
         match = getattr(tx, 'find_unchanged_create', None)
         if callable(match):
             unchanged = match(candidate)
             if unchanged is not None:
                 return unchanged
-        message = replace(candidate, sort_order=candidate.sort_order or identity.sort_order,
-                          created_at=identity.created_at, updated_at=identity.created_at,
+        message = replace(candidate, sort_order=identity.sort_order,
+                          created_at=identity.created_at,
                           selected_option_id=candidate.selected_option_id or identity.selected_option_id)
-    return tx.save_message(message)
+    return tx.save_message(_versioned(message, current))
 
 
 def _patched_message(
@@ -163,7 +199,7 @@ def _patched_message(
 def _patch_message_in_tx(tx: ChatBubbleRepository | ChatBubbleTx, **patch: Any) -> ChatBubbleMessage:
     current = tx.get_message(patch['bubble_id'])
     updated = _patched_message(current, **patch)
-    return updated if updated is current else tx.save_message(updated)
+    return updated if updated is current else tx.save_message(_versioned(updated, current))
 
 
 def _delete_message_in_tx(
@@ -180,12 +216,102 @@ def _delete_message_in_tx(
     return tx.delete_message(bubble_id)
 
 
+def _patch_interaction_resolution_in_tx(
+    tx: ChatBubbleRepository | ChatBubbleTx,
+    *,
+    scene_id: str,
+    bubble_id: str,
+    resolution_kind: Literal["answered", "superseded"],
+    selected_option_id: str | None = None,
+    interaction_id: str | None = None,
+    communication_seq: int | None = None,
+    agent_instance_id: str,
+    task_id: str | None,
+    legacy_root: bool,
+) -> ChatBubbleMessage | None:
+    current = tx.get_message(bubble_id)
+    if current is None:
+        return None
+    if current.scene_id != scene_id or (current.task_id and current.task_id != task_id):
+        raise ValueError('交互气泡不属于当前场景和任务。')
+    if current.agent_instance_id != agent_instance_id:
+        if not legacy_root or current.agent_instance_id is not None:
+            raise ValueError('交互气泡不属于当前实例。')
+        current = replace(current, agent_instance_id=agent_instance_id)
+    if not interaction_id or current.metadata.get('interaction_id') not in (None, interaction_id):
+        raise ValueError('交互请求身份已变化。')
+    if current.interaction_state != CHAT_BUBBLE_INTERACTION_STATE_PENDING or current.selected_option_id:
+        return current
+    if selected_option_id and not any(o.option_id == selected_option_id for o in current.interaction_options):
+        raise ValueError('选项不属于当前问题。')
+    raw_seq = current.metadata.get("communication_seq")
+    old_seq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else 0
+    next_seq = max(old_seq, int(communication_seq)) if communication_seq is not None else old_seq
+    if resolution_kind == "answered":
+        next_meta = {
+            **current.metadata,
+            "interaction_state": CHAT_BUBBLE_INTERACTION_STATE_ANSWERED,
+            "interaction_resolution": "answered",
+        }
+        if interaction_id:
+            next_meta["interaction_id"] = interaction_id
+        if next_seq > 0:
+            next_meta["communication_seq"] = next_seq
+        updated = current.with_patch(
+            interaction_state=CHAT_BUBBLE_INTERACTION_STATE_ANSWERED,
+            selected_option_id=selected_option_id,
+            metadata=next_meta,
+        )
+        return tx.save_message(_versioned(updated, current))
+    if current.interaction_state != CHAT_BUBBLE_INTERACTION_STATE_PENDING:
+        return current
+    next_meta = {
+        **current.metadata,
+        "interaction_state": CHAT_BUBBLE_INTERACTION_STATE_NONE,
+        "interaction_resolution": "superseded",
+    }
+    if interaction_id:
+        next_meta["interaction_id"] = interaction_id
+    if next_seq > 0:
+        next_meta["communication_seq"] = next_seq
+    updated = current.with_patch(
+        interaction_state=CHAT_BUBBLE_INTERACTION_STATE_NONE,
+        metadata=next_meta,
+    )
+    return tx.save_message(_versioned(updated, current))
+
+
+def _recover_streaming_execution_bubbles_in_tx(tx: ChatBubbleRepository | ChatBubbleTx) -> int:
+    list_fn = getattr(tx, "list_streaming_execution_bubbles", None)
+    if not callable(list_fn):
+        return 0
+    bubbles = list_fn()
+    if not bubbles:
+        return 0
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    count = 0
+    for bubble in bubbles:
+        next_meta = recover_streaming_execution_process_metadata(bubble.metadata, now_iso)
+        next_status = execution_process_status(next_meta)
+        next_meta["process_status"] = next_status
+        updated = bubble.with_patch(
+            status=next_status,
+            text=execution_process_text(next_meta),
+            metadata=next_meta,
+            at=now,
+        )
+        tx.save_message(_versioned(updated, bubble))
+        count += 1
+    return count
+
+
 class ChatBubbleService:
     """前端消息气泡应用/领域服务。
 
     该服务只维护 Chat UI 的展示气泡状态，不从 Communication Event Log 回放 UI，
-    也不把 LLM Conversation 当作前端历史消息。前端在产生、确认、更新气泡时通过
-    REST API 调用本服务，服务负责 ID、排序号、Scene 边界和仓储持久化编排。
+    也不把 LLM Conversation 当作前端历史消息。运行端独占创建、更新与交互结算，
+    服务负责 ID、排序号、Scene 边界和仓储持久化编排。
     """
 
     def __init__(self, repository: ChatBubbleRepository) -> None:
@@ -317,6 +443,91 @@ class ChatBubbleService:
             pool=BlockingPool.DB_TRACE_LOG,
             diagnostic_context={"scene_id": scene_id, "bubble_id": actual_bubble_id},
         )
+
+    async def acommit_fact(
+        self, *, spec: dict[str, Any], resolution: dict[str, Any] | None = None, legacy_root: bool = False,
+    ) -> ChatBubbleMessage | None:
+        values = dict(spec)
+        bubble_id = values.pop('bubble_id')
+        candidate = _create_candidate(actual_bubble_id=bubble_id, sort_order=None, **values)
+        if not candidate.agent_instance_id or not candidate.task_id:
+            raise ValueError('Missing projection owner')
+        if resolution is not None:
+            if (resolution.get('bubble_id') != bubble_id
+                    or resolution.get('interaction_id') != candidate.metadata.get('interaction_id')
+                    or resolution.get('kind') not in ('answered', 'superseded')
+                    or resolution.get('task_id') not in (None, candidate.task_id)):
+                raise ValueError('Invalid interaction settlement')
+
+        def commit(tx: ChatBubbleTx) -> ChatBubbleMessage | None:
+            current = tx.get_message(bubble_id)
+            if current is None:
+                if tx.was_deleted(candidate.scene_id, bubble_id):
+                    return None
+                current = _create_message_in_tx(tx, candidate)
+            elif (current.scene_id != candidate.scene_id
+                  or current.task_id not in (candidate.task_id, None)
+                  or (current.agent_instance_id != candidate.agent_instance_id
+                      and not (legacy_root and current.agent_instance_id is None))):
+                raise ValueError('Projection identity conflict')
+            if resolution is not None:
+                return _patch_interaction_resolution_in_tx(
+                    tx, scene_id=candidate.scene_id, bubble_id=bubble_id,
+                    resolution_kind=resolution['kind'], selected_option_id=resolution.get('selected_option_id'),
+                    interaction_id=resolution['interaction_id'], agent_instance_id=candidate.agent_instance_id,
+                    task_id=candidate.task_id, legacy_root=legacy_root,
+                )
+            if current.pending_message_id and current.pending_message_id == candidate.pending_message_id:
+                # Terminal cleanup can race a FIFO acknowledgement. Delivery wins.
+                if candidate.status == 'accepted' and current.status == 'failed':
+                    return _create_message_in_tx(tx, candidate)
+                if current.status == 'accepted' and candidate.status == 'failed':
+                    return current
+            if (current.role != candidate.role or current.text != candidate.text
+                    or current.metadata.get('interaction_id') != candidate.metadata.get('interaction_id')
+                    or current.metadata.get('task_status') != candidate.metadata.get('task_status')):
+                raise ValueError('Conflicting durable projection')
+            return current
+
+        return await self._repository.arun_tx('commit_projection_fact', commit)
+
+    async def achange_cursor(self, scene_id: str) -> int:
+        _require_non_blank(scene_id, 'scene_id')
+        return await self._repository.achange_cursor(scene_id)
+
+    async def achange_page(self, scene_id: str, after: int, limit: int = 64):
+        _require_non_blank(scene_id, 'scene_id')
+        if not 0 <= after < 2**63 or not 1 <= limit <= 100:
+            raise ValueError('Invalid chat change page')
+        return await self._repository.achange_page(scene_id, after, limit)
+
+    async def acommit_execution_result(
+        self, *, execution: dict[str, Any], result: dict[str, Any],
+    ) -> tuple[ChatBubbleMessage, ChatBubbleMessage]:
+        """Commit both views of a visible tool completion or neither."""
+        if (not execution.get('agent_instance_id') or not execution.get('scene_id')
+                or any(execution.get(key) != result.get(key) for key in ('scene_id', 'agent_instance_id', 'task_id'))
+                or execution['bubble_id'] == result['bubble_id']
+                or execution['metadata'].get('bubble_kind') != 'execution_process'):
+            raise ValueError('工具结果与执行气泡归属或身份不匹配。')
+
+        def candidate(spec: dict[str, Any]) -> ChatBubbleMessage:
+            return _create_candidate(
+                scene_id=spec['scene_id'], actual_bubble_id=spec['bubble_id'], role=spec['role'],
+                text=spec['text'], agent_instance_id=spec['agent_instance_id'], task_id=spec.get('task_id'),
+                conversation_id=spec.get('conversation_id'), status=spec['status'], text_format=spec['text_format'],
+                channel=spec.get('channel'), client_message_id=spec.get('client_message_id'),
+                backend_message_id=spec.get('backend_message_id'), pending_message_id=spec.get('pending_message_id'),
+                interaction_options=spec.get('interaction_options') or (), interaction_state=spec['interaction_state'],
+                selected_option_id=spec.get('selected_option_id'), sort_order=None, metadata=spec.get('metadata'),
+            )
+
+        process, visible = candidate(execution), candidate(result)
+
+        def commit(tx: ChatBubbleTx) -> tuple[ChatBubbleMessage, ChatBubbleMessage]:
+            return _create_message_in_tx(tx, process), _create_message_in_tx(tx, visible)
+
+        return await self._repository.arun_tx('commit_execution_result', commit)
 
     async def aget_scoped_message(
         self, scene_id: str, instance_id: str, bubble_id: str, *, legacy_root: bool = False,
@@ -537,4 +748,108 @@ class ChatBubbleService:
             caller="ChatBubbleService.adelete_message",
             pool=BlockingPool.DB_TRACE_LOG,
             diagnostic_context={"scene_id": scene_id, "bubble_id": bubble_id},
+        )
+
+    async def afind_latest_timeline_anchor(
+        self,
+        scene_id: str,
+        agent_instance_id: str,
+    ) -> ChatBubbleMessage | None:
+        """查询该 Agent 最近一条 execution_process 或 task_boundary 气泡，用于恢复轮次编号。"""
+        _require_non_blank(scene_id, "scene_id")
+        _require_non_blank(agent_instance_id, "agent_instance_id")
+        afind_fn = getattr(self._repository, "afind_latest_timeline_anchor", None)
+        if inspect.iscoroutinefunction(afind_fn):
+            return await afind_fn(scene_id, agent_instance_id)
+        find_fn = getattr(self._repository, "find_latest_timeline_anchor", None)
+        if callable(find_fn):
+            return await monitored_to_thread(
+                find_fn,
+                scene_id,
+                agent_instance_id,
+                operation="chat_bubble_service.find_latest_timeline_anchor",
+                caller="ChatBubbleService.afind_latest_timeline_anchor",
+                pool=BlockingPool.DB_TRACE_LOG,
+                diagnostic_context={"scene_id": scene_id, "agent_instance_id": agent_instance_id},
+            )
+        messages = await self.alist_scene_messages(
+            scene_id,
+            limit=30,
+            agent_instance_id=agent_instance_id,
+        )
+        for message in reversed(messages):
+            if message.metadata.get("bubble_kind") in {"execution_process", "task_boundary"}:
+                return message
+        return None
+
+    async def apatch_interaction_resolution(
+        self,
+        *,
+        scene_id: str,
+        bubble_id: str,
+        resolution_kind: Literal["answered", "superseded"],
+        selected_option_id: str | None = None,
+        interaction_id: str | None = None,
+        communication_seq: int | None = None,
+        agent_instance_id: str,
+        task_id: str | None,
+        legacy_root: bool = False,
+    ) -> ChatBubbleMessage | None:
+        """原子结算交互气泡状态（answered 不可回退，superseded 仅作用于 pending）。"""
+        _require_non_blank(agent_instance_id, 'agent_instance_id')
+        _require_non_blank(scene_id, "scene_id")
+        _require_non_blank(bubble_id, "bubble_id")
+        arun_tx = getattr(self._repository, "arun_tx", None)
+        if inspect.iscoroutinefunction(arun_tx):
+            return await arun_tx(
+                "patch_interaction_resolution",
+                lambda tx: _patch_interaction_resolution_in_tx(
+                    tx, agent_instance_id=agent_instance_id, task_id=task_id, legacy_root=legacy_root,
+                    scene_id=scene_id,
+                    bubble_id=bubble_id,
+                    resolution_kind=resolution_kind,
+                    selected_option_id=selected_option_id,
+                    interaction_id=interaction_id,
+                    communication_seq=communication_seq,
+                ),
+            )
+
+        def _sync_patch() -> ChatBubbleMessage | None:
+            with self._lock:
+                return _patch_interaction_resolution_in_tx(
+                    self._repository, agent_instance_id=agent_instance_id, task_id=task_id, legacy_root=legacy_root,
+                    scene_id=scene_id,
+                    bubble_id=bubble_id,
+                    resolution_kind=resolution_kind,
+                    selected_option_id=selected_option_id,
+                    interaction_id=interaction_id,
+                    communication_seq=communication_seq,
+                )
+
+        return await monitored_to_thread(
+            _sync_patch,
+            operation="chat_bubble_service.patch_interaction_resolution",
+            caller="ChatBubbleService.apatch_interaction_resolution",
+            pool=BlockingPool.DB_TRACE_LOG,
+            diagnostic_context={"scene_id": scene_id, "bubble_id": bubble_id},
+        )
+
+    async def arecover_streaming_execution_bubbles(self) -> int:
+        """启动恢复时将残余 streaming 状态的 execution_process 气泡收敛为终态。"""
+        arun_tx = getattr(self._repository, "arun_tx", None)
+        if inspect.iscoroutinefunction(arun_tx):
+            return await arun_tx(
+                "recover_streaming_execution_bubbles",
+                _recover_streaming_execution_bubbles_in_tx,
+            )
+
+        def _sync_recover() -> int:
+            with self._lock:
+                return _recover_streaming_execution_bubbles_in_tx(self._repository)
+
+        return await monitored_to_thread(
+            _sync_recover,
+            operation="chat_bubble_service.recover_streaming_execution_bubbles",
+            caller="ChatBubbleService.arecover_streaming_execution_bubbles",
+            pool=BlockingPool.DB_TRACE_LOG,
         )

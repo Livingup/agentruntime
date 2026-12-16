@@ -2,8 +2,10 @@
 """LASP Client 到 Spread AI 运行时网关的桥接层（严禁越权触碰 ChatBubbleService / INV-MSG-04）。"""
 from __future__ import annotations
 
+import asyncio
 import base64
 import difflib
+import hashlib
 import json
 import logging
 import re
@@ -13,9 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+from weakref import WeakValueDictionary
 
 from agent_runtime.agent.agent_instance import AGENT_INSTANCE_STATUS_RUNNING, PendingUserMessageAttachment
-from agent_runtime.agent.agent_execution_engine import AgentExecutionEngine
+from agent_runtime.agent.agent_execution_engine import AgentExecutionEngine, AgentMessageSubmissionResult
 from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
     AgentRuntimeGateway,
     AttachSceneRequest,
@@ -239,6 +242,7 @@ class AgentRuntimeLaspBridge:
         self._llm_model_registry_gateway = llm_model_registry_gateway
         self._execution_engine = execution_engine
         self._file_resource_service_getter = file_resource_service_getter
+        self._submission_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     async def list_exposed_agents(self) -> list[dict[str, Any]]:
         if self._agent_definition_gateway is None:
@@ -806,41 +810,105 @@ class AgentRuntimeLaspBridge:
         allowed_origin: str | None,
         api_key: str | None,
         pending_interaction_id: str | None,
-    ) -> None:
-        if self._execution_engine is None:
-            raise LaspRpcError("HOST_DISCONNECTED", "Agent 执行引擎未就绪。")
-        pending_atts = await self._ingest_attachments(
-            attachments,
-            allowed_origin=allowed_origin,
-            api_key=api_key,
-        )
-        metadata: dict[str, Any] = {
-            "source_type": "user",
-            "transport": "web",
-            "display_text": content,
-            "text_format": "markdown",
-            "lasp_origin": {
-                "instance_id": lasp_instance_id,
-                "epoch": epoch,
-                "client_msg_id": client_msg_id,
-            },
-        }
-        if pending_interaction_id:
-            metadata["lasp_resolved_interaction_id"] = pending_interaction_id
-        try:
-            await self._execution_engine.submit_agent_instance_message(
-                agent_instance_id=runtime_instance_id,
-                user_text=content,
-                client_message_id=client_msg_id,
-                attachments=pending_atts,
-                message_metadata=metadata,
-                human_input=True,
-                expected_interaction_id=pending_interaction_id,
+        workspace_path: str,
+        project_id: str,
+        agent_id: str,
+        selected_option_id: str | None,
+        check_binding: Callable[[], None],
+        response: dict[str, Any] | None = None,
+        prepare_reply: Callable[[dict[str, Any]], tuple[str, str | None]] | None = None,
+    ) -> AgentMessageSubmissionResult:
+        if self._execution_engine is None or self._scene_gateway is None or self._runtime_gateway is None:
+            raise LaspRpcError('HOST_DISCONNECTED', 'Agent 运行时未就绪。')
+        if (not client_msg_id.strip() or type(epoch) is not int or epoch < 1
+                or (response is None) != (prepare_reply is None) or (response is not None and not pending_interaction_id)):
+            raise LaspRpcError('INVALID_PAYLOAD', '受管命令身份无效。')
+
+        async def bound_root():
+            check_binding()
+            await self._require_exposed_definition(agent_id)
+            try:
+                scene = await self._scene_gateway.aget_scene(workspace_path, lasp_instance_id)
+                inventory = await self._runtime_gateway.aget_scene_inventory(lasp_instance_id)
+            except (KeyError, ValueError) as exc:
+                raise LaspRpcError('INSTANCE_NOT_FOUND', '受管会话不可用。') from exc
+            root, task = inventory.root, inventory.task
+            if (scene.status != 'active' or scene.project_id != project_id or scene.scene_id != lasp_instance_id
+                    or scene.bound_agent_definition_id != agent_id or root is None
+                    or root.instance_id != runtime_instance_id or root.agent_definition_id != agent_id
+                    or task is None or task.scene_id != lasp_instance_id or root.task_id != task.task_id
+                    or task.root_agent_instance_id != runtime_instance_id):
+                raise LaspRpcError('INSTANCE_NOT_FOUND', '受管会话已归档或绑定已变化。')
+            check_binding()
+            return root
+
+        async with self._submission_locks.setdefault(runtime_instance_id, asyncio.Lock()):
+            root = await bound_root()
+            command_id = AgentExecutionEngine.submission_command_id(
+                client_msg_id, managed_id=lasp_instance_id, epoch=epoch,
             )
-        except KeyError as exc:
-            raise LaspRpcError("INSTANCE_NOT_FOUND", f"底层 AgentInstance 不存在: {runtime_instance_id}") from exc
-        except ValueError as exc:
-            raise LaspRpcError("INVALID_PAYLOAD", str(exc)) from exc
+            # Never hash a generated resource ID, live question text, or transport deadline.
+            original = [pending_interaction_id, response, content, attachments, selected_option_id]
+            try:
+                digest = hashlib.sha256(json.dumps(original, ensure_ascii=False, allow_nan=False,
+                                                   sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+                receipt = await self._runtime_gateway.afind_receipt(runtime_instance_id, command_id)
+                check_binding()
+                if receipt is not None:
+                    receipt.verify(digest)
+                    return AgentMessageSubmissionResult(
+                        status='queued' if receipt.queued else 'accepted', task_id=receipt.task_id,
+                        instance_id=runtime_instance_id, conversation_id=receipt.conversation_id,
+                        communication_stream_id=f'stream-scene-{lasp_instance_id}',
+                        pending_message_id=receipt.pending_id, client_message_id=client_msg_id,
+                        message_metadata={}, queued_for_later=receipt.queued, instance=root,
+                        interaction_resolution=receipt.resolution, duplicate=True,
+                    )
+            except (ValueError, TypeError) as exc:
+                raise LaspRpcError('INVALID_PAYLOAD', str(exc)) from exc
+
+            active = root.active_interaction
+            if pending_interaction_id:
+                if not active or active['interaction_id'] != pending_interaction_id or not active.get('options'):
+                    raise LaspRpcError('INTERACTION_NOT_FOUND', '询问已失效。')
+                if prepare_reply is not None:
+                    content, selected_option_id = prepare_reply(active)
+            elif active and active.get('options'):
+                raise LaspRpcError('INTERACTION_PENDING', '请先回答当前询问。')
+            reply = None
+            if active:
+                reply = dict(interaction_id=active['interaction_id'], status_version=str(root.status_version),
+                             selected_option_id=selected_option_id)
+            pending_atts = ()
+            if attachments:
+                check_binding()
+                pending_atts = await self._ingest_attachments(
+                    attachments, allowed_origin=allowed_origin, api_key=api_key,
+                )
+                latest = await bound_root()
+                if latest.task_id != root.task_id or latest.active_interaction != active:
+                    raise LaspRpcError('INVALID_PAYLOAD', '附件处理期间任务或询问已变化。')
+            metadata: dict[str, Any] = {
+                'source_type': 'user', 'transport': 'web', 'display_text': content, 'text_format': 'markdown',
+                'lasp_origin': {'instance_id': lasp_instance_id, 'epoch': epoch, 'client_msg_id': client_msg_id},
+            }
+            if pending_interaction_id:
+                metadata['lasp_resolved_interaction_id'] = pending_interaction_id
+            check_binding()
+            try:
+                return await self._execution_engine.submit_agent_instance_message(
+                    agent_instance_id=runtime_instance_id, user_text=content.strip(),
+                    client_message_id=client_msg_id, attachments=pending_atts,
+                    render_options={'channel': 'web', 'preferred_text_format': 'html',
+                                    'supported_text_formats': ['html', 'markdown', 'plain_text', 'json']},
+                    message_metadata=metadata, human_input=True, interaction_reply=reply,
+                    expected_interaction_id=pending_interaction_id,
+                    admission_guard=check_binding, managed_digest=digest,
+                )
+            except KeyError as exc:
+                raise LaspRpcError('INSTANCE_NOT_FOUND', '底层 AgentInstance 不存在。') from exc
+            except ValueError as exc:
+                raise LaspRpcError('INVALID_PAYLOAD', str(exc)) from exc
 
 
 class LaspAgentInstanceLifecycleObserver:

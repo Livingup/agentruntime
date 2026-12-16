@@ -12,7 +12,9 @@ from agent_runtime.agent.agent_runtime_repository import (
     AgentRuntimeRepository,
     AgentRuntimeTx,
     SceneInventory,
+    SubmissionReceipt,
 )
+from agent_runtime.infrastructure.projection_fact import ProjectionFact
 from agent_runtime.agent.agent_task import AgentTask
 
 _T = TypeVar("_T")
@@ -38,6 +40,38 @@ class InMemoryAgentRuntimeRepository(AgentRuntimeRepository):
 
         # thread_id -> instance_id 集合。用于按线程查询 Agent 实例。
         self._instances_by_thread: dict[str, set[str]] = {}
+        self._facts: dict[str, ProjectionFact] = {}
+        self._receipts: dict[tuple[str, str], SubmissionReceipt] = {}
+
+    def append_fact(self, fact: ProjectionFact) -> None:
+        if self._facts.setdefault(fact.key, fact) != fact:
+            raise ValueError('Conflicting pending projection')
+
+    async def pending_scenes(self, after: str, limit: int) -> list[str]:
+        with self._lock:
+            return sorted({f.scene_id for f in self._facts.values() if f.scene_id > after})[:limit]
+
+    async def next_fact(self, scene_id: str | None = None) -> ProjectionFact | None:
+        with self._lock:
+            return next((f for f in self._facts.values() if scene_id is None or f.scene_id == scene_id), None)
+
+    async def confirm_fact(self, fact: ProjectionFact) -> None:
+        with self._lock:
+            if self._facts.get(fact.key) == fact:
+                del self._facts[fact.key]
+
+    def find_receipt(self, instance_id: str, command_id: str) -> SubmissionReceipt | None:
+        with self._lock:
+            return self._receipts.get((instance_id, command_id))
+
+    async def afind_receipt(self, instance_id: str, command_id: str) -> SubmissionReceipt | None:
+        return self.find_receipt(instance_id, command_id)
+
+    def save_receipt(self, receipt: SubmissionReceipt) -> None:
+        key = receipt.instance_id, receipt.command_id
+        if key in self._receipts:
+            raise ValueError('Duplicate command')
+        self._receipts[key] = receipt
 
     def save_task(self, task: AgentTask) -> None:
         """保存或覆盖任务运行态。"""
@@ -180,9 +214,14 @@ class InMemoryAgentRuntimeRepository(AgentRuntimeRepository):
         del operation
         with self._lock:
             tasks, instances = self._tasks.copy(), self._instances.copy()
+            facts, receipts = len(self._facts), len(self._receipts)
             try:
                 return fn(self)
             except BaseException:
+                while len(self._facts) > facts:
+                    self._facts.popitem()
+                while len(self._receipts) > receipts:
+                    self._receipts.popitem()
                 self._tasks, self._instances = tasks, instances
                 self._instances_by_thread.clear()
                 for item in instances.values():
