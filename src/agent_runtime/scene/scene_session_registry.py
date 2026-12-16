@@ -60,8 +60,9 @@ class SceneSessionRegistry:
     """Scene 前端连接会话注册表。
 
     on_expired 回调只在某个 scene 的全部客户端都离开/过期，并且调用方 can_expire
-    策略确认可自动释放后触发。注册表会保留无客户端的空置 scene 以记录空置起点；
-    单个 client 过期不会触发 scene 级 detach。
+    策略确认可自动卸载后触发，用于释放该场景的进程内运行态内存缓存（不终止业务任务、
+    不清空持久化会话）。注册表会保留无客户端的空置 scene 以记录空置起点；单个 client
+    过期不会触发 scene 级卸载。
     """
 
     def __init__(
@@ -155,7 +156,7 @@ class SceneSessionRegistry:
 
         传入 client_session_id 时只释放该前端连接；未传时兼容旧调用方，清空整个 scene
         presence。最后一个前端离开后只记录 vacant_since_at，由后台 sweep 在 can_expire
-        策略允许后再触发 on_expired，避免关闭前端直接停止后台 Agent 工作。
+        策略允许后再触发 on_expired 执行纯内存卸载，绝不停止后台 Agent 工作或结束任务。
         """
         now = time.time()
         with self._lock:
@@ -325,7 +326,7 @@ class SceneSessionRegistry:
                 del self._sessions[scene_id]
         for session in expired_scenes:
             logger.info(
-                "Scene 已无活跃客户端，触发空置收尾: scene_id=%s, workspace=%s",
+                "Scene 已无活跃客户端且满足空置条件，触发进程内运行态内存卸载: scene_id=%s, workspace=%s",
                 session.scene_id,
                 session.workspace_path,
             )

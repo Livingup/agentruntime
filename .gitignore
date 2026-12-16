@@ -89,6 +89,7 @@ Desktop.ini
 !/tests/test_t2_finish_gate_and_recovery.py
 !/tests/test_llm_count_tokens.py
 !/tests/test_scene_session_registry.py
+!/tests/test_scene_vacant_unload.py
 !/tests/test_file_resource_reclamation.py
 !/tests/test_file_resource_deferred_oss_upload.py
 !/tests/test_runtime_auth_token_transport.py

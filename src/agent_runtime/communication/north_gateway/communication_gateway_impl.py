@@ -177,3 +177,7 @@ class CommunicationGatewayImpl(CommunicationGateway):
             payload=payload,
             stream_ids=stream_ids,
         )
+
+    def reclaim_idle_stream(self, stream_id: str) -> int:
+        """在无活跃订阅者时收缩指定流内存 ring 缓冲，不关闭流且不回退 seq。"""
+        return self._service.reclaim_idle_stream(stream_id)

@@ -390,6 +390,25 @@ class InMemoryCommunicationEventHub:
                 **runtime_network_monitor.snapshot(),
             })
 
+    def reclaim_idle_stream(self, stream_id: str) -> int:
+        """在无活跃订阅者时按空闲保留条数收缩内存 ring 缓冲，不删除流且不回退 seq。"""
+        with self._states_lock:
+            state = self._states.get(stream_id)
+        if state is None:
+            return 0
+        removed = 0
+        with state.lock:
+            if state.subscribers:
+                return 0
+            target = self._stream_idle_shrink_events
+            if len(state.buffer) <= target:
+                return 0
+            while len(state.buffer) > target:
+                victim = state.buffer.popleft()
+                self._remove_message_locked(state, victim)
+                removed += 1
+        return removed
+
     def drop_stream_state(self, stream_id: str) -> None:
         with self._states_lock:
             state = self._states.pop(stream_id, None)

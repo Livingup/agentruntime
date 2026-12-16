@@ -74,8 +74,162 @@ async def _run_runtime_auth_operation(request, operation: str, func, *args, **kw
         phases[operation] = round(phases.get(operation, 0.0) + (time.perf_counter() - started_at) * 1000, 3)
 
 
-# 所有前端离开后，只有连续 30 分钟没有新的任务/执行活动，才允许自动释放 scene。
+# 所有前端离开后，只有连续 30 分钟没有新的任务/执行活动，才允许自动卸载 scene 运行态内存。
 SCENE_VACANT_IDLE_EXPIRATION_SECONDS: float = 30 * 60
+
+
+def _timestamp_from_datetime(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return value.timestamp()
+    except Exception:
+        return None
+
+
+def _max_activity_timestamp(*values: Any) -> float | None:
+    timestamps = [
+        timestamp
+        for timestamp in (_timestamp_from_datetime(value) for value in values)
+        if timestamp is not None
+    ]
+    return max(timestamps) if timestamps else None
+
+
+def can_scene_session_expire(
+    session: Any,
+    agent_runtime_gateway: Any,
+    *,
+    expiration_seconds: float = SCENE_VACANT_IDLE_EXPIRATION_SECONDS,
+    now: float | None = None,
+) -> bool:
+    """判断空置 scene 是否已满足自动内存卸载门禁。
+
+    自动卸载必须同时满足：scene 没有任何前端客户端、空置已持续 30 分钟，且 task/agent
+    在这 30 分钟内没有新的运行态活动。检查异常时保守拒绝卸载，避免误判。
+    """
+    from agent_runtime.agent.agent_instance import AGENT_INSTANCE_STATUS_RUNNING
+
+    current_now = time.time() if now is None else now
+    vacant_since_at = getattr(session, "vacant_since_at", None)
+    if vacant_since_at is None:
+        return False
+    if current_now - vacant_since_at < expiration_seconds:
+        return False
+    try:
+        tasks = agent_runtime_gateway.list_scene_tasks(session.scene_id)
+        latest_activity_at = vacant_since_at
+        for task in tasks:
+            task_activity_at = _max_activity_timestamp(
+                task.created_at,
+                task.updated_at,
+                task.started_at,
+                task.paused_at,
+                task.finished_at,
+                task.failed_at,
+            )
+            if task_activity_at is not None:
+                latest_activity_at = max(latest_activity_at, task_activity_at)
+            for instance_id in task.agent_instance_ids:
+                try:
+                    instance = agent_runtime_gateway.get_agent_instance(instance_id)
+                except KeyError:
+                    continue
+                if instance.status == AGENT_INSTANCE_STATUS_RUNNING:
+                    return False
+                instance_activity_at = _max_activity_timestamp(
+                    instance.created_at,
+                    instance.updated_at,
+                    instance.started_at,
+                    instance.paused_at,
+                    instance.finished_at,
+                    instance.failed_at,
+                )
+                if instance_activity_at is not None:
+                    latest_activity_at = max(latest_activity_at, instance_activity_at)
+        return current_now - latest_activity_at >= expiration_seconds
+    except Exception:
+        logger.exception("Scene 自动卸载条件判断失败，保守跳过本轮: scene_id=%s", session.scene_id)
+        return False
+
+
+async def unload_expired_scene_runtime_memory(
+    session: Any,
+    *,
+    scene_session_registry: Any,
+    agent_runtime_gateway: Any,
+    conversation_repository: Any = None,
+    communication_gateway: Any = None,
+) -> dict[str, int | bool]:
+    """空置 30 分钟后的纯内存卸载，绝不停止未结束任务或改写持久化业务状态。"""
+    from agent_runtime.agent.agent_instance import AGENT_INSTANCE_STATUS_RUNNING
+    from agent_runtime.agent.north_gateway.agent_runtime_contracts import call_runtime_gateway_async
+
+    if scene_session_registry is not None and scene_session_registry.is_open(session.scene_id):
+        return {
+            "skipped": True,
+            "evicted_conversation_caches": 0,
+            "shrunk_stream_events": 0,
+        }
+
+    tasks = await call_runtime_gateway_async(
+        agent_runtime_gateway,
+        "alist_scene_tasks",
+        "list_scene_tasks",
+        session.scene_id,
+    )
+    for task in tasks:
+        if task.is_terminal:
+            continue
+        for instance_id in task.agent_instance_ids:
+            try:
+                instance = await call_runtime_gateway_async(
+                    agent_runtime_gateway,
+                    "aget_agent_instance",
+                    "get_agent_instance",
+                    instance_id,
+                )
+            except KeyError:
+                continue
+            if instance.status == AGENT_INSTANCE_STATUS_RUNNING:
+                return {
+                    "skipped": True,
+                    "evicted_conversation_caches": 0,
+                    "shrunk_stream_events": 0,
+                }
+
+    if scene_session_registry is not None and scene_session_registry.is_open(session.scene_id):
+        return {
+            "skipped": True,
+            "evicted_conversation_caches": 0,
+            "shrunk_stream_events": 0,
+        }
+
+    task_ids = [task.task_id for task in tasks]
+    evicted_conversation_caches = 0
+    if conversation_repository is not None:
+        evict_fn = getattr(conversation_repository, "evict_task_caches", None)
+        if callable(evict_fn):
+            evicted_conversation_caches = int(evict_fn(task_ids))
+
+    shrunk_stream_events = 0
+    if communication_gateway is not None:
+        reclaim_fn = getattr(communication_gateway, "reclaim_idle_stream", None)
+        if callable(reclaim_fn):
+            shrunk_stream_events = int(reclaim_fn(f"stream-scene-{session.scene_id}"))
+
+    logger.info(
+        "Scene 空置内存卸载完成（保留任务与持久化会话状态）: scene_id=%s, task_count=%d, evicted_conversation_caches=%d, shrunk_stream_events=%d",
+        session.scene_id,
+        len(task_ids),
+        evicted_conversation_caches,
+        shrunk_stream_events,
+    )
+    return {
+        "skipped": False,
+        "evicted_conversation_caches": evicted_conversation_caches,
+        "shrunk_stream_events": shrunk_stream_events,
+    }
 
 
 def _current_task_name() -> str | None:
@@ -615,7 +769,7 @@ def create_app(
     activation_check: asyncio.Task[bool] | None = None
     bootstrap_commit_generation = 0
     runtime_stopping = False
-    detach_tasks: set[asyncio.Task[None]] = set()
+    unload_tasks: set[asyncio.Task[None]] = set()
     auto_connect_task: asyncio.Task | None = None
     mcp_metadata_start_task: asyncio.Task | None = None
     mcp_metadata_cache_loaded = False
@@ -887,104 +1041,40 @@ def create_app(
         terminal_gateway.start_idle_reaper()
         mcp_gateway.start_maintenance()
 
-    from agent_runtime.agent.north_gateway.agent_runtime_contracts import DetachSceneRequest
-    from agent_runtime.agent.agent_instance import AGENT_INSTANCE_STATUS_RUNNING
-
-    def _timestamp_from_datetime(value) -> float | None:
-        if value is None:
-            return None
-        try:
-            return value.timestamp()
-        except Exception:
-            return None
-
-    def _max_activity_timestamp(*values) -> float | None:
-        timestamps = [
-            timestamp
-            for timestamp in (_timestamp_from_datetime(value) for value in values)
-            if timestamp is not None
-        ]
-        return max(timestamps) if timestamps else None
-
     def _can_scene_expire(session) -> bool:
-        """判断空置 scene 是否已满足自动释放门禁。
+        return can_scene_session_expire(session, agent_runtime_gateway)
 
-        自动释放必须同时满足：scene 没有任何前端客户端、空置已持续 30 分钟，且 task/agent
-        在这 30 分钟内没有新的运行态活动。检查异常时保守拒绝过期，避免误停后台任务。
-        """
-        now = time.time()
-        vacant_since_at = getattr(session, "vacant_since_at", None)
-        if vacant_since_at is None:
-            return False
-        if now - vacant_since_at < SCENE_VACANT_IDLE_EXPIRATION_SECONDS:
-            return False
+    async def _unload_expired_scene(session) -> None:
         try:
-            tasks = agent_runtime_gateway.list_scene_tasks(session.scene_id)
-            latest_activity_at = vacant_since_at
-            for task in tasks:
-                task_activity_at = _max_activity_timestamp(
-                    task.created_at,
-                    task.updated_at,
-                    task.started_at,
-                    task.paused_at,
-                    task.finished_at,
-                    task.failed_at,
-                )
-                if task_activity_at is not None:
-                    latest_activity_at = max(latest_activity_at, task_activity_at)
-                for instance_id in task.agent_instance_ids:
-                    try:
-                        instance = agent_runtime_gateway.get_agent_instance(instance_id)
-                    except KeyError:
-                        continue
-                    if instance.status == AGENT_INSTANCE_STATUS_RUNNING:
-                        return False
-                    instance_activity_at = _max_activity_timestamp(
-                        instance.created_at,
-                        instance.updated_at,
-                        instance.started_at,
-                        instance.paused_at,
-                        instance.finished_at,
-                        instance.failed_at,
-                    )
-                    if instance_activity_at is not None:
-                        latest_activity_at = max(latest_activity_at, instance_activity_at)
-            return now - latest_activity_at >= SCENE_VACANT_IDLE_EXPIRATION_SECONDS
-        except Exception:
-            logger.exception("Scene 自动释放条件判断失败，保守跳过本轮: scene_id=%s", session.scene_id)
-            return False
-
-    async def _detach_expired_scene(session) -> None:
-        try:
-            await call_runtime_gateway_async(
-                agent_runtime_gateway,
-                "adetach_scene",
-                "detach_scene",
-                session.scene_id,
-                DetachSceneRequest(workspace_path=session.workspace_path),
+            await unload_expired_scene_runtime_memory(
+                session,
+                scene_session_registry=scene_session_registry,
+                agent_runtime_gateway=agent_runtime_gateway,
+                conversation_repository=conversation_repository,
+                communication_gateway=communication_gateway,
             )
         except Exception:
             logger.exception(
-                "Scene 自动关闭失败: scene_id=%s",
+                "Scene 空置内存卸载失败: scene_id=%s",
                 session.scene_id,
             )
 
-    def _schedule_detach_expired_scene(session) -> None:
+    def _schedule_unload_expired_scene(session) -> None:
         task = get_runtime_task_registry().create_task(
-            _detach_expired_scene(session),
-            task_name=f"scene-session-expired-detach-{session.scene_id}",
+            _unload_expired_scene(session),
+            task_name=f"scene-session-expired-unload-{session.scene_id}",
             owner_type="server",
             owner_id=session.scene_id,
-            task_class="scene_expired_detach",
+            task_class="scene_expired_unload",
             diagnostic_context={
                 "scene_id": session.scene_id,
                 "workspace_path": session.workspace_path,
             },
         )
-        detach_tasks.add(task)
+        unload_tasks.add(task)
 
         def _on_done(done_task: asyncio.Task[None]) -> None:
-            detach_tasks.discard(done_task)
+            unload_tasks.discard(done_task)
             with suppress(asyncio.CancelledError):
                 done_task.result()
 
@@ -993,12 +1083,12 @@ def create_app(
     def _on_scene_session_expired(session) -> None:
         loop = runtime_loop
         if loop is None or loop.is_closed():
-            logger.warning("Scene 自动关闭已跳过，runtime event loop 不可用: scene_id=%s", session.scene_id)
+            logger.warning("Scene 空置内存卸载已跳过，runtime event loop 不可用: scene_id=%s", session.scene_id)
             return
         try:
-            loop.call_soon_threadsafe(_schedule_detach_expired_scene, session)
+            loop.call_soon_threadsafe(_schedule_unload_expired_scene, session)
         except RuntimeError:
-            logger.exception("Scene 自动关闭调度失败: scene_id=%s", session.scene_id)
+            logger.exception("Scene 空置内存卸载调度失败: scene_id=%s", session.scene_id)
 
     scene_session_registry = SceneSessionRegistry(
         on_expired=_on_scene_session_expired,
@@ -1113,16 +1203,16 @@ def create_app(
             for engine in owned_execution_engines:
                 with suppress(Exception, asyncio.CancelledError):
                     await engine.focus_context_service.scheduler.close()
-            for task in tuple(detach_tasks):
+            for task in tuple(unload_tasks):
                 get_runtime_task_registry().cancel(
                     task,
                     message="runtime lifespan shutdown",
                     diagnostic_context={"component": "scene_session_registry", "phase": "shutdown"},
                 )
-            for task in tuple(detach_tasks):
+            for task in tuple(unload_tasks):
                 with suppress(Exception, asyncio.CancelledError):
                     await task
-            detach_tasks.clear()
+            unload_tasks.clear()
             if mcp_metadata_start_task is not None and not mcp_metadata_start_task.done():
                 get_runtime_task_registry().cancel(
                     mcp_metadata_start_task,

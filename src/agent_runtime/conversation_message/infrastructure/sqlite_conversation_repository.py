@@ -13,7 +13,7 @@ import uuid
 import weakref
 import zlib
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Collection
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -91,6 +91,15 @@ class _WeightedLRU:
                 self.weight -= old[1]
                 return old[0]
         return default
+
+    def pop_matching(self, predicate: Callable[[Any], bool]) -> int:
+        with self._guard:
+            matched_keys = [key for key in self._entries if predicate(key)]
+            for key in matched_keys:
+                old = self._entries.pop(key, None)
+                if old is not None:
+                    self.weight = max(0, self.weight - old[1])
+            return len(matched_keys)
 
     def clear(self):
         with self._guard:
@@ -705,6 +714,15 @@ class SqliteConversationRepository:
             return
         if self._conn is not None:
             await asyncio.to_thread(self.close)
+
+    def evict_task_caches(self, task_ids: Collection[str]) -> int:
+        """仅从进程内 LRU 缓存卸载指定任务的会话消息与审计摘要，不修改磁盘持久化数据。"""
+        target_ids = frozenset(task_id for task_id in task_ids if isinstance(task_id, str) and task_id)
+        if not target_ids:
+            return 0
+        removed_live = self._messages_file_lines.pop_matching(lambda key: key[0] in target_ids)
+        removed_audit = self._message_log_seen.pop_matching(lambda key: key[0] in target_ids)
+        return removed_live + removed_audit
 
     # ── File I/O helpers (async via file_io or off-loop fallback) ───────────
 

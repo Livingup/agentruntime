@@ -126,6 +126,10 @@ class CommunicationGateway(Protocol):
         """向活跃订阅者（或指定的 stream_ids）广播不占业务 seq 的瞬态通知帧。"""
         ...
 
+    def reclaim_idle_stream(self, stream_id: str) -> int:
+        """仅在无活跃订阅者时按配置收缩内存 ring 缓冲，不关闭流、不回退 seq。"""
+        ...
+
     async def subscribe_messages(
         self,
         stream_id: str,

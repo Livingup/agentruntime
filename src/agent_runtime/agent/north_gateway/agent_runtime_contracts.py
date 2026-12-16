@@ -118,10 +118,10 @@ class AttachSceneResponse:
 
 @dataclass(frozen=True, slots=True)
 class DetachSceneRequest:
-    """断开（detach）scene 的请求。
+    """显式停止（stop）scene 的请求。
 
-    由 SceneSessionRegistry 过期回调或前端显式关闭时触发。
-    显式 stop 将 scene 下非终态 task 标记为 failed，仍存活的实例恢复为 idle。
+    仅由用户显式停止入口（POST /api/agent-runtime/scenes/{scene_id}/stop）触发；
+    将 scene 下非终态 task 标记为 failed，仍存活的实例恢复为 idle。
     """
 
     # 项目目录绝对路径。用于路由 SceneGateway。
@@ -300,10 +300,10 @@ class AgentRuntimeGateway(Protocol):
         scene_id: str,
         request: "DetachSceneRequest",
     ) -> "DetachSceneResponse":
-        """断开（detach）scene，将其下未结束 task 标记为失败结束并让 instance 回到 ready。
+        """显式停止（stop）scene，将其下未结束 task 标记为失败结束并让 instance 回到 idle。
 
-        条件：scene 下没有正在执行的 agent（由调用方保证或本方法兜底跳过 running instance）。
-        典型触发时机：SceneSessionRegistry 过期回调、前端显式关闭。
+        仅用于用户显式停止入口（POST /api/agent-runtime/scenes/{scene_id}/stop）；
+        空置场景自动内存卸载不得调用此方法。
 
         本方法是幂等的：已结束的 task 不受影响。
         """
