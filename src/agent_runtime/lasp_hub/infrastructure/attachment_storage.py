@@ -11,7 +11,7 @@ from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monit
 
 logger = logging.getLogger(__name__)
 
-_ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
+_ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
 
 
 def detect_attachment_kind(
@@ -28,12 +28,10 @@ def detect_attachment_kind(
         actual_kind, actual_mime = "image", "image/png"
     elif data.startswith(b"\xff\xd8\xff"):
         actual_kind, actual_mime = "image", "image/jpeg"
-    elif data.startswith((b"GIF87a", b"GIF89a")):
-        actual_kind, actual_mime = "image", "image/gif"
     elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         actual_kind, actual_mime = "image", "image/webp"
     else:
-        raise ValueError("不支持或伪造的附件内容（仅支持 PDF 与常见图片格式）。")
+        raise ValueError("不支持或伪造的附件内容（仅支持 PDF 与 PNG/JPEG/WebP 图片格式）。")
 
     clean_kind = (declared_kind or "").strip().lower()
     if clean_kind and clean_kind != actual_kind:

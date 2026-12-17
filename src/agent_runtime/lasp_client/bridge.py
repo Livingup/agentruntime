@@ -53,7 +53,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_ATTACHMENT_COUNT = 4
 _MAX_ATTACHMENT_TOTAL_BYTES = 2 * 1024 * 1024
-_MEDIA_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf"})
+_MEDIA_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".pdf"})
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*(?:<([^>\r\n]+)>|([^)\s]+))(?:\s+[\"'][^\"']*[\"'])?\s*\)")
 _HTML_IMG_SRC_RE = re.compile(r"""<img\b[^>]*?\bsrc=["']([^"'\r\n]+)["']""", re.IGNORECASE)
 
@@ -762,6 +762,7 @@ class AgentRuntimeLaspBridge:
                 Base64CreateRequest(
                     resource_base64_content=base64.b64encode(content_bytes).decode("ascii"),
                     resource_mime_type=actual_mime,
+                    defer_object_storage_upload=True,
                 )
             )
             names.append(str(att["name"]).strip() if isinstance(att.get("name"), str) and att["name"].strip() else None)
