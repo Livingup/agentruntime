@@ -51,8 +51,6 @@ from agent_runtime.scene.north_gateway.scene_contracts import (
 
 logger = logging.getLogger(__name__)
 
-_MAX_ATTACHMENT_COUNT = 4
-_MAX_ATTACHMENT_TOTAL_BYTES = 2 * 1024 * 1024
 _MEDIA_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".pdf"})
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*(?:<([^>\r\n]+)>|([^)\s]+))(?:\s+[\"'][^\"']*[\"'])?\s*\)")
 _HTML_IMG_SRC_RE = re.compile(r"""<img\b[^>]*?\bsrc=["']([^"'\r\n]+)["']""", re.IGNORECASE)
@@ -141,12 +139,12 @@ def _upload_attachment_to_hub_sync(
     return data
 
 
-def _read_bounded_local_media_sync(local_path: str, max_bytes: int) -> tuple[str, str, str, bytes] | None:
+def _read_local_media_sync(local_path: str) -> tuple[str, str, str, bytes] | None:
     target = Path(local_path).expanduser()
     if not target.is_file():
         return None
     size = target.stat().st_size
-    if size <= 0 or size > max_bytes:
+    if size <= 0:
         return None
     data = target.read_bytes()
     actual_kind, actual_mime = detect_attachment_kind(data, None, None)
@@ -191,7 +189,7 @@ def _download_attachment_bytes_no_redirect(
     url: str,
     *,
     api_key: str | None,
-    max_bytes: int,
+    max_bytes: int | None = None,
 ) -> bytes:
     headers = {"Accept": "*/*"}
     if api_key:
@@ -206,7 +204,7 @@ def _download_attachment_bytes_no_redirect(
             if not chunk:
                 break
             total += len(chunk)
-            if total > max_bytes:
+            if max_bytes is not None and total > max_bytes:
                 raise ValueError(f"附件大小超出上限 ({max_bytes} bytes)。")
             chunks.append(chunk)
         return b"".join(chunks)
@@ -546,10 +544,7 @@ class AgentRuntimeLaspBridge:
             logger.warning("LASP 附件元数据批量查询失败，已跳过附件上行。", exc_info=True)
             return []
         resolved: list[dict[str, Any]] = []
-        remaining_bytes = _MAX_ATTACHMENT_TOTAL_BYTES
         for (resource_id, base), resource in zip(indexed, resources or ()):
-            if len(resolved) >= _MAX_ATTACHMENT_COUNT:
-                break
             if resource is None:
                 continue
             url = str(getattr(resource, "object_storage_url", None) or "").strip()
@@ -557,14 +552,13 @@ class AgentRuntimeLaspBridge:
                 resolved.append({**base, "url": url})
                 continue
             local_path = str(getattr(resource, "local_storage_path", None) or "").strip()
-            if not hub_origin or not local_path or remaining_bytes <= 0:
+            if not hub_origin or not local_path:
                 logger.warning("LASP 附件缺少 object_storage_url，已跳过: resource_id=%s", resource_id)
                 continue
             try:
                 loaded = await monitored_to_thread(
-                    _read_bounded_local_media_sync,
+                    _read_local_media_sync,
                     local_path,
-                    remaining_bytes,
                     caller="lasp_client.bridge",
                     operation="read_local_attachment_for_hub",
                     pool=BlockingPool.FILE_RESOURCE,
@@ -587,7 +581,6 @@ class AgentRuntimeLaspBridge:
                     operation="upload_attachment_to_hub",
                     pool=BlockingPool.NETWORK,
                 )
-                remaining_bytes -= len(data)
                 resolved.append(
                     {
                         "kind": str(resp.get("kind") or actual_kind),
@@ -616,15 +609,11 @@ class AgentRuntimeLaspBridge:
         if not paths:
             return []
         uploaded: list[dict[str, Any]] = []
-        remaining_bytes = _MAX_ATTACHMENT_TOTAL_BYTES
         for path in paths:
-            if len(uploaded) >= _MAX_ATTACHMENT_COUNT or remaining_bytes <= 0:
-                break
             try:
                 loaded = await monitored_to_thread(
-                    _read_bounded_local_media_sync,
+                    _read_local_media_sync,
                     path,
-                    remaining_bytes,
                     caller="lasp_client.bridge",
                     operation="read_assistant_media_for_hub",
                     pool=BlockingPool.FILE_RESOURCE,
@@ -646,7 +635,6 @@ class AgentRuntimeLaspBridge:
                     operation="upload_assistant_media_to_hub",
                     pool=BlockingPool.NETWORK,
                 )
-                remaining_bytes -= len(data)
                 uploaded.append(
                     {
                         "kind": str(resp.get("kind") or actual_kind),
@@ -717,8 +705,6 @@ class AgentRuntimeLaspBridge:
     ) -> tuple[PendingUserMessageAttachment, ...]:
         if not attachments:
             return ()
-        if len(attachments) > _MAX_ATTACHMENT_COUNT:
-            raise LaspRpcError("INVALID_PAYLOAD", f"单条消息最多允许 {_MAX_ATTACHMENT_COUNT} 个附件。")
 
         service = await resolve_file_resource_service(
             self._file_resource_service_getter,
@@ -728,7 +714,6 @@ class AgentRuntimeLaspBridge:
         create_reqs: list[Base64CreateRequest] = []
         names: list[str | None] = []
         expected_kinds: list[str] = []
-        total_bytes = 0
 
         for idx, att in enumerate(attachments):
             if not isinstance(att, dict):
@@ -745,7 +730,7 @@ class AgentRuntimeLaspBridge:
                     _download_attachment_bytes_no_redirect,
                     url,
                     api_key=api_key,
-                    max_bytes=_MAX_ATTACHMENT_TOTAL_BYTES,
+                    max_bytes=None,
                     caller="lasp_client.bridge",
                     operation="download_attachment",
                     pool=BlockingPool.NETWORK,
@@ -755,9 +740,6 @@ class AgentRuntimeLaspBridge:
                 )
             except Exception as exc:
                 raise LaspRpcError("INVALID_PAYLOAD", f"下载或校验附件失败: {exc}") from exc
-            total_bytes += len(content_bytes)
-            if total_bytes > _MAX_ATTACHMENT_TOTAL_BYTES:
-                raise LaspRpcError("INVALID_PAYLOAD", "附件总大小超出 2 MiB 上限。")
             create_reqs.append(
                 Base64CreateRequest(
                     resource_base64_content=base64.b64encode(content_bytes).decode("ascii"),

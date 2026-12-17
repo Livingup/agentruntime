@@ -1389,7 +1389,6 @@ def test_stage8_agent_execution_background_task_is_registry_managed(monkeypatch)
         engine._execution_progress = {}
         engine._task_operation_gate = agent_execution_engine_module.TaskOperationGate()
         engine._record_execution_instance_event = lambda **_kwargs: None
-        engine._validate_file_input_before_enqueue = lambda _instance, _attachments: asyncio.sleep(0)
 
         execution_started = asyncio.Event()
         release_execution = asyncio.Event()

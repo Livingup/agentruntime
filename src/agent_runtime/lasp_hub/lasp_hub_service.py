@@ -2168,12 +2168,9 @@ class LaspHubService:
         """解析并鉴权客户端上行附件：Hub 托管附件归一为站内相对地址，外链仅放行 http(s)。"""
         if not isinstance(raw_attachments, (list, tuple)):
             return (), []
-        max_count = self._config_accessor().max_attachments_per_message
         resolved: list[HubAttachmentRef] = []
         bind_ids: list[str] = []
         for item in raw_attachments:
-            if len(resolved) >= max_count:
-                break
             if not isinstance(item, dict):
                 continue
             raw_url = str(item.get("url") or "").strip()
@@ -2242,11 +2239,6 @@ class LaspHubService:
         instance_id: str | None = None,
         epoch: int | None = None,
     ) -> HubAttachmentRecord:
-        config = self._config_accessor()
-        if len(content_bytes) > config.max_attachment_total_bytes:
-            raise ValueError(
-                f"单个附件大小超出上限 ({config.max_attachment_total_bytes} bytes)。"
-            )
         actual_kind, actual_mime = detect_attachment_kind(
             content_bytes,
             (kind or "").strip().lower() or None,
@@ -2312,11 +2304,7 @@ class LaspHubService:
         return record, data
 
     async def _resolve_attachment_ids(self, attachment_ids: Sequence[str]) -> tuple[HubAttachmentRef, ...]:
-        config = self._config_accessor()
-        if len(attachment_ids) > config.max_attachments_per_message:
-            raise ValueError(f"单条消息最多附带 {config.max_attachments_per_message} 个附件。")
         refs: list[HubAttachmentRef] = []
-        total_bytes = 0
         for aid in attachment_ids:
             rec = await self._db_call(
                 lambda x=aid: self._store_repository.get_attachment(x),
@@ -2324,11 +2312,6 @@ class LaspHubService:
             )
             if rec is None:
                 raise ValueError(f"附件不存在: {aid}")
-            total_bytes += rec.size_bytes
-            if total_bytes > config.max_attachment_total_bytes:
-                raise ValueError(
-                    f"附件总大小超出上限 ({config.max_attachment_total_bytes} bytes)。"
-                )
             refs.append(
                 HubAttachmentRef(
                     kind=rec.kind,
@@ -3396,7 +3379,6 @@ class LaspHubService:
     async def get_snapshot(
         self, *, instance_id: str | None = None, limit: int = 50,
     ) -> dict[str, Any]:
-        config = self._config_accessor()
         stream_id = await self._ensure_global_stream()
 
         def _read() -> tuple[
@@ -3426,10 +3408,6 @@ class LaspHubService:
             "messages": [m.to_dict() for m in message_page.messages],
             "message_page": message_page.to_meta_dict(),
             "dispatches": [d.to_dict() for d in dispatches],
-            "limits": {
-                "max_attachments_per_message": config.max_attachments_per_message,
-                "max_attachment_total_bytes": config.max_attachment_total_bytes,
-            },
         }
 
     async def get_settings_public(self, *, expose_secret: bool = False) -> dict[str, Any]:

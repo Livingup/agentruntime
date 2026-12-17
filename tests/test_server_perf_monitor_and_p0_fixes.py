@@ -16,9 +16,7 @@ from agent_runtime.agent.agent_execution_engine import (
     AgentExecutionRequest,
     _PauseTimeoutHandle,
 )
-from agent_runtime.agent.agent_instance import PendingUserMessageAttachment
 from agent_runtime.agent.agent_runtime_service import AgentRuntimeService
-from agent_runtime.agent.file_input_policy import validate_agent_instance_file_input_allowed
 from agent_runtime.agent.infrastructure.in_memory_agent_runtime_repository import (
     InMemoryAgentRuntimeRepository,
 )
@@ -345,7 +343,7 @@ def test_agent_does_not_import_lasp_client() -> None:
             assert all('lasp_client' not in name.split('.') for name in imported), path
 
 
-def test_file_resource_metadata_batch_and_file_input_policy_offloading() -> None:
+def test_file_resource_metadata_batch_does_not_read_disk() -> None:
     repo = InMemoryFileResourceArchiveRepository()
     archive = FileResourceArchive.create_new(
         resource_id="res-1",
@@ -380,48 +378,6 @@ def test_file_resource_metadata_batch_and_file_input_policy_offloading() -> None
     assert isinstance(batch[0].resource_metadata, ImageResourceMetadata)
     assert batch[0].resource_metadata.image_width == 120
     assert batch[1] is None
-
-    metadata_threads: list[int] = []
-
-    class _RecordingMetadataService:
-        def get_resource_metadata_batch(self, resource_ids: list[str]):
-            metadata_threads.append(threading.get_ident())
-            return service.get_resource_metadata_batch(resource_ids)
-
-    legacy_threads: list[int] = []
-
-    class _LegacyStubService:
-        def get_resources(self, resource_ids: list[str]):
-            legacy_threads.append(threading.get_ident())
-            return [
-                SimpleNamespace(
-                    resource_size_in_bytes=1024,
-                    resource_metadata=ImageResourceMetadata(image_width=10, image_height=10),
-                )
-                for _ in resource_ids
-            ]
-
-    async def _run() -> int:
-        loop_thread_id = threading.get_ident()
-        instance = SimpleNamespace(conversation_id=None, pending_user_messages=())
-        attachment = PendingUserMessageAttachment(kind="image", resource_id="res-1", name="img.png")
-        await validate_agent_instance_file_input_allowed(
-            instance=instance,
-            new_attachments=(attachment,),
-            conversation_repository=None,
-            file_resource_service=_RecordingMetadataService(),
-        )
-        await validate_agent_instance_file_input_allowed(
-            instance=instance,
-            new_attachments=(attachment,),
-            conversation_repository=None,
-            file_resource_service=_LegacyStubService(),
-        )
-        return loop_thread_id
-
-    loop_tid = asyncio.run(_run())
-    assert metadata_threads and all(tid != loop_tid for tid in metadata_threads)
-    assert legacy_threads and all(tid != loop_tid for tid in legacy_threads)
 
 
 def test_subagent_read_tools_blocking_pool_and_offloop_execution(monkeypatch) -> None:

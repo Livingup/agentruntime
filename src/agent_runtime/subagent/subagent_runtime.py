@@ -15,11 +15,6 @@ from agent_runtime.agent.compaction_compatibility import (
     policy_supports_openai_compaction,
 )
 from agent_runtime.agent.agent_task import AgentParentChildRelation, AgentTask
-from agent_runtime.agent.file_input_policy import (
-    FileInputCandidate,
-    default_file_input_limits,
-    validate_file_input_candidates,
-)
 from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
     CreateChildAgentInstanceRequest,
     call_runtime_gateway_async,
@@ -133,8 +128,6 @@ class SubagentRuntime:
         if child_definition.disabled:
             raise ValueError(f"子 Agent 定义已禁用: {agent_definition_id}")
         initial_attachments = await self._resolve_url_attachments(initial_message_attachments or [])
-        if initial_attachments:
-            validate_file_input_candidates(_file_input_candidates(initial_attachments))
         selection = await self._resolve_child_llm_selection(
             parent_llm_provider_id=parent.llm_provider_id,
             parent_llm_model_binding_id=parent.llm_model_binding_id,
@@ -326,7 +319,7 @@ class SubagentRuntime:
                 RemoteUrlCreateRequest(
                     resource_url=url,
                     resource_mime_type=mime_type,
-                    max_bytes=_attachment_download_limit(kind),
+                    max_bytes=None,
                 )
             )
             expected_kinds.append(kind)
@@ -1027,20 +1020,6 @@ def _attachments_metadata(
     ]
 
 
-def _file_input_candidates(
-    attachments: tuple[PendingUserMessageAttachment, ...],
-) -> tuple[FileInputCandidate, ...]:
-    return tuple(
-        FileInputCandidate(
-            kind=attachment.kind,
-            size_in_bytes=attachment.size_in_bytes or 0,
-            page_count=attachment.page_count or 0,
-            name=attachment.name,
-        )
-        for attachment in attachments
-    )
-
-
 def _normalize_attachment_kind(value: Any, index: int) -> str:
     kind = str(value or "").strip().lower()
     if kind not in {INPUT_MODALITY_IMAGE, INPUT_MODALITY_PDF}:
@@ -1067,13 +1046,6 @@ def _normalize_optional_text(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
-
-
-def _attachment_download_limit(kind: str) -> int:
-    limits = default_file_input_limits()
-    if kind == INPUT_MODALITY_PDF:
-        return limits.max_single_input_file_bytes - 1
-    return limits.max_total_image_bytes_per_request
 
 
 def _default_stream_id_for_task(scene_id: str | None, task_id: str) -> str:

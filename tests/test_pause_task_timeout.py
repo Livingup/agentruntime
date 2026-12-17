@@ -667,23 +667,6 @@ def test_direct_run_root_agent_reserves_active_handle_until_awaited_execution_fi
     asyncio.run(run_case())
 
 
-def test_direct_root_rechecks_terminal_state_after_input_validation_before_enqueue() -> None:
-    async def run_case():
-        service = AgentRuntimeService(InMemoryAgentRuntimeRepository())
-        engine = _engine(runtime_gateway=AgentRuntimeGatewayImpl(service))
-
-        async def finish_before_gate(instance, _attachments):
-            await service.acomplete_task(instance.task_id)
-
-        engine._validate_file_input_before_enqueue = finish_before_gate
-        with pytest.raises(ValueError, match='任务已结束，不能启动执行'):
-            await engine.run_root_agent(_request(user_text='must not be enqueued'))
-        assert not service.get_agent_instance('agent-instance-timeout').pending_user_messages
-        assert not engine._active_instance_ids and not engine._background_tasks
-
-    asyncio.run(run_case())
-
-
 def test_direct_scene_run_releases_gate_after_active_reservation_and_completion_returns_busy() -> None:
     async def run_case() -> None:
         scene_id = "scene-direct-gate"
@@ -734,74 +717,6 @@ def test_direct_scene_run_releases_gate_after_active_reservation_and_completion_
     asyncio.run(run_case())
 
 
-def test_direct_scene_run_does_not_hold_gate_during_file_validation() -> None:
-    async def run_case() -> None:
-        scene_id = "scene-direct-validation"
-        service = AgentRuntimeService(InMemoryAgentRuntimeRepository())
-        service.create_task_with_root_agent_instance(
-            task_id="task-direct-validation",
-            root_instance_id="agent-instance-direct-validation",
-            thread_id="thread-direct-validation",
-            current_working_directory="G:/project/agent",
-            agent_definition_id="agent-timeout",
-            llm_provider_id="provider",
-            llm_model_binding_id="binding",
-            conversation_id="conversation-direct-validation",
-            scene_id=scene_id,
-        )
-        engine = _engine(runtime_gateway=AgentRuntimeGatewayImpl(service))
-        validation_started = asyncio.Event()
-        release_validation = asyncio.Event()
-        execution_started = asyncio.Event()
-        release_execution = asyncio.Event()
-        original_validate = engine._validate_file_input_before_enqueue
-
-        async def slow_validate(instance, attachments):
-            validation_started.set()
-            await release_validation.wait()
-            await original_validate(instance, attachments)
-
-        async def fake_run(task, instance, request, *, interrupt_state=None):
-            execution_started.set()
-            await release_execution.wait()
-            return SimpleNamespace(task_id=task.task_id, instance_id=instance.instance_id)
-
-        engine._validate_file_input_before_enqueue = slow_validate  # type: ignore[method-assign]
-        engine._run_agent_instance = fake_run  # type: ignore[method-assign]
-        direct_run = asyncio.create_task(
-            engine.run_agent_instance_message(
-                agent_instance_id="agent-instance-direct-validation",
-                user_text="direct validation input",
-                communication_stream_id=f"stream-scene-{scene_id}",
-            )
-        )
-        await asyncio.wait_for(validation_started.wait(), timeout=2)
-
-        completion = await asyncio.wait_for(
-            engine.complete_current_scene_task(scene_id),
-            timeout=0.5,
-        )
-        assert completion.outcome == "completed"
-        assert completion.task_id == "task-direct-validation"
-        assert not direct_run.done()
-
-        release_validation.set()
-        await asyncio.wait_for(execution_started.wait(), timeout=2)
-        next_root = service.get_agent_instance("agent-instance-direct-validation")
-        assert next_root.task_id != "task-direct-validation"
-        assert "agent-instance-direct-validation" in engine._active_instance_ids
-        assert "agent-instance-direct-validation" in engine._active_execution_handles
-
-        release_execution.set()
-        result = await direct_run
-        assert result.task_id == next_root.task_id
-        await asyncio.sleep(0)
-        assert "agent-instance-direct-validation" not in engine._active_instance_ids
-        assert "agent-instance-direct-validation" not in engine._active_execution_handles
-
-    asyncio.run(run_case())
-
-
 def test_direct_run_agent_instance_message_repairs_orphan_running_and_propagates_failure() -> None:
     async def run_case() -> None:
         service = _service_with_ready_instance()
@@ -829,71 +744,5 @@ def test_direct_run_agent_instance_message_repairs_orphan_running_and_propagates
         assert "agent-instance-timeout" not in engine._active_instance_ids
         assert "agent-instance-timeout" not in engine._active_execution_handles
         assert not engine._background_tasks
-
-    asyncio.run(run_case())
-
-
-def test_submit_attachment_validation_rechecks_after_concurrent_enqueue() -> None:
-    async def run_case() -> None:
-        scene_id = "scene-submit-attachment-quota"
-        service = AgentRuntimeService(InMemoryAgentRuntimeRepository())
-        service.create_task_with_root_agent_instance(
-            task_id="task-submit-attachment-quota",
-            root_instance_id="agent-instance-submit-attachment-quota",
-            thread_id="thread-submit-attachment-quota",
-            current_working_directory="G:/project/agent",
-            agent_definition_id="agent-timeout",
-            llm_provider_id="provider",
-            llm_model_binding_id="binding",
-            conversation_id="conversation-submit-attachment-quota",
-            scene_id=scene_id,
-        )
-        engine = _engine(runtime_gateway=AgentRuntimeGatewayImpl(service))
-        attachment = PendingUserMessageAttachment(kind="image", resource_id="resource-image")
-        first_two_validations = asyncio.Event()
-        release_validations = asyncio.Event()
-        validation_pending_counts: list[int] = []
-
-        async def validate(instance, _attachments):
-            validation_pending_counts.append(len(instance.pending_user_messages))
-            if len(validation_pending_counts) == 2:
-                first_two_validations.set()
-            if len(validation_pending_counts) <= 2:
-                await release_validations.wait()
-            if instance.pending_user_messages:
-                raise ValueError("attachment quota exceeded")
-
-        def fake_launch(*, task, instance, request, interrupt_state=None):
-            return asyncio.create_task(asyncio.sleep(0))
-
-        engine._validate_file_input_before_enqueue = validate  # type: ignore[method-assign]
-        engine._launch_tracked_execution = fake_launch  # type: ignore[method-assign]
-        submit_kwargs = {
-            "agent_instance_id": "agent-instance-submit-attachment-quota",
-            "attachments": (attachment,),
-        }
-        first = asyncio.create_task(
-            engine.submit_agent_instance_message(
-                **submit_kwargs,
-                user_text="first attachment",
-            )
-        )
-        second = asyncio.create_task(
-            engine.submit_agent_instance_message(
-                **submit_kwargs,
-                user_text="second attachment",
-            )
-        )
-        await asyncio.wait_for(first_two_validations.wait(), timeout=2)
-        release_validations.set()
-
-        results = await asyncio.gather(first, second, return_exceptions=True)
-        assert sum(isinstance(result, ValueError) for result in results) == 1
-        accepted = [result for result in results if not isinstance(result, BaseException)]
-        assert len(accepted) == 1
-        assert validation_pending_counts[:2] == [0, 0]
-        assert 1 in validation_pending_counts[2:]
-        pending_instance = service.get_agent_instance("agent-instance-submit-attachment-quota")
-        assert len(pending_instance.pending_user_messages) == 1
 
     asyncio.run(run_case())

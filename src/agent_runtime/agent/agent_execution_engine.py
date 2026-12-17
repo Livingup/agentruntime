@@ -37,7 +37,6 @@ from agent_runtime.agent.task_completion import (
     SceneTaskCompletionResult,
     TaskOperationGate,
 )
-from agent_runtime.agent.file_input_policy import validate_agent_instance_file_input_allowed
 from agent_runtime.file_resource.north_gateway.resource_access_contracts import call_file_resource_async
 from agent_runtime.file_resource.shared_service import resolve_file_resource_service
 from agent_runtime.agent.execution_loop_logger import (
@@ -682,21 +681,6 @@ class AgentExecutionEngine:
     def _clear_execution_progress(self, instance_id: str) -> None:
         self._execution_progress.pop(instance_id, None)
 
-    async def _validate_file_input_before_enqueue(
-        self,
-        instance: AgentInstance,
-        attachments: tuple[PendingUserMessageAttachment, ...],
-    ) -> None:
-        if not attachments:
-            return
-        file_resource_service = await resolve_file_resource_service(self._file_resource_service_getter, caller='agent_execution')
-        await validate_agent_instance_file_input_allowed(
-            instance=instance,
-            new_attachments=attachments,
-            conversation_repository=self._conversation_repository,
-            file_resource_service=file_resource_service,
-        )
-
     @staticmethod
     def _pause_wake_metadata_from_tool_results(tool_results: list[BaseToolResult]) -> tuple[float, str]:
         """从 pause_task 工具结果元数据中提取结构化唤醒策略。"""
@@ -1221,7 +1205,6 @@ class AgentExecutionEngine:
             ),
         )
         attachments = _request_user_attachments(request)
-        await self._validate_file_input_before_enqueue(instance, attachments)
         async with self._task_operation_gate.hold_key(
             self._task_operation_gate.key_for_task(task),
         ):
@@ -1274,7 +1257,6 @@ class AgentExecutionEngine:
             "get_task",
             initial_instance.task_id,
         )
-        await self._validate_file_input_before_enqueue(initial_instance, attachments)
         async with self._task_operation_gate.hold_key(
             self._task_operation_gate.key_for_task(initial_task),
         ):
@@ -1454,7 +1436,6 @@ class AgentExecutionEngine:
                         )
                 continue
 
-            await self._validate_file_input_before_enqueue(initial_instance, attachments)
             async with self._task_operation_gate.hold_key(
                 self._task_operation_gate.key_for_task(initial_task),
             ):

@@ -7,7 +7,6 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from agent_runtime.agent.agent_instance import PendingUserMessageAttachment
-from agent_runtime.agent.file_input_policy import default_file_input_limits
 from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
     call_runtime_gateway_async,
 )
@@ -215,7 +214,7 @@ class AgentRuntimeLacpBridge:
                 RemoteUrlCreateRequest(
                     resource_url=url,
                     resource_mime_type=mime_type,
-                    max_bytes=_attachment_download_limit(kind),
+                    max_bytes=None,
                 )
             )
             expected_kinds.append(kind)
@@ -442,10 +441,3 @@ def _normalize_optional_text(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
-
-
-def _attachment_download_limit(kind: str) -> int:
-    limits = default_file_input_limits()
-    if kind == INPUT_MODALITY_PDF:
-        return limits.max_single_input_file_bytes - 1
-    return limits.max_total_image_bytes_per_request

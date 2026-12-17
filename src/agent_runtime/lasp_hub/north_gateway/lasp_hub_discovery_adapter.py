@@ -11,8 +11,6 @@ from pydantic import BaseModel, Field
 
 from agent_runtime.lasp_hub.north_gateway.lasp_hub_contracts import LaspHubGateway
 
-_MAX_CLIENT_BASE64_LEN = 4 * 1024 * 1024
-
 
 class LaspClientAttachmentUploadBody(BaseModel):
     kind: str | None = None
@@ -67,8 +65,6 @@ def create_lasp_discovery_router(gateway: LaspHubGateway) -> APIRouter:
         raw_b64 = body.base64_content.strip()
         if "," in raw_b64 and raw_b64.startswith("data:"):
             raw_b64 = raw_b64.split(",", 1)[1]
-        if len(raw_b64) > _MAX_CLIENT_BASE64_LEN:
-            raise HTTPException(status_code=400, detail="附件内容超出大小上限。")
         try:
             content_bytes = base64.b64decode(raw_b64, validate=True)
         except (ValueError, binascii.Error) as exc:

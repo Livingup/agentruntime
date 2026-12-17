@@ -142,8 +142,8 @@ def test_lacp_bridge_resolves_structured_attachments_before_enqueue(monkeypatch)
     assert call["message_metadata"]["text_format"] == "markdown"
     assert call["message_metadata"]["attachments"][0]["resource_id"] == "resource-1"
     assert call["message_metadata"]["attachments"][1]["name"] == "spec.pdf"
-    assert file_service.create_requests[0].max_bytes == 512 * 1024 * 1024
-    assert file_service.create_requests[1].max_bytes == 50 * 1024 * 1024 - 1
+    assert file_service.create_requests[0].max_bytes is None
+    assert file_service.create_requests[1].max_bytes is None
 
 
 def test_lacp_bridge_returns_false_when_enqueue_validation_fails(monkeypatch) -> None:

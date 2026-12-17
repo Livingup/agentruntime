@@ -29,11 +29,6 @@ from agent_runtime.agent.agent_execution_engine import (
 )
 from agent_runtime.agent.agent_task import AgentParentChildRelation, AgentTask
 from agent_runtime.agent.task_completion import SceneTaskCompletionOutcome, SceneTaskCompletionResult
-from agent_runtime.agent.file_input_policy import (
-    collect_next_request_file_input_stats,
-    file_input_limits_payload,
-    file_input_stats_payload,
-)
 from agent_runtime.agent.north_gateway.agent_runtime_contracts import (
     AgentRuntimeGateway,
     AttachSceneRequest,
@@ -270,28 +265,6 @@ class RemovePendingUserMessageResponse(BaseModel):
     removed_message: PendingUserMessageResponse
 
 
-class FileInputLimitsResponse(BaseModel):
-    max_image_inputs_per_request: int
-    max_total_image_bytes_per_request: int
-    max_single_input_file_bytes: int
-    max_total_input_file_bytes_per_request: int
-
-
-class FileInputStatsResponse(BaseModel):
-    file_count: int = 0
-    total_file_bytes: int = 0
-    pdf_file_count: int = 0
-    image_file_count: int = 0
-    total_pdf_pages: int = 0
-    total_image_bytes: int = 0
-    total_input_file_bytes: int = 0
-
-
-class AgentFileInputStateResponse(BaseModel):
-    limits: FileInputLimitsResponse
-    next_request_file_stats: FileInputStatsResponse
-
-
 class AttachSceneBody(BaseModel):
     """attach scene 入参。
 
@@ -483,31 +456,6 @@ def create_agent_runtime_router(
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Agent 实例不存在: {instance_id}")
         return await _instance_response(instance, conversation_repository, llm_registry_gateway)
-
-    @router.get(
-        "/instances/{instance_id}/file-input-state",
-        response_model=AgentFileInputStateResponse,
-    )
-    async def get_agent_instance_file_input_state(
-        instance_id: str,
-    ) -> AgentFileInputStateResponse:
-        try:
-            instance = await call_runtime_gateway_async(
-                gateway,
-                "aget_agent_instance",
-                "get_agent_instance",
-                instance_id,
-            )
-        except KeyError:
-            raise HTTPException(status_code=404, detail=f"Agent 实例不存在: {instance_id}")
-        return AgentFileInputStateResponse(
-            limits=_file_input_limits_response(),
-            next_request_file_stats=await _next_request_file_stats(
-                instance,
-                conversation_repository,
-                file_resource_service,
-            ),
-        )
 
     @router.patch("/instances/{instance_id}/llm-policy", response_model=AgentInstanceResponse)
     async def switch_agent_instance_llm_policy(
@@ -1177,23 +1125,6 @@ def _relation_response(relation: AgentParentChildRelation) -> AgentParentChildRe
         released_by_agent_instance_id=relation.released_by_instance_id,
         released=relation.is_released,
     )
-
-
-def _file_input_limits_response() -> FileInputLimitsResponse:
-    return FileInputLimitsResponse(**file_input_limits_payload())
-
-
-async def _next_request_file_stats(
-    instance: AgentInstance,
-    conversation_repository: ConversationRepository | None,
-    file_resource_service: Any | None,
-) -> FileInputStatsResponse:
-    stats = await collect_next_request_file_input_stats(
-        instance,
-        conversation_repository,
-        file_resource_service,
-    )
-    return FileInputStatsResponse(**file_input_stats_payload(stats))
 
 
 def _complete_current_scene_task_response(
