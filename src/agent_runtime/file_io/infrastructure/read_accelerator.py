@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -69,6 +70,9 @@ class FingerprintLruCache:
         self._total_bytes = 0
         self._hot_bypass_ns = int(config.hot_mtime_bypass_seconds * 1_000_000_000)
 
+    def _is_hot_mtime(self, mtime_ns: int, now_ns: int) -> bool:
+        return self._hot_bypass_ns > 0 and (now_ns - mtime_ns) < self._hot_bypass_ns
+
     def get_if_fresh(self, key: str, current_stat: FileStat, now_ns: int) -> CacheEntry | None:
         if not self._config.enabled:
             return None
@@ -84,13 +88,18 @@ class FingerprintLruCache:
             ):
                 self._remove_locked(key)
                 return None
-            if self._hot_bypass_ns > 0 and (now_ns - current_stat.mtime_ns) < self._hot_bypass_ns:
+            if self._is_hot_mtime(current_stat.mtime_ns, now_ns):
                 return None
             self._entries.move_to_end(key)
             return entry
 
-    def put(self, key: str, data: bytes, stat: FileStat, sha256: str) -> None:
+    def put(self, key: str, data: bytes, stat: FileStat, sha256: str, now_ns: int | None = None) -> None:
         if not self._config.enabled:
+            return
+        effective_now_ns = time.time_ns() if now_ns is None else now_ns
+        if self._is_hot_mtime(stat.mtime_ns, effective_now_ns):
+            with self._lock:
+                self._remove_locked(key)
             return
         size = len(data)
         if size > self._config.max_entry_bytes or size > self._config.max_total_bytes:

@@ -300,6 +300,105 @@ def test_lru_read_cache_invalidation_and_hot_bypass(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+def test_lru_cache_put_skips_hot_mtime_and_prevents_post_window_stale_hit() -> None:
+    from agent_runtime.file_io.file_io_models import FileStat
+    from agent_runtime.file_io.infrastructure.read_accelerator import FingerprintLruCache
+
+    t0 = 1_700_000_000_000_000_000
+    cache = FingerprintLruCache(ReadCacheConfig(hot_mtime_bypass_seconds=2.0))
+    stat_t0 = FileStat(
+        path="/tmp/a.txt",
+        size=3,
+        mtime_ns=t0,
+        ctime_ns=t0,
+        dev=1,
+        ino=10,
+        is_file=True,
+        is_dir=False,
+        is_symlink=False,
+    )
+
+    # Inside the 2.0s window: put must refuse to cache
+    cache.put("/tmp/a.txt", b"cat", stat_t0, "sha-cat", now_ns=t0 + 200_000_000)
+    assert cache.stats() == (0, 0)
+    assert cache.get_if_fresh("/tmp/a.txt", stat_t0, t0 + 5_000_000_000) is None
+
+    # After the 2.0s window: put populates cache and get hits
+    cache.put("/tmp/a.txt", b"dog", stat_t0, "sha-dog", now_ns=t0 + 5_000_000_000)
+    assert cache.stats() == (3, 1)
+    hit = cache.get_if_fresh("/tmp/a.txt", stat_t0, t0 + 5_000_000_000)
+    assert hit is not None and hit.data == b"dog"
+
+    # Future mtime (> now_ns) must not cache and must evict any existing entry for the key
+    stat_future = FileStat(
+        path="/tmp/a.txt",
+        size=3,
+        mtime_ns=t0 + 10_000_000_000,
+        ctime_ns=t0,
+        dev=1,
+        ino=10,
+        is_file=True,
+        is_dir=False,
+        is_symlink=False,
+    )
+    cache.put("/tmp/a.txt", b"pig", stat_future, "sha-pig", now_ns=t0 + 5_000_000_000)
+    assert cache.stats() == (0, 0)
+    assert cache.get_if_fresh("/tmp/a.txt", stat_t0, t0 + 20_000_000_000) is None
+
+
+def test_point_read_hot_mtime_not_cached_prevents_same_tick_stale_read_after_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "racy.txt"
+    target.write_bytes(b"cat")
+    t0 = 1_700_000_000_000_000_000
+    os.utime(target, ns=(t0, t0))
+
+    clock_ns = t0 + 200_000_000
+    monkeypatch.setattr(point_store.time, "time_ns", lambda: clock_ns)
+
+    async def run() -> None:
+        nonlocal clock_ns
+        async with FileIoFactory.create(
+            FileIoConfig(read_cache=ReadCacheConfig(hot_mtime_bypass_seconds=2.0))
+        ) as fio:
+            # 1. Read inside hot window -> must return b"cat" without caching it
+            r1 = await fio.read(target)
+            assert r1.data == b"cat"
+            assert r1.cache_hit is False
+            assert fio.telemetry.snapshot().point_read_cache_hits_total == 0
+            assert fio.telemetry.snapshot().point_read_cache_entries == 0
+
+            # 2. In-place same-size overwrite within same filesystem tick (identical dev/ino/mtime_ns/size)
+            with open(target, "r+b") as f:
+                f.write(b"dog")
+            os.utime(target, ns=(t0, t0))
+
+            # 3. Advance past 2.0s window with no intervening reads -> must NOT serve stale b"cat"
+            clock_ns = t0 + 5_000_000_000
+            r2 = await fio.read(target)
+            assert r2.cache_hit is False
+            assert r2.data == b"dog"
+
+            # 4. Subsequent read at same settled time hits cache for b"dog"
+            r3 = await fio.read(target)
+            assert r3.cache_hit is True
+            assert r3.data == b"dog"
+
+            # 5. Another in-place write advances mtime -> invalidates and bypasses hot window
+            with open(target, "r+b") as f:
+                f.write(b"pig")
+            t_new = t0 + 5_001_000_000
+            os.utime(target, ns=(t_new, t_new))
+            clock_ns = t0 + 5_002_000_000
+            r4 = await fio.read(target)
+            assert r4.cache_hit is False
+            assert r4.data == b"pig"
+
+    asyncio.run(run())
+
+
 def test_visibility_barrier_isolation_and_sandbox_policy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

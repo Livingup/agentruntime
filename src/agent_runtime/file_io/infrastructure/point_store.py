@@ -568,19 +568,29 @@ class PointStore:
             self._telemetry.record_cache_miss()
 
         with _open_read_shared(resolved) as stream:
+            opened_st = os.fstat(stream.fileno())
+            opened_stat = _stat_from_os(resolved, opened_st, is_symlink=lstat_sym)
             data = _read_stream_with_pool(
                 stream,
                 offset=offset,
                 length=length,
-                file_size=file_stat.size,
+                file_size=opened_stat.size,
                 buffer_pool=self._buffer_pool,
             )
+            post_st = os.fstat(stream.fileno())
         digest = hashlib.sha256(data).hexdigest()
-        if use_cache and offset == 0 and length is None:
-            self._read_cache.put(canon_key, data, file_stat, digest)
+        stable_read = (
+            opened_st.st_dev == post_st.st_dev
+            and opened_st.st_ino == post_st.st_ino
+            and opened_st.st_mtime_ns == post_st.st_mtime_ns
+            and opened_st.st_size == post_st.st_size
+            and len(data) == post_st.st_size
+        )
+        if use_cache and offset == 0 and length is None and stable_read:
+            self._read_cache.put(canon_key, data, opened_stat, digest, now_ns=now_ns)
         return ReadResult(
             data=data,
-            stat=file_stat,
+            stat=opened_stat,
             sha256=digest,
             cache_hit=False,
             coalesced=False,
