@@ -5,6 +5,7 @@ import threading
 import time
 from bisect import bisect_left
 from collections import deque, OrderedDict
+from contextvars import ContextVar, Token
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -265,6 +266,27 @@ class RuntimeNetworkMonitor:
 
 
 runtime_network_monitor = RuntimeNetworkMonitor()
+
+
+_CURRENT_NETWORK_TRACE_ID: ContextVar[str | None] = ContextVar(
+    "runtime_network_trace_id",
+    default=None,
+)
+
+
+def get_current_trace_id() -> str | None:
+    """Return the active HTTP request trace_id bound to this context, if any."""
+    return _CURRENT_NETWORK_TRACE_ID.get()
+
+
+def set_current_trace_id(trace_id: str | None) -> Token[str | None]:
+    """Bind the active HTTP request trace_id to this execution context."""
+    return _CURRENT_NETWORK_TRACE_ID.set(trace_id)
+
+
+def reset_current_trace_id(token: Token[str | None]) -> None:
+    """Restore the previous HTTP request trace_id binding."""
+    _CURRENT_NETWORK_TRACE_ID.reset(token)
 
 
 def new_network_trace_id(prefix: str = "backend") -> str:

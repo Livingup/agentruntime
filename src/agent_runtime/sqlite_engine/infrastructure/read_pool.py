@@ -245,6 +245,7 @@ class DualReadPool:
         caller_id = ctx.caller_id if ctx is not None else "default"
         operation = (ctx.operation_name if ctx and ctx.operation_name else ("query_one" if fetch_mode == "one" else "query_all"))
         eff_deadline = deadline_ms if deadline_ms is not None else (ctx.deadline_ms if ctx else None)
+        explicit_trace_id = ctx.trace_id if ctx is not None else None
 
         if min_write_epoch is not None and min_write_epoch > 0:
             if visibility_barrier is None:
@@ -262,6 +263,7 @@ class DualReadPool:
                 caller_id=caller_id,
                 operation=operation,
                 deadline_ms=eff_deadline,
+                trace_id=explicit_trace_id,
             )
 
         if singleflight_key is None:
@@ -295,6 +297,7 @@ class DualReadPool:
         caller_id: str,
         operation: str,
         deadline_ms: int | None,
+        trace_id: str | None = None,
     ) -> QueryResult:
         bucket = self._buckets[lane]
         sql_fp = sanitize_sql_fingerprint(sql)
@@ -488,6 +491,7 @@ class DualReadPool:
                 status=status,
                 error_code=error_code,
                 db_id_for_read=profile.db_id if status == "ok" else None,
+                trace_id=trace_id,
             )
             self._telemetry.inflight.finish(op_id)
 

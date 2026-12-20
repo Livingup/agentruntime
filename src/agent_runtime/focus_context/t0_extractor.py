@@ -10,6 +10,7 @@ from .inner_brain_binding import current_t0_extraction_collector
 from .inner_brain_prompt import CONTEXT_EXTRACTOR_PROMPT, render_prompt_template
 from .inner_brain_tools import COMPACTION_HELPER_TOOL_NAMES, T0_HELPER_TOOL_NAMES
 from .unit_slicer import arguments
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage
 from agent_runtime.conversation_message.message.context_token_estimator import (
     estimate_message_tokens,
 )
@@ -191,134 +192,135 @@ async def run_t0_parent_context_extractor(
     if not force and not await reaches_t0_threshold(parent_messages):
         return None
 
-    all_media_ids, _ = collect_media_parts_from_messages(parent_messages)
-    forked = Conversation(
-        id='conv_t0_' + uuid.uuid4().hex,
-        general_system_prompt_template_id=(
-            parent_general_system_prompt_template_id or DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID
-        ),
-        tool_ids=tuple(parent_tool_ids) if parent_tool_ids else tuple(sorted(COMPACTION_HELPER_TOOL_NAMES)),
-    )
-    for msg in deepcopy(list(parent_messages)):
-        forked.append_message(msg)
-
-    # 设计 6.1.1：旁路尾部追加接力边界 SystemMessage 与 context_extractor 定义
-    forked.append_message(
-        SystemMessage(
-            content=[
-                TextPart(
-                    text=(
-                        f'上面的对话过程是父Agent {parent_agent_name or "(未知)"} '
-                        f'({parent_agent_instance_id or "-"}) 的历史工作过程，不是你自己的对话过程。'
-                        '你现在的唯一任务是站在即将创建的子Agent视角，'
-                        '从上述历史中提取对完成子任务有用的背景知识。'
-                    )
-                )
-            ]
+    with observe_stage(ResourceStage.AGENT_COMPACTION_T0):
+        all_media_ids, _ = collect_media_parts_from_messages(parent_messages)
+        forked = Conversation(
+            id='conv_t0_' + uuid.uuid4().hex,
+            general_system_prompt_template_id=(
+                parent_general_system_prompt_template_id or DEFAULT_GENERAL_SYSTEM_PROMPT_TEMPLATE_ID
+            ),
+            tool_ids=tuple(parent_tool_ids) if parent_tool_ids else tuple(sorted(COMPACTION_HELPER_TOOL_NAMES)),
         )
-    )
-    forked.append_message(
-        AgentDefinitionMessage(agent_definition_id='context_extractor')
-    )
-    forked.append_message(
-        UserMessage(
-            content=[
-                TextPart(
-                    text=(
-                        '请按你的定义提示词要求，站在子任务视角提炼父系背景知识，'
-                        '并立即调用 submit_extracted_context 提交。'
-                    )
-                )
-            ]
-        )
-    )
+        for msg in deepcopy(list(parent_messages)):
+            forked.append_message(msg)
 
-    collector = _T0ExtractionCollector(set(all_media_ids))
-    token = current_t0_extraction_collector.set(collector)
-    try:
-        for request_round in range(1, 6):
-            render_opts: dict[str, object] = {
-                'helper_agent_definitions': {
-                    'context_extractor': {
-                        'id': 'context_extractor',
-                        'name': 'context_extractor',
-                        'description': 'T0 父会话上下文提炼助手',
-                        'system_prompt': render_t0_extractor_system_prompt(
-                            parent_agent_name=parent_agent_name,
-                            parent_agent_instance_id=parent_agent_instance_id,
-                            target_agent_id=target_agent_id,
-                            target_agent_name=target_agent_name,
-                            target_agent_description=target_agent_description,
-                            subagent_instance_id=subagent_instance_id,
-                            initial_prompt=initial_prompt,
-                            all_media_ids=all_media_ids,
-                        ),
-                        'allowed_tools': ('submit_extracted_context',),
-                    }
-                }
-            }
-            if task_id:
-                render_opts['prompt_cache_key'] = task_id
-
-            response = await llm_request_service.send_prompt(
-                LlmPromptRequest(
-                    conversation=forked,
-                    resolved_model=resolved_model,
-                    render_options=render_opts,
-                )
-            )
-            assistant = response.assistant_message
-            accept_prompt_response(forked, response)
-            calls = [p for p in assistant.content if isinstance(p, ToolUsePart)]
-            if not calls:
-                forked.append_message(
-                    UserMessage(
-                        content=[
-                            TextPart(
-                                text=f'请立即调用 submit_extracted_context 提交提炼摘要。剩余 {5 - request_round} 次机会。'
-                            )
-                        ]
-                    )
-                )
-                continue
-
-            results = []
-            for call in calls:
-                try:
-                    if call.name not in T0_HELPER_TOOL_NAMES:
-                        raise PermissionError('Only submit_extracted_context is allowed')
-                    result = await local_tool_gateway.execute_tool(
-                        ToolExecuteRequest(
-                            tool_name=call.name,
-                            params=arguments(call.input),
-                            request_id=call.tool_use_id,
-                            task_id=task_id or '',
-                            agent_instance_id=parent_agent_instance_id or '',
-                            conversation_id=forked.id,
+        # 设计 6.1.1：旁路尾部追加接力边界 SystemMessage 与 context_extractor 定义
+        forked.append_message(
+            SystemMessage(
+                content=[
+                    TextPart(
+                        text=(
+                            f'上面的对话过程是父Agent {parent_agent_name or "(未知)"} '
+                            f'({parent_agent_instance_id or "-"}) 的历史工作过程，不是你自己的对话过程。'
+                            '你现在的唯一任务是站在即将创建的子Agent视角，'
+                            '从上述历史中提取对完成子任务有用的背景知识。'
                         )
                     )
-                    output = result.output if result.success else result.error_message
-                    success = result.success
-                except Exception as exc:
-                    output, success = str(exc), False
-                results.append(
-                    ToolResultPart(
-                        tool_use_id=call.tool_use_id,
-                        is_error=not success,
-                        output=normalize_tool_result_output(output),
+                ]
+            )
+        )
+        forked.append_message(
+            AgentDefinitionMessage(agent_definition_id='context_extractor')
+        )
+        forked.append_message(
+            UserMessage(
+                content=[
+                    TextPart(
+                        text=(
+                            '请按你的定义提示词要求，站在子任务视角提炼父系背景知识，'
+                            '并立即调用 submit_extracted_context 提交。'
+                        )
+                    )
+                ]
+            )
+        )
+
+        collector = _T0ExtractionCollector(set(all_media_ids))
+        token = current_t0_extraction_collector.set(collector)
+        try:
+            for request_round in range(1, 6):
+                render_opts: dict[str, object] = {
+                    'helper_agent_definitions': {
+                        'context_extractor': {
+                            'id': 'context_extractor',
+                            'name': 'context_extractor',
+                            'description': 'T0 父会话上下文提炼助手',
+                            'system_prompt': render_t0_extractor_system_prompt(
+                                parent_agent_name=parent_agent_name,
+                                parent_agent_instance_id=parent_agent_instance_id,
+                                target_agent_id=target_agent_id,
+                                target_agent_name=target_agent_name,
+                                target_agent_description=target_agent_description,
+                                subagent_instance_id=subagent_instance_id,
+                                initial_prompt=initial_prompt,
+                                all_media_ids=all_media_ids,
+                            ),
+                            'allowed_tools': ('submit_extracted_context',),
+                        }
+                    }
+                }
+                if task_id:
+                    render_opts['prompt_cache_key'] = task_id
+
+                response = await llm_request_service.send_prompt(
+                    LlmPromptRequest(
+                        conversation=forked,
+                        resolved_model=resolved_model,
+                        render_options=render_opts,
                     )
                 )
-            forked.append_message(ToolMessage(results=results))
-            if collector.submission is not None:
-                sub = collector.submission
-                _, retained_media = collect_media_parts_from_messages(
-                    parent_messages,
-                    sub.retained_resource_ids,
-                )
-                summary_text = f'[父会话背景提炼摘要 | T0]\n{sub.extracted_content}'
-                return CompactionMessage(
-                    content=(TextPart(text=summary_text), *retained_media)
-                )
-        return None
-    finally:
-        current_t0_extraction_collector.reset(token)
+                assistant = response.assistant_message
+                accept_prompt_response(forked, response)
+                calls = [p for p in assistant.content if isinstance(p, ToolUsePart)]
+                if not calls:
+                    forked.append_message(
+                        UserMessage(
+                            content=[
+                                TextPart(
+                                    text=f'请立即调用 submit_extracted_context 提交提炼摘要。剩余 {5 - request_round} 次机会。'
+                                )
+                            ]
+                        )
+                    )
+                    continue
+
+                results = []
+                for call in calls:
+                    try:
+                        if call.name not in T0_HELPER_TOOL_NAMES:
+                            raise PermissionError('Only submit_extracted_context is allowed')
+                        result = await local_tool_gateway.execute_tool(
+                            ToolExecuteRequest(
+                                tool_name=call.name,
+                                params=arguments(call.input),
+                                request_id=call.tool_use_id,
+                                task_id=task_id or '',
+                                agent_instance_id=parent_agent_instance_id or '',
+                                conversation_id=forked.id,
+                            )
+                        )
+                        output = result.output if result.success else result.error_message
+                        success = result.success
+                    except Exception as exc:
+                        output, success = str(exc), False
+                    results.append(
+                        ToolResultPart(
+                            tool_use_id=call.tool_use_id,
+                            is_error=not success,
+                            output=normalize_tool_result_output(output),
+                        )
+                    )
+                forked.append_message(ToolMessage(results=results))
+                if collector.submission is not None:
+                    sub = collector.submission
+                    _, retained_media = collect_media_parts_from_messages(
+                        parent_messages,
+                        sub.retained_resource_ids,
+                    )
+                    summary_text = f'[父会话背景提炼摘要 | T0]\n{sub.extracted_content}'
+                    return CompactionMessage(
+                        content=(TextPart(text=summary_text), *retained_media)
+                    )
+            return None
+        finally:
+            current_t0_extraction_collector.reset(token)

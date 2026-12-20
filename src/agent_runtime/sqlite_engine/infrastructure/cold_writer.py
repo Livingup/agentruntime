@@ -198,6 +198,7 @@ class ColdWritePool:
         caller_id = ctx.caller_id if ctx is not None else "default"
         operation = ctx.operation_name if ctx and ctx.operation_name else "cold_execute_write"
         eff_deadline = deadline_ms if deadline_ms is not None else (ctx.deadline_ms if ctx else None)
+        explicit_trace_id = ctx.trace_id if ctx is not None else None
         state = self._dbs[db_id]
         sql_fp = sanitize_sql_fingerprint(sql)
         await self.ensure_initialized(db_id)
@@ -216,6 +217,7 @@ class ColdWritePool:
             sql_fp=sql_fp,
             deadline_ms=eff_deadline,
             work=_work,
+            trace_id=explicit_trace_id,
         )
         return receipt
 
@@ -244,6 +246,7 @@ class ColdWritePool:
             sql_fp="TX CALLBACK",
             deadline_ms=eff_deadline,
             work=_work,
+            trace_id=ctx.trace_id if ctx is not None else None,
         )
 
     async def _run_write(
@@ -255,6 +258,7 @@ class ColdWritePool:
         sql_fp: str,
         deadline_ms: int | None,
         work: Callable[[sqlite3.Connection], tuple[Any, int, int | None]],
+        trace_id: str | None = None,
     ) -> tuple[Any, WriteReceipt]:
         op_id = self._telemetry.inflight.start(
             db_id=state.profile.db_id,
@@ -333,6 +337,7 @@ class ColdWritePool:
                 batch_size=1,
                 status="ok",
                 error_code=None,
+                trace_id=trace_id,
             )
             receipt = WriteReceipt(
                 db_id=state.profile.db_id,
@@ -363,6 +368,7 @@ class ColdWritePool:
                 batch_size=1,
                 status="error",
                 error_code=getattr(exc, "code", type(exc).__name__),
+                trace_id=trace_id,
             )
             raise
         finally:

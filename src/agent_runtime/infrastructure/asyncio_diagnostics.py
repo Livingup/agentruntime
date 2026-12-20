@@ -16,6 +16,8 @@ from typing import Any, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
+from agent_runtime.runtime_network_monitor import get_current_trace_id
+
 _R = TypeVar("_R")
 
 logger = logging.getLogger(__name__)
@@ -821,6 +823,10 @@ class BlockingScheduler:
         queue_slow_threshold_ms = int(slow_queue_seconds * 1000)
         execution_slow_threshold_ms = int(slow_execution_seconds * 1000)
         context = _sanitize_context(diagnostic_context)
+        if "trace_id" not in context:
+            current_trace_id = get_current_trace_id()
+            if current_trace_id:
+                context["trace_id"] = _sanitize_context_value("trace_id", current_trace_id)
         admission_started_at = time.perf_counter()
         try:
             admission = await self._admit_blocking_call(
@@ -1327,7 +1333,7 @@ class BlockingScheduler:
             ring.observe(exec_duration_ms)
             queue_wait_ms = info.queue_wait_ms or 0
             if queue_wait_ms >= _STUCK_QUEUE_WAIT_MS or exec_duration_ms >= _STUCK_EXECUTION_MS:
-                self._recent_slow_calls.append({
+                record: dict[str, Any] = {
                     "blocking_call_id": info.blocking_call_id,
                     "pool": info.pool_name,
                     "operation": info.operation,
@@ -1338,7 +1344,11 @@ class BlockingScheduler:
                     "worker_thread_name": info.worker_thread_name,
                     "recorded_at": time.time(),
                     "context": dict(info.diagnostic_context),
-                })
+                }
+                trace_id = info.diagnostic_context.get("trace_id")
+                if trace_id:
+                    record["trace_id"] = trace_id
+                self._recent_slow_calls.append(record)
 
     def stuck_or_slow_in_flight(self, *, now: float | None = None) -> list[dict[str, Any]]:
         """实时列出排队超阈值或执行超阈值的在途阻塞调用（0 磁盘 IO 内存内省）。"""
@@ -1355,7 +1365,7 @@ class BlockingScheduler:
                     phase_elapsed_ms = int((current - started) * 1000)
                     if phase_elapsed_ms < _STUCK_EXECUTION_MS:
                         continue
-                result.append({
+                entry: dict[str, Any] = {
                     "blocking_call_id": info.blocking_call_id,
                     "pool": info.pool_name,
                     "operation": info.operation,
@@ -1365,7 +1375,11 @@ class BlockingScheduler:
                     "queue_wait_ms": info.queue_wait_ms,
                     "worker_thread_name": info.worker_thread_name,
                     "context": dict(info.diagnostic_context),
-                })
+                }
+                trace_id = info.diagnostic_context.get("trace_id")
+                if trace_id:
+                    entry["trace_id"] = trace_id
+                result.append(entry)
         result.sort(key=lambda item: item["phase_elapsed_ms"], reverse=True)
         return result
 

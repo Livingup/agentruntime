@@ -20,6 +20,7 @@ from .models import (
 from .multimodal_url_markers import multimodal_file_close_marker, multimodal_file_open_marker
 from .tool_pairing import ToolIdMapper, ToolPairIndex
 from ..south_gateway.resource_resolver.contracts import resolve_resource_access
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage
 
 RESPONSES = {"openai_responses"}
 CHAT = {"openai_chat_completions", "zhipu_chat_completions"}
@@ -362,71 +363,72 @@ def _wrap_developer_tag_parts(parts: list[Any]) -> list[Any]:
 
 
 async def project_messages(conversation, target: str, resolver, options: dict | None = None) -> list[dict]:
-    options = options or {}
-    tracker = options.get("_inline_media_tracker")
-    if tracker is None:
-        tracker = InlineMediaBudgetTracker(target)
-    runtime_options = {**options, "_inline_media_tracker": tracker}
-    bound = conversation.get_bound_provider()
-    if bound and bound != target:
-        raise ValueError(f"Conversation bound to native compaction protocol: {bound}")
-    index = ToolPairIndex(conversation.messages)
-    mapper = ToolIdMapper(target)
-    for message in conversation.messages:
-        if isinstance(message, AssistantMessage) and message.source_provider == target and message.raw is not None:
-            for part in message.content:
-                if isinstance(part, ToolUsePart):
-                    mapper.get(message, part)
-    developer_system_ids = set(runtime_options.get("developer_system_message_ids") or ())
-    system_as_developer = bool(runtime_options.get("system_messages_as_developer"))
-    items = []
-    for message in conversation.messages:
-        if isinstance(message, AssistantMessage):
-            items.extend(await _assistant(message, target, resolver, runtime_options, mapper))
-        elif isinstance(message, ToolMessage):
-            items.extend(await _tool(message, target, resolver, runtime_options, index, mapper))
-        elif isinstance(message, AgentDefinitionMessage):
-            text = runtime_options["agent_definitions"][message.agent_definition_id]
-            role = "developer" if supports_developer(target, runtime_options) else "user"
-            if role == "user":
-                text = f"【@Agent定义 message_id={_label(message.message_id)}】\n" + text
-            items.append(_message(target, role, [_text(target, text)]))
-        elif isinstance(message, CompactionMessage) and message.raw is not None and message.source_provider == target:
-            if target not in RESPONSES:
-                raise ValueError(f"Native compaction projection unsupported for {target}")
-            items.append(thaw_json(message.raw))
-        elif isinstance(message, SystemMessage) and (
-            system_as_developer or message.message_id in developer_system_ids
-        ):
-            parts = list(message.content)
-            if supports_developer(target, runtime_options):
+    with observe_stage(ResourceStage.AGENT_MESSAGE_PROJECTION):
+        options = options or {}
+        tracker = options.get("_inline_media_tracker")
+        if tracker is None:
+            tracker = InlineMediaBudgetTracker(target)
+        runtime_options = {**options, "_inline_media_tracker": tracker}
+        bound = conversation.get_bound_provider()
+        if bound and bound != target:
+            raise ValueError(f"Conversation bound to native compaction protocol: {bound}")
+        index = ToolPairIndex(conversation.messages)
+        mapper = ToolIdMapper(target)
+        for message in conversation.messages:
+            if isinstance(message, AssistantMessage) and message.source_provider == target and message.raw is not None:
+                for part in message.content:
+                    if isinstance(part, ToolUsePart):
+                        mapper.get(message, part)
+        developer_system_ids = set(runtime_options.get("developer_system_message_ids") or ())
+        system_as_developer = bool(runtime_options.get("system_messages_as_developer"))
+        items = []
+        for message in conversation.messages:
+            if isinstance(message, AssistantMessage):
+                items.extend(await _assistant(message, target, resolver, runtime_options, mapper))
+            elif isinstance(message, ToolMessage):
+                items.extend(await _tool(message, target, resolver, runtime_options, index, mapper))
+            elif isinstance(message, AgentDefinitionMessage):
+                text = runtime_options["agent_definitions"][message.agent_definition_id]
+                role = "developer" if supports_developer(target, runtime_options) else "user"
+                if role == "user":
+                    text = f"【@Agent定义 message_id={_label(message.message_id)}】\n" + text
+                items.append(_message(target, role, [_text(target, text)]))
+            elif isinstance(message, CompactionMessage) and message.raw is not None and message.source_provider == target:
+                if target not in RESPONSES:
+                    raise ValueError(f"Native compaction projection unsupported for {target}")
+                items.append(thaw_json(message.raw))
+            elif isinstance(message, SystemMessage) and (
+                system_as_developer or message.message_id in developer_system_ids
+            ):
+                parts = list(message.content)
+                if supports_developer(target, runtime_options):
+                    blocks = await render_media(parts, target, resolver, runtime_options)
+                    items.append(_message(target, "developer", blocks))
+                else:
+                    blocks = await render_media(_wrap_developer_tag_parts(parts), target, resolver, runtime_options)
+                    items.append(_message(target, "user", blocks))
+            else:
+                if isinstance(message, CompactionMessage) and not message.content:
+                    raise ValueError("Native-only compaction cannot be projected across protocols")
+                parts = list(message.content)
+                header = message_header(message)
+                if parts and isinstance(parts[0], TextPart):
+                    parts[0] = TextPart(header + "\n" + parts[0].text)
+                else:
+                    parts.insert(0, TextPart(header))
                 blocks = await render_media(parts, target, resolver, runtime_options)
-                items.append(_message(target, "developer", blocks))
-            else:
-                blocks = await render_media(_wrap_developer_tag_parts(parts), target, resolver, runtime_options)
                 items.append(_message(target, "user", blocks))
-        else:
-            if isinstance(message, CompactionMessage) and not message.content:
-                raise ValueError("Native-only compaction cannot be projected across protocols")
-            parts = list(message.content)
-            header = message_header(message)
-            if parts and isinstance(parts[0], TextPart):
-                parts[0] = TextPart(header + "\n" + parts[0].text)
-            else:
-                parts.insert(0, TextPart(header))
-            blocks = await render_media(parts, target, resolver, runtime_options)
-            items.append(_message(target, "user", blocks))
-    if target in {"anthropic_messages", "gemini_generate_content"}:
-        key = "parts" if target == "gemini_generate_content" else "content"
-        merged = []
-        for item in items:
-            if merged and item["role"] == merged[-1]["role"]:
-                merged[-1][key].extend(item[key])
-            else:
-                merged.append(item)
-        items = merged
-        if items and items[0]["role"] != "user":
-            items.insert(0, _message(target, "user", [_text(target, "【@系统】历史上下文如下。")]))
-        if target == "gemini_generate_content" and items and items[-1]["role"] == "model":
-            items.append(_message(target, "user", [_text(target, "【@系统】请继续。")]))
-    return items
+        if target in {"anthropic_messages", "gemini_generate_content"}:
+            key = "parts" if target == "gemini_generate_content" else "content"
+            merged = []
+            for item in items:
+                if merged and item["role"] == merged[-1]["role"]:
+                    merged[-1][key].extend(item[key])
+                else:
+                    merged.append(item)
+            items = merged
+            if items and items[0]["role"] != "user":
+                items.insert(0, _message(target, "user", [_text(target, "【@系统】历史上下文如下。")]))
+            if target == "gemini_generate_content" and items and items[-1]["role"] == "model":
+                items.append(_message(target, "user", [_text(target, "【@系统】请继续。")]))
+        return items

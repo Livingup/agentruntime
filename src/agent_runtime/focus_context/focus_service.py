@@ -36,6 +36,7 @@ from agent_runtime.conversation_message.message.context_token_estimator import (
     estimate_message_tokens,
 )
 from agent_runtime.infrastructure.asyncio_diagnostics import BlockingPool, monitored_to_thread
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage
 from agent_runtime.conversation_message.message.models import (
     AgentDefinitionMessage,
     AssistantMessage,
@@ -1053,10 +1054,11 @@ class FocusContextService:
 
         try:
             run_target = conversation if resuming_t2_id is None and not new_tail and not t2_pointer_persisted and isinstance(self.t2_runner, object) and 'resume_t2_conversation_id' not in run_kwargs else scope_conv
-            compressed_prefix, new_state, summary = await self.t2_runner.run(
-                run_target,
-                **run_kwargs,
-            )
+            with observe_stage(ResourceStage.AGENT_COMPACTION_T2):
+                compressed_prefix, new_state, summary = await self.t2_runner.run(
+                    run_target,
+                    **run_kwargs,
+                )
         except LlmRequestCancelled:
             raise
         except Exception:

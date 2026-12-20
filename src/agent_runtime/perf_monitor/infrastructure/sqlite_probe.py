@@ -149,6 +149,27 @@ class SqlitePerfAdapter(BaseSqliteTelemetryObserver):
                     while len(self._slow_op_buckets) > self._MAX_THROTTLE_KEYS:
                         self._slow_op_buckets.popitem(last=False)
 
+        anomaly_context: dict[str, Any] = {
+            "op_id": record.op_id,
+            "db_id": record.db_id,
+            "lane": record.lane,
+            "operation": record.operation,
+            "sql_fingerprint": record.sql_fingerprint,
+            "dominant_stage": dominant_stage,
+            "suppressed_since_last": suppressed_since_last,
+            "has_full_table_scan": record.has_full_table_scan,
+            "batch_size": record.batch_size,
+            "caller_id": record.caller_id,
+            "fair_queue_wait_ms": record.fair_queue_wait_ms,
+            "db_queue_wait_ms": record.db_queue_wait_ms,
+            "lease_or_busy_wait_ms": record.lease_or_busy_wait_ms,
+            "sqlite_exec_ms": record.sqlite_exec_ms,
+            "status": record.status,
+            "error_code": record.error_code,
+        }
+        if record.trace_id:
+            anomaly_context["trace_id"] = record.trace_id
+
         self._hub.record_anomaly(
             PerfAnomalyRecord(
                 category=PerfCategory.SQLITE,
@@ -156,24 +177,7 @@ class SqlitePerfAdapter(BaseSqliteTelemetryObserver):
                 severity=PerfSeverity.WARNING,
                 duration_ms=record.total_ms,
                 message=f"Slow sqlite {record.db_id}.{record.operation} ({record.total_ms:.2f}ms)",
-                context={
-                    "op_id": record.op_id,
-                    "db_id": record.db_id,
-                    "lane": record.lane,
-                    "operation": record.operation,
-                    "sql_fingerprint": record.sql_fingerprint,
-                    "dominant_stage": dominant_stage,
-                    "suppressed_since_last": suppressed_since_last,
-                    "has_full_table_scan": record.has_full_table_scan,
-                    "batch_size": record.batch_size,
-                    "caller_id": record.caller_id,
-                    "fair_queue_wait_ms": record.fair_queue_wait_ms,
-                    "db_queue_wait_ms": record.db_queue_wait_ms,
-                    "lease_or_busy_wait_ms": record.lease_or_busy_wait_ms,
-                    "sqlite_exec_ms": record.sqlite_exec_ms,
-                    "status": record.status,
-                    "error_code": record.error_code,
-                },
+                context=anomaly_context,
                 timestamp=record.timestamp,
                 dedup_key=None,
             )

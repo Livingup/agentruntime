@@ -362,8 +362,10 @@ class TelemetryRegistry:
         *,
         observers: Sequence[TelemetryObserver] = (),
         push_task_registry: PushTaskRegistry | None = None,
+        trace_id_provider: Callable[[], str | None] | None = None,
     ) -> None:
         self._push_task_registry = push_task_registry
+        self._trace_id_provider = trace_id_provider
         self._config = config
         self._store = ShardedTelemetryStore()
         self._inflight = InFlightTracker()
@@ -373,6 +375,9 @@ class TelemetryRegistry:
         )
         self._observers_lock = threading.Lock()
         self._observers: list[TelemetryObserver] = list(observers)
+        self._span_observers: tuple[TelemetryObserver, ...] = tuple(
+            obs for obs in self._observers if type(obs).on_span_finished is not BaseTelemetryObserver.on_span_finished
+        )
         self._health_lock = threading.Lock()
         self._health_state: HealthState = HealthState.HEALTHY
         self._health_reasons: tuple[str, ...] = ()
@@ -398,10 +403,18 @@ class TelemetryRegistry:
         with self._observers_lock:
             if observer not in self._observers:
                 self._observers.append(observer)
+                self._span_observers = tuple(
+                    obs for obs in self._observers
+                    if type(obs).on_span_finished is not BaseTelemetryObserver.on_span_finished
+                )
 
     def unregister_observer(self, observer: TelemetryObserver) -> None:
         with self._observers_lock:
             self._observers = [obs for obs in self._observers if obs is not observer]
+            self._span_observers = tuple(
+                obs for obs in self._observers
+                if type(obs).on_span_finished is not BaseTelemetryObserver.on_span_finished
+            )
 
     def register_pool_provider(self, pool_name: str, provider: Callable[[], PoolMetricsSnapshot]) -> None:
         self._pool_providers[pool_name] = provider
@@ -455,6 +468,18 @@ class TelemetryRegistry:
     def record_telemetry_dropped(self, count: int = 1) -> None:
         self._store.incr_counter("telemetry_dropped_total", count)
 
+    def _resolve_trace_id(self, explicit: str | None) -> str | None:
+        if explicit:
+            return explicit
+        provider = self._trace_id_provider
+        if provider is None:
+            return None
+        try:
+            value = provider()
+        except Exception:
+            return None
+        return value if isinstance(value, str) and value else None
+
     def record_operation(
         self,
         *,
@@ -493,7 +518,11 @@ class TelemetryRegistry:
             or append_fsync_ms >= self._config.slow_append_fsync_ms
             or win_retry_count > 0
         )
+        resolved_trace_id: str | None = None
+        trace_id_resolved = False
         if is_slow:
+            resolved_trace_id = self._resolve_trace_id(trace_id)
+            trace_id_resolved = True
             pool_snapshot: dict[str, Any] = {}
             if pool_name and pool_name in self._pool_providers:
                 try:
@@ -512,7 +541,7 @@ class TelemetryRegistry:
                 track=track,
                 operation=operation,
                 caller_id=caller_id,
-                trace_id=trace_id,
+                trace_id=resolved_trace_id,
                 path_hint=path_hint,
                 size_bytes=size_bytes,
                 fair_queue_wait_ms=round(fair_queue_wait_ms, 3),
@@ -530,14 +559,16 @@ class TelemetryRegistry:
             self._slow_ring.append(slow_record)
             self._notify_observers(lambda obs: obs.on_slow_operation(slow_record))
 
-        observers = self._current_observers()
-        if observers:
+        span_observers = self._span_observers
+        if span_observers:
+            if not trace_id_resolved:
+                resolved_trace_id = self._resolve_trace_id(trace_id)
             span = IoSpanRecord(
                 op_id=op_id,
                 track=track,
                 operation=operation,
                 caller_id=caller_id,
-                trace_id=trace_id,
+                trace_id=resolved_trace_id,
                 parent_span_id=parent_span_id,
                 path_hint=path_hint,
                 start_time=start_time if start_time is not None else time.time(),
@@ -552,7 +583,7 @@ class TelemetryRegistry:
                     "os_syscall_exec_ms": round(os_syscall_exec_ms, 3),
                 },
             )
-            self._notify_observers(lambda obs: obs.on_span_finished(span), observers=observers)
+            self._notify_observers(lambda obs: obs.on_span_finished(span), observers=span_observers)
 
     def recent_slow_operations(self, limit: int = 50) -> list[SlowIoRecord]:
         return self._slow_ring.recent(limit)

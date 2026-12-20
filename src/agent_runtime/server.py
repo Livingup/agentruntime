@@ -469,8 +469,11 @@ def create_app(
         runtime_task_health_summary,
     )
     from agent_runtime.runtime_network_monitor import (
+        get_current_trace_id,
         new_network_trace_id,
+        reset_current_trace_id,
         runtime_network_monitor,
+        set_current_trace_id,
     )
     from agent_runtime.infrastructure.runtime_perf_monitor import RuntimePerfMonitor
     from agent_runtime.sqlite_engine import SqliteEngineFactory
@@ -515,12 +518,16 @@ def create_app(
     runtime_full_mode_active = cloud_user_config_database_active_at_start
     owns_file_io_service = file_io_service is None
     if file_io_service is None:
-        file_io_service = FileIoFactory.create(push_task_registry=get_runtime_task_registry())
+        file_io_service = FileIoFactory.create(
+            push_task_registry=get_runtime_task_registry(),
+            trace_id_provider=get_current_trace_id,
+        )
     owns_sqlite_engine = sqlite_engine is None
     if sqlite_engine is None:
         sqlite_engine = SqliteEngineFactory.create(
             maintenance_lease=get_sqlite_maintenance_coordinator(),
             push_task_registry=get_runtime_task_registry(),
+            trace_id_provider=get_current_trace_id,
         )
     bootstrap_readiness = BootstrapReadinessReader(sqlite_engine)
     orchestrator_process_logger = OrchestratorProcessLogger(
@@ -783,6 +790,10 @@ def create_app(
         ),
         lasp_head_source=lambda: lasp_client_holder[0],
         lasp_hub_snapshot=lambda: lasp_hub_service.target.perf_snapshot(),
+        http_network_snapshot=lambda: {
+            **runtime_network_monitor.snapshot(),
+            "http": runtime_network_monitor.http_metrics_snapshot(include_routes=False),
+        },
     )
     runtime_loop: asyncio.AbstractEventLoop | None = None
     activation_check: asyncio.Task[bool] | None = None
@@ -1478,6 +1489,7 @@ def create_app(
             return await call_next(request)
         trace_id = request.headers.get("x-network-trace-id") or request.query_params.get("network_trace_id") or new_network_trace_id("http")
         request.state.network_trace_id = trace_id
+        trace_token = set_current_trace_id(trace_id)
         started_at = time.perf_counter()
         active_http = runtime_network_monitor.begin_http_request()
         path = _safe_network_path(str(request.url.path), dict(request.query_params))
@@ -1493,57 +1505,60 @@ def create_app(
                 **runtime_network_monitor.snapshot(),
             })
         try:
-            response = await call_next(request)
-        except asyncio.CancelledError:
-            runtime_network_monitor.end_http_request()
-            runtime_network_monitor.record({"type": "http.request.cancelled"}, retain=False)
-            raise
-        except Exception as exc:
-            active_after = runtime_network_monitor.end_http_request()
-            duration_ms = round((time.perf_counter() - started_at) * 1000)
-            event_loop_snapshot = event_loop_monitor.snapshot()
-            runtime_network_monitor.record({
-                "layer": "backend",
-                "type": "http.request.error",
-                "trace_id": trace_id,
-                "method": request.method,
-                "path": path,
-                "duration_ms": duration_ms,
-                "active_http_requests": active_after,
-                "event_loop": event_loop_snapshot,
-                "error_type": exc.__class__.__name__,
-                "error_message": str(exc),
-                "route": getattr(request.scope.get("route"), "path", None),
-                "phase": "response.headers",
-                "request_phases_ms": getattr(request.state, "runtime_request_phases_ms", {}),
-            })
-            logger.error(
-                "Runtime HTTP request diagnostic: trace_id=%s stream_id=%s event_type=%s service_id=%s "
-                "operation=%s phase=%s task_name=%s duration_ms=%s timeout_seconds=%s "
-                "method=%s path=%s active_http_requests=%s event_loop_status=%s event_loop_last_lag_ms=%s "
-                "event_loop_max_lag_ms=%s event_loop_blocked_tick_count=%s error_type=%s error=%s request_phases_ms=%s",
-                trace_id,
-                None,
-                "http.request",
-                None,
-                "http.request",
-                "response.exception",
-                _current_task_name(),
-                duration_ms,
-                None,
-                request.method,
-                path,
-                active_after,
-                event_loop_snapshot.get("status"),
-                event_loop_snapshot.get("last_lag_ms"),
-                event_loop_snapshot.get("max_lag_ms"),
-                event_loop_snapshot.get("blocked_tick_count"),
-                exc.__class__.__name__,
-                exc,
-                getattr(request.state, "runtime_request_phases_ms", {}),
-                exc_info=True,
-            )
-            raise
+            try:
+                response = await call_next(request)
+            except asyncio.CancelledError:
+                runtime_network_monitor.end_http_request()
+                runtime_network_monitor.record({"type": "http.request.cancelled"}, retain=False)
+                raise
+            except Exception as exc:
+                active_after = runtime_network_monitor.end_http_request()
+                duration_ms = round((time.perf_counter() - started_at) * 1000)
+                event_loop_snapshot = event_loop_monitor.snapshot()
+                runtime_network_monitor.record({
+                    "layer": "backend",
+                    "type": "http.request.error",
+                    "trace_id": trace_id,
+                    "method": request.method,
+                    "path": path,
+                    "duration_ms": duration_ms,
+                    "active_http_requests": active_after,
+                    "event_loop": event_loop_snapshot,
+                    "error_type": exc.__class__.__name__,
+                    "error_message": str(exc),
+                    "route": getattr(request.scope.get("route"), "path", None),
+                    "phase": "response.headers",
+                    "request_phases_ms": getattr(request.state, "runtime_request_phases_ms", {}),
+                })
+                logger.error(
+                    "Runtime HTTP request diagnostic: trace_id=%s stream_id=%s event_type=%s service_id=%s "
+                    "operation=%s phase=%s task_name=%s duration_ms=%s timeout_seconds=%s "
+                    "method=%s path=%s active_http_requests=%s event_loop_status=%s event_loop_last_lag_ms=%s "
+                    "event_loop_max_lag_ms=%s event_loop_blocked_tick_count=%s error_type=%s error=%s request_phases_ms=%s",
+                    trace_id,
+                    None,
+                    "http.request",
+                    None,
+                    "http.request",
+                    "response.exception",
+                    _current_task_name(),
+                    duration_ms,
+                    None,
+                    request.method,
+                    path,
+                    active_after,
+                    event_loop_snapshot.get("status"),
+                    event_loop_snapshot.get("last_lag_ms"),
+                    event_loop_snapshot.get("max_lag_ms"),
+                    event_loop_snapshot.get("blocked_tick_count"),
+                    exc.__class__.__name__,
+                    exc,
+                    getattr(request.state, "runtime_request_phases_ms", {}),
+                    exc_info=True,
+                )
+                raise
+        finally:
+            reset_current_trace_id(trace_token)
         active_after = runtime_network_monitor.end_http_request()
         duration_ms = round((time.perf_counter() - started_at) * 1000)
         event_loop_snapshot = event_loop_monitor.snapshot()

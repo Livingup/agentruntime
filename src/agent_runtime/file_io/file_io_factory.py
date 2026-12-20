@@ -1,7 +1,7 @@
 """Module composition root lazily assembling LocalFileIO SDK dependencies."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from agent_runtime.file_io.file_io_config import AppendChannelConfig, FileIoConfig, TelemetryConfig
@@ -55,12 +55,18 @@ class FileIoFactory:
         observers: Sequence[TelemetryObserver] = (),
         driver: FileIoDriver | None = None,
         push_task_registry: PushTaskRegistry | None = None,
+        trace_id_provider: Callable[[], str | None] | None = None,
     ) -> FileIoService:
         effective_config = config or FileIoConfig()
         effective_policy = path_policy or AllowAllPathPolicy()
         effective_driver = driver or IsolatedThreadPoolDriver(effective_config.pools)
 
-        telemetry = TelemetryRegistry(effective_config.telemetry, observers=observers, push_task_registry=push_task_registry)
+        telemetry = TelemetryRegistry(
+            effective_config.telemetry,
+            observers=observers,
+            push_task_registry=push_task_registry,
+            trace_id_provider=trace_id_provider,
+        )
 
         fast_scheduler = FairScheduler(
             pool_name="file-fast",
@@ -168,6 +174,7 @@ class FileIoFactory:
         observers: Sequence[TelemetryObserver] = (),
         driver: FileIoDriver | None = None,
         push_task_registry: PushTaskRegistry | None = None,
+        trace_id_provider: Callable[[], str | None] | None = None,
     ) -> FileIoGateway:
         service = FileIoFactory.create(
             config,
@@ -175,5 +182,6 @@ class FileIoFactory:
             observers=observers,
             driver=driver,
             push_task_registry=push_task_registry,
+            trace_id_provider=trace_id_provider,
         )
         return FileIoGatewayImpl(service)

@@ -10,6 +10,8 @@ from .models import (
 )
 import math
 
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage
+
 # Display and compaction token heuristics;
 _AUDIO_TOKENS_PER_SECOND = 25
 _VIDEO_TOKENS_PER_SECOND = 200
@@ -59,11 +61,12 @@ def estimate_full_context_tokens(
 
 def estimate_history_tokens(messages: Sequence[Message], audio_seconds: float, video_seconds: float) -> int:
     """Count message content and the corresponding media durations, without reading a live conversation."""
-    return (
-        sum(_estimate_message_tokens(message) for message in messages)
-        + math.ceil(audio_seconds * _AUDIO_TOKENS_PER_SECOND)
-        + math.ceil(video_seconds * _VIDEO_TOKENS_PER_SECOND)
-    )
+    with observe_stage(ResourceStage.AGENT_CONTEXT_ESTIMATE):
+        return (
+            sum(_estimate_message_tokens(message) for message in messages)
+            + math.ceil(audio_seconds * _AUDIO_TOKENS_PER_SECOND)
+            + math.ceil(video_seconds * _VIDEO_TOKENS_PER_SECOND)
+        )
 
 
 def _estimate_message_tokens(message: Message) -> int:

@@ -166,6 +166,28 @@ class FileIoPerfAdapter(BaseTelemetryObserver):
                     while len(self._slow_op_buckets) > self._MAX_THROTTLE_KEYS:
                         self._slow_op_buckets.popitem(last=False)
 
+        anomaly_context: dict[str, Any] = {
+            "op_id": record.op_id,
+            "track": record.track,
+            "operation": record.operation,
+            "dominant_stage": dominant_stage,
+            "suppressed_since_last": suppressed_since_last,
+            "caller_id": record.caller_id,
+            "path_hint": record.path_hint,
+            "size_bytes": record.size_bytes,
+            "fair_queue_wait_ms": record.fair_queue_wait_ms,
+            "pool_queue_wait_ms": record.pool_queue_wait_ms,
+            "path_lock_wait_ms": record.path_lock_wait_ms,
+            "os_syscall_exec_ms": record.os_syscall_exec_ms,
+            "append_fsync_ms": record.append_fsync_ms,
+            "win_retry_count": record.win_retry_count,
+            "status": record.status,
+            "error_code": record.error_code,
+            "pool_snapshot": record.pool_snapshot,
+        }
+        if record.trace_id:
+            anomaly_context["trace_id"] = record.trace_id
+
         self._hub.record_anomaly(
             PerfAnomalyRecord(
                 category=PerfCategory.FILE_IO,
@@ -173,25 +195,7 @@ class FileIoPerfAdapter(BaseTelemetryObserver):
                 severity=PerfSeverity.WARNING,
                 duration_ms=record.total_ms,
                 message=f"Slow file_io {record.operation} ({record.total_ms:.2f}ms)",
-                context={
-                    "op_id": record.op_id,
-                    "track": record.track,
-                    "operation": record.operation,
-                    "dominant_stage": dominant_stage,
-                    "suppressed_since_last": suppressed_since_last,
-                    "caller_id": record.caller_id,
-                    "path_hint": record.path_hint,
-                    "size_bytes": record.size_bytes,
-                    "fair_queue_wait_ms": record.fair_queue_wait_ms,
-                    "pool_queue_wait_ms": record.pool_queue_wait_ms,
-                    "path_lock_wait_ms": record.path_lock_wait_ms,
-                    "os_syscall_exec_ms": record.os_syscall_exec_ms,
-                    "append_fsync_ms": record.append_fsync_ms,
-                    "win_retry_count": record.win_retry_count,
-                    "status": record.status,
-                    "error_code": record.error_code,
-                    "pool_snapshot": record.pool_snapshot,
-                },
+                context=anomaly_context,
                 timestamp=record.timestamp,
                 dedup_key=None,
             )

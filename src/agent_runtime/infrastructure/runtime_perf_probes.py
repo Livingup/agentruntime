@@ -278,6 +278,154 @@ class BlockingPoolPerfProbe:
         )
 
 
+def _http_stats_to_latency_summary(stats: Mapping[str, Any]) -> PerfLatencySummary:
+    """Convert RuntimeNetworkMonitor bucket stats into PerfLatencySummary."""
+    count = max(0, _coerce_int(stats.get("requests")))
+    if count <= 0:
+        return PerfLatencySummary(count=0, p50_ms=0.0, p95_ms=0.0, p99_ms=0.0, max_ms=0.0)
+    max_ms = max(0.0, _coerce_float(stats.get("max_ms")))
+    p50_raw = stats.get("p50_upper_bound_ms")
+    p95_raw = stats.get("p95_upper_bound_ms")
+    p50_ms = max_ms if p50_raw is None else max(0.0, _coerce_float(p50_raw))
+    p95_ms = max_ms if p95_raw is None else max(0.0, _coerce_float(p95_raw))
+    return PerfLatencySummary(
+        count=count,
+        p50_ms=round(p50_ms, 3),
+        p95_ms=round(p95_ms, 3),
+        p99_ms=round(p95_ms, 3),
+        max_ms=round(max_ms, 3),
+    )
+
+
+class HttpNetworkPerfProbe:
+    """Read-only PerfProbe projecting inbound HTTP network metrics into PerfHub.
+
+    Only consumes aggregated low-cardinality snapshots; never imports
+    ``runtime_network_monitor`` or emits URLs, routes, headers, or bodies.
+    """
+
+    def __init__(
+        self,
+        *,
+        snapshot_provider: Callable[[], Mapping[str, Any]],
+        probe_name: str = "http_network",
+    ) -> None:
+        self._snapshot_provider = snapshot_provider
+        self._probe_name = probe_name
+        self._lock = threading.Lock()
+        self._prev_completed = 0
+        self._prev_slow = 0
+        self._prev_errors = 0
+        self._prev_cancelled = 0
+
+    @property
+    def probe_name(self) -> str:
+        return self._probe_name
+
+    def collect_snapshot(self) -> PerfProbeSnapshot:
+        raw = self._snapshot_provider() or {}
+        if not isinstance(raw, Mapping):
+            raw = {}
+        http_raw = raw.get("http") if isinstance(raw.get("http"), Mapping) else {}
+        recent = http_raw.get("recent") if isinstance(http_raw.get("recent"), Mapping) else {}
+        lifetime = http_raw.get("lifetime") if isinstance(http_raw.get("lifetime"), Mapping) else {}
+
+        active_http = max(0, _coerce_int(raw.get("active_http_requests")))
+        active_sse = max(0, _coerce_int(raw.get("active_sse_connections")))
+        total_http = max(0, _coerce_int(raw.get("total_http_requests")))
+        completed_http = max(0, _coerce_int(raw.get("completed_http_requests"), _coerce_int(lifetime.get("requests"))))
+        cancelled_http = max(0, _coerce_int(raw.get("cancelled_http_requests")))
+        slow_http = max(0, _coerce_int(raw.get("slow_http_requests"), _coerce_int(lifetime.get("slow"))))
+        error_http = max(0, _coerce_int(raw.get("error_http_requests"), _coerce_int(lifetime.get("errors"))))
+        suppressed_auth = max(0, _coerce_int(raw.get("suppressed_auth_failure_records")))
+
+        recent_requests = max(0, _coerce_int(recent.get("requests")))
+        recent_slow = max(0, _coerce_int(raw.get("recent_slow_http_requests"), _coerce_int(recent.get("slow"))))
+        recent_errors = max(0, _coerce_int(raw.get("recent_error_http_requests"), _coerce_int(recent.get("errors"))))
+        window_seconds = max(
+            1,
+            _coerce_int(raw.get("http_metrics_window_seconds"), _coerce_int(http_raw.get("window_seconds"), 60)),
+        )
+        recent_mean_ms = round(max(0.0, _coerce_float(recent.get("mean_ms"))), 3)
+
+        with self._lock:
+            completed_delta = max(0, completed_http - self._prev_completed)
+            slow_delta = max(0, slow_http - self._prev_slow)
+            error_delta = max(0, error_http - self._prev_errors)
+            cancelled_delta = max(0, cancelled_http - self._prev_cancelled)
+            self._prev_completed = completed_http
+            self._prev_slow = slow_http
+            self._prev_errors = error_http
+            self._prev_cancelled = cancelled_http
+
+        reasons: list[str] = []
+        state = PerfHealthState.HEALTHY
+        if (
+            slow_delta >= 10
+            or (recent_requests >= 20 and recent_slow / recent_requests >= 0.25)
+            or active_http >= 64
+        ):
+            state = PerfHealthState.OVERLOADED
+            if slow_delta >= 10:
+                reasons.append(f"slow_http_delta={slow_delta}")
+            if recent_requests >= 20 and recent_slow / recent_requests >= 0.25:
+                reasons.append(f"recent_slow_ratio={recent_slow / recent_requests:.2f}")
+            if active_http >= 64:
+                reasons.append(f"active_http={active_http}")
+        elif (
+            slow_delta > 0
+            or recent_slow >= 3
+            or (recent_requests >= 20 and recent_errors / recent_requests >= 0.5)
+        ):
+            state = PerfHealthState.DEGRADED
+            if slow_delta > 0:
+                reasons.append(f"slow_http_delta={slow_delta}")
+            if recent_slow >= 3:
+                reasons.append(f"recent_slow_http={recent_slow}")
+            if recent_requests >= 20 and recent_errors / recent_requests >= 0.5:
+                reasons.append(f"recent_error_ratio={recent_errors / recent_requests:.2f}")
+
+        return PerfProbeSnapshot(
+            name=self._probe_name,
+            health_state=state,
+            health_reasons=tuple(reasons),
+            stage_latencies={
+                "response_headers_recent_ms": _http_stats_to_latency_summary(recent),
+                "response_headers_lifetime_ms": _http_stats_to_latency_summary(lifetime),
+            },
+            gauges={
+                "active_http_requests": active_http,
+                "active_sse_connections": active_sse,
+                "total_http_requests": total_http,
+                "completed_http_requests": completed_http,
+                "cancelled_http_requests": cancelled_http,
+                "slow_http_requests": slow_http,
+                "error_http_requests": error_http,
+                "recent_requests": recent_requests,
+                "recent_slow_http_requests": recent_slow,
+                "recent_error_http_requests": recent_errors,
+                "recent_mean_ms": recent_mean_ms,
+                "completed_delta": completed_delta,
+                "slow_delta": slow_delta,
+                "error_delta": error_delta,
+                "cancelled_delta": cancelled_delta,
+                "suppressed_auth_failure_records": suppressed_auth,
+            },
+            stuck_operations=(),
+            details={
+                "window_seconds": window_seconds,
+                "phase": "response.headers",
+                "population": "all_observed_http_results",
+                "recent_requests": recent_requests,
+                "recent_slow": recent_slow,
+                "recent_errors": recent_errors,
+                "slow_delta": slow_delta,
+                "error_delta": error_delta,
+            },
+            timestamp=time.time(),
+        )
+
+
 class EventHubPerfProbe:
     """Read-only PerfProbe projecting SSE EventHub queue backpressure into PerfHub."""
 

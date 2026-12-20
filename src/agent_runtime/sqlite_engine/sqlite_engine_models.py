@@ -224,6 +224,7 @@ class SlowSqlRecord:
     status: str
     error_code: str | None
     timestamp: float
+    trace_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +247,7 @@ class SqlSpanRecord:
     status: str
     error_code: str | None
     timestamp: float
+    trace_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

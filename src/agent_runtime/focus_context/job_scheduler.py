@@ -7,6 +7,7 @@ from .models import FocusState, TERMINAL_JOB_STATUSES
 from .focus_service import reconcile_state
 from .snapshot_builder import build_snapshot
 from .inner_brain_runner import InnerBrainAborted
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 from agent_runtime.communication.runtime_event_publisher import RuntimeCommunicationContext
 
@@ -84,14 +85,15 @@ class FocusJobScheduler:
                 model_ver = 'deterministic/write_only'
             await self.repository.asave_snapshot(job.job_id, snapshot, model_ver)
             await self._publish(job, 'compaction_started')
-            patch = await self.runner.run(
-                job,
-                snapshot,
-                model,
-                general_system_prompt_template_id=getattr(
-                    conversation, 'general_system_prompt_template_id', None
-                ),
-            )
+            with observe_stage(ResourceStage.AGENT_COMPACTION_T1):
+                patch = await self.runner.run(
+                    job,
+                    snapshot,
+                    model,
+                    general_system_prompt_template_id=getattr(
+                        conversation, 'general_system_prompt_template_id', None
+                    ),
+                )
             await self.repository.asave_patch(patch)
         except asyncio.CancelledError:
             await self.repository.aupdate_job(job.job_id, 'aborted', 'Inner-brain job cancelled')

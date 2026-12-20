@@ -75,6 +75,7 @@ class _WriteItem:
     tx_fn: Callable[[sqlite3.Connection], Any] | None = None
     waiter: _WriteFutureWaiter | _WriteSyncWaiter | None = None
     on_complete: Callable[[bool, BaseException | None], None] | None = None
+    trace_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -285,6 +286,7 @@ class HotDatabaseWriter:
         operation = (ctx.operation_name if ctx and ctx.operation_name else "execute_write")
         eff_deadline = deadline_ms if deadline_ms is not None else (ctx.deadline_ms if ctx else None)
         sql_fp = sanitize_sql_fingerprint(sql)
+        item_trace_id = self._telemetry.resolve_trace_id(ctx.trace_id if ctx is not None else None)
         await self.ensure_initialized()
         return await self._submit_sync_item(
             caller_id=caller_id,
@@ -294,6 +296,7 @@ class HotDatabaseWriter:
             sql=sql,
             params=params,
             tx_fn=None,
+            trace_id=item_trace_id,
         )
 
     async def write_transaction(
@@ -306,6 +309,7 @@ class HotDatabaseWriter:
         caller_id = ctx.caller_id if ctx is not None else "default"
         operation = (ctx.operation_name if ctx and ctx.operation_name else "write_transaction")
         eff_deadline = deadline_ms if deadline_ms is not None else (ctx.deadline_ms if ctx else None)
+        item_trace_id = self._telemetry.resolve_trace_id(ctx.trace_id if ctx is not None else None)
         await self.ensure_initialized()
         res, receipt = await self._submit_sync_item(
             caller_id=caller_id,
@@ -316,6 +320,7 @@ class HotDatabaseWriter:
             params=(),
             tx_fn=fn,
             return_tx_result=True,
+            trace_id=item_trace_id,
         )
         return res, receipt
 
@@ -329,6 +334,7 @@ class HotDatabaseWriter:
         caller_id = ctx.caller_id if ctx is not None else "default"
         operation = (ctx.operation_name if ctx and ctx.operation_name else "enqueue_write")
         sql_fp = sanitize_sql_fingerprint(sql)
+        item_trace_id = self._telemetry.resolve_trace_id(ctx.trace_id if ctx is not None else None)
         await self.ensure_initialized()
 
         policy = self._config.backpressure
@@ -366,6 +372,7 @@ class HotDatabaseWriter:
                         is_sync=False,
                         sql=sql,
                         params=params,
+                        trace_id=item_trace_id,
                     )
                     self._append_item_locked(item, now)
                     self._wake_event.set()
@@ -431,6 +438,7 @@ class HotDatabaseWriter:
         caller_id = ctx.caller_id if ctx is not None else "default"
         operation = (ctx.operation_name if ctx and ctx.operation_name else "enqueue_write_nowait")
         sql_fp = sanitize_sql_fingerprint(sql) if sql is not None else "TX CALLBACK"
+        item_trace_id = self._telemetry.resolve_trace_id(ctx.trace_id if ctx is not None else None)
         with self._lock:
             if self._closed:
                 raise SqliteEngineClosedError(f"HotDatabaseWriter '{self._profile.db_id}' is closed.")
@@ -472,6 +480,7 @@ class HotDatabaseWriter:
                 params=params,
                 tx_fn=tx_fn,
                 on_complete=on_complete,
+                trace_id=item_trace_id,
             )
             self._append_item_locked(item, now)
         self._wake_event.set()
@@ -494,6 +503,7 @@ class HotDatabaseWriter:
         caller_id = ctx.caller_id if ctx is not None else "default"
         operation = (ctx.operation_name if ctx and ctx.operation_name else "write_transaction_sync")
         eff_deadline = timeout_ms if timeout_ms is not None else (ctx.deadline_ms if ctx else None)
+        item_trace_id = self._telemetry.resolve_trace_id(ctx.trace_id if ctx is not None else None)
         waiter = _WriteSyncWaiter(event=threading.Event())
         op_id = self._telemetry.inflight.start(
             db_id=self._profile.db_id,
@@ -527,6 +537,7 @@ class HotDatabaseWriter:
                     is_sync=True,
                     tx_fn=fn,
                     waiter=waiter,
+                    trace_id=item_trace_id,
                 )
                 self._append_item_locked(item, now)
                 enqueued = True
@@ -558,6 +569,7 @@ class HotDatabaseWriter:
                     batch_size=1,
                     status="error",
                     error_code=getattr(exc, "code", type(exc).__name__),
+                    trace_id=item_trace_id,
                 )
             raise
         finally:
@@ -672,6 +684,7 @@ class HotDatabaseWriter:
         params: tuple[Any, ...] | list[Any] | dict[str, Any],
         tx_fn: Callable[[sqlite3.Connection], Any] | None,
         return_tx_result: bool = False,
+        trace_id: str | None = None,
     ) -> Any:
         op_id = self._telemetry.inflight.start(
             db_id=self._profile.db_id,
@@ -717,6 +730,7 @@ class HotDatabaseWriter:
                                 params=params,
                                 tx_fn=tx_fn,
                                 waiter=_WriteFutureWaiter(loop=loop, future=fut),
+                                trace_id=trace_id,
                             )
                             self._telemetry.inflight.update_phase(op_id, phase="db_queue_wait")
                             self._append_item_locked(item, now)
@@ -785,6 +799,7 @@ class HotDatabaseWriter:
                     batch_size=1,
                     status="error",
                     error_code=getattr(exc, "code", type(exc).__name__),
+                    trace_id=trace_id,
                 )
             raise
         finally:
@@ -1040,6 +1055,7 @@ class HotDatabaseWriter:
                     batch_size=len(batch),
                     status="error",
                     error_code=getattr(mapped, "code", type(mapped).__name__),
+                    trace_id=item.trace_id,
                 )
                 if item.waiter is not None:
                     self._resolve_err(item.waiter, mapped)
@@ -1162,6 +1178,7 @@ class HotDatabaseWriter:
                 batch_size=batch_size,
                 status="ok" if ok else "error",
                 error_code=None if ok else getattr(exc, "code", type(exc).__name__),
+                trace_id=item.trace_id,
             )
             if item.waiter is not None:
                 if ok:

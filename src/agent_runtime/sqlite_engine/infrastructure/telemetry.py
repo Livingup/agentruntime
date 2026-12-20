@@ -376,8 +376,10 @@ class SqliteTelemetryRegistry:
         observers: Sequence[SqliteTelemetryObserver] = (),
         wal_hard_limit_bytes: int = 64 * 1024 * 1024,
         push_task_registry: PushTaskRegistry | None = None,
+        trace_id_provider: Callable[[], str | None] | None = None,
     ) -> None:
         self._push_task_registry = push_task_registry
+        self._trace_id_provider = trace_id_provider
         self._config = config
         self._wal_hard_limit_bytes = wal_hard_limit_bytes
         self._store = ShardedSqlTelemetryStore()
@@ -466,6 +468,18 @@ class SqliteTelemetryRegistry:
             self._wal_alerts.append(record)
         self._notify_observers(lambda obs: obs.on_wal_alert(record))
 
+    def resolve_trace_id(self, explicit: str | None = None) -> str | None:
+        if explicit:
+            return explicit
+        provider = self._trace_id_provider
+        if provider is None:
+            return None
+        try:
+            value = provider()
+        except Exception:
+            return None
+        return value if isinstance(value, str) and value else None
+
     def record_span(
         self,
         *,
@@ -485,6 +499,7 @@ class SqliteTelemetryRegistry:
         status: str = "ok",
         error_code: str | None = None,
         db_id_for_read: str | None = None,
+        trace_id: str | None = None,
     ) -> None:
         self._store.record_stage_latencies(
             fair_queue_wait_ms=fair_queue_wait_ms,
@@ -506,6 +521,7 @@ class SqliteTelemetryRegistry:
         if not span_observers and not is_slow:
             return
 
+        resolved_trace_id = self.resolve_trace_id(trace_id)
         now = time.time()
         if span_observers:
             span = SqlSpanRecord(
@@ -525,6 +541,7 @@ class SqliteTelemetryRegistry:
                 status=status,
                 error_code=error_code,
                 timestamp=now,
+                trace_id=resolved_trace_id,
             )
             self._notify_observers(lambda obs: obs.on_span_finished(span), observers=span_observers)
 
@@ -546,6 +563,7 @@ class SqliteTelemetryRegistry:
                 status=status,
                 error_code=error_code,
                 timestamp=now,
+                trace_id=resolved_trace_id,
             )
             self._slow_ring.append(slow_record)
             if observers:

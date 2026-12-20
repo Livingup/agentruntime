@@ -1,7 +1,7 @@
 """Module composition root lazily assembling LocalSqliteEngine SDK dependencies."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from agent_runtime.sqlite_engine.infrastructure.cold_writer import ColdWritePool
 from agent_runtime.sqlite_engine.infrastructure.read_pool import DualReadPool
@@ -28,6 +28,7 @@ class SqliteEngineFactory:
         observers: Sequence[SqliteTelemetryObserver] = (),
         maintenance_lease: MaintenanceLeasePort | None = None,
         push_task_registry: PushTaskRegistry | None = None,
+        trace_id_provider: Callable[[], str | None] | None = None,
     ) -> SqliteEngineService:
         effective_cfg = config or SqliteEngineConfig()
         effective_lease = maintenance_lease or NoopMaintenanceLease()
@@ -36,6 +37,7 @@ class SqliteEngineFactory:
             observers=observers,
             wal_hard_limit_bytes=effective_cfg.wal.wal_hard_limit_bytes,
             push_task_registry=push_task_registry,
+            trace_id_provider=trace_id_provider,
         )
         read_pool = DualReadPool(
             config=effective_cfg.read_pool,
@@ -72,11 +74,13 @@ class SqliteEngineFactory:
         observers: Sequence[SqliteTelemetryObserver] = (),
         maintenance_lease: MaintenanceLeasePort | None = None,
         push_task_registry: PushTaskRegistry | None = None,
+        trace_id_provider: Callable[[], str | None] | None = None,
     ) -> SqliteEngineGateway:
         service = SqliteEngineFactory.create(
             config,
             observers=observers,
             maintenance_lease=maintenance_lease,
             push_task_registry=push_task_registry,
+            trace_id_provider=trace_id_provider,
         )
         return SqliteEngineGatewayImpl(service)

@@ -64,6 +64,14 @@ class ResourceStage(Enum):
     MCP_CALL_EXEC = 'mcp.call_exec'
     MCP_CONNECT = 'mcp.connect'
     MCP_PING = 'mcp.ping'
+    # Agent 回合准备与上下文压缩（仅低基数固定阶段，严禁携带业务 ID、正文或 sensitive 键子串）
+    AGENT_SYSTEM_RENDER = 'agent.system_render'
+    AGENT_MESSAGE_PROJECTION = 'agent.message_projection'
+    AGENT_CONTEXT_ESTIMATE = 'agent.context_estimate'
+    AGENT_COMPACTION_T0 = 'agent.compaction_t0'
+    AGENT_COMPACTION_T1 = 'agent.compaction_t1'
+    AGENT_COMPACTION_T2 = 'agent.compaction_t2'
+    AGENT_COMPACTION_CLOUD = 'agent.compaction_cloud'
 
 
 # Constant vocabulary shared by the producer and its whitelisting projection. Never intern wire input.

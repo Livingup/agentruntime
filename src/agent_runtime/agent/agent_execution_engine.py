@@ -102,6 +102,7 @@ from agent_runtime.conversation_message.message.context_token_estimator import e
 from agent_runtime.focus_context.inner_brain_tools import COMPACTION_HELPER_TOOL_NAMES, INNER_BRAIN_TOOL_NAMES
 from agent_runtime.focus_context.retention_policy import normalize_assistant_message_for_enqueue
 from agent_runtime.focus_context.file_modify_cache import clear_conversation_file_modify_cache
+from agent_runtime.infrastructure.runtime_resource_stages import ResourceStage, observe_stage
 from agent_runtime.infrastructure.runtime_task_registry import get_runtime_task_registry
 from agent_runtime.input_modality import INPUT_MODALITY_IMAGE, INPUT_MODALITY_PDF
 from agent_runtime.llm_client.llm_protocol_clients import LlmRequestCancelled
@@ -3514,16 +3515,17 @@ class AgentExecutionEngine:
 
         prompt_cache_key = task_id or instance.task_id or conversation.id
         try:
-            await execute_openai_responses_compaction(
-                to_compress_messages=to_compress,
-                preserved_messages=preserved,
-                candidates=candidates_to_use,
-                conversation=conversation,
-                llm_request_service=self._llm_request_service,
-                communication_context=communication_context,
-                event_publisher=self._event_publisher,
-                prompt_cache_key=prompt_cache_key,
-            )
+            with observe_stage(ResourceStage.AGENT_COMPACTION_CLOUD):
+                await execute_openai_responses_compaction(
+                    to_compress_messages=to_compress,
+                    preserved_messages=preserved,
+                    candidates=candidates_to_use,
+                    conversation=conversation,
+                    llm_request_service=self._llm_request_service,
+                    communication_context=communication_context,
+                    event_publisher=self._event_publisher,
+                    prompt_cache_key=prompt_cache_key,
+                )
         except Exception as exc:
             logger.warning("OpenAI Responses 云端上下文压缩失败，降级为保持当前上下文继续执行: %s", exc)
             self._record_execution_instance_event(
@@ -4024,67 +4026,68 @@ class AgentExecutionEngine:
         return tuple(item.tool_name for item in items)
 
     async def _render_request_agent_definition(self, definition, allowed, request, resolved):
-        metadata = request.communication_context.metadata if request.communication_context else {}
-        instance_id = metadata.get("agent_instance_id")
-        instance = (
-            await call_runtime_gateway_async(
-                self._runtime_gateway,
-                "aget_agent_instance",
-                "get_agent_instance",
-                instance_id,
-            )
-            if instance_id
-            else None
-        )
-        while instance is not None and instance.agent_definition_id != definition.agent_id:
-            parent_id = await self._aresolve_parent_instance_id(instance)
+        with observe_stage(ResourceStage.AGENT_SYSTEM_RENDER):
+            metadata = request.communication_context.metadata if request.communication_context else {}
+            instance_id = metadata.get("agent_instance_id")
             instance = (
                 await call_runtime_gateway_async(
                     self._runtime_gateway,
                     "aget_agent_instance",
                     "get_agent_instance",
-                    parent_id,
+                    instance_id,
                 )
-                if parent_id
+                if instance_id
                 else None
             )
-        if instance is None:
-            return await monitored_to_thread(
-                _render_unbound_definition, definition, allowed, operation='agent.render_unbound_definition',
-                caller='agent_execution', pool=BlockingPool.CPU_RENDER,
+            while instance is not None and instance.agent_definition_id != definition.agent_id:
+                parent_id = await self._aresolve_parent_instance_id(instance)
+                instance = (
+                    await call_runtime_gateway_async(
+                        self._runtime_gateway,
+                        "aget_agent_instance",
+                        "get_agent_instance",
+                        parent_id,
+                    )
+                    if parent_id
+                    else None
+                )
+            if instance is None:
+                return await monitored_to_thread(
+                    _render_unbound_definition, definition, allowed, operation='agent.render_unbound_definition',
+                    caller='agent_execution', pool=BlockingPool.CPU_RENDER,
+                )
+            tools = tuple(LlmToolDefinition(name=name, schema={}) for name in allowed)
+            options = dict(request.render_options)
+            options.pop('parent_agent_instance_id', None)  # Only runtime topology may supply this value.
+            mcp_prompt = await self._load_mcp_services_prompt(definition)
+            skill_catalog = None  # sync-only/standalone ports are consumed in _read_catalog below
+            load_catalog = getattr(getattr(self, '_skill_gateway', None), 'acatalog_snapshot', None)
+            if callable(load_catalog):
+                try:
+                    skill_catalog = await load_catalog(include_skills=bool(definition.skill_ids))
+                except Exception as exc:
+                    if definition.skill_ids:
+                        raise  # a requested metadata lookup is not an empty catalog
+                    self._warn_skill_root_unavailable(exc)
+                    skill_catalog = SkillCatalogSnapshot('')
+            prepared = await _read_catalog(
+                self._prepare_system_prompt, definition, instance.instance_id, instance.current_working_directory,
+                options, tools, mcp_services_prompt=mcp_prompt, skill_catalog=skill_catalog, operation='agent.prepare_system_prompt',
             )
-        tools = tuple(LlmToolDefinition(name=name, schema={}) for name in allowed)
-        options = dict(request.render_options)
-        options.pop('parent_agent_instance_id', None)  # Only runtime topology may supply this value.
-        mcp_prompt = await self._load_mcp_services_prompt(definition)
-        skill_catalog = None  # sync-only/standalone ports are consumed in _read_catalog below
-        load_catalog = getattr(getattr(self, '_skill_gateway', None), 'acatalog_snapshot', None)
-        if callable(load_catalog):
-            try:
-                skill_catalog = await load_catalog(include_skills=bool(definition.skill_ids))
-            except Exception as exc:
-                if definition.skill_ids:
-                    raise  # a requested metadata lookup is not an empty catalog
-                self._warn_skill_root_unavailable(exc)
-                skill_catalog = SkillCatalogSnapshot('')
-        prepared = await _read_catalog(
-            self._prepare_system_prompt, definition, instance.instance_id, instance.current_working_directory,
-            options, tools, mcp_services_prompt=mcp_prompt, skill_catalog=skill_catalog, operation='agent.prepare_system_prompt',
-        )
-        if prepared.needs_parent_id:
-            parent_id = await self._aresolve_parent_instance_id(instance)
-            prepared = replace(prepared, context=replace(prepared.context, parent_agent_instance_id=parent_id or ''))
-        roots = None
-        pool = BlockingPool.CPU_RENDER
-        if prepared.needs_git_roots:
-            if self._file_io_service is not None:
-                roots = await self._prompt_git_roots(self._file_io_service, prepared.context.current_working_directory,
-                                                     instance.instance_id)
-            else:
-                # Standalone callers without a borrowed SDK still never walk on the event loop.
-                pool = BlockingPool.FILE_RESOURCE
-        return await monitored_to_thread(prepared.render, roots, operation='agent.render_system_prompt',
-                                         caller='agent_execution', pool=pool)
+            if prepared.needs_parent_id:
+                parent_id = await self._aresolve_parent_instance_id(instance)
+                prepared = replace(prepared, context=replace(prepared.context, parent_agent_instance_id=parent_id or ''))
+            roots = None
+            pool = BlockingPool.CPU_RENDER
+            if prepared.needs_git_roots:
+                if self._file_io_service is not None:
+                    roots = await self._prompt_git_roots(self._file_io_service, prepared.context.current_working_directory,
+                                                         instance.instance_id)
+                else:
+                    # Standalone callers without a borrowed SDK still never walk on the event loop.
+                    pool = BlockingPool.FILE_RESOURCE
+            return await monitored_to_thread(prepared.render, roots, operation='agent.render_system_prompt',
+                                             caller='agent_execution', pool=pool)
 
     async def _prompt_git_roots(self, files: FileIoService, cwd: str, trace_id: str) -> tuple[str, ...]:
         # _prepare_system_prompt resolved cwd off-loop. Path equality also folds case on Windows.
